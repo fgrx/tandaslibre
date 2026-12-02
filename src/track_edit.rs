@@ -1,0 +1,992 @@
+use crate::{
+    catalog,
+    i18n::Language,
+    library::{named_id, UNKNOWN_ORCHESTRA},
+    ui::{self, App},
+};
+use rune::{col, row, text, El, ScrollSpec, TextEdit};
+use rune_kit::{Button, ButtonVariant, Dialog, SelectAppearance, Switch, TextArea, TextInput};
+use rusqlite::{params, Connection, TransactionBehavior};
+
+pub(crate) mod bulk;
+
+const ORCHESTRA_SELECT: &str = "music-track-orchestra";
+const TYPE_SELECT: &str = "music-track-type";
+const SINGER_SELECT: &str = "music-track-singers";
+const TAG_SELECT: &str = "music-track-tags";
+const DIALOG_WIDTH: f32 = 760.0;
+const FIELDS_HEIGHT: f32 = 500.0;
+const FIELDS_PADDING: f32 = 12.0;
+const WIDE_MENU_WIDTH: f32 = DIALOG_WIDTH - 2.0 * FIELDS_PADDING;
+
+#[derive(Default)]
+pub(crate) struct Names {
+    available: Vec<String>,
+    selected: Vec<String>,
+    draft: Option<TextEdit>,
+}
+
+impl Names {
+    fn read(
+        db: &Connection,
+        id: i64,
+        table: &str,
+        links: &str,
+        key: &str,
+    ) -> rusqlite::Result<Self> {
+        let selected = db
+            .prepare(&format!(
+                "SELECT n.name FROM {links} l JOIN {table} n ON n.id = l.{key}
+                 WHERE l.track_id = ?1 ORDER BY n.name COLLATE NOCASE, n.id"
+            ))?
+            .query_map([id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Self::new(db, table, selected)
+    }
+
+    pub(crate) fn new(
+        db: &Connection,
+        table: &str,
+        selected: Vec<String>,
+    ) -> rusqlite::Result<Self> {
+        Ok(Self {
+            available: read_names(db, table)?,
+            selected,
+            draft: None,
+        })
+    }
+
+    fn choices(&self) -> Vec<String> {
+        self.available
+            .iter()
+            .filter(|name| {
+                !self
+                    .selected
+                    .iter()
+                    .any(|selected| same_name(selected, name))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn add(&mut self, name: String) {
+        if !self
+            .selected
+            .iter()
+            .any(|selected| same_name(selected, &name))
+        {
+            self.selected.push(name);
+        }
+    }
+
+    fn finish_draft(&mut self) {
+        if let Some(name) = self.draft.take().as_ref().and_then(optional) {
+            self.add(name.to_owned());
+        }
+    }
+
+    pub(crate) fn write(
+        &self,
+        db: &Connection,
+        id: i64,
+        table: &str,
+        links: &str,
+        owner: &str,
+        key: &str,
+    ) -> rusqlite::Result<()> {
+        db.prepare_cached(&format!("DELETE FROM {links} WHERE {owner} = ?1"))?
+            .execute([id])?;
+        self.add_links(db, id, table, links, owner, key)
+    }
+
+    fn add_links(
+        &self,
+        db: &Connection,
+        id: i64,
+        table: &str,
+        links: &str,
+        owner: &str,
+        key: &str,
+    ) -> rusqlite::Result<()> {
+        let mut insert = db.prepare_cached(&format!(
+            "INSERT INTO {links} ({owner}, {key}) VALUES (?1, ?2) ON CONFLICT DO NOTHING"
+        ))?;
+        let names = self.selected.iter().map(|name| name.trim());
+        for name in names.chain(self.draft.as_ref().and_then(optional)) {
+            insert.execute([id, named_id(db, table, name)?])?;
+        }
+        Ok(())
+    }
+}
+
+fn read_names(db: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+    db.prepare(&format!(
+        "SELECT name FROM {table} ORDER BY name COLLATE NOCASE, id"
+    ))?
+    .query_map([], |row| row.get(0))?
+    .collect()
+}
+
+pub(crate) struct TrackForm {
+    id: i64,
+    title: TextEdit,
+    artist: TextEdit,
+    is_cortina: bool,
+    date: TextEdit,
+    track_type: String,
+    types: Vec<String>,
+    type_draft: Option<TextEdit>,
+    genre: TextEdit,
+    comments: TextEdit,
+    orchestra: Option<usize>,
+    orchestras: Vec<(Option<i64>, String)>,
+    orchestra_draft: Option<TextEdit>,
+    singers: Names,
+    tags: Names,
+    bpm: TextEdit,
+    original_bpm: Option<f64>,
+    rating: Option<u8>,
+    error: Option<String>,
+}
+
+impl TrackForm {
+    fn read(db: &Connection, id: i64) -> rusqlite::Result<Self> {
+        let (mut form, orchestra_id) = db.query_row(
+            "SELECT t.title, t.date, ty.name, o.id, t.bpm, t.rating, t.artist, t.is_cortina,
+                    t.genre, t.comments
+             FROM tracks t JOIN musical_types ty ON ty.id = t.musical_type_id
+             LEFT JOIN orchestras o ON o.id = t.primary_orchestra_id
+                AND trim(o.name) != ?2 COLLATE NOCASE
+             WHERE t.id = ?1 AND t.is_user_track = 1 AND t.is_local = 1",
+            params![id, UNKNOWN_ORCHESTRA],
+            |row| {
+                let title: Option<String> = row.get(0)?;
+                let date: Option<String> = row.get(1)?;
+                let bpm: Option<f64> = row.get(4)?;
+                let is_cortina = row.get(7)?;
+                let form = Self {
+                    id,
+                    title: TextEdit::new(&title.unwrap_or_default()),
+                    artist: TextEdit::new(&row.get::<_, Option<String>>(6)?.unwrap_or_default()),
+                    is_cortina,
+                    date: TextEdit::new(&date.unwrap_or_default()),
+                    track_type: row.get(2)?,
+                    types: Vec::new(),
+                    type_draft: None,
+                    genre: TextEdit::new(&row.get::<_, Option<String>>(8)?.unwrap_or_default()),
+                    comments: TextEdit::new(&row.get::<_, Option<String>>(9)?.unwrap_or_default()),
+                    orchestra: None,
+                    orchestras: Vec::new(),
+                    orchestra_draft: None,
+                    singers: Names::default(),
+                    tags: Names::default(),
+                    bpm: TextEdit::new(&bpm.map(ui::format_bpm).unwrap_or_default()),
+                    original_bpm: bpm,
+                    rating: row.get(5)?,
+                    error: None,
+                };
+                Ok((form, row.get::<_, Option<i64>>(3)?))
+            },
+        )?;
+        form.orchestras = db
+            .prepare(
+                "SELECT id, name FROM orchestras WHERE trim(name) != ?1 COLLATE NOCASE
+                 ORDER BY name COLLATE NOCASE, id",
+            )?
+            .query_map([UNKNOWN_ORCHESTRA], |row| {
+                Ok((Some(row.get(0)?), row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        if !form.is_cortina && orchestra_id.is_some() {
+            form.orchestra = form
+                .orchestras
+                .iter()
+                .position(|(id, _)| *id == orchestra_id);
+        }
+        form.types = read_names(db, "musical_types")?;
+        form.singers = Names::read(db, id, "singers", "track_singers", "singer_id")?;
+        form.tags = Names::read(db, id, "tags", "track_tags", "tag_id")?;
+        Ok(form)
+    }
+
+    fn finish_type_draft(&mut self) {
+        let draft = self.type_draft.take();
+        let Some(name) = draft.as_ref().and_then(optional) else {
+            return;
+        };
+        if let Some(existing) = self.types.iter().find(|existing| same_name(existing, name)) {
+            self.track_type.clone_from(existing);
+        } else {
+            self.types.push(name.to_owned());
+            self.track_type = name.to_owned();
+        }
+    }
+
+    fn finish_orchestra_draft(&mut self) {
+        let draft = self.orchestra_draft.take();
+        let Some(name) = draft.as_ref().and_then(optional) else {
+            return;
+        };
+        self.orchestra = if same_name(UNKNOWN_ORCHESTRA, name) {
+            None
+        } else if let Some(index) = self
+            .orchestras
+            .iter()
+            .position(|(_, existing)| same_name(existing, name))
+        {
+            Some(index)
+        } else {
+            let index = self.orchestras.len();
+            self.orchestras.push((None, name.to_owned()));
+            Some(index)
+        };
+    }
+
+    fn write(&self, db: &Connection, bpm: Option<f64>) -> rusqlite::Result<()> {
+        // The catalog requires a primary link; reuse its placeholder for uncredited tracks.
+        let primary = match self
+            .orchestra
+            .filter(|_| !self.is_cortina)
+            .map(|i| &self.orchestras[i])
+        {
+            Some((Some(id), _)) => *id,
+            Some((None, name)) => named_id(db, "orchestras", name)?,
+            None => named_id(db, "orchestras", UNKNOWN_ORCHESTRA)?,
+        };
+        let track_type = named_id(db, "musical_types", self.track_type.trim())?;
+        let id = self.id;
+        let previous_primary: i64 = db.query_row(
+            "SELECT primary_orchestra_id FROM tracks WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        if db.execute(
+            "UPDATE tracks SET title = ?2, date = ?3, musical_type_id = ?4,
+                primary_orchestra_id = ?5, bpm = ?6, rating = ?7, artist = ?8, is_cortina = ?9,
+                genre = ?10, comments = ?11
+             WHERE id = ?1 AND is_user_track = 1 AND is_local = 1",
+            params![
+                id,
+                optional(&self.title),
+                optional(&self.date),
+                track_type,
+                primary,
+                bpm,
+                self.rating,
+                optional(&self.artist),
+                self.is_cortina,
+                optional(&self.genre),
+                optional(&self.comments),
+            ],
+        )? == 0
+        {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        update_orchestra_link(db, id, previous_primary, primary)?;
+        self.singers
+            .write(db, id, "singers", "track_singers", "track_id", "singer_id")?;
+        self.tags
+            .write(db, id, "tags", "track_tags", "track_id", "tag_id")?;
+        Ok(())
+    }
+}
+
+fn update_orchestra_link(
+    db: &Connection,
+    id: i64,
+    previous_primary: i64,
+    primary: i64,
+) -> rusqlite::Result<()> {
+    if primary != previous_primary {
+        db.execute(
+            "DELETE FROM track_orchestras WHERE track_id = ?1 AND orchestra_id = ?2",
+            [id, previous_primary],
+        )?;
+        db.execute(
+            "INSERT INTO track_orchestras (track_id, orchestra_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+            [id, primary],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn tags_field(
+    app: &App,
+    key: &'static str,
+    names: &Names,
+    edit: fn(&mut App) -> Option<&mut Names>,
+    layers: &mut Vec<El>,
+) -> El {
+    let lang = app.language();
+    names_field(
+        app,
+        key,
+        lang.tr("Tags", "Tags", "Etiquetas"),
+        lang.tr(
+            "Create new tag",
+            "Créer un nouveau tag",
+            "Crear una nueva etiqueta",
+        ),
+        names,
+        edit,
+        layers,
+    )
+}
+
+fn names_field(
+    app: &App,
+    key: &'static str,
+    label: &str,
+    new_choice: &str,
+    names: &Names,
+    edit: fn(&mut App) -> Option<&mut Names>,
+    layers: &mut Vec<El>,
+) -> El {
+    let kit = &app.kit;
+    let lang = app.language();
+    let choices = names.choices();
+    let choose = lang.tr(
+        "Choose existing",
+        "Choisir dans la liste",
+        "Elegir de la lista",
+    );
+    let remove = lang.tr("Remove", "Retirer", "Quitar");
+    let options = std::iter::once(new_choice.into())
+        .chain(choices.iter().cloned())
+        .collect();
+    let compact = key != SINGER_SELECT && key != TAG_SELECT;
+    let selected = col()
+        .gap(4.0)
+        .children(names.selected.iter().enumerate().map(|(index, name)| {
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(ui::copy(name, kit).grow(1.0).min_w(0.0))
+                .child(
+                    Button::new(remove)
+                        .variant(ButtonVariant::Outline)
+                        .on_press(move |s: &mut App| {
+                            if let Some(names) = edit(s) {
+                                names.selected.remove(index);
+                            }
+                        })
+                        .build(kit)
+                        .key(format!("{key}-remove-{index}")),
+                )
+        }));
+    col()
+        .gap(4.0)
+        .child(text(label).font(kit.ty.ui_medium).color(kit.c.text_base))
+        .children((!names.selected.is_empty()).then(|| {
+            if compact {
+                kit.scroll_bar(
+                    selected
+                        .key(format!("{key}-selected"))
+                        .max_h(56.0)
+                        .scroll(ScrollSpec::default()),
+                )
+            } else {
+                selected
+            }
+        }))
+        .children(names.draft.as_ref().map(|draft| {
+            let finish = move |s: &mut App| {
+                if let Some(names) = edit(s) {
+                    names.finish_draft();
+                }
+            };
+            name_draft(
+                app,
+                key,
+                new_choice,
+                draft,
+                move |s| edit(s).and_then(|names| names.draft.as_mut()),
+                finish,
+            )
+        }))
+        .child({
+            let select = ui::select(app, key, label, options, None, choose, move |s, index| {
+                if let Some(names) = edit(s) {
+                    if let Some(index) = index.checked_sub(1) {
+                        names.add(choices[index].clone());
+                    } else {
+                        names.draft.get_or_insert_with(TextEdit::default);
+                    }
+                }
+            })
+            .appearance(SelectAppearance::Field);
+            let select = if key == SINGER_SELECT {
+                select.fill().menu_width(WIDE_MENU_WIDTH)
+            } else {
+                select.fill()
+            };
+            let select = select.build(kit, layers);
+            if compact {
+                select
+            } else {
+                name_choice(
+                    app,
+                    key,
+                    new_choice,
+                    select,
+                    names.draft.is_some(),
+                    move |s| {
+                        if let Some(names) = edit(s) {
+                            names.draft.get_or_insert_with(TextEdit::default);
+                        }
+                    },
+                )
+            }
+        })
+        .into()
+}
+
+fn name_choice(
+    app: &App,
+    key: &str,
+    label: &str,
+    select: El,
+    creating: bool,
+    start: impl Fn(&mut App) + Clone + 'static,
+) -> El {
+    row()
+        .center_y()
+        .gap(8.0)
+        .child(col().w(0.0).grow(1.0).min_w(0.0).child(select))
+        .child(
+            ui::action(app.language().tr("Add", "Ajouter", "Añadir"))
+                .help(label)
+                .disabled(creating)
+                .on_press(move |s: &mut App| {
+                    s.open_select = None;
+                    start(s);
+                })
+                .build(&app.kit)
+                .key(format!("{key}-create")),
+        )
+}
+
+fn name_draft(
+    app: &App,
+    key: &str,
+    label: &str,
+    draft: &TextEdit,
+    edit: impl Fn(&mut App) -> Option<&mut TextEdit> + 'static,
+    finish: impl Fn(&mut App) + Clone + 'static,
+) -> El {
+    let input = name_input(app, key, label, draft, edit, finish.clone());
+    row()
+        .center_y()
+        .gap(8.0)
+        .child(col().w(0.0).grow(1.0).min_w(0.0).child(input))
+        .child(
+            ui::action(app.language().tr("Add", "Ajouter", "Añadir"))
+                .disabled(optional(draft).is_none())
+                .on_press(finish)
+                .build(&app.kit)
+                .key(format!("{key}-add")),
+        )
+}
+
+fn name_input(
+    app: &App,
+    key: &str,
+    label: &str,
+    draft: &TextEdit,
+    edit: impl Fn(&mut App) -> Option<&mut TextEdit> + 'static,
+    finish: impl Fn(&mut App) + Clone + 'static,
+) -> El {
+    let hint = app
+        .language()
+        .tr("Enter a name", "Saisissez un nom", "Introduce un nombre");
+    TextInput::new(draft)
+        .label(label)
+        .placeholder(hint)
+        .width(None)
+        .on_edit(move |s: &mut App| edit(s).unwrap())
+        .on_submit(move |s: &mut App, _| finish(s))
+        .build(&app.kit)
+        .key(format!("{key}-new"))
+}
+
+fn same_name(left: &str, right: &str) -> bool {
+    left.trim().eq_ignore_ascii_case(right.trim())
+}
+
+fn optional(edit: &TextEdit) -> Option<&str> {
+    let text = edit.text.trim();
+    (!text.is_empty()).then_some(text)
+}
+
+pub(crate) fn label(lang: Language) -> &'static str {
+    lang.tr(
+        "Edit track information",
+        "Modifier les informations de la piste",
+        "Editar información del tema",
+    )
+}
+
+pub(crate) fn open(app: &mut App, id: i64) {
+    let Ok((_, settings)) = &app.catalog else {
+        return;
+    };
+    match TrackForm::read(&settings.db, id) {
+        Ok(form) => {
+            app.open_select = None;
+            app.music.track_form = Some(form);
+        }
+        Err(error) => app.error = Some((label(app.language()), error.to_string())),
+    }
+}
+
+fn check_can_unmark_cortina(
+    db: &Connection,
+    id: i64,
+    lang: Language,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if db.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id
+            WHERE pt.track_id = ?1 AND p.is_cortina = 1
+        )",
+        [id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(lang
+            .tr(
+                "Remove the track from its cortina playlists before unmarking it.",
+                "Retirez le morceau de ses playlists de cortinas avant de modifier son statut.",
+                "Retira el tema de sus listas de cortinas antes de desmarcarlo.",
+            )
+            .into());
+    }
+    Ok(())
+}
+
+pub(crate) fn set_cortina_status(
+    db: &mut Connection,
+    ids: &[i64],
+    is_cortina: bool,
+    lang: Language,
+) -> Result<Vec<catalog::Track>, Box<dyn std::error::Error>> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut update = tx.prepare(
+            "UPDATE tracks SET is_cortina = ?2 WHERE id = ?1 AND is_user_track = 1 AND is_local = 1",
+        )?;
+        for &id in ids {
+            if !is_cortina {
+                check_can_unmark_cortina(&tx, id, lang)?;
+            }
+            if update.execute(params![id, is_cortina])? == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            }
+        }
+    }
+    let tracks = catalog::read_tracks(&tx, true)?;
+    tx.commit()?;
+    Ok(tracks)
+}
+
+fn parse_bpm(edit: &TextEdit, lang: Language) -> Result<Option<f64>, &'static str> {
+    optional(edit)
+        .map(|s| {
+            s.replace(',', ".")
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or(lang.tr(
+                    "BPM must be a positive number.",
+                    "Le BPM doit être un nombre positif.",
+                    "Los BPM deben ser un número positivo.",
+                ))
+        })
+        .transpose()
+}
+
+fn validate_date(
+    db: &Connection,
+    date: Option<&str>,
+    lang: Language,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(date) = date {
+        let valid = db.query_row(
+            "SELECT ?1 GLOB '[0-9][0-9][0-9][0-9]'
+                OR (length(?1) = 7 AND date(?1 || '-01', '+0 days') IS (?1 || '-01'))
+                OR (length(?1) = 10 AND date(?1, '+0 days') IS ?1)",
+            [date],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !valid {
+            return Err(lang
+                .tr(
+                    "Enter a valid date (YYYY, YYYY-MM, or YYYY-MM-DD).",
+                    "Saisissez une date valide (AAAA, AAAA-MM ou AAAA-MM-JJ).",
+                    "Introduce una fecha válida (AAAA, AAAA-MM o AAAA-MM-DD).",
+                )
+                .into());
+        }
+    }
+    Ok(())
+}
+
+fn save(app: &mut App) {
+    let lang = app.language();
+    let (Some(form), Ok((catalog, settings))) = (&mut app.music.track_form, &mut app.catalog)
+    else {
+        return;
+    };
+    let result = (|| {
+        // Keep the stored precision when the rounded field is unchanged.
+        let bpm = if optional(&form.bpm) == form.original_bpm.map(ui::format_bpm).as_deref() {
+            form.original_bpm
+        } else {
+            parse_bpm(&form.bpm, lang)?
+        };
+        let tx = settings
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !form.is_cortina {
+            check_can_unmark_cortina(&tx, form.id, lang)?;
+        }
+        validate_date(&tx, optional(&form.date), lang)?;
+        form.finish_type_draft();
+        if !form.is_cortina {
+            form.finish_orchestra_draft();
+        }
+        form.write(&tx, bpm)?;
+        let tracks = catalog::read_tracks(&tx, true)?;
+        tx.commit()?;
+        Ok::<_, Box<dyn std::error::Error>>(tracks)
+    })();
+    match result {
+        Ok(tracks) => {
+            catalog.music_tracks = tracks;
+            app.audio.broadcast.refresh(settings);
+            app.open_select = None;
+            app.music.close_dialog();
+            app.music.invalidate();
+        }
+        Err(error) => form.error = Some(error.to_string()),
+    }
+}
+
+pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
+    let kit = &app.kit;
+    let lang = app.language();
+    let orchestra_label = lang.tr(
+        "Traditional tango orchestra",
+        "Orchestre de tango traditionnel",
+        "Orquesta de tango tradicional",
+    );
+    let no_orchestra = lang.tr("No orchestra", "Aucun orchestre", "Sin orquesta");
+    let create_orchestra = lang.tr(
+        "Create new orchestra",
+        "Créer un nouvel orchestre",
+        "Crear una nueva orquesta",
+    );
+    let mut select_layers = Vec::new();
+    let orchestra = (!form.is_cortina).then(|| {
+        let options = [create_orchestra.into(), no_orchestra.into()]
+            .into_iter()
+            .chain(form.orchestras.iter().map(|(_, name)| name.clone()))
+            .collect();
+        ui::select(
+            app,
+            ORCHESTRA_SELECT,
+            orchestra_label,
+            options,
+            Some(form.orchestra.map_or(1, |index| index + 2)),
+            no_orchestra,
+            |s, index| {
+                if let Some(form) = &mut s.music.track_form {
+                    if index == 0 {
+                        form.orchestra_draft.get_or_insert_with(TextEdit::default);
+                    } else {
+                        form.orchestra = index.checked_sub(2);
+                        form.orchestra_draft = None;
+                    }
+                }
+            },
+        )
+        .appearance(SelectAppearance::Field)
+        .fill()
+        .menu_width(WIDE_MENU_WIDTH)
+        .build(kit, &mut select_layers)
+    });
+    let type_label = lang.tr("Type", "Type", "Tipo");
+    let create_type = lang.tr(
+        "Create new type",
+        "Créer un nouveau type",
+        "Crear un nuevo tipo",
+    );
+    let types = std::iter::once(create_type.into())
+        .chain(form.types.iter().cloned())
+        .collect();
+    let track_type = ui::select(
+        app,
+        TYPE_SELECT,
+        type_label,
+        types,
+        form.types
+            .iter()
+            .position(|name| name == &form.track_type)
+            .map(|index| index + 1),
+        &form.track_type,
+        |s, index| {
+            if let Some(form) = &mut s.music.track_form {
+                if let Some(index) = index.checked_sub(1) {
+                    form.track_type.clone_from(&form.types[index]);
+                    form.type_draft = None;
+                } else {
+                    form.type_draft.get_or_insert_with(TextEdit::default);
+                }
+            }
+        },
+    )
+    .appearance(SelectAppearance::Field)
+    .width(152.0)
+    .build(kit, &mut select_layers);
+    let cortina_label = lang.tr(
+        "Mark as a cortina",
+        "Marquer comme cortina",
+        "Marcar como cortina",
+    );
+    let field = |key, label, hint, value: &TextEdit, edit: fn(&mut App) -> &mut TextEdit| {
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(4.0)
+            .child(text(label).font(kit.ty.ui_medium).color(kit.c.text_base))
+            .child(
+                TextInput::new(value)
+                    .label(label)
+                    .placeholder(hint)
+                    .width(None)
+                    .on_edit(edit)
+                    .build(kit)
+                    .key(key),
+            )
+    };
+    let comments = lang.tr("Comments", "Commentaires", "Comentarios");
+    let fields = col()
+        .w_full()
+        .padding(FIELDS_PADDING)
+        .gap(10.0)
+        .child(
+            row()
+                .gap(10.0)
+                .items_center()
+                .child(field(
+                    "music-track-title",
+                    lang.tr("Title", "Titre", "Título"),
+                    "",
+                    &form.title,
+                    |s: &mut App| &mut s.music.track_form.as_mut().unwrap().title,
+                ))
+                .child(
+                    Switch::new(form.is_cortina)
+                        .label(cortina_label)
+                        .hide_label()
+                        .on_toggle(|s: &mut App| {
+                            if let Some(form) = &mut s.music.track_form {
+                                form.is_cortina = !form.is_cortina;
+                                s.open_select = None;
+                            }
+                        })
+                        .build(kit)
+                        .child(
+                            text(cortina_label)
+                                .font(kit.ty.ui_medium)
+                                .color(kit.c.text_base)
+                                .a11y_hidden(),
+                        )
+                        .key("music-track-cortina"),
+                ),
+        )
+        .child(
+            row()
+                .gap(10.0)
+                .child(field(
+                    "music-track-date",
+                    lang.tr("Date", "Date", "Fecha"),
+                    lang.tr("YYYY-MM-DD", "AAAA-MM-JJ", "AAAA-MM-DD"),
+                    &form.date,
+                    |s| &mut s.music.track_form.as_mut().unwrap().date,
+                ))
+                .child(field(
+                    "music-track-genre",
+                    lang.tr("Genre", "Genre", "Género"),
+                    "",
+                    &form.genre,
+                    |s| &mut s.music.track_form.as_mut().unwrap().genre,
+                ))
+                .child(
+                    col()
+                        .w(152.0)
+                        .gap(4.0)
+                        .child(
+                            text(type_label)
+                                .font(kit.ty.ui_medium)
+                                .color(kit.c.text_base),
+                        )
+                        .child(track_type)
+                        .children(form.type_draft.as_ref().map(|draft| {
+                            name_input(
+                                app,
+                                TYPE_SELECT,
+                                create_type,
+                                draft,
+                                |s| s.music.track_form.as_mut()?.type_draft.as_mut(),
+                                |s| {
+                                    if let Some(form) = &mut s.music.track_form {
+                                        form.finish_type_draft();
+                                    }
+                                },
+                            )
+                        })),
+                ),
+        )
+        .children(orchestra.map(|orchestra| {
+            col()
+                .gap(4.0)
+                .child(
+                    text(orchestra_label)
+                        .font(kit.ty.ui_medium)
+                        .color(kit.c.text_base),
+                )
+                .child(name_choice(
+                    app,
+                    ORCHESTRA_SELECT,
+                    create_orchestra,
+                    orchestra,
+                    form.orchestra_draft.is_some(),
+                    |s| {
+                        if let Some(form) = &mut s.music.track_form {
+                            form.orchestra_draft.get_or_insert_with(TextEdit::default);
+                        }
+                    },
+                ))
+                .children(form.orchestra_draft.as_ref().map(|draft| {
+                    name_draft(
+                        app,
+                        ORCHESTRA_SELECT,
+                        create_orchestra,
+                        draft,
+                        |s| s.music.track_form.as_mut()?.orchestra_draft.as_mut(),
+                        |s| {
+                            if let Some(form) = &mut s.music.track_form {
+                                form.finish_orchestra_draft();
+                            }
+                        },
+                    )
+                }))
+        }))
+        .children((form.is_cortina || form.orchestra.is_none()).then(|| {
+            field(
+                "music-track-artist",
+                lang.tr("Artist", "Artiste", "Artista"),
+                lang.tr("Optional", "Facultatif", "Opcional"),
+                &form.artist,
+                |s| &mut s.music.track_form.as_mut().unwrap().artist,
+            )
+        }))
+        .child(
+            row()
+                .gap(10.0)
+                .child(field("music-track-bpm", "BPM", "", &form.bpm, |s| {
+                    &mut s.music.track_form.as_mut().unwrap().bpm
+                }))
+                .child(
+                    col()
+                        .gap(4.0)
+                        .child(
+                            text(lang.tr("Rating", "Note", "Puntuación"))
+                                .font(kit.ty.ui_medium)
+                                .color(kit.c.text_base),
+                        )
+                        .child(crate::music_ui::rating_stars(
+                            app,
+                            form.rating,
+                            |s, rating| {
+                                if let Some(form) = &mut s.music.track_form {
+                                    form.rating = rating;
+                                }
+                            },
+                        )),
+                ),
+        )
+        .child(names_field(
+            app,
+            SINGER_SELECT,
+            lang.tr(
+                "Traditional singers",
+                "Chanteurs traditionnels",
+                "Cantantes tradicionales",
+            ),
+            lang.tr(
+                "Create new singer",
+                "Créer un nouveau chanteur",
+                "Crear un nuevo cantante",
+            ),
+            &form.singers,
+            |s| Some(&mut s.music.track_form.as_mut()?.singers),
+            &mut select_layers,
+        ))
+        .child(tags_field(
+            app,
+            TAG_SELECT,
+            &form.tags,
+            |s| Some(&mut s.music.track_form.as_mut()?.tags),
+            &mut select_layers,
+        ))
+        .child(
+            col()
+                .gap(4.0)
+                .child(text(comments).font(kit.ty.ui_medium).color(kit.c.text_base))
+                .child(
+                    TextArea::new(&form.comments)
+                        .label(comments)
+                        .rows(3)
+                        .width(None)
+                        .on_edit(|s: &mut App| &mut s.music.track_form.as_mut().unwrap().comments)
+                        .build(kit)
+                        .key("music-track-comments"),
+                ),
+        );
+    let viewport = col()
+        .key("music-track-form-scroll")
+        .w_full()
+        .h(FIELDS_HEIGHT)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(fields);
+    Dialog::new("music-track-edit", label(lang))
+        .open(true)
+        .width(DIALOG_WIDTH)
+        .fit()
+        .close_label(lang.close())
+        .on_close(|s: &mut App| {
+            s.open_select = None;
+            s.music.close_dialog();
+        })
+        .child(kit.scroll_bar(viewport).shrink().min_h(0.0))
+        .child(
+            col()
+                .padding(12.0)
+                .gap(8.0)
+                .children(form.error.as_ref().map(|error| ui::copy(error, kit)))
+                .child(
+                    row().justify_end().child(
+                        ui::action(lang.tr("Save", "Enregistrer", "Guardar"))
+                            .variant(ButtonVariant::Submit)
+                            .on_press(save)
+                            .build(kit)
+                            .key("music-track-save"),
+                    ),
+                ),
+        )
+        .build(kit, layers);
+    layers.extend(select_layers);
+}

@@ -1,0 +1,1117 @@
+use crate::{
+    audio, broadcast,
+    catalog::{self, Settings, Track},
+    i18n::Language,
+    library::{self, FileCredits, TrackWriter},
+    playlist_import::{Import, TrackReference},
+};
+use rusqlite::{params, Connection, TransactionBehavior};
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+pub(crate) struct Playlist {
+    pub id: i64,
+    pub name: String,
+    pub description: Option<String>,
+    pub is_cortina: bool,
+    pub folders: Vec<i64>,
+    pub tracks: Vec<PlaylistTrack>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PlaylistTrack {
+    pub id: i64,
+    pub track: i64,
+    pub position: i64,
+}
+
+pub(crate) struct Folder {
+    pub id: i64,
+    pub name: String,
+    pub is_cortina: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Playlists {
+    pub items: Vec<Playlist>,
+    pub folders: Vec<Folder>,
+}
+
+pub(crate) struct ImportedPlaylists {
+    pub playlists: Playlists,
+    pub tracks: Vec<Track>,
+    pub imported: Vec<(i64, usize)>, // playlist ID and number of skipped entries
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Edit<'a> {
+    CreatePlaylist {
+        name: &'a str,
+        description: Option<&'a str>,
+        track: Option<i64>,
+        is_cortina: bool,
+    },
+    UpdatePlaylist {
+        playlist: i64,
+        name: &'a str,
+        description: Option<&'a str>,
+    },
+    CreateFolder {
+        name: &'a str,
+        is_cortina: bool,
+    },
+    RenameFolder {
+        folder: i64,
+        name: &'a str,
+    },
+    DeleteFolder(i64),
+    Move {
+        playlist: i64,
+        from: Option<i64>,
+        to: Destination,
+    },
+    AddTracks {
+        playlist: i64,
+        tracks: &'a [i64],
+    },
+    MoveTracks {
+        playlist: i64,
+        ids: &'a HashSet<i64>,
+        anchor: i64,
+        after: bool,
+    },
+    DeletePlaylist(i64),
+    RemoveTracks {
+        playlist: i64,
+        entries: &'a [PlaylistTrack],
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Destination {
+    pub folder: Option<i64>,
+    pub beside: Option<(i64, bool)>, // (playlist, insert after)
+}
+
+pub(crate) fn export_broadcast(
+    entries: &[broadcast::Entry],
+    lang: Language,
+) -> Result<(String, String), Box<dyn Error>> {
+    let name = lang.tr("Broadcast", "Diffusion", "Difusión");
+    let mut contents = format!("#EXTM3U\n#PLAYLIST:{name}\n");
+    for entry in entries {
+        let file = entry.path.as_deref().and_then(Path::to_str);
+        append_m3u_track(&mut contents, file, entry.title(lang), lang)?;
+    }
+    Ok((name.to_owned(), contents))
+}
+
+fn append_m3u_track(
+    contents: &mut String,
+    file: Option<&str>,
+    title: &str,
+    lang: Language,
+) -> Result<(), Box<dyn Error>> {
+    let Some(file) = file.filter(|file| !file.trim().is_empty()) else {
+        let message = lang.tr(
+            "No file is associated with this track",
+            "Aucun fichier associé à ce morceau",
+            "No hay un archivo asociado a este tema",
+        );
+        return Err(format!("{message} : {title}").into());
+    };
+    if file.contains(['\r', '\n']) || file.trim() != file || file.starts_with('#') {
+        let url = url::Url::from_file_path(file)
+            .map_err(|_| rusqlite::Error::InvalidPath(file.into()))?;
+        contents.push_str(url.as_str());
+    } else {
+        contents.push_str(file);
+    }
+    contents.push('\n');
+    Ok(())
+}
+
+fn links(db: &Connection, sql: &str) -> rusqlite::Result<HashMap<i64, Vec<i64>>> {
+    let mut groups = HashMap::<_, Vec<_>>::new();
+    let mut statement = db.prepare(sql)?;
+    for row in statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))? {
+        let (playlist, id) = row?;
+        groups.entry(playlist).or_default().push(id);
+    }
+    Ok(groups)
+}
+
+impl Playlists {
+    fn read(db: &Connection) -> rusqlite::Result<Self> {
+        let mut memberships = links(
+            db,
+            "SELECT pf.playlist_id, pf.folder_id FROM playlist_folder_playlists pf
+             JOIN playlists p ON p.id = pf.playlist_id WHERE p.is_system = 0 ORDER BY pf.folder_id",
+        )?;
+        let mut tracks = HashMap::<_, Vec<_>>::new();
+        let mut query = db.prepare(
+            "SELECT pt.playlist_id, pt.track_id, pt.position, pt.rowid FROM playlist_tracks pt
+             JOIN playlists p ON p.id = pt.playlist_id WHERE p.is_system = 0
+             ORDER BY pt.playlist_id, pt.position",
+        )?;
+        for row in query.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                PlaylistTrack {
+                    track: row.get(1)?,
+                    position: row.get(2)?,
+                    id: row.get(3)?,
+                },
+            ))
+        })? {
+            let (playlist, entry) = row?;
+            tracks.entry(playlist).or_default().push(entry);
+        }
+        let items = db
+            .prepare(
+                "SELECT id, name, description, is_cortina FROM playlists WHERE is_system = 0
+                 ORDER BY coalesce(sort_position, id), id",
+            )?
+            .query_map([], |row| {
+                let id = row.get(0)?;
+                Ok(Playlist {
+                    id,
+                    name: row.get(1)?,
+                    description: row.get(2)?,
+                    is_cortina: row.get(3)?,
+                    folders: memberships.remove(&id).unwrap_or_default(),
+                    tracks: tracks.remove(&id).unwrap_or_default(),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let folders = db
+            .prepare(
+                "SELECT id, name, is_cortina FROM playlist_folders ORDER BY name COLLATE NOCASE, id",
+            )?
+            .query_map([], |row| {
+                Ok(Folder {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    is_cortina: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Self { items, folders })
+    }
+}
+
+pub(crate) fn migrate_folder_types(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute(
+        "ALTER TABLE playlist_folders ADD COLUMN is_cortina INTEGER NOT NULL DEFAULT 0
+         CHECK (is_cortina IN (0, 1))",
+        [],
+    )?;
+    let folders = tx
+        .prepare(
+            "SELECT f.id, f.name, min(p.is_cortina)
+             FROM playlist_folders f
+             JOIN playlist_folder_playlists pf ON pf.folder_id = f.id
+             JOIN playlists p ON p.id = pf.playlist_id
+             GROUP BY f.id HAVING max(p.is_cortina) = 1",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, name, cortinas_only) in folders {
+        if cortinas_only {
+            tx.execute("UPDATE playlist_folders SET is_cortina = 1 WHERE id = ?1", [id])?;
+        } else {
+            let copy: i64 = tx.query_row(
+                "INSERT INTO playlist_folders (name, is_cortina) VALUES (?1, 1) RETURNING id",
+                [&name],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "UPDATE playlist_folder_playlists SET folder_id = ?2 WHERE folder_id = ?1
+                 AND playlist_id IN (SELECT id FROM playlists WHERE is_cortina = 1)",
+                params![id, copy],
+            )?;
+        }
+    }
+    tx.execute_batch(include_str!("playlist_folder_types.sql"))
+}
+
+fn move_playlist(
+    db: &Connection,
+    playlist: i64,
+    from: Option<i64>,
+    to: Destination,
+) -> rusqlite::Result<()> {
+    let memberships = links(
+        db,
+        "SELECT pf.playlist_id, pf.folder_id FROM playlist_folder_playlists pf
+         JOIN playlists p ON p.id = pf.playlist_id WHERE p.is_system = 0",
+    )?;
+    let mut order = db
+        .prepare(
+            "SELECT id FROM playlists WHERE is_system = 0 ORDER BY coalesce(sort_position, id), id",
+        )?
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let in_folder = |id, folder: Option<i64>| {
+        let folders = memberships.get(&id).map_or(&[][..], Vec::as_slice);
+        folder.map_or(folders.is_empty(), |folder| folders.contains(&folder))
+    };
+    let Some(current) = order.iter().position(|&id| id == playlist) else {
+        return Ok(());
+    };
+    if !in_folder(playlist, from) {
+        return Ok(());
+    }
+    order.remove(current);
+    let index = if let Some((anchor, after)) = to.beside {
+        let Some(index) = order
+            .iter()
+            .position(|&id| id == anchor && in_folder(id, to.folder))
+        else {
+            return Ok(());
+        };
+        index + usize::from(after)
+    } else {
+        order
+            .iter()
+            .rposition(|&id| in_folder(id, to.folder))
+            .map_or(order.len(), |i| i + 1)
+    };
+    if to.folder != from {
+        db.execute(
+            "DELETE FROM playlist_folder_playlists WHERE playlist_id = ?1",
+            [playlist],
+        )?;
+        if let Some(folder) = to.folder {
+            db.execute(
+                "INSERT INTO playlist_folder_playlists (folder_id, playlist_id) VALUES (?1, ?2)",
+                [folder, playlist],
+            )?;
+        }
+    }
+    if current != index {
+        order.insert(index, playlist);
+        let mut write = db.prepare("UPDATE playlists SET sort_position = ?1 WHERE id = ?2")?;
+        for (position, id) in order.into_iter().enumerate() {
+            write.execute(params![position as i64 + 1, id])?;
+        }
+    }
+    Ok(())
+}
+
+fn add_track(db: &Connection, playlist: i64, track: i64) -> rusqlite::Result<usize> {
+    db.execute(
+        "INSERT INTO playlist_tracks (playlist_id, track_id, position)
+         SELECT p.id, t.id, coalesce((
+             SELECT max(position) FROM playlist_tracks WHERE playlist_id = p.id
+         ), 0) + 1
+         FROM playlists p CROSS JOIN tracks t
+         WHERE p.id = ?1 AND p.is_system = 0 AND t.id = ?2
+             AND t.is_user_track = 1 AND t.is_local = 1
+             AND NOT EXISTS (
+                 SELECT 1 FROM playlist_tracks WHERE playlist_id = p.id AND track_id = t.id
+             )",
+        params![playlist, track],
+    )
+}
+
+pub(crate) fn move_tracks(
+    tx: &rusqlite::Transaction<'_>,
+    playlist: i64,
+    ids: &HashSet<i64>,
+    anchor: i64,
+    after: bool,
+    excluded: Option<i64>,
+) -> rusqlite::Result<()> {
+    let mut slots = tx
+        .prepare(
+            "SELECT rowid, position FROM playlist_tracks
+             WHERE playlist_id = ?1 ORDER BY position",
+        )?
+        .query_map([playlist], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Find a free position before excluding a slot that must stay untouched.
+    let spare = slots
+        .iter()
+        .zip(1..)
+        .find_map(|(&(_, position), expected)| (position != expected).then_some(expected))
+        .unwrap_or(slots.len() as i64 + 1);
+    slots.retain(|(id, _)| Some(*id) != excluded);
+    let (group, mut order): (Vec<_>, Vec<_>) =
+        (0..slots.len()).partition(|&index| ids.contains(&slots[index].0));
+    if group.is_empty() || group.len() != ids.len() {
+        return Ok(());
+    }
+    let Some(index) = order.iter().position(|&index| slots[index].0 == anchor) else {
+        return Ok(());
+    };
+    let insert = index + usize::from(after);
+    order.splice(insert..insert, group);
+
+    // Walk each cycle of the permutation, using one free position to avoid duplicate slots.
+    let mut write = tx.prepare("UPDATE playlist_tracks SET position = ?2 WHERE rowid = ?1")?;
+    for start in 0..order.len() {
+        if order[start] == start {
+            continue;
+        }
+        write.execute(params![slots[start].0, spare])?;
+        let mut hole = start;
+        loop {
+            let source = std::mem::replace(&mut order[hole], hole);
+            write.execute(params![slots[source].0, slots[hole].1])?;
+            if source == start {
+                break;
+            }
+            hole = source;
+        }
+    }
+    Ok(())
+}
+
+fn create_playlist(
+    db: &Connection,
+    name: &str,
+    description: Option<&str>,
+    is_cortina: bool,
+) -> rusqlite::Result<i64> {
+    db.execute(
+        "INSERT INTO playlists (name, description, is_cortina, sort_position)
+         SELECT ?1, ?2, ?3, coalesce(max(coalesce(sort_position, id)), 0) + 1
+         FROM playlists WHERE is_system = 0",
+        params![name, description, is_cortina],
+    )?;
+    Ok(db.last_insert_rowid())
+}
+
+pub(crate) enum ImportTarget<'a> {
+    Existing(i64),
+    New(&'a str),
+}
+
+pub(crate) fn import_choices(
+    db: &Connection,
+    is_cortina: bool,
+) -> rusqlite::Result<Vec<(i64, String)>> {
+    library::named_ids(
+        db,
+        "SELECT id, name FROM playlists WHERE is_system = 0 AND is_cortina = ?1
+         ORDER BY name COLLATE NOCASE, id",
+        [is_cortina],
+    )
+}
+
+pub(crate) fn add_imported_tracks(
+    db: &rusqlite::Transaction<'_>,
+    target: ImportTarget<'_>,
+    is_cortina: bool,
+    tracks: &[i64],
+) -> rusqlite::Result<()> {
+    let playlist = match target {
+        ImportTarget::Existing(id) => db.query_row(
+            "SELECT id FROM playlists WHERE id = ?1 AND is_system = 0 AND is_cortina = ?2",
+            params![id, is_cortina],
+            |row| row.get(0),
+        )?,
+        ImportTarget::New(name) => create_playlist(db, name, None, is_cortina)?,
+    };
+    for &track in tracks {
+        add_track(db, playlist, track)?;
+    }
+    Ok(())
+}
+
+fn classify_cortina_playlist(db: &Connection, playlist: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE playlists SET is_cortina = 1 WHERE id = ?1
+         AND EXISTS (SELECT 1 FROM playlist_tracks WHERE playlist_id = ?1)
+         AND NOT EXISTS (
+             SELECT 1 FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id
+             WHERE pt.playlist_id = ?1 AND t.is_cortina = 0
+         )",
+        [playlist],
+    )?;
+    Ok(())
+}
+
+pub(crate) struct MusicFile {
+    id: i64,
+    is_local: bool,
+}
+
+pub(crate) fn music_files(db: &Connection) -> rusqlite::Result<HashMap<String, MusicFile>> {
+    let mut tracks = HashMap::new();
+    let mut select = db.prepare(
+        "SELECT id, file_path, is_local FROM tracks
+         WHERE is_user_track = 1 AND file_path IS NOT NULL ORDER BY is_local DESC, id",
+    )?;
+    for row in select.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(1)?,
+            MusicFile {
+                id: row.get(0)?,
+                is_local: row.get(2)?,
+            },
+        ))
+    })? {
+        let (path, track) = row?;
+        tracks.entry(file_key(&path)).or_insert(track);
+    }
+    Ok(tracks)
+}
+
+pub(crate) fn save_broadcast_track(
+    db: &Connection,
+    tracks_by_file: &mut HashMap<String, MusicFile>,
+    entry: &broadcast::Entry,
+    lang: Language,
+) -> Result<i64, Box<dyn Error>> {
+    let file = entry.path.as_deref().and_then(Path::to_str).ok_or_else(|| {
+        let message = lang.tr(
+            "No file is associated with this track",
+            "Aucun fichier associé à ce morceau",
+            "No hay un archivo asociado a este tema",
+        );
+        format!("{message} : {}", entry.title(lang))
+    })?;
+    let key = file_key(file);
+    if let Some(track) = tracks_by_file.get_mut(&key) {
+        if !track.is_local {
+            db.execute("UPDATE tracks SET is_local = 1 WHERE id = ?1", [track.id])?;
+            track.is_local = true;
+        }
+        return Ok(track.id);
+    }
+    let id = db.query_row(
+        "INSERT INTO tracks (title, date, musical_type_id, rating, primary_orchestra_id,
+                             bpm, file_path, is_local, is_user_track, artist, is_cortina,
+                             genre, comments)
+         SELECT title, date, musical_type_id, rating, primary_orchestra_id,
+                bpm, ?2, 1, 1, artist, is_cortina, genre, comments FROM tracks WHERE id = ?1
+         RETURNING id",
+        params![entry.track, file],
+        |row| row.get::<_, i64>(0),
+    )?;
+    db.execute(
+        "INSERT INTO track_orchestras (track_id, orchestra_id)
+         SELECT ?2, orchestra_id FROM track_orchestras WHERE track_id = ?1",
+        params![entry.track, id],
+    )?;
+    db.execute(
+        "INSERT INTO track_singers (track_id, singer_id)
+         SELECT ?2, singer_id FROM track_singers WHERE track_id = ?1",
+        params![entry.track, id],
+    )?;
+    db.execute(
+        "INSERT INTO track_tags (track_id, tag_id)
+         SELECT ?2, tag_id FROM track_tags WHERE track_id = ?1",
+        params![entry.track, id],
+    )?;
+    tracks_by_file.insert(key, MusicFile { id, is_local: true });
+    Ok(id)
+}
+
+fn file_key(path: &str) -> String {
+    if !Path::new(path).is_absolute() {
+        return path.to_owned();
+    }
+    Path::new(path)
+        .canonicalize()
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+struct StagedFile {
+    original: PathBuf,
+    directory: tempfile::TempDir,
+}
+
+impl StagedFile {
+    fn move_from(original: PathBuf) -> io::Result<Self> {
+        let parent = original.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let directory = tempfile::Builder::new()
+            .prefix(".tangodb-delete-")
+            .tempdir_in(parent)?;
+        fs::rename(&original, directory.path().join("track"))?;
+        Ok(Self { original, directory })
+    }
+
+    fn finish(self, restore: bool) -> Option<String> {
+        let staged = self.directory.path().join("track");
+        let result = if restore {
+            fs::hard_link(&staged, &self.original)
+        } else {
+            fs::remove_file(&staged)
+        };
+        result.err().map(|error| {
+            let _ = self.directory.keep();
+            format!("{error}\n{}", staged.display())
+        })
+    }
+}
+
+fn insert_imported_track(
+    db: &Connection,
+    writer: &mut TrackWriter,
+    credits: &FileCredits,
+    directory: Option<&Path>,
+    entry: &TrackReference,
+    cortinas_only: bool,
+) -> rusqlite::Result<i64> {
+    let file = &entry.file;
+    let path = Path::new(file);
+    let file_tags = if path.is_absolute() && path.is_file() {
+        audio::track_tags(path)
+    } else {
+        audio::TrackTags::default()
+    };
+    let (stem, mut classification, _) =
+        credits.identify(path, directory, &[&entry.tags, &file_tags], cortinas_only);
+    classification.is_cortina =
+        cortinas_only || entry.mixxx.as_ref().is_some_and(|meta| meta.is_cortina);
+    let title = if entry.mixxx.is_some() {
+        entry.tags.title.as_deref().unwrap_or(stem)
+    } else {
+        stem
+    };
+    let id = writer.insert(
+        db,
+        file,
+        title,
+        classification,
+        entry.mixxx.as_ref().and_then(|meta| meta.bpm),
+    )?;
+    let Some(meta) = &entry.mixxx else {
+        return Ok(id);
+    };
+    db.prepare_cached(
+        "UPDATE tracks SET artist = ?2, rating = ?3, genre = ?4,
+            play_count = ?5, last_played_at = ?6
+         WHERE id = ?1",
+    )?
+    .execute(params![
+        id,
+        entry.tags.artist,
+        meta.rating,
+        entry.tags.genre,
+        meta.play_count,
+        meta.last_played_at,
+    ])?;
+    Ok(id)
+}
+
+impl Settings {
+    pub(crate) fn playlists(&mut self) -> rusqlite::Result<Playlists> {
+        let transaction = self.db.transaction()?;
+        let playlists = Playlists::read(&transaction)?;
+        transaction.commit()?;
+        Ok(playlists)
+    }
+
+    pub(crate) fn edit_playlists(
+        &mut self,
+        edit: Edit<'_>,
+    ) -> rusqlite::Result<(Playlists, Option<i64>)> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let new_playlist = match edit {
+            Edit::CreatePlaylist {
+                name,
+                description,
+                track,
+                is_cortina,
+            } => {
+                let playlist = create_playlist(&tx, name, description, is_cortina)?;
+                if let Some(track) = track {
+                    if add_track(&tx, playlist, track)? == 0 {
+                        return Err(rusqlite::Error::QueryReturnedNoRows);
+                    }
+                }
+                Some(playlist)
+            }
+            Edit::UpdatePlaylist {
+                playlist,
+                name,
+                description,
+            } => {
+                tx.execute(
+                    "UPDATE playlists SET name = ?2, description = ?3, updated_at = CURRENT_TIMESTAMP
+                     WHERE id = ?1 AND is_system = 0
+                       AND (name IS NOT ?2 OR description IS NOT ?3)",
+                    params![playlist, name, description],
+                )?;
+                None
+            }
+            Edit::CreateFolder { name, is_cortina } => {
+                tx.execute(
+                    "INSERT INTO playlist_folders (name, is_cortina) VALUES (?1, ?2)",
+                    params![name, is_cortina],
+                )?;
+                None
+            }
+            Edit::RenameFolder { folder, name } => {
+                tx.execute(
+                    "UPDATE playlist_folders SET name = ?2 WHERE id = ?1",
+                    params![folder, name],
+                )?;
+                None
+            }
+            Edit::DeleteFolder(folder) => {
+                tx.execute("DELETE FROM playlist_folders WHERE id = ?1", [folder])?;
+                None
+            }
+            Edit::Move { playlist, from, to } => {
+                move_playlist(&tx, playlist, from, to)?;
+                None
+            }
+            Edit::AddTracks { playlist, tracks } => {
+                for &track in tracks {
+                    add_track(&tx, playlist, track)?;
+                }
+                None
+            }
+            Edit::MoveTracks {
+                playlist,
+                ids,
+                anchor,
+                after,
+            } => {
+                let editable: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM playlists WHERE id = ?1 AND is_system = 0)",
+                    [playlist],
+                    |row| row.get(0),
+                )?;
+                if editable {
+                    move_tracks(&tx, playlist, ids, anchor, after, None)?;
+                }
+                None
+            }
+            Edit::DeletePlaylist(playlist) => {
+                tx.execute(
+                    "DELETE FROM playlists WHERE id = ?1 AND is_system = 0",
+                    [playlist],
+                )?;
+                None
+            }
+            Edit::RemoveTracks { playlist, entries } => {
+                let mut delete = tx.prepare(
+                    "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND rowid = ?2 AND track_id = ?3
+                     AND EXISTS (SELECT 1 FROM playlists WHERE id = ?1 AND is_system = 0)"
+                )?;
+                for entry in entries {
+                    delete.execute(params![playlist, entry.id, entry.track])?;
+                }
+                None
+            }
+        };
+        let playlists = Playlists::read(&tx)?;
+        tx.commit()?;
+        Ok((playlists, new_playlist))
+    }
+
+    pub(crate) fn delete_music_tracks(
+        &mut self,
+        selected: &[(i64, PathBuf)],
+    ) -> Result<(Playlists, Vec<Track>, Option<String>), Box<dyn Error>> {
+        let lang = self.language();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids: HashSet<_> = selected.iter().map(|(id, _)| *id).collect();
+        let mut files = HashSet::new();
+        {
+            let mut find = tx.prepare(
+                "SELECT file_path FROM tracks WHERE id = ?1 AND is_user_track = 1 AND is_local = 1",
+            )?;
+            for (id, expected_path) in selected {
+                let path: String = find.query_row([id], |row| row.get(0))?;
+                let path = Path::new(&path);
+                if !path.is_absolute() || path != expected_path {
+                    return Err(lang
+                        .tr(
+                            "The recorded file path has changed or is not absolute.",
+                            "Le chemin enregistré a changé ou n’est pas absolu.",
+                            "La ruta guardada ha cambiado o no es absoluta.",
+                        )
+                        .into());
+                }
+                match fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.is_file() => {
+                        files.insert(path.canonicalize()?);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                    _ => {
+                        return Err(lang
+                            .tr(
+                                "The path does not point directly to a regular file.",
+                                "Le chemin ne désigne pas directement un fichier ordinaire.",
+                                "La ruta no apunta directamente a un archivo normal.",
+                            )
+                            .into())
+                    }
+                }
+            }
+        }
+        if !files.is_empty() {
+            let mut query = tx.prepare(
+                "SELECT id, file_path FROM tracks WHERE is_user_track = 1 AND file_path IS NOT NULL",
+            )?;
+            for other in query.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })? {
+                let (id, path) = other?;
+                if !ids.contains(&id)
+                    && Path::new(&path)
+                        .canonicalize()
+                        .is_ok_and(|path| files.contains(&path))
+                {
+                    return Err(lang
+                        .tr(
+                            "Another track uses the same file.",
+                            "Un autre morceau utilise le même fichier.",
+                            "Otro tema utiliza el mismo archivo.",
+                        )
+                        .into());
+                }
+            }
+        }
+        {
+            let mut unlink =
+                tx.prepare("DELETE FROM tanda_tracks WHERE track_id = ?1 RETURNING tanda_id")?;
+            let mut delete = tx.prepare("DELETE FROM tracks WHERE id = ?1")?;
+            let mut affected_tandas = HashSet::new();
+            for id in ids {
+                for tanda in unlink.query_map([id], |row| row.get::<_, i64>(0))? {
+                    affected_tandas.insert(tanda?);
+                }
+                delete.execute([id])?;
+            }
+            // Each tanda must have a first track (a deferred foreign key).
+            let mut remove_empty = tx.prepare(
+                "DELETE FROM tandas WHERE id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM tanda_tracks WHERE tanda_id = ?1)",
+            )?;
+            let mut move_first = tx.prepare(
+                "UPDATE tanda_tracks SET position = 1 WHERE tanda_id = ?1 AND position > 1
+                 AND position = (SELECT min(position) FROM tanda_tracks WHERE tanda_id = ?1)",
+            )?;
+            for id in affected_tandas {
+                remove_empty.execute([id])?;
+                move_first.execute([id])?;
+            }
+        }
+        let playlists = Playlists::read(&tx)?;
+        let tracks = catalog::read_tracks(&tx, true)?;
+
+        // Stage on the same volume so a failure anywhere in the batch can restore the files.
+        let mut staged = Vec::new();
+        let result = (|| -> Result<(), Box<dyn Error>> {
+            for path in files {
+                staged.push(StagedFile::move_from(path)?);
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        let warnings: Vec<_> = staged
+            .into_iter()
+            .filter_map(|file| file.finish(result.is_err()))
+            .collect();
+        let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
+        match (result, warning) {
+            (Ok(()), warning) => Ok((playlists, tracks, warning)),
+            (Err(error), None) => Err(error),
+            (Err(error), Some(warning)) => Err(format!("{error}\n{warning}").into()),
+        }
+    }
+
+    pub(crate) fn import_playlists(
+        &mut self,
+        imports: &[Import],
+        cortinas_only: bool,
+    ) -> rusqlite::Result<ImportedPlaylists> {
+        let directory = self
+            .music_directory()
+            .and_then(|path| path.canonicalize().ok());
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut tracks_by_file = music_files(&tx)?;
+        let mut imported = Vec::with_capacity(imports.len());
+        let mut writer = TrackWriter::default();
+        let credits = FileCredits::load(&tx)?;
+        {
+            let mut link = tx.prepare(
+                "INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
+            )?;
+            for import in imports {
+                let playlist = create_playlist(&tx, &import.name, None, cortinas_only)?;
+                for (position, entry) in import.tracks.iter().enumerate() {
+                    let key = file_key(&entry.file);
+                    let track = match tracks_by_file.get_mut(&key) {
+                        Some(track) => {
+                            if cortinas_only {
+                                library::mark_imported_cortina(&tx, track.id)?;
+                            } else if !track.is_local {
+                                tx.execute("UPDATE tracks SET is_local = 1 WHERE id = ?1", [track.id])?;
+                            }
+                            track.is_local = true;
+                            track.id
+                        }
+                        None => {
+                            let id = insert_imported_track(
+                                &tx,
+                                &mut writer,
+                                &credits,
+                                directory.as_deref(),
+                                entry,
+                                cortinas_only,
+                            )?;
+                            tracks_by_file.insert(key, MusicFile { id, is_local: true });
+                            id
+                        }
+                    };
+                    if let Some(added_at) = entry.mixxx.as_ref().and_then(|meta| meta.added_at.as_deref())
+                    {
+                        tx.prepare_cached(
+                            "UPDATE tracks SET added_at = ?2 WHERE id = ?1 AND added_at IS NOT ?2",
+                        )?
+                        .execute(params![track, added_at])?;
+                    }
+                    link.execute(params![playlist, track, position as i64 + 1])?;
+                }
+                if !cortinas_only {
+                    classify_cortina_playlist(&tx, playlist)?;
+                }
+                imported.push((playlist, import.skipped));
+            }
+        }
+        let playlists = Playlists::read(&tx)?;
+        let tracks = catalog::read_tracks(&tx, true)?;
+        tx.commit()?;
+        Ok(ImportedPlaylists {
+            playlists,
+            tracks,
+            imported,
+        })
+    }
+
+    pub(crate) fn export_playlist(
+        &mut self,
+        playlist: i64,
+    ) -> Result<(String, String), Box<dyn Error>> {
+        let lang = self.language();
+        let tx = self.db.transaction()?;
+        let name: String = tx.query_row(
+            "SELECT name FROM playlists WHERE id = ?1 AND is_system = 0",
+            [playlist],
+            |row| row.get(0),
+        )?;
+        let mut contents = format!("#EXTM3U\n#PLAYLIST:{}\n", name.replace(['\r', '\n'], " "));
+        {
+            let mut query = tx.prepare(
+                "SELECT t.file_path, t.title FROM playlist_tracks pt
+                 JOIN tracks t ON t.id = pt.track_id
+                 WHERE pt.playlist_id = ?1 ORDER BY pt.position",
+            )?;
+            let mut rows = query.query([playlist])?;
+            while let Some(row) = rows.next()? {
+                let file: Option<String> = row.get(0)?;
+                let title: Option<String> = row.get(1)?;
+                append_m3u_track(
+                    &mut contents,
+                    file.as_deref(),
+                    title.as_deref().unwrap_or(""),
+                    lang,
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok((name, contents))
+    }
+
+    pub(crate) fn save_broadcast_playlist(
+        &mut self,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<(Playlists, i64, Vec<Track>), Box<dyn Error>> {
+        let lang = self.language();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let entries = broadcast::read_entries(&tx)?;
+        if entries.is_empty() {
+            return Err(lang
+                .tr(
+                    "Broadcast is empty.",
+                    "La file de diffusion est vide.",
+                    "La cola de difusión está vacía.",
+                )
+                .into());
+        }
+        let mut tracks_by_file = music_files(&tx)?;
+        let playlist = create_playlist(&tx, name, description, false)?;
+        {
+            let mut link = tx.prepare(
+                "INSERT INTO playlist_tracks (playlist_id, track_id, position, is_cortina) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (position, entry) in entries.iter().enumerate() {
+                let track = save_broadcast_track(&tx, &mut tracks_by_file, entry, lang)?;
+                link.execute(params![playlist, track, position as i64 + 1, entry.cortina])?;
+            }
+        }
+        classify_cortina_playlist(&tx, playlist)?;
+        let playlists = Playlists::read(&tx)?;
+        let tracks = catalog::read_tracks(&tx, true)?;
+        tx.commit()?;
+        Ok((playlists, playlist, tracks))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_credits_from_playlist_filenames_catalog_and_extended_labels() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("music.sqlite");
+        fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
+        let (_, mut settings) = catalog::open(&database).unwrap();
+        let playlist = directory.path().join("Set.m3u8");
+        fs::write(
+            &playlist,
+            "#EXTM3U\nPugliese - Dos que se aman - Vals.mp3\n\
+             #EXTINF:120,Fiorentino - Instrumental\n\
+             C:\\Music\\Biagi - Fiorentino.flac\n\
+             Piste sans indications.mp3\n",
+        )
+        .unwrap();
+        let import = crate::playlist_import::read(&playlist, Language::French).unwrap();
+        let result = settings.import_playlists(&[import], false).unwrap();
+        let mut tracks = result.playlists.items[0].tracks.iter().map(|entry| {
+            result
+                .tracks
+                .iter()
+                .find(|track| track.id == entry.track)
+                .unwrap()
+        });
+        let vals = tracks.next().unwrap();
+        assert_eq!(vals.primary, "Osvaldo PUGLIESE");
+        assert_eq!(vals.singers, ["Alberto Moran"]);
+        assert_eq!(vals.track_type, "Vals");
+        assert_eq!(vals.date, "1948-09-15");
+        let instrumental = tracks.next().unwrap();
+        assert_eq!(instrumental.primary, "Rodolfo BIAGI");
+        assert!(instrumental.singers.is_empty());
+        assert_eq!(instrumental.track_type, "Tango");
+        assert_eq!(tracks.next().unwrap().track_type, "Tango");
+    }
+
+    #[test]
+    fn importing_into_cortinas_preserves_existing_types_and_sets_new_tracks_to_other() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("music.sqlite");
+        fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
+        let (_, mut settings) = catalog::open(&database).unwrap();
+        settings
+            .db
+            .execute_batch(
+                "UPDATE tracks SET is_user_track = 1, is_local = 1, file_path = '/music/tango.mp3'
+                 WHERE id = 1;
+                 UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = 1,
+                     file_path = '/music/cortina.mp3' WHERE id = 2;",
+            )
+            .unwrap();
+        let import = Import {
+            name: "Cortinas".into(),
+            tracks: ["/music/tango.mp3", "/music/cortina.mp3", "/music/vals.mp3"]
+                .map(|file| TrackReference {
+                    file: file.into(),
+                    tags: audio::TrackTags {
+                        genre: Some("Vals".into()),
+                        ..Default::default()
+                    },
+                    mixxx: Some(crate::playlist_import::MixxxMetadata {
+                        bpm: None,
+                        rating: None,
+                        is_cortina: false,
+                        play_count: 0,
+                        added_at: None,
+                        last_played_at: None,
+                    }),
+                })
+                .into(),
+            skipped: 0,
+        };
+        let result = settings.import_playlists(&[import], true).unwrap();
+        let playlist = &result.playlists.items[0];
+        assert!(playlist.is_cortina);
+        assert_eq!(result.imported, [(playlist.id, 0)]);
+        assert_eq!(playlist.tracks.len(), 3);
+        assert_eq!(playlist.tracks[0].track, 1);
+        assert_eq!(playlist.tracks[1].track, 2);
+        for (entry, track_type) in playlist.tracks.iter().zip(["Tango", "Milonga", "Other"]) {
+            let track = result.tracks.iter().find(|track| track.id == entry.track).unwrap();
+            assert!(track.is_cortina);
+            assert_eq!(track.track_type, track_type);
+        }
+    }
+
+    #[test]
+    fn track_deletion_preserves_shared_files_and_restores_files_when_the_commit_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("music.sqlite");
+        fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
+        let file = directory.path().join("recording.flac");
+        let second = directory.path().join("second.flac");
+        fs::write(&file, b"recording").unwrap();
+        fs::write(&second, b"second").unwrap();
+        let db = catalog::connect(&database).unwrap();
+        db.execute(
+            "UPDATE tracks SET is_local = 1, is_user_track = 1, file_path = ?1 WHERE id IN (1, 2)",
+            [file.to_str().unwrap()],
+        )
+        .unwrap();
+        let (_, mut settings) = catalog::open(&database).unwrap();
+        assert!(settings.delete_music_tracks(&[(1, file.clone())]).is_err());
+        assert!(file.is_file());
+        db.execute_batch(
+            "UPDATE tracks SET file_path = NULL WHERE id = 2;
+             CREATE TABLE protected_track (
+                 track_id INTEGER REFERENCES tracks(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             INSERT INTO protected_track VALUES (1);",
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE tracks SET file_path = ?1 WHERE id = 2",
+            [second.to_str().unwrap()],
+        )
+        .unwrap();
+        assert!(settings
+            .delete_music_tracks(&[(1, file.clone()), (2, second.clone())])
+            .is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"recording");
+        assert_eq!(fs::read(&second).unwrap(), b"second");
+        assert!(catalog::read_tracks(&db, true)
+            .unwrap()
+            .iter()
+            .any(|t| t.id == 1));
+    }
+
+
+}

@@ -1,0 +1,7 @@
+/target/
+/dist/
+.DS_Store
+/tangodb copie.sqlite
+/tangodb.sqlite-journal
+/tangodb.sqlite-shm
+/tangodb.sqlite-wal

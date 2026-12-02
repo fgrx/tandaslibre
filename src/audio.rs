@@ -1,0 +1,1693 @@
+use crate::{
+    catalog::{self, PlaybackMode, Settings},
+    diagnostics,
+    equalizer::{Equalized, Equalizer},
+    i18n::Language,
+};
+use rodio::{
+    cpal::{
+        self,
+        traits::{DeviceTrait, HostTrait},
+        DeviceId,
+    },
+    mixer::Mixer,
+    Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source,
+};
+use std::{
+    error::Error,
+    fs::{self, File},
+    io,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use walkdir::WalkDir;
+
+pub(crate) const NORMAL_SPEED: u8 = 100;
+pub(crate) const MIN_SPEED: u8 = 80;
+pub(crate) const MAX_SPEED: u8 = 130;
+
+fn speed_factor(percent: u8) -> f32 {
+    f32::from(percent) / f32::from(NORMAL_SPEED)
+}
+
+pub fn find_files(
+    directory: &Path,
+    title: &str,
+    orchestra: &str,
+    orchestra_names: &[String],
+    cancelled: &AtomicBool,
+    lang: Language,
+) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let title = catalog::key(title);
+    if title.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !fs::metadata(directory)?.is_dir() {
+        return Err(lang
+            .tr(
+                "The music library location is not a folder.",
+                "L’emplacement de la bibliothèque n’est pas un dossier.",
+                "La ubicación de la biblioteca musical no es una carpeta.",
+            )
+            .into());
+    }
+
+    let orchestra = catalog::key(orchestra);
+    let names: Vec<_> = orchestra_names
+        .iter()
+        .map(|name| CreditName::new(name))
+        .collect();
+    let mut matches = Vec::new();
+    for entry in WalkDir::new(directory).min_depth(1) {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type().is_file() || !is_audio(path) {
+            continue;
+        }
+        let Some(stem) = path.file_stem() else {
+            continue;
+        };
+        let stem = stem.to_string_lossy();
+        let filename = Name::new(&stem);
+        let Some(title_range) = filename.occurrences(&title).next() else {
+            continue;
+        };
+        let aliases = stem
+            .split(" - ")
+            .map(catalog::key)
+            .filter(|part| part != &title)
+            .collect::<Vec<_>>();
+        let attribution =
+            identify_orchestra(&names, &orchestra, &filename, Some(title_range), &aliases).or_else(
+                || {
+                    // Prefer the closest named folder, and ignore names outside the library.
+                    path.parent()?
+                        .ancestors()
+                        .take_while(|folder| folder.starts_with(directory))
+                        .find_map(|folder| {
+                            let name = Name::new(&folder.file_name()?.to_string_lossy());
+                            let aliases = std::slice::from_ref(&name.key);
+                            identify_orchestra(&names, &orchestra, &name, None, aliases)
+                        })
+                },
+            );
+        if attribution == Some(true) {
+            matches.push((filename.key != title, entry.into_path()));
+        }
+    }
+    matches.sort_unstable();
+    Ok(matches.into_iter().map(|(_, path)| path).collect())
+}
+
+pub(crate) fn is_audio(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp3" | "flac" | "m4a" | "ogg" | "oga" | "wav" | "wave" | "aif" | "aiff" | "aifc"
+            )
+        })
+}
+
+pub(crate) fn title_and_artist(path: &Path) -> (Option<String>, Option<String>) {
+    let tags = track_tags(path);
+    (tags.title, tags.artist)
+}
+
+#[derive(Default)]
+pub(crate) struct TrackTags {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album_artist: Option<String>,
+    pub genre: Option<String>,
+    pub comment: Option<String>,
+    pub date: Option<String>,
+}
+
+pub(crate) fn track_tags(path: &Path) -> TrackTags {
+    use symphonia::core::{
+        formats::FormatOptions,
+        io::MediaSourceStream,
+        meta::{Metadata, MetadataOptions, StandardTagKey},
+        probe::Hint,
+    };
+
+    let mut hint = Hint::new();
+    if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
+        hint.with_extension(extension);
+    }
+    let Ok(file) = File::open(path) else {
+        return TrackTags::default();
+    };
+    let source = MediaSourceStream::new(Box::new(file), Default::default());
+    let Ok(mut probe) = symphonia::default::get_probe().format(
+        &hint,
+        source,
+        &FormatOptions::default(),
+        &MetadataOptions::default(),
+    ) else {
+        return TrackTags::default();
+    };
+    let mut tags = TrackTags::default();
+    let mut read = |mut metadata: Metadata<'_>| {
+        if let Some(revision) = metadata.skip_to_latest() {
+            for tag in revision.tags() {
+                let target = match tag.std_key {
+                    Some(StandardTagKey::TrackTitle) => &mut tags.title,
+                    Some(StandardTagKey::Artist) => &mut tags.artist,
+                    Some(StandardTagKey::AlbumArtist) => &mut tags.album_artist,
+                    Some(StandardTagKey::Genre) => &mut tags.genre,
+                    Some(StandardTagKey::Comment) => &mut tags.comment,
+                    Some(StandardTagKey::Date) => &mut tags.date,
+                    _ => continue,
+                };
+                let value = tag.value.to_string();
+                if !value.trim().is_empty() && target.is_none() {
+                    *target = Some(value.trim().to_owned());
+                }
+            }
+        }
+    };
+    read(probe.format.metadata());
+    if let Some(metadata) = probe.metadata.get() {
+        read(metadata);
+    }
+    tags
+}
+
+pub(crate) struct Name {
+    pub key: String,
+    boundaries: Vec<usize>,
+}
+
+impl Name {
+    pub fn new(text: &str) -> Self {
+        let mut key = String::new();
+        let mut boundaries = vec![0];
+        for word in text.split(|c: char| {
+            !c.is_alphanumeric() && !unicode_normalization::char::is_combining_mark(c)
+        }) {
+            let word = catalog::key(word);
+            if !word.is_empty() {
+                key.push_str(&word);
+                boundaries.push(key.len());
+            }
+        }
+        Self { key, boundaries }
+    }
+
+    // Match whole words while tolerating variations in accents and punctuation.
+    pub fn occurrences<'a>(&'a self, key: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+        self.boundaries.iter().filter_map(move |&start| {
+            let end = start + key.len();
+            (self.key[start..].starts_with(key) && self.boundaries.binary_search(&end).is_ok())
+                .then_some(start..end)
+        })
+    }
+
+    pub fn phrases(&self) -> impl Iterator<Item = &str> {
+        self.boundaries
+            .iter()
+            .enumerate()
+            .flat_map(move |(i, &start)| {
+                self.boundaries[i + 1..]
+                    .iter()
+                    .map(move |&end| &self.key[start..end])
+            })
+    }
+}
+
+pub(crate) struct CreditName {
+    full: String,
+    reversed: String,
+    short: String,
+}
+
+impl CreditName {
+    pub fn new(name: &str) -> Self {
+        let (first, rest) = name.split_once(char::is_whitespace).unwrap_or(("", name));
+        let short = catalog::key(rest);
+        Self {
+            full: catalog::key(name),
+            reversed: format!("{short}{}", catalog::key(first)),
+            short,
+        }
+    }
+
+    pub fn matches(&self, source: &Name, title: Option<&Range<usize>>, aliases: &[String]) -> bool {
+        [&self.full, &self.reversed].into_iter().any(|key| {
+            !key.is_empty()
+                && source.occurrences(key).any(|range| {
+                    title.is_none_or(|title| range.end <= title.start || range.start >= title.end)
+                })
+        }) || (!self.short.is_empty() && aliases.contains(&self.short))
+    }
+
+    pub fn surname_in(&self, source: &Name) -> bool {
+        !self.short.is_empty() && source.occurrences(&self.short).next().is_some()
+    }
+}
+
+// None means there is no attribution here; a different or ambiguous attribution stops the search.
+fn identify_orchestra(
+    names: &[CreditName],
+    expected: &str,
+    source: &Name,
+    title: Option<Range<usize>>,
+    aliases: &[String],
+) -> Option<bool> {
+    let mut found = names
+        .iter()
+        .filter(|name| name.matches(source, title.as_ref(), aliases));
+    let first = found.next()?;
+    Some(first.full == expected && found.next().is_none())
+}
+
+pub(crate) struct TrackAnalysis {
+    pub peaks: Arc<[f32]>,
+    pub range: Option<Range<Duration>>,
+}
+
+pub(crate) fn analyze_track(
+    path: &Path,
+    trim_silence: bool,
+    cancelled: &AtomicBool,
+) -> Option<TrackAnalysis> {
+    let decoder = Decoder::try_from(File::open(path).ok()?).ok()?;
+    waveform_peaks(decoder, trim_silence, cancelled)
+}
+
+fn waveform_peaks(
+    source: impl Source,
+    trim_silence: bool,
+    cancelled: &AtomicBool,
+) -> Option<TrackAnalysis> {
+    const MAX_WINDOWS: usize = 4096;
+    const BARS: usize = 128;
+    // Begin with 10 ms windows, widening them for long recordings to bound memory.
+    let rate = source.sample_rate().get() as usize;
+    let channels = usize::from(source.channels().get());
+    let mut window = (rate / 100).max(1) * channels;
+    let mut remaining = window;
+    let mut peak = 0.0_f32;
+    let mut windows = Vec::new();
+    for sample in source {
+        peak = peak.max(sample.abs());
+        remaining -= 1;
+        if remaining != 0 {
+            continue;
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        windows.push(peak.min(1.0));
+        if windows.len() == MAX_WINDOWS {
+            for index in 0..MAX_WINDOWS / 2 {
+                windows[index] = windows[2 * index].max(windows[2 * index + 1]);
+            }
+            windows.truncate(MAX_WINDOWS / 2);
+            window *= 2;
+        }
+        remaining = window;
+        peak = 0.0;
+    }
+    let partial = window - remaining;
+    let samples = windows.len() * window + partial;
+    if partial != 0 {
+        windows.push(peak.min(1.0));
+    }
+    if windows.is_empty() || cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
+    let duration_at = |index: usize| {
+        Duration::from_secs_f64(((index * window).min(samples) / channels) as f64 / rate as f64)
+    };
+    let edges = if trim_silence {
+        audible_windows(&windows, window, rate * channels)
+    } else {
+        0..windows.len()
+    };
+    let range = (edges.start > 0 || edges.end < windows.len())
+        .then(|| duration_at(edges.start)..duration_at(edges.end));
+    let windows = &windows[edges];
+    let bars = windows.len().min(BARS);
+    Some(TrackAnalysis {
+        range,
+        peaks: (0..bars)
+            .map(|i| {
+                let range = i * windows.len() / bars..(i + 1) * windows.len() / bars;
+                windows[range].iter().copied().fold(0.0, f32::max)
+            })
+            .collect(),
+    })
+}
+
+fn audible_windows(windows: &[f32], window: usize, samples_per_second: usize) -> Range<usize> {
+    // Use a low threshold (about -50 dBFS), lowered further for quiet recordings.
+    let peak = windows.iter().copied().fold(0.0, f32::max);
+    let threshold = 0.00316_f32.min(peak * 0.01);
+    let audible = |&peak: &f32| peak > threshold;
+    let Some(first) = windows.iter().position(audible) else {
+        return 0..windows.len();
+    };
+    let end = windows.iter().rposition(audible).unwrap() + 1;
+    // Keep a short margin next to the music, and leave very short gaps alone.
+    let margin = samples_per_second.div_ceil(50 * window);
+    let minimum = samples_per_second.div_ceil(10 * window);
+    let start = if first >= minimum {
+        first.saturating_sub(margin)
+    } else {
+        0
+    };
+    let end = if windows.len() - end >= minimum {
+        (end + margin).min(windows.len())
+    } else {
+        windows.len()
+    };
+    start..end
+}
+
+pub(crate) fn estimate_bpm(path: &Path) -> Option<f64> {
+    let decoder = Decoder::try_from(File::open(path).ok()?).ok()?;
+    let frames_per_window = (decoder.sample_rate().get() / 100).max(1);
+    let windows_per_second = f64::from(decoder.sample_rate().get()) / f64::from(frames_per_window);
+    let samples_per_window = frames_per_window as usize * usize::from(decoder.channels().get());
+    let mut energy = Vec::new();
+    let mut samples = decoder.into_iter().take(samples_per_window * 6_000);
+    loop {
+        let mut sum = 0.0;
+        for _ in 0..samples_per_window {
+            let Some(sample) = samples.next() else {
+                return tempo(&energy, windows_per_second);
+            };
+            sum += f64::from(sample).powi(2);
+        }
+        energy.push((1.0 + 100.0 * (sum / samples_per_window as f64).sqrt()).ln());
+    }
+}
+
+fn tempo(energy: &[f64], windows_per_second: f64) -> Option<f64> {
+    if energy.len() < (windows_per_second * 8.0) as usize {
+        return None;
+    }
+    // Correlate increases in loudness rather than the waveform or sustained notes.
+    let mut onsets: Vec<_> = energy
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).max(0.0))
+        .collect();
+    let mean = onsets.iter().sum::<f64>() / onsets.len() as f64;
+    for onset in &mut onsets {
+        *onset -= mean;
+    }
+    let power = onsets.iter().map(|onset| onset.powi(2)).sum::<f64>();
+    if !power.is_finite() || power < 1e-6 {
+        return None;
+    }
+    let min_lag = (windows_per_second * 60.0 / 200.0).ceil() as usize;
+    let max_lag = (windows_per_second * 60.0 / 50.0).floor() as usize;
+    let correlations: Vec<_> = (0..=max_lag * 2)
+        .map(|lag| {
+            onsets[lag..]
+                .iter()
+                .zip(&onsets)
+                .map(|(a, b)| a * b)
+                .sum::<f64>()
+                / power
+        })
+        .collect();
+    let mut best = (0, 0.0);
+    for lag in min_lag..=max_lag {
+        let peak = correlations[lag];
+        if peak < 0.20 || peak < correlations[lag - 1] || peak < correlations[lag + 1] {
+            continue;
+        }
+        // Favor periods that also recur at their second beat, breaking ties in favor of
+        // the shorter period.
+        let score = peak + 0.5 * correlations[2 * lag];
+        if score > best.1 {
+            best = (lag, score);
+        }
+    }
+    let lag = best.0;
+    if lag == 0 {
+        return None;
+    }
+    let (left, peak, right) = (
+        correlations[lag - 1],
+        correlations[lag],
+        correlations[lag + 1],
+    );
+    let curvature = left - 2.0 * peak + right;
+    let offset = if curvature < 0.0 {
+        0.5 * (left - right) / curvature
+    } else {
+        0.0
+    };
+    let bpm = (60.0 * windows_per_second / (lag as f64 + offset)).clamp(50.0, 200.0);
+    Some((bpm * 10.0).round() / 10.0)
+}
+
+pub struct OutputDevice {
+    pub id: String,
+    pub name: String,
+}
+
+pub fn output_devices() -> Result<Vec<OutputDevice>, cpal::DevicesError> {
+    let mut devices: Vec<_> = cpal::default_host()
+        .output_devices()
+        .inspect_err(|error| diagnostics::failure("audio", "Could not list audio outputs", error))?
+        .filter_map(|device| {
+            let id = device.id().ok()?.to_string();
+            let name = device.description().ok()?.name().to_owned();
+            Some(OutputDevice { id, name })
+        })
+        .collect();
+    devices.sort_by(|a, b| a.id.cmp(&b.id));
+    devices.dedup_by(|a, b| a.id == b.id);
+    devices.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(devices)
+}
+
+struct Output {
+    id: Option<DeviceId>,
+    sink: MixerDeviceSink,
+    failed: Arc<AtomicBool>,
+}
+
+impl Output {
+    fn open(device: cpal::Device, id: Option<DeviceId>) -> Result<Self, Box<dyn Error>> {
+        let failed = Arc::new(AtomicBool::new(false));
+        let stream_failed = Arc::clone(&failed);
+        let sink = DeviceSinkBuilder::from_device(device)?
+            .with_error_callback(move |error| {
+                stream_failed.store(true, Ordering::Relaxed);
+                eprintln!("Audio output error: {error}");
+            })
+            .open_sink_or_fallback()?;
+        Ok(Self { id, sink, failed })
+    }
+}
+
+pub struct Playing {
+    pub title: String,
+    pub path: PathBuf,
+    pub player: Player,
+    pub duration: Option<Duration>,
+    pub(crate) speed: u8,
+    start: Duration,
+    range: Option<Range<Duration>>,
+}
+
+impl Playing {
+    pub fn position(&self) -> Duration {
+        // The player's clock measures output time; the waveform and seeks use source time.
+        let position = self.start + self.player.get_pos().mul_f32(speed_factor(self.speed));
+        self.duration
+            .map_or(position, |duration| position.min(duration))
+    }
+
+    fn seek(
+        &mut self,
+        mixer: &Mixer,
+        position: Duration,
+        equalizer: Option<&Equalizer>,
+    ) -> Result<(), Box<dyn Error>> {
+        if self.duration.is_some_and(|duration| position >= duration) {
+            self.player.stop();
+        } else {
+            let player = self.player_at(mixer, position, equalizer, self.speed)?;
+            self.replace_player(player);
+        }
+        self.start = position;
+        Ok(())
+    }
+
+    fn player_at(
+        &self,
+        mixer: &Mixer,
+        position: Duration,
+        equalizer: Option<&Equalizer>,
+        speed: u8,
+    ) -> Result<Player, Box<dyn Error>> {
+        let decoder = decoder_at(&self.path, position, self.range.as_ref())?;
+        let remaining = self
+            .range
+            .as_ref()
+            .map(|range| (range.end - range.start).saturating_sub(position));
+        Ok(queued_player(mixer, decoder, remaining, equalizer, speed))
+    }
+
+    fn replace_player(&mut self, player: Player) {
+        let paused = self.player.is_paused();
+        player.set_volume(self.player.volume());
+        self.player = player;
+        if !paused {
+            self.player.play();
+        }
+    }
+}
+
+pub(crate) struct SpeedChange {
+    player: Player,
+    position: Duration,
+    percent: u8,
+}
+
+#[derive(Default)]
+pub struct Playback {
+    pub playing: Option<Playing>,
+    output: Option<Output>,
+    equalizer: Option<Equalizer>,
+}
+
+impl Playback {
+    pub fn output_failed(&self) -> bool {
+        self.output
+            .as_ref()
+            .is_some_and(|output| output.failed.load(Ordering::Relaxed))
+    }
+
+    pub fn seek(&mut self, position: Duration) -> Result<(), Box<dyn Error>> {
+        if self.output_failed() {
+            return Ok(());
+        }
+        if let (Some(playing), Some(output)) = (&mut self.playing, &self.output) {
+            playing.seek(output.sink.mixer(), position, self.equalizer.as_ref())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_volume(&self, gain: f32) {
+        if let Some(playing) = &self.playing {
+            playing.player.set_volume(gain);
+        }
+    }
+
+    pub(crate) fn set_track_equalizer(&self, gains: [i8; 3]) {
+        if let Some(equalizer) = &self.equalizer {
+            equalizer.set(gains);
+        }
+    }
+
+    pub(crate) fn set_output_equalizer(&self, gains: [i8; 3]) {
+        if let Some(equalizer) = self.equalizer.as_ref().and_then(Equalizer::output_stage) {
+            equalizer.set(gains);
+        }
+    }
+
+    pub(crate) fn prepare_speed(&self, percent: u8) -> Result<Option<SpeedChange>, Box<dyn Error>> {
+        let (Some(playing), Some(output)) = (&self.playing, &self.output) else {
+            return Ok(None);
+        };
+        if playing.speed == percent || self.output_failed() || playing.player.empty() {
+            return Ok(None);
+        }
+        let position = playing.position();
+        let player = playing.player_at(
+            output.sink.mixer(),
+            position,
+            self.equalizer.as_ref(),
+            percent,
+        )?;
+        Ok(Some(SpeedChange {
+            player,
+            position,
+            percent,
+        }))
+    }
+
+    pub(crate) fn apply_speed(&mut self, change: Option<SpeedChange>) {
+        if let (Some(playing), Some(change)) = (&mut self.playing, change) {
+            playing.replace_player(change.player);
+            playing.start = change.position;
+            playing.speed = change.percent;
+        }
+    }
+
+    pub fn play(
+        &mut self,
+        title: String,
+        path: PathBuf,
+        settings: &Settings,
+        mode: PlaybackMode,
+        range: Option<Range<Duration>>,
+        audio: crate::catalog::TrackAudio,
+    ) -> Result<(), Box<dyn Error>> {
+        let speed = audio.speed;
+        let component = match mode {
+            PlaybackMode::Preview => "audio.preview",
+            PlaybackMode::Broadcast => "audio.broadcast",
+        };
+        let decoder = decoder_at(&path, Duration::ZERO, range.as_ref()).inspect_err(|error| {
+            diagnostics::failure(component, "Could not open or decode audio file", error.as_ref());
+        })?;
+        let trimmed_duration = range.as_ref().map(|range| range.end - range.start);
+        let duration = trimmed_duration.or_else(|| decoder.total_duration());
+        let host = cpal::default_host();
+        let lang = settings.language();
+        let (device, id) = match settings.audio_output(mode) {
+            Some(selected) => {
+                let output = selected.parse::<DeviceId>().ok().and_then(|id| {
+                    let device = host.device_by_id(&id)?;
+                    Some((device, Some(id)))
+                });
+                output.ok_or(lang.tr(
+                    "The selected audio output is unavailable. Reconnect it or choose another in Settings.",
+                    "La sortie audio choisie est indisponible. Reconnectez-la ou choisissez-en une autre dans les paramètres.",
+                    "La salida de audio elegida no está disponible. Vuelve a conectarla o elige otra en Configuración.",
+                ))
+                .inspect_err(|_| diagnostics::error(component, "Selected output unavailable"))?
+            }
+            None => {
+                let device = host.default_output_device().ok_or(lang.tr(
+                    "No default system audio output.",
+                    "Aucune sortie audio système par défaut.",
+                    "No hay una salida de audio predeterminada del sistema.",
+                ))
+                .inspect_err(|_| diagnostics::error(component, "No default audio output"))?;
+                let id = device.id().ok();
+                (device, id)
+            }
+        };
+        let output = match &self.output {
+            Some(output) if id.is_some() && output.id == id && !self.output_failed() => output,
+            _ => {
+                let output = Output::open(device, id).inspect_err(|error| {
+                    diagnostics::failure(component, "Could not open audio output", error.as_ref());
+                })?;
+                self.output.insert(output)
+            }
+        };
+        self.equalizer = Some(Equalizer::for_playback(
+            audio.gains,
+            matches!(mode, PlaybackMode::Broadcast).then(|| settings.broadcast_eq()),
+        ));
+        let player = queued_player(
+            output.sink.mixer(),
+            decoder,
+            trimmed_duration,
+            self.equalizer.as_ref(),
+            speed,
+        );
+        player.set_volume(f32::from(settings.audio_volume(mode)) / 100.0);
+        self.playing
+            .insert(Playing {
+                title,
+                path,
+                player,
+                duration,
+                speed,
+                start: Duration::ZERO,
+                range,
+            })
+            .player
+            .play();
+        Ok(())
+    }
+}
+
+fn decoder_at(
+    path: &Path,
+    position: Duration,
+    range: Option<&Range<Duration>>,
+) -> Result<Decoder<io::BufReader<File>>, Box<dyn Error>> {
+    let mut decoder = Decoder::try_from(File::open(path)?)?;
+    let offset = range.map_or(position, |range| range.start + position);
+    if !offset.is_zero() && decoder.try_seek(offset).is_err() {
+        // Some formats can be decoded sequentially but do not support seeking.
+        decoder = Decoder::try_from(File::open(path)?)?;
+        let frames = (offset.as_secs_f64() * f64::from(decoder.sample_rate().get())).round();
+        let samples = frames as usize * usize::from(decoder.channels().get());
+        if let Some(last) = samples.checked_sub(1) {
+            decoder.nth(last);
+        }
+    }
+    Ok(decoder)
+}
+
+fn queued_player(
+    mixer: &Mixer,
+    decoder: impl Source + Send + 'static,
+    remaining: Option<Duration>,
+    equalizer: Option<&Equalizer>,
+    speed: u8,
+) -> Player {
+    let (player, source) = Player::new();
+    player.pause();
+    fn append(
+        player: &Player,
+        source: impl Source + Send + 'static,
+        remaining: Option<Duration>,
+        speed: u8,
+    ) {
+        // Trim in source time, then expose a fixed sample rate to the mixer's resampler.
+        if let Some(remaining) = remaining {
+            player.append(source.take_duration(remaining).speed(speed_factor(speed)));
+        } else {
+            player.append(source.speed(speed_factor(speed)));
+        }
+    }
+    if let Some(equalizer) = equalizer {
+        let track = Equalized::new(decoder, equalizer.clone());
+        if let Some(output) = equalizer.output_stage() {
+            append(&player, Equalized::new(track, output), remaining, speed);
+        } else {
+            append(&player, track, remaining, speed);
+        }
+    } else {
+        append(&player, decoder, remaining, speed);
+    }
+    mixer.add(source);
+    player
+}
+
+pub fn reveal(path: &Path, lang: Language) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(path)
+            .status()?;
+        if !status.success() {
+            let message = lang.tr(
+                "Finder returned an error",
+                "Le Finder a renvoyé une erreur",
+                "Finder devolvió un error",
+            );
+            return Err(io::Error::other(format!("{message}: {status}")));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::other(lang.tr(
+                "Parent folder not found.",
+                "Dossier parent introuvable.",
+                "No se encontró la carpeta contenedora.",
+            ))
+        })?;
+        open::that_detached(parent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waveform_preserves_peaks_and_order_when_compacting_stereo_audio() {
+        use rodio::buffer::SamplesBuffer;
+
+        let mut samples = vec![0.0; 4000 * 20];
+        samples.extend([0.0, -0.6].repeat(1000 * 10));
+        let source = SamplesBuffer::new(rodio::nz!(2), rodio::nz!(1000), samples);
+        let peaks = waveform_peaks(source, false, &AtomicBool::new(false))
+            .unwrap()
+            .peaks;
+        assert_eq!(peaks.len(), 128);
+        assert!(peaks[..100].iter().all(|&peak| peak == 0.0));
+        assert!(peaks[104..].iter().all(|&peak| peak == 0.6));
+    }
+
+    #[test]
+    fn playback_speed_changes_pitch_and_output_duration_but_keeps_source_time() {
+        for (speed, frequency, output_samples) in [(80, 352, 60_000), (120, 528, 40_000)] {
+            let (mixer, mut output) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(48_000));
+            let duration = Duration::from_secs(1);
+            let player = queued_player(
+                &mixer,
+                rodio::source::SineWave::new(440.0),
+                Some(duration),
+                None,
+                speed,
+            );
+            let playing = Playing {
+                title: String::new(),
+                path: PathBuf::new(),
+                player,
+                duration: Some(duration),
+                speed,
+                start: Duration::ZERO,
+                range: None,
+            };
+            playing.player.play();
+
+            let first_half_second: Vec<_> = output.by_ref().take(24_000).collect();
+            let cycles = first_half_second[12_000..]
+                .windows(2)
+                .filter(|samples| samples[0] <= 0.0 && samples[1] > 0.0)
+                .count();
+            assert!(
+                cycles.abs_diff(frequency / 4) <= 1,
+                "speed {speed}: {cycles} cycles"
+            );
+            let expected = Duration::from_millis(u64::from(speed) * 5);
+            assert!(
+                playing.position().abs_diff(expected) < Duration::from_millis(15),
+                "speed {speed}: position {:?}, expected {expected:?}",
+                playing.position(),
+            );
+
+            // Allow for the player's periodic updates and buffered samples at EOF.
+            let remaining = (24_000..output_samples + 480)
+                .take_while(|_| !playing.player.empty())
+                .map(|_| output.next())
+                .count();
+            assert!(
+                playing.player.empty() && (24_000 + remaining).abs_diff(output_samples) <= 480,
+                "speed {speed}: player ran for {} samples",
+                24_000 + remaining,
+            );
+        }
+    }
+
+    #[test]
+    fn broadcast_trim_keeps_internal_silence_and_uses_the_shortened_timeline() {
+        use std::io::Write;
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        // Mono PCM, 8 kHz: two 250 ms sections of sound in a two-second file.
+        file.write_all(
+            b"RIFF\x24\x7d\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x00\x7d\0\0",
+        ).unwrap();
+        file.write_all(&[0; 8000]).unwrap();
+        file.write_all(&[0, 64].repeat(2000)).unwrap();
+        file.write_all(&[0; 8000]).unwrap();
+        file.write_all(&[0, 64].repeat(2000)).unwrap();
+        file.write_all(&[0; 8000]).unwrap();
+
+        let cancelled = AtomicBool::new(false);
+        let full = analyze_track(file.path(), false, &cancelled).unwrap();
+        assert!(full.range.is_none());
+        assert_eq!(full.peaks[10], 0.0);
+        let trimmed = analyze_track(file.path(), true, &cancelled).unwrap();
+        let range = trimmed.range.unwrap();
+        assert_eq!(
+            range,
+            Duration::from_millis(480)..Duration::from_millis(1520)
+        );
+        assert_eq!(trimmed.peaks[10], 0.5);
+        assert_eq!(trimmed.peaks[trimmed.peaks.len() / 2], 0.0);
+        assert_eq!(trimmed.peaks[trimmed.peaks.len() - 10], 0.5);
+
+        let (mixer, mut samples) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(8000));
+        let mut playing = Playing {
+            title: "Trim test".into(),
+            path: file.path().to_owned(),
+            player: Player::connect_new(&mixer),
+            duration: Some(range.end - range.start),
+            speed: NORMAL_SPEED,
+            start: Duration::ZERO,
+            range: Some(range),
+        };
+        let position = Duration::from_millis(800);
+        playing.seek(&mixer, position, None).unwrap();
+        assert_eq!(playing.position(), position);
+        assert!(samples.by_ref().take(80).all(|sample| sample > 0.45));
+        // Playback ends after the remaining 240 ms, including the short safety margin.
+        for _ in 80..(240 * 8 + 10) {
+            samples.next();
+        }
+        assert!(playing.player.empty());
+    }
+
+    #[test]
+    fn broadcast_loads_the_waveform_above_the_seek_slider() {
+        use crate::{broadcast::Transport, ui};
+        use rune::Env;
+        use std::{io::Write, sync::mpsc};
+
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("broadcast.sqlite");
+        fs::write(&db, include_bytes!("../tangodb.sqlite")).unwrap();
+        let mut wav = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        wav.write_all(
+            b"RIFF\x24\x7d\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x00\x7d\0\0",
+        ).unwrap();
+        wav.write_all(&[0, 64].repeat(16_000)).unwrap();
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || ui::App::new(catalog::open(&db)))
+            .headless_runtime((640.0, 480.0), Env::default());
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("t-broadcast").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.3);
+        assert!(runtime.find("broadcast-waveform").is_some());
+        assert!(runtime.find("broadcast-seek").is_none());
+
+        let (sender, completed) = mpsc::channel();
+        runtime.state.audio.waker = Some(Arc::new(move || {
+            let _ = sender.send(());
+        }));
+        let queue = &mut runtime.state.audio.broadcast;
+        let (player, _source) = Player::new();
+        player.append(rodio::source::SineWave::new(440.0));
+        queue.playback.playing = Some(Playing {
+            title: "Waveform test".into(),
+            path: wav.path().to_owned(),
+            player,
+            duration: Some(Duration::from_secs(2)),
+            speed: NORMAL_SPEED,
+            start: Duration::ZERO,
+            range: None,
+        });
+        queue.transport = Transport::Playing {
+            id: 1,
+            fade: None,
+            paused_at: None,
+        };
+        runtime.frame(0.3);
+        completed.recv_timeout(Duration::from_secs(5)).unwrap();
+        runtime.frame(0.3);
+        assert!(runtime.state.audio.broadcast.waveform().is_some());
+        let (_, waveform_y) = runtime.find("broadcast-waveform").unwrap();
+        let (_, slider_y) = runtime.find("broadcast-seek").unwrap();
+        assert!(waveform_y < slider_y);
+    }
+
+    #[test]
+    fn player_controls_save_independent_volumes_and_broadcast_eq() {
+        use crate::{audio_ui::PreviewTrack, ui};
+        use rune::{
+            accesskit::{Action, ActionData},
+            Env,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("audio-settings.sqlite");
+        fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
+        let mut app = ui::App::new(catalog::open(&db_path));
+        let (player, _source) = Player::new();
+        player.append(rodio::source::SineWave::new(440.0));
+        app.audio.set_preview_for_test(
+            PreviewTrack {
+                id: 1,
+                playlist_entry: None,
+            },
+            Playing {
+                title: "Preview track".into(),
+                path: directory.path().join("preview.wav"),
+                player,
+                duration: None,
+                speed: NORMAL_SPEED,
+                start: Duration::ZERO,
+                range: None,
+            },
+        );
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || app)
+            .headless_runtime((640.0, 480.0), Env::default());
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("t-broadcast").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.3);
+
+        let (x, y) = runtime.find("broadcast-volume").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.frame(0.3);
+        let (_, settings) = runtime.state.catalog.as_ref().unwrap();
+        assert!((1..100).contains(&settings.audio_volume(PlaybackMode::Broadcast)));
+        assert_eq!(settings.audio_volume(PlaybackMode::Preview), 100);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.3);
+
+        let (_, settings) = runtime.state.catalog.as_ref().unwrap();
+        let broadcast_volume = settings.audio_volume(PlaybackMode::Broadcast);
+        assert!((1..100).contains(&broadcast_volume));
+        let set_slider = |runtime: &mut rune::Runtime<ui::App>, key, value| {
+            assert!(runtime.accessibility_action(
+                key,
+                Action::SetValue,
+                Some(ActionData::NumericValue(value)),
+            ));
+            runtime.frame(0.3);
+        };
+        assert!(runtime.find("preview-volume").is_none());
+        let (x, y) = runtime.find("preview-volume-popover-trigger").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.3);
+        set_slider(&mut runtime, "preview-volume", 35.0);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.3);
+        assert!(runtime.find("preview-volume").is_none());
+        assert!(runtime.find("broadcast-eq-button").is_none());
+        let (x, y) = runtime.find("settings").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.3);
+        set_slider(&mut runtime, "broadcast-bass", 6.0);
+        set_slider(&mut runtime, "broadcast-treble", -4.0);
+
+        let (_, settings) = catalog::open(&db_path).unwrap();
+        assert_eq!(
+            settings.audio_volume(PlaybackMode::Broadcast),
+            broadcast_volume
+        );
+        assert_eq!(settings.audio_volume(PlaybackMode::Preview), 35);
+        assert_eq!(settings.broadcast_eq(), [6, 0, -4]);
+
+        assert!(runtime.accessibility_action("broadcast-eq-reset", Action::Click, None));
+        runtime.frame(0.3);
+        let (_, settings) = catalog::open(&db_path).unwrap();
+        assert_eq!(settings.broadcast_eq(), [0; 3]);
+        assert_eq!(
+            settings.audio_volume(PlaybackMode::Broadcast),
+            broadcast_volume
+        );
+    }
+
+    #[test]
+    fn preview_menu_adds_the_playing_version_to_a_playlist() {
+        use crate::{audio_ui::PreviewTrack, ui};
+        use rune::Env;
+
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("preview.sqlite");
+        fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
+        let db = catalog::connect(&db_path).unwrap();
+        db.execute_batch(
+            "UPDATE tracks SET title = 'Test preview', is_local = 1 WHERE id IN (1, 2, 3);
+             UPDATE tracks SET is_user_track = 1, file_path = '/music/first.wav' WHERE id = 2;
+             UPDATE tracks SET is_user_track = 1, file_path = '/music/second.wav' WHERE id = 3;
+             INSERT INTO playlists (id, name) VALUES (10, 'Preview playlist');",
+        )
+        .unwrap();
+
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || ui::App::new(catalog::open(&db_path)))
+            .headless_runtime((640.0, 480.0), Env::default());
+        runtime.frame(0.0);
+        let click = |runtime: &mut rune::Runtime<ui::App>, key: &str| {
+            let (x, y) = runtime
+                .find(key)
+                .unwrap_or_else(|| panic!("Missing control: {key}"));
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.3);
+        };
+        click(&mut runtime, "t-music");
+
+        let (player, _source) = Player::new();
+        runtime.state.audio.set_preview_for_test(
+            PreviewTrack {
+                id: 1,
+                playlist_entry: None,
+            },
+            Playing {
+                title: "Test preview".into(),
+                path: PathBuf::from("/music/second.wav"),
+                player,
+                duration: None,
+                speed: NORMAL_SPEED,
+                start: Duration::ZERO,
+                range: None,
+            },
+        );
+        runtime.frame(0.3);
+
+        click(&mut runtime, "preview-track-actions-trigger");
+        for key in [
+            "music-menu-create-playlist",
+            "music-menu-edit-track",
+            "music-menu-youtube",
+            "music-menu-spotify",
+            "music-menu-reveal",
+            "music-menu-delete-track",
+        ] {
+            assert!(runtime.find(key).is_some(), "Missing control: {key}");
+        }
+        click(&mut runtime, "music-menu-add-existing");
+        click(&mut runtime, "music-add-to-10");
+        let (_, settings) = runtime.state.catalog.as_mut().unwrap();
+        let playlists = settings.playlists().unwrap();
+        let playlist = playlists
+            .items
+            .iter()
+            .find(|playlist| playlist.id == 10)
+            .unwrap();
+        assert_eq!(playlist.tracks.len(), 1);
+        assert_eq!(playlist.tracks[0].track, 3);
+    }
+
+    #[test]
+    fn preview_adds_to_broadcast_at_the_saved_track_speed() {
+        use crate::{audio_ui::PreviewTrack, broadcast, ui};
+        use rune::{Env, Runtime};
+
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("preview.sqlite");
+        fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
+        let (_, settings) = catalog::open(&db_path).unwrap();
+        let audio_path = directory.path().join("preview.wav");
+        settings
+            .set_track_audio(1, catalog::TrackAudio { speed: 104, ..Default::default() })
+            .unwrap();
+        let app_path = db_path.clone();
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || ui::App::new(catalog::open(&app_path)))
+            .headless_runtime((640.0, 480.0), Env::default());
+        let click = |runtime: &mut Runtime<ui::App>, key: &str| {
+            let (x, y) = runtime
+                .find(key)
+                .unwrap_or_else(|| panic!("Missing control: {key}"));
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.3);
+        };
+        let set_preview = |runtime: &mut Runtime<ui::App>, speed| {
+            let (player, _) = Player::new();
+            runtime.state.audio.set_preview_for_test(
+                PreviewTrack {
+                    id: 1,
+                    playlist_entry: None,
+                },
+                Playing {
+                    title: "Test preview".into(),
+                    path: audio_path.clone(),
+                    player,
+                    duration: None,
+                    speed,
+                    start: Duration::ZERO,
+                    range: None,
+                },
+            );
+            runtime.frame(0.3);
+        };
+
+        let add = "preview-add-to-broadcast";
+        set_preview(&mut runtime, 104);
+        assert!(runtime.find("preview-speed-popover-trigger").is_none());
+        click(&mut runtime, add);
+        assert_eq!(runtime.state.audio.broadcast.entries.len(), 1);
+        click(&mut runtime, add);
+
+        let entries = broadcast::read_entries(&settings.db).unwrap();
+        assert!(entries.iter().map(|entry| entry.speed).eq([104, 104]));
+        assert!(entries
+            .iter()
+            .all(|entry| entry.track == 1 && entry.path.as_deref() == Some(audio_path.as_path())));
+        click(&mut runtime, "preview-track-equalizer");
+        click(&mut runtime, "track-audio-reset");
+        let entries = broadcast::read_entries(&settings.db).unwrap();
+        assert!(entries.iter().map(|entry| entry.speed).eq([100, 100]));
+    }
+
+    #[test]
+    fn playlist_preview_follows_saved_order_past_the_natural_end() {
+        use crate::{audio_ui::PreviewTrack, ui};
+        use rune::{Env, Runtime};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("preview.sqlite");
+        fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        settings
+            .db
+            .execute_batch(
+                "UPDATE tracks SET is_user_track = 1, is_local = 1 WHERE id IN (1, 2, 3);
+                 UPDATE tracks SET title = 'First in playlist' WHERE id = 2;
+                 UPDATE tracks SET title = 'Second in playlist' WHERE id = 1;
+                 UPDATE tracks SET title = 'Cortina in playlist', is_cortina = 1 WHERE id = 3;
+                 INSERT INTO playlists (id, name) VALUES (21, 'Preview test');
+                 INSERT INTO playlist_tracks (rowid, playlist_id, position, track_id)
+                 VALUES (41, 21, 1, 2), (43, 21, 2, 3), (42, 21, 3, 1);",
+            )
+            .unwrap();
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || ui::App::new(catalog::open(&path)))
+            .headless_runtime((900.0, 600.0), Env::default());
+        runtime.frame(0.0);
+        let click = |runtime: &mut Runtime<ui::App>, key: &str| {
+            let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.3);
+        };
+        let has_notice = |runtime: &Runtime<ui::App>, title: &str| {
+            runtime
+                .accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.description() == Some(title))
+        };
+        click(&mut runtime, "t-music");
+        click(&mut runtime, "music-playlist-root-21/select-playlist");
+        runtime.update(|app, _| app.music.query.text = "Second in playlist".into());
+        runtime.frame(0.3);
+        assert!(runtime.find("music-playlist-track-41").is_none());
+        click(&mut runtime, "playlist-preview");
+        assert!(has_notice(&runtime, "First in playlist"));
+
+        // Simulate the first file playing without a system audio device.
+        let (player, mut source) = Player::new();
+        player.append(rodio::source::SineWave::new(440.0).take_duration(Duration::from_millis(1)));
+        runtime.update(|app, _| {
+            app.audio.set_preview_for_test(
+                PreviewTrack {
+                    id: 2,
+                    playlist_entry: Some((21, 41)),
+                },
+                Playing {
+                    title: "First in playlist".into(),
+                    path: directory.path().join("first.wav"),
+                    player,
+                    duration: None,
+                    speed: NORMAL_SPEED,
+                    start: Duration::ZERO,
+                    range: None,
+                },
+            );
+        });
+        click(&mut runtime, "audio-notice-dialog/header/close");
+        let is_highlighted = |runtime: &Runtime<ui::App>, entry| {
+            let (catalog, _) = runtime.state.catalog.as_ref().unwrap();
+            let track = catalog.find_track(2).unwrap();
+            runtime.state.music.is_previewing(track, entry)
+        };
+        assert!(is_highlighted(&runtime, None));
+        assert!(is_highlighted(&runtime, Some((21, 41))));
+        assert!(!is_highlighted(&runtime, Some((21, 42))));
+        assert!(!has_notice(&runtime, "Second in playlist"));
+
+        source.by_ref().take(1000).for_each(drop);
+        runtime.frame(0.3);
+        assert!(!is_highlighted(&runtime, None));
+        assert!(has_notice(&runtime, "Second in playlist"));
+    }
+
+    #[test]
+    fn space_toggles_preview_even_with_a_broadcast_button_focused() {
+        use crate::{audio_ui::PreviewTrack, broadcast::Transport, ui};
+        use rune::{Env, Key, KeyEvent, Mods};
+
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("space.sqlite");
+        let path = directory.path().join("recording.wav");
+        fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
+        let (_, mut settings) = catalog::open(&db_path).unwrap();
+        settings.set_language(Language::English).unwrap();
+
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || ui::App::new(catalog::open(&db_path)))
+            .headless_runtime((640.0, 480.0), Env::default());
+        runtime.state.active_tab = catalog::Tab::Broadcast;
+        let (_, settings) = runtime.state.catalog.as_ref().unwrap();
+        let broadcast = &mut runtime.state.audio.broadcast;
+        broadcast.add(settings, 1, &path).unwrap();
+        let (broadcast_player, _broadcast_source) = Player::new();
+        broadcast_player.append(rodio::source::SineWave::new(440.0));
+        broadcast.playback.playing = Some(Playing {
+            title: "Broadcast track".into(),
+            path: path.clone(),
+            player: broadcast_player,
+            duration: None,
+            speed: NORMAL_SPEED,
+            start: Duration::ZERO,
+            range: None,
+        });
+        broadcast.transport = Transport::Playing {
+            id: broadcast.entries[0].id,
+            fade: None,
+            paused_at: None,
+        };
+        runtime.frame(0.0);
+        runtime.update(|_, tx| tx.focus("broadcast-pause", true));
+        runtime.frame(0.3);
+
+        let space = |runtime: &mut rune::Runtime<ui::App>| {
+            runtime.key(KeyEvent {
+                key: Key::Text(" ".into()),
+                mods: Mods::default(),
+            });
+            runtime.frame(0.3);
+            assert!(!runtime.state.audio.broadcast.is_paused());
+        };
+        space(&mut runtime);
+
+        let (preview_player, _preview_source) = Player::new();
+        preview_player.append(rodio::source::SineWave::new(440.0));
+        runtime.state.audio.set_preview_for_test(
+            PreviewTrack {
+                id: 1,
+                playlist_entry: None,
+            },
+            Playing {
+                title: "Preview track".into(),
+                path,
+                player: preview_player,
+                duration: None,
+                speed: NORMAL_SPEED,
+                start: Duration::ZERO,
+                range: None,
+            },
+        );
+        runtime.frame(0.3);
+        let preview_is_paused = |runtime: &rune::Runtime<ui::App>| {
+            runtime
+                .accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Resume"))
+        };
+
+        space(&mut runtime);
+        assert!(preview_is_paused(&runtime));
+        runtime.update(|_, tx| tx.blur());
+        runtime.frame(0.3);
+        space(&mut runtime);
+        assert!(!preview_is_paused(&runtime));
+    }
+
+    #[test]
+    fn broadcast_waits_at_natural_end_and_bypasses_the_gap_on_manual_transitions() {
+        use crate::broadcast::{Broadcast, Transport};
+        use std::time::Instant;
+
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("broadcast.sqlite");
+        fs::write(&db, include_bytes!("../tangodb.sqlite")).unwrap();
+        let (_, settings) = catalog::open(&db).unwrap();
+        let mut queue = Broadcast::default();
+        queue.trim_silence = false;
+        let missing = directory.path().join("missing.wav");
+        for track in [1, 2, 3] {
+            queue.add(&settings, track, &missing).unwrap();
+        }
+        let (mut tx, now) = (rune::Tx::default(), Instant::now());
+        let (player, _source) = Player::new();
+        queue.playback.playing = Some(Playing {
+            title: String::new(),
+            path: missing.clone(),
+            player,
+            duration: None,
+            speed: NORMAL_SPEED,
+            start: Duration::ZERO,
+            range: None,
+        });
+        queue.transport = Transport::Playing {
+            id: queue.entries[0].id,
+            fade: None,
+            paused_at: None,
+        };
+        assert!(queue.poll(&settings, now, &mut tx));
+        assert!(
+            matches!(queue.transport, Transport::Waiting(until) if until == now + Duration::from_secs(2))
+        );
+        assert!(queue.entries[0].played);
+        assert!(!queue.poll(&settings, now + Duration::from_secs(1), &mut tx));
+        assert_eq!(queue.previous(), Some(queue.entries[0].id));
+        queue.toggle_pause(now + Duration::from_secs(1), &mut tx);
+        assert!(
+            matches!(queue.transport, Transport::PausedGap(remaining) if remaining == Duration::from_secs(1))
+        );
+        assert!(!queue.poll(&settings, now + Duration::from_secs(5), &mut tx));
+        queue.toggle_pause(now + Duration::from_secs(5), &mut tx);
+        assert!(
+            matches!(queue.transport, Transport::Waiting(until) if until == now + Duration::from_secs(6))
+        );
+        queue.skip(&settings, false, now + Duration::from_secs(1), &mut tx);
+        assert!(matches!(queue.transport, Transport::Idle));
+        assert!(queue.error.is_some()); // The requested next track was attempted immediately.
+        let history = settings
+            .db
+            .query_row(
+                "SELECT play_count, last_played_at FROM tracks WHERE id = 2",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(history, (0, None));
+
+        let (player, _source) = Player::new();
+        player.append(rodio::source::SineWave::new(440.0));
+        queue.playback.playing = Some(Playing {
+            title: String::new(),
+            path: missing,
+            player,
+            duration: None,
+            speed: NORMAL_SPEED,
+            start: Duration::ZERO,
+            range: None,
+        });
+        queue.transport = Transport::Playing {
+            id: queue.entries[1].id,
+            fade: None,
+            paused_at: None,
+        };
+        queue.skip(&settings, true, now, &mut tx);
+        queue.poll(&settings, now + Duration::from_millis(1500), &mut tx);
+        assert_eq!(
+            queue.playback.playing.as_ref().unwrap().player.volume(),
+            0.5
+        );
+        queue.toggle_pause(now + Duration::from_millis(1500), &mut tx);
+        queue.poll(&settings, now + Duration::from_secs(3), &mut tx);
+        assert!(!queue.entries[1].played);
+        queue.toggle_pause(now + Duration::from_secs(5), &mut tx);
+        queue.poll(&settings, now + Duration::from_millis(6500), &mut tx);
+        assert!(queue.entries[1].played);
+        assert!(!queue.entries[2].played);
+        assert!(matches!(queue.transport, Transport::Idle));
+        assert!(queue.error.is_some());
+    }
+
+    #[test]
+    fn auto_fade_uses_the_cortina_position_and_keeps_the_inter_track_gap() {
+        use crate::broadcast::{Broadcast, Edit, Transport};
+        use std::time::Instant;
+
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("broadcast.sqlite");
+        fs::write(&db, include_bytes!("../tangodb.sqlite")).unwrap();
+        let (_, mut settings) = catalog::open(&db).unwrap();
+        let mut queue = Broadcast::default();
+        let path = directory.path().join("cortina.wav");
+        for track in [1, 2] {
+            queue.add(&settings, track, &path).unwrap();
+        }
+        let id = queue.entries[0].id;
+        let (player, _source) = Player::new();
+        player.append(rodio::source::SineWave::new(440.0));
+        queue.playback.playing = Some(Playing {
+            title: String::new(),
+            path,
+            player,
+            duration: None,
+            speed: NORMAL_SPEED,
+            start: Duration::from_secs(30),
+            range: None,
+        });
+        queue.transport = Transport::Playing {
+            id,
+            fade: None,
+            paused_at: None,
+        };
+        let (mut tx, now) = (rune::Tx::default(), Instant::now());
+        settings
+            .set_audio_volume(PlaybackMode::Broadcast, 40, false)
+            .unwrap();
+        queue.edit(&mut settings, Edit::Cortina(id, true));
+        queue.poll(&settings, now, &mut tx);
+        assert!(matches!(
+            queue.transport,
+            Transport::Playing { fade: None, .. }
+        ));
+
+        queue.toggle_auto_cortina(&settings);
+        queue.playback.playing.as_mut().unwrap().start = Duration::from_secs(29);
+        queue.poll(&settings, now, &mut tx);
+        assert!(matches!(
+            queue.transport,
+            Transport::Playing { fade: None, .. }
+        ));
+        queue.playback.playing.as_mut().unwrap().start = Duration::from_secs(30);
+        queue.poll(&settings, now, &mut tx);
+        queue.poll(&settings, now + Duration::from_millis(1500), &mut tx);
+        assert_eq!(
+            queue.playback.playing.as_ref().unwrap().player.volume(),
+            0.2
+        );
+
+        queue.playback.playing.as_mut().unwrap().start = Duration::from_secs(29);
+        queue.poll(&settings, now + Duration::from_secs(2), &mut tx);
+        assert!(matches!(
+            queue.transport,
+            Transport::Playing { fade: None, .. }
+        ));
+        assert_eq!(
+            queue.playback.playing.as_ref().unwrap().player.volume(),
+            0.4
+        );
+
+        queue.playback.playing.as_mut().unwrap().start = Duration::from_secs(30);
+        queue.poll(&settings, now + Duration::from_secs(3), &mut tx);
+        queue.poll(&settings, now + Duration::from_secs(6), &mut tx);
+        assert!(queue.entries[0].played);
+        assert!(
+            matches!(queue.transport, Transport::Waiting(until) if until == now + Duration::from_secs(8))
+        );
+    }
+
+    #[test]
+    fn seeks_to_audio_samples_preserving_pause_volume_and_equalizer() {
+        use std::io::Write;
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        // Mono PCM, 8 kHz: one second of silence followed by one second at half amplitude.
+        let wav_header =
+            b"RIFF\x24\x7d\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x00\x7d\0\0";
+        file.write_all(wav_header).unwrap();
+        file.write_all(&[0; 16_000]).unwrap();
+        file.write_all(&[0, 64].repeat(8000)).unwrap();
+        let second_half = Duration::from_millis(1500);
+        let (mixer, mut samples) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(8000));
+        let mut playing = Playing {
+            title: "Seek test".into(),
+            path: file.path().to_owned(),
+            player: Player::connect_new(&mixer),
+            duration: Some(Duration::from_secs(2)),
+            speed: NORMAL_SPEED,
+            start: Duration::ZERO,
+            range: None,
+        };
+        playing.player.pause();
+        playing.player.set_volume(0.5);
+
+        playing.seek(&mixer, second_half, None).unwrap();
+        assert!(playing.player.is_paused());
+        assert_eq!(playing.player.volume(), 0.5);
+        assert_eq!(playing.position(), second_half);
+        assert_eq!(samples.next(), Some(0.0));
+
+        playing.player.play();
+        assert!(samples
+            .by_ref()
+            .take(80)
+            .any(|sample| (0.20..0.30).contains(&sample)));
+        playing.player.set_volume(1.0);
+        let end = playing.duration.unwrap();
+        playing.seek(&mixer, end, None).unwrap();
+        for _ in 0..80 {
+            samples.next();
+        }
+        assert!(playing.player.empty());
+        assert_eq!(playing.position(), end);
+
+        let equalizer = Equalizer::default();
+        equalizer.set([-6, 0, 0]);
+        playing.seek(&mixer, second_half, Some(&equalizer)).unwrap();
+        assert!(!playing.player.is_paused());
+        let settled = samples.nth(400).unwrap();
+        assert!((0.24..0.26).contains(&settled));
+    }
+
+    #[test]
+    fn finds_audio_recursively_and_prefers_exact_titles() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let orchestra = "Juan D’Arienzo";
+        let names = [orchestra.to_owned()];
+        fs::create_dir(root.join("Juan D’Arienzo")).unwrap();
+        for file in [
+            "Juan D’Arienzo/01 - Ché BandoNEÓn - 1944.MP3",
+            "Juan D’Arienzo/Che_Bandoneonista.mp3",
+            "Juan D’Arienzo/che bandoneon.flac",
+            "Juan D’Arienzo/Che bandoneón.txt",
+        ] {
+            File::create(root.join(file)).unwrap();
+        }
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(
+            find_files(
+                root,
+                "Ché bandonéon",
+                orchestra,
+                &names,
+                &cancelled,
+                Language::English
+            )
+            .unwrap(),
+            [
+                root.join("Juan D’Arienzo/che bandoneon.flac"),
+                root.join("Juan D’Arienzo/01 - Ché BandoNEÓn - 1944.MP3"),
+            ]
+        );
+        assert!(find_files(
+            root,
+            "Inconnu",
+            orchestra,
+            &names,
+            &cancelled,
+            Language::English
+        )
+        .unwrap()
+        .is_empty());
+    }
+
+    #[test]
+    fn only_offers_versions_identified_as_the_selected_orchestra() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let matches = [
+            "De Angelis/Floreal Ruiz/Marioneta.flac",
+            "Alfredo De Angelis/MARIONETA - Alfredo De Angelis-Floreal Ruiz-(1943).mp3",
+        ];
+        for file in matches.into_iter().chain([
+            "Alfredo De Angelis/Canaro - Marioneta.mp3",
+            "Alfredo De Angelis/Marioneta - Francisco CANARO.mp3",
+            "Canaro, Francisco/Marioneta.mp3",
+            "francisco-lomuto-amor-y-celos-2006/03 - Marioneta.mp3",
+            "Marioneta.wav",
+            "Sexteto Fantasma - Marioneta.flac",
+        ]) {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            File::create(path).unwrap();
+        }
+        let names =
+            ["Alfredo DE ANGELIS", "Francisco CANARO", "Francisco LOMUTO"].map(str::to_owned);
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(
+            find_files(
+                root,
+                "Marioneta",
+                "Alfredo DE ANGELIS",
+                &names,
+                &cancelled,
+                Language::English
+            )
+            .unwrap(),
+            matches.map(|relative| root.join(relative)),
+        );
+        assert_eq!(
+            find_files(
+                root,
+                "Marioneta",
+                "Francisco CANARO",
+                &names,
+                &cancelled,
+                Language::English
+            )
+            .unwrap(),
+            [
+                root.join("Canaro, Francisco/Marioneta.mp3"),
+                root.join("Alfredo De Angelis/Canaro - Marioneta.mp3"),
+                root.join("Alfredo De Angelis/Marioneta - Francisco CANARO.mp3"),
+            ],
+        );
+    }
+}

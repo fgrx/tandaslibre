@@ -1,0 +1,39 @@
+[package]
+name = "tangodb"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+directories = "6"
+encoding_rs = "0.8"
+rodio = { version = "0.22.2", default-features = false, features = ["playback", "flac", "mp3", "mp4", "symphonia-alac", "symphonia-aiff", "vorbis", "wav"] }
+roxmltree = "0.20"
+rune = { git = "https://github.com/anomalyco/rune", rev = "c8424ac797a2a7097a3530607c9ecadef37deec6", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "c8424ac797a2a7097a3530607c9ecadef37deec6", default-features = false }
+rusqlite = { version = "0.37", features = ["bundled", "serialize"] }
+symphonia = { version = "0.5.5", default-features = false }
+tempfile = "3"
+unicode-normalization = "0.1"
+url = "2"
+walkdir = "2"
+webbrowser = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder", "NSScreen", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSGeometry"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+open = "5"
+
+# Cargo does not inherit Rune's workspace patches.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "c8424ac797a2a7097a3530607c9ecadef37deec6" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "c8424ac797a2a7097a3530607c9ecadef37deec6" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "c8424ac797a2a7097a3530607c9ecadef37deec6" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "c8424ac797a2a7097a3530607c9ecadef37deec6" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "c8424ac797a2a7097a3530607c9ecadef37deec6" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "c8424ac797a2a7097a3530607c9ecadef37deec6" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "c8424ac797a2a7097a3530607c9ecadef37deec6" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "c8424ac797a2a7097a3530607c9ecadef37deec6" }

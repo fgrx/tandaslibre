@@ -1,0 +1,693 @@
+use super::{
+    names_field, optional, parse_bpm, read_names, same_name, update_orchestra_link, validate_date,
+    Names, DIALOG_WIDTH, FIELDS_HEIGHT, FIELDS_PADDING, WIDE_MENU_WIDTH,
+};
+use crate::{
+    catalog::{self, Tab, Track},
+    i18n::Language,
+    library::{named_id, UNKNOWN_ORCHESTRA},
+    music_ui::rating_stars,
+    ui::{self, App},
+};
+use rune::{col, row, El, ScrollSpec, TextEdit};
+use rune_kit::{ButtonVariant, Checkbox, Dialog, SelectAppearance, TextArea, TextInput};
+use rusqlite::{params_from_iter, types::Value, Connection, TransactionBehavior};
+use std::{collections::HashSet, error::Error};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Field {
+    Orchestra,
+    Singers,
+    Date,
+    Type,
+    Genre,
+    Bpm,
+    Rating,
+    Tags,
+    Comments,
+}
+
+#[derive(Default)]
+struct NameChoice {
+    choices: Vec<String>,
+    selected: Option<usize>,
+    draft: Option<TextEdit>,
+}
+
+impl NameChoice {
+    fn value(&self) -> Option<&str> {
+        match &self.draft {
+            Some(draft) => optional(draft),
+            None => self.selected.map(|index| self.choices[index].trim()),
+        }
+    }
+}
+
+pub(crate) struct BulkForm {
+    ids: Vec<i64>,
+    cortinas: bool,
+    enabled: HashSet<Field>,
+    orchestra: NameChoice,
+    singers: Names,
+    replace_singers: bool,
+    date: TextEdit,
+    track_type: NameChoice,
+    genre: TextEdit,
+    bpm: TextEdit,
+    rating: Option<u8>,
+    tags: Names,
+    replace_tags: bool,
+    comments: TextEdit,
+    error: Option<String>,
+}
+
+impl BulkForm {
+    fn read(db: &Connection, ids: Vec<i64>, cortinas: bool) -> rusqlite::Result<Self> {
+        let mut orchestras = if cortinas {
+            Vec::new()
+        } else {
+            read_names(db, "orchestras")?
+        };
+        orchestras.retain(|name| !same_name(name, UNKNOWN_ORCHESTRA));
+        Ok(Self {
+            ids,
+            cortinas,
+            enabled: HashSet::new(),
+            orchestra: NameChoice {
+                choices: orchestras,
+                ..NameChoice::default()
+            },
+            singers: Names::new(db, "singers", Vec::new())?,
+            replace_singers: false,
+            date: TextEdit::default(),
+            track_type: NameChoice {
+                choices: read_names(db, "musical_types")?,
+                ..NameChoice::default()
+            },
+            genre: TextEdit::default(),
+            bpm: TextEdit::default(),
+            rating: None,
+            tags: Names::new(db, "tags", Vec::new())?,
+            replace_tags: false,
+            comments: TextEdit::default(),
+            error: None,
+        })
+    }
+
+    fn has_changes(&self) -> bool {
+        self.enabled.iter().any(|field| match field {
+            Field::Singers => self.replace_singers || has_names(&self.singers),
+            Field::Tags => self.replace_tags || has_names(&self.tags),
+            _ => true,
+        })
+    }
+
+    fn save(&self, db: &mut Connection, lang: Language) -> Result<Vec<Track>, Box<dyn Error>> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let primary = if self.enabled.contains(&Field::Orchestra) {
+            let name = match self.orchestra.value() {
+                Some(name) => name,
+                None if self.orchestra.draft.is_none() => UNKNOWN_ORCHESTRA,
+                None => {
+                    return Err(lang
+                        .tr(
+                            "Enter an orchestra name.",
+                            "Saisissez un nom d’orchestre.",
+                            "Introduce un nombre de orquesta.",
+                        )
+                        .into());
+                }
+            };
+            Some(named_id(&tx, "orchestras", name)?)
+        } else {
+            None
+        };
+        let mut columns = Vec::new();
+        let mut values = Vec::new();
+        let mut set = |column, value| {
+            columns.push(column);
+            values.push(value);
+        };
+        if let Some(primary) = primary {
+            set("primary_orchestra_id = ?", Value::from(primary));
+        }
+        if self.enabled.contains(&Field::Type) {
+            let name = self.track_type.value().ok_or_else(|| {
+                lang.tr(
+                    "Choose or enter a musical type.",
+                    "Choisissez ou saisissez un type musical.",
+                    "Elige o introduce un tipo musical.",
+                )
+            })?;
+            set(
+                "musical_type_id = ?",
+                Value::from(named_id(&tx, "musical_types", name)?),
+            );
+        }
+        if self.enabled.contains(&Field::Date) {
+            let date = optional(&self.date);
+            validate_date(&tx, date, lang)?;
+            set("date = ?", text_value(date));
+        }
+        if self.enabled.contains(&Field::Bpm) {
+            set("bpm = ?", Value::from(parse_bpm(&self.bpm, lang)?));
+        }
+        if self.enabled.contains(&Field::Rating) {
+            set("rating = ?", Value::from(self.rating.map(i64::from)));
+        }
+        for (field, column, edit) in [
+            (Field::Genre, "genre = ?", &self.genre),
+            (Field::Comments, "comments = ?", &self.comments),
+        ] {
+            if self.enabled.contains(&field) {
+                set(column, text_value(optional(edit)));
+            }
+        }
+        {
+            let mut track = tx.prepare(
+                "SELECT primary_orchestra_id, is_cortina FROM tracks
+                 WHERE id = ?1 AND is_user_track = 1 AND is_local = 1",
+            )?;
+            let mut update = if columns.is_empty() {
+                None
+            } else {
+                Some(tx.prepare(&format!(
+                    "UPDATE tracks SET {} WHERE id = ?",
+                    columns.join(", ")
+                ))?)
+            };
+            for &id in &self.ids {
+                let (previous_primary, is_cortina): (i64, bool) =
+                    track.query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                if primary.is_some() && is_cortina {
+                    return Err(lang
+                        .tr(
+                            "A cortina cannot be assigned a tango orchestra.",
+                            "Une cortina ne peut pas être associée à un orchestre de tango.",
+                            "No se puede asignar una orquesta de tango a una cortina.",
+                        )
+                        .into());
+                }
+                if let Some(update) = &mut update {
+                    let id_value = Value::from(id);
+                    if update.execute(params_from_iter(values.iter().chain([&id_value])))? == 0 {
+                        return Err(rusqlite::Error::QueryReturnedNoRows.into());
+                    }
+                }
+                if let Some(primary) = primary {
+                    update_orchestra_link(&tx, id, previous_primary, primary)?;
+                }
+                for (field, names, replace, table, links, key) in [
+                    (
+                        Field::Singers,
+                        &self.singers,
+                        self.replace_singers,
+                        "singers",
+                        "track_singers",
+                        "singer_id",
+                    ),
+                    (
+                        Field::Tags,
+                        &self.tags,
+                        self.replace_tags,
+                        "tags",
+                        "track_tags",
+                        "tag_id",
+                    ),
+                ] {
+                    if self.enabled.contains(&field) {
+                        if replace {
+                            names.write(&tx, id, table, links, "track_id", key)?;
+                        } else if has_names(names) {
+                            names.add_links(&tx, id, table, links, "track_id", key)?;
+                        }
+                    }
+                }
+            }
+        }
+        let tracks = catalog::read_tracks(&tx, true)?;
+        tx.commit()?;
+        Ok(tracks)
+    }
+}
+
+fn text_value(value: Option<&str>) -> Value {
+    Value::from(value.map(str::to_owned))
+}
+
+fn has_names(names: &Names) -> bool {
+    !names.selected.is_empty() || names.draft.as_ref().and_then(optional).is_some()
+}
+
+pub(crate) fn label(lang: Language) -> &'static str {
+    lang.tr(
+        "Edit selected tracks…",
+        "Modifier les morceaux…",
+        "Editar los temas seleccionados…",
+    )
+}
+
+pub(crate) fn open(app: &mut App, ids: Vec<i64>) {
+    let Ok((_, settings)) = &app.catalog else {
+        return;
+    };
+    if ids.is_empty() {
+        return;
+    }
+    match BulkForm::read(&settings.db, ids, app.active_tab == Tab::Cortinas) {
+        Ok(form) => {
+            app.open_select = None;
+            app.music.bulk_track_form = Some(form);
+        }
+        Err(error) => app.error = Some((label(app.language()), error.to_string())),
+    }
+}
+
+fn save(app: &mut App) {
+    let lang = app.language();
+    let (Some(form), Ok((catalog, settings))) = (&mut app.music.bulk_track_form, &mut app.catalog)
+    else {
+        return;
+    };
+    if !form.has_changes() {
+        return;
+    }
+    match form.save(&mut settings.db, lang) {
+        Ok(tracks) => {
+            catalog.music_tracks = tracks;
+            app.audio.broadcast.refresh(settings);
+            app.open_select = None;
+            app.music.close_dialog();
+            app.music.invalidate();
+        }
+        Err(error) => form.error = Some(error.to_string()),
+    }
+}
+
+fn form_mut(app: &mut App) -> &mut BulkForm {
+    app.music.bulk_track_form.as_mut().unwrap()
+}
+
+pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
+    let kit = &app.kit;
+    let lang = app.language();
+    let fields = [
+        (
+            Field::Orchestra,
+            "orchestra",
+            lang.tr("Orchestra", "Orchestre", "Orquesta"),
+        ),
+        (
+            Field::Singers,
+            "singers",
+            lang.tr("Singers", "Chanteurs", "Cantantes"),
+        ),
+        (Field::Date, "date", lang.tr("Date", "Date", "Fecha")),
+        (
+            Field::Type,
+            "type",
+            lang.tr("Musical type", "Type musical", "Tipo musical"),
+        ),
+        (Field::Genre, "genre", lang.tr("Genre", "Genre", "Género")),
+        (Field::Bpm, "bpm", "BPM"),
+        (
+            Field::Rating,
+            "rating",
+            lang.tr("Rating", "Note", "Puntuación"),
+        ),
+        (Field::Tags, "tags", lang.tr("Tags", "Tags", "Etiquetas")),
+        (
+            Field::Comments,
+            "comments",
+            lang.tr("Comments", "Commentaires", "Comentarios"),
+        ),
+    ];
+    let mut select_layers = Vec::new();
+    let fields = col().w_full().padding(FIELDS_PADDING).gap(8.0).children(
+        fields
+            .into_iter()
+            .filter(|(field, _, _)| *field != Field::Orchestra || !form.cortinas)
+            .map(|(field, key, label)| {
+                let enabled = form.enabled.contains(&field);
+                col()
+                    .gap(4.0)
+                    .child(
+                        Checkbox::new(enabled)
+                            .label(label)
+                            .on_toggle(move |app: &mut App| {
+                                let form = form_mut(app);
+                                if !form.enabled.remove(&field) {
+                                    form.enabled.insert(field);
+                                }
+                                form.error = None;
+                                app.open_select = None;
+                            })
+                            .build(kit)
+                            .key(format!("bulk-enable-{key}")),
+                    )
+                    .children(enabled.then(|| {
+                        col()
+                            .pl(28.0)
+                            .child(editor(app, form, field, label, &mut select_layers))
+                    }))
+            }),
+    );
+    let count = form.ids.len();
+    let summary = if count == 1 {
+        lang.tr("track to edit", "morceau à modifier", "tema para editar")
+    } else {
+        lang.tr("tracks to edit", "morceaux à modifier", "temas para editar")
+    };
+    let instruction = lang.tr(
+        "Only checked fields will change. A blank value clears an optional field.",
+        "Seuls les champs cochés seront modifiés. Laissez un champ facultatif vide pour l’effacer.",
+        "Solo se modificarán los campos marcados. Deja vacío un campo opcional para borrarlo.",
+    );
+    Dialog::new("music-bulk-edit", label(lang))
+        .open(true)
+        .width(DIALOG_WIDTH)
+        .fit()
+        .close_label(lang.close())
+        .on_close(|app: &mut App| {
+            app.open_select = None;
+            app.music.close_dialog();
+        })
+        .child(
+            col()
+                .padding(FIELDS_PADDING)
+                .gap(4.0)
+                .child(ui::copy(&format!("{count} {summary}"), kit).key("bulk-track-count"))
+                .child(ui::copy(instruction, kit)),
+        )
+        .child(
+            kit.scroll_bar(
+                col()
+                    .key("music-bulk-form-scroll")
+                    .w_full()
+                    .h(FIELDS_HEIGHT)
+                    .shrink()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .child(fields),
+            )
+            .shrink()
+            .min_h(0.0),
+        )
+        .child(
+            col()
+                .padding(12.0)
+                .gap(8.0)
+                .children(form.error.as_ref().map(|error| ui::copy(error, kit)))
+                .child(
+                    row().justify_end().child(
+                        ui::action(lang.tr("Save", "Enregistrer", "Guardar"))
+                            .variant(ButtonVariant::Submit)
+                            .disabled(!form.has_changes())
+                            .on_press(save)
+                            .build(kit)
+                            .key("music-bulk-save"),
+                    ),
+                ),
+        )
+        .build(kit, layers);
+    layers.extend(select_layers);
+}
+
+fn editor(app: &App, form: &BulkForm, field: Field, label: &str, layers: &mut Vec<El>) -> El {
+    let kit = &app.kit;
+    let lang = app.language();
+    let input = |key, value: &TextEdit, hint, edit: fn(&mut App) -> &mut TextEdit| {
+        TextInput::new(value)
+            .label(label)
+            .placeholder(hint)
+            .width(None)
+            .on_edit(edit)
+            .build(kit)
+            .key(key)
+    };
+    match field {
+        Field::Orchestra => name_choice(
+            app,
+            "bulk-orchestra",
+            label,
+            lang.tr(
+                "Create new orchestra",
+                "Créer un nouvel orchestre",
+                "Crear una nueva orquesta",
+            ),
+            Some(lang.tr("No orchestra", "Aucun orchestre", "Sin orquesta")),
+            &form.orchestra,
+            |form| &mut form.orchestra,
+            layers,
+        ),
+        Field::Singers | Field::Tags => names_editor(app, form, field, layers),
+        Field::Date => input(
+            "bulk-date",
+            &form.date,
+            lang.tr("YYYY-MM-DD", "AAAA-MM-JJ", "AAAA-MM-DD"),
+            |app| &mut form_mut(app).date,
+        ),
+        Field::Type => name_choice(
+            app,
+            "bulk-type",
+            label,
+            lang.tr(
+                "Create new type",
+                "Créer un nouveau type",
+                "Crear un nuevo tipo",
+            ),
+            None,
+            &form.track_type,
+            |form| &mut form.track_type,
+            layers,
+        ),
+        Field::Genre => input("bulk-genre", &form.genre, "", |app| {
+            &mut form_mut(app).genre
+        }),
+        Field::Bpm => input("bulk-bpm", &form.bpm, "", |app| &mut form_mut(app).bpm),
+        Field::Rating => col()
+            .gap(4.0)
+            .child(rating_stars(app, form.rating, |app, rating| {
+                form_mut(app).rating = rating
+            }))
+            .children(
+                form.rating
+                    .is_none()
+                    .then(|| ui::copy(lang.tr("No rating", "Sans note", "Sin puntuación"), kit)),
+            )
+            .into(),
+        Field::Comments => TextArea::new(&form.comments)
+            .label(label)
+            .rows(3)
+            .width(None)
+            .on_edit(|app: &mut App| &mut form_mut(app).comments)
+            .build(kit)
+            .key("bulk-comments"),
+    }
+}
+
+fn name_choice(
+    app: &App,
+    key: &'static str,
+    label: &str,
+    create: &str,
+    empty: Option<&str>,
+    choice: &NameChoice,
+    edit: fn(&mut BulkForm) -> &mut NameChoice,
+    layers: &mut Vec<El>,
+) -> El {
+    let offset = 1 + usize::from(empty.is_some());
+    let options = [create.to_owned()]
+        .into_iter()
+        .chain(empty.map(str::to_owned))
+        .chain(choice.choices.iter().cloned())
+        .collect();
+    let selected = if choice.draft.is_some() {
+        Some(0)
+    } else {
+        choice
+            .selected
+            .map(|index| index + offset)
+            .or(empty.map(|_| 1))
+    };
+    let placeholder = app
+        .language()
+        .tr("Choose a value", "Choisir une valeur", "Elegir un valor");
+    col()
+        .gap(4.0)
+        .child(
+            ui::select(
+                app,
+                key,
+                label,
+                options,
+                selected,
+                placeholder,
+                move |app, index| {
+                    let choice = edit(form_mut(app));
+                    if index == 0 {
+                        choice.draft.get_or_insert_with(TextEdit::default);
+                    } else {
+                        choice.draft = None;
+                        choice.selected = index.checked_sub(offset);
+                    }
+                },
+            )
+            .appearance(SelectAppearance::Field)
+            .fill()
+            .menu_width(WIDE_MENU_WIDTH - 28.0)
+            .build(&app.kit, layers),
+        )
+        .children(choice.draft.as_ref().map(|draft| {
+            TextInput::new(draft)
+                .label(create)
+                .width(None)
+                .on_edit(move |app: &mut App| edit(form_mut(app)).draft.as_mut().unwrap())
+                .build(&app.kit)
+                .key(format!("{key}-new"))
+        }))
+        .into()
+}
+
+fn names_editor(app: &App, form: &BulkForm, field: Field, layers: &mut Vec<El>) -> El {
+    let lang = app.language();
+    let (key, names, replace, label, create) = if field == Field::Singers {
+        (
+            "bulk-singers",
+            &form.singers,
+            form.replace_singers,
+            lang.tr(
+                "Singers to apply",
+                "Chanteurs à appliquer",
+                "Cantantes para aplicar",
+            ),
+            lang.tr(
+                "Create new singer",
+                "Créer un nouveau chanteur",
+                "Crear un nuevo cantante",
+            ),
+        )
+    } else {
+        (
+            "bulk-tags",
+            &form.tags,
+            form.replace_tags,
+            lang.tr(
+                "Tags to apply",
+                "Tags à appliquer",
+                "Etiquetas para aplicar",
+            ),
+            lang.tr(
+                "Create new tag",
+                "Créer un nouveau tag",
+                "Crear una nueva etiqueta",
+            ),
+        )
+    };
+    let edit: fn(&mut App) -> Option<&mut Names> = if field == Field::Singers {
+        |app| Some(&mut form_mut(app).singers)
+    } else {
+        |app| Some(&mut form_mut(app).tags)
+    };
+    let replace_label = lang.tr(
+        "Replace the existing list",
+        "Remplacer la liste existante",
+        "Reemplazar la lista existente",
+    );
+    let hint = if replace {
+        lang.tr(
+            "An empty list removes all existing values.",
+            "Une liste vide supprime toutes les valeurs existantes.",
+            "Una lista vacía elimina todos los valores existentes.",
+        )
+    } else {
+        lang.tr(
+            "Add to the existing list.",
+            "Ajouter à la liste existante.",
+            "Añadir a la lista existente.",
+        )
+    };
+    col()
+        .gap(4.0)
+        .child(
+            Checkbox::new(replace)
+                .label(replace_label)
+                .on_toggle(move |app: &mut App| {
+                    let form = form_mut(app);
+                    if field == Field::Singers {
+                        form.replace_singers = !form.replace_singers;
+                    } else {
+                        form.replace_tags = !form.replace_tags;
+                    }
+                })
+                .build(&app.kit)
+                .key(format!("{key}-replace")),
+        )
+        .child(ui::copy(hint, &app.kit))
+        .child(names_field(app, key, label, create, names, edit, layers))
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adds_to_each_tag_list_and_replaces_singers_only_when_requested() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("music.sqlite");
+        std::fs::write(&path, include_bytes!("../../tangodb.sqlite")).unwrap();
+        let (_, mut settings) = catalog::open(&path).unwrap();
+        let db = &mut settings.db;
+        db.execute_batch(
+            "UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = 1 WHERE id IN (1, 2);
+             INSERT INTO tags (id, name) VALUES (10001, 'Tag one'), (10002, 'Tag two');
+             INSERT INTO track_tags (track_id, tag_id) VALUES (1, 10001), (2, 10002);",
+        )
+        .unwrap();
+        let singer = named_id(db, "singers", "Bulk test singer").unwrap();
+        db.execute(
+            "INSERT INTO track_singers (track_id, singer_id) VALUES (1, ?1), (2, ?1)",
+            [singer],
+        )
+        .unwrap();
+        let mut form = BulkForm::read(db, vec![1, 2], true).unwrap();
+        form.enabled.extend([Field::Tags, Field::Singers]);
+        form.tags.add("Bulk test tag".into());
+        form.replace_singers = true;
+        form.save(db, Language::default()).unwrap();
+
+        let links = db
+            .prepare(
+                "SELECT tt.track_id, t.name FROM track_tags tt JOIN tags t ON t.id = tt.tag_id
+                 WHERE tt.track_id IN (1, 2) AND t.name IN ('Tag one', 'Tag two', 'Bulk test tag')
+                 ORDER BY tt.track_id, t.name",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            links,
+            [
+                (1, "Bulk test tag"),
+                (1, "Tag one"),
+                (2, "Bulk test tag"),
+                (2, "Tag two"),
+            ]
+            .map(|(id, name)| (id, name.to_owned())),
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM track_singers WHERE track_id IN (1, 2)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            0,
+        );
+    }
+}

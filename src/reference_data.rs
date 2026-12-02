@@ -1,0 +1,437 @@
+use crate::catalog::SHIPPED_DATABASE;
+use crate::library::{OTHER_TYPE, UNKNOWN_ORCHESTRA};
+use rusqlite::{params, Connection};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Orchestra,
+    Singer,
+    Tag,
+    MusicalType,
+}
+
+#[derive(Clone)]
+pub(crate) struct Entry {
+    pub id: i64,
+    pub name: String,
+    pub is_builtin: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Usage {
+    pub tracks: i64,
+    pub tandas: i64,
+}
+
+impl Usage {
+    pub fn is_used(self) -> bool {
+        self.tracks != 0 || self.tandas != 0
+    }
+}
+
+impl Kind {
+    pub const ALL: [Self; 4] = [Self::Orchestra, Self::Singer, Self::Tag, Self::MusicalType];
+
+    pub fn table(self) -> &'static str {
+        match self {
+            Self::Orchestra => "orchestras",
+            Self::Singer => "singers",
+            Self::Tag => "tags",
+            Self::MusicalType => "musical_types",
+        }
+    }
+
+    pub fn fallback(self) -> Option<&'static str> {
+        match self {
+            Self::Orchestra => Some(UNKNOWN_ORCHESTRA),
+            Self::Singer | Self::Tag => None,
+            Self::MusicalType => Some(OTHER_TYPE),
+        }
+    }
+
+    pub fn has_origin(self, db: &Connection) -> rusqlite::Result<bool> {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = 'is_builtin')",
+            [self.table()],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn entries(self, db: &Connection) -> rusqlite::Result<Vec<Entry>> {
+        db.prepare(&format!(
+            "SELECT id, name, is_builtin FROM {} ORDER BY name COLLATE NOCASE, id",
+            self.table()
+        ))?
+        .query_map([], |row| {
+            Ok(Entry {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                is_builtin: row.get(2)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub fn save_name(
+        self,
+        db: &Connection,
+        entry: Option<&Entry>,
+        name: &str,
+    ) -> rusqlite::Result<()> {
+        let table = self.table();
+        let changed = if let Some(entry) = entry {
+            db.execute(
+                &format!(
+                    "UPDATE {table} SET name = ?1 WHERE id = ?2 AND name = ?3 AND NOT is_builtin"
+                ),
+                params![name, entry.id, entry.name],
+            )?
+        } else {
+            db.execute(&format!("INSERT INTO {table} (name) VALUES (?1)"), [name])?
+        };
+        if changed == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
+    pub fn name_taken(
+        self,
+        db: &Connection,
+        entry: Option<&Entry>,
+        name: &str,
+    ) -> rusqlite::Result<bool> {
+        db.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM {} WHERE trim(name) = ?1 COLLATE NOCASE
+                 AND id IS NOT ?2)",
+                self.table()
+            ),
+            params![name, entry.map(|entry| entry.id)],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn usage(self, db: &Connection, id: i64) -> rusqlite::Result<Usage> {
+        let (tracks, tandas) = match self {
+            Self::Orchestra => (
+                "track_orchestras WHERE orchestra_id = ?1",
+                "tandas WHERE primary_orchestra_id = ?1",
+            ),
+            Self::Singer => (
+                "track_singers WHERE singer_id = ?1",
+                "tandas WHERE id IN (
+                    SELECT tt.tanda_id FROM tanda_tracks tt
+                    JOIN track_singers ts USING (track_id) WHERE ts.singer_id = ?1
+                )",
+            ),
+            Self::Tag => (
+                "track_tags WHERE tag_id = ?1",
+                "tanda_tags WHERE tag_id = ?1",
+            ),
+            Self::MusicalType => (
+                "tracks WHERE musical_type_id = ?1",
+                "tandas WHERE musical_type_id = ?1",
+            ),
+        };
+        db.query_row(
+            &format!("SELECT (SELECT count(*) FROM {tracks}), (SELECT count(*) FROM {tandas})"),
+            [id],
+            |row| {
+                Ok(Usage {
+                    tracks: row.get(0)?,
+                    tandas: row.get(1)?,
+                })
+            },
+        )
+    }
+
+    pub fn remove(
+        self,
+        tx: &rusqlite::Transaction<'_>,
+        entry: &Entry,
+        replacement: Option<&Entry>,
+    ) -> rusqlite::Result<()> {
+        let table = self.table();
+        if let Some(replacement) = replacement {
+            let exists = tx.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE id = ?1 AND name = ?2)"),
+                params![replacement.id, replacement.name],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if !exists || replacement.id == entry.id {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            let statements: &[&str] = match self {
+                Self::Orchestra => &[
+                    "INSERT INTO track_orchestras (track_id, orchestra_id)
+                     SELECT track_id, ?2 FROM track_orchestras WHERE orchestra_id = ?1
+                     ON CONFLICT DO NOTHING",
+                    "UPDATE tracks SET primary_orchestra_id = ?2 WHERE primary_orchestra_id = ?1",
+                    "UPDATE tandas SET primary_orchestra_id = ?2 WHERE primary_orchestra_id = ?1",
+                ],
+                Self::Singer => &[
+                    "INSERT INTO track_singers (track_id, singer_id)
+                     SELECT track_id, ?2 FROM track_singers WHERE singer_id = ?1
+                     ON CONFLICT DO NOTHING",
+                ],
+                Self::Tag => &[
+                    "INSERT INTO track_tags (track_id, tag_id)
+                     SELECT track_id, ?2 FROM track_tags WHERE tag_id = ?1 ON CONFLICT DO NOTHING",
+                    "INSERT INTO tanda_tags (tanda_id, tag_id)
+                     SELECT tanda_id, ?2 FROM tanda_tags WHERE tag_id = ?1 ON CONFLICT DO NOTHING",
+                ],
+                Self::MusicalType => &[
+                    "UPDATE tracks SET musical_type_id = ?2 WHERE musical_type_id = ?1",
+                    "UPDATE tandas SET musical_type_id = ?2 WHERE musical_type_id = ?1",
+                ],
+            };
+            for sql in statements {
+                tx.execute(sql, [entry.id, replacement.id])?;
+            }
+            let delete_links = match self {
+                Self::Orchestra => Some("DELETE FROM track_orchestras WHERE orchestra_id = ?1"),
+                Self::Singer => Some("DELETE FROM track_singers WHERE singer_id = ?1"),
+                Self::Tag | Self::MusicalType => None,
+            };
+            if let Some(sql) = delete_links {
+                tx.execute(sql, [entry.id])?;
+            }
+        } else if self.usage(tx, entry.id)?.is_used() {
+            // Some foreign keys cascade; never let a removal silently discard associations.
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let changed = tx.execute(
+            &format!("DELETE FROM {table} WHERE id = ?1 AND name = ?2 AND NOT is_builtin"),
+            params![entry.id, entry.name],
+        )?;
+        if changed == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+}
+
+// Names from the shipped database, independent of the IDs used by older copies.
+const ORCHESTRAS: &[&str] = &[
+    "José BASSO",
+    "Rodolfo BIAGI",
+    "Miguel CALÓ",
+    "Francisco CANARO",
+    "Adolfo CARABELLI",
+    "Ángel D'AGOSTINO",
+    "Juan D'ARIENZO",
+    "Alfredo DE ANGELIS",
+    "Julio DE CARO",
+    "Lucio DEMARE",
+    "Carlos DI SARLI",
+    "Edgardo DONATO",
+    "Domingo FEDERICO",
+    "Roberto FIRPO",
+    "Enrique FRANCINI",
+    "FRANCINI-PONTIER",
+    "Osvaldo FRESEDO",
+    "José GARCIA",
+    "Carlos GARDEL",
+    "Alfredo GOBBI",
+    "Pedro LAURENZ",
+    "Francisco LOMUTO",
+    "Osmar MADERNA",
+    "Ricardo MALERBA",
+    "Orquesta TÍPICA VICTOR",
+    "Astor PIAZZOLLA",
+    "Armando PONTIER",
+    "Osvaldo PUGLIESE",
+    "Enrique RODRÍGUEZ",
+    "Francisco ROTUNDO",
+    "Horacio SALGÁN",
+    "Florindo SASSONE",
+    "Ricardo TANTURI",
+    "Aníbal TROILO",
+    "Héctor VARELA",
+    "Donato RACCIATTI",
+    "Orquesta TÍPICA BRUNSWICK",
+    "Juan MAGLIO",
+    "Adolfo BERÓN",
+    UNKNOWN_ORCHESTRA,
+];
+const TAGS: &[&str] = &[
+    "romantic",
+    "energetic",
+    "funny",
+    "dramatic",
+    "sad",
+    "joyful",
+    "fast tempo",
+    "medium tempo",
+    "slow tempo",
+    "complex",
+    "easy",
+    "good sound quality",
+    "poor sound quality",
+];
+const TYPES: &[&str] = &["Tango", "Vals", "Milonga", "Neo", "Foxtrot", OTHER_TYPE];
+
+pub(crate) fn migrate(db: &Connection) -> rusqlite::Result<()> {
+    for (kind, names) in [
+        (Kind::Orchestra, ORCHESTRAS),
+        (Kind::Singer, &[]),
+        (Kind::Tag, TAGS),
+        (Kind::MusicalType, TYPES),
+    ] {
+        let table = kind.table();
+        if kind.has_origin(db)?
+            || !db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+                [table],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            continue;
+        }
+        db.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN is_builtin INTEGER NOT NULL DEFAULT 0
+             CHECK (is_builtin IN (0, 1));"
+        ))?;
+        if let Some(fallback) = kind.fallback() {
+            db.execute(
+                &format!("INSERT INTO {table} (name) VALUES (?1) ON CONFLICT DO NOTHING"),
+                [fallback],
+            )?;
+        }
+        let mut mark = db.prepare(&format!(
+            "UPDATE {table} SET is_builtin = 1 WHERE trim(name) = ?1 COLLATE NOCASE"
+        ))?;
+        if kind == Kind::Singer {
+            let mut shipped = Connection::open_in_memory()?;
+            shipped.deserialize_bytes("main", SHIPPED_DATABASE)?;
+            let mut singers = shipped.prepare("SELECT name FROM singers")?;
+            for name in singers.query_map([], |row| row.get::<_, String>(0))? {
+                mark.execute([name?])?;
+            }
+        } else {
+            for name in names {
+                mark.execute([name])?;
+            }
+        }
+        // Include key collisions so SQLite's REPLACE cannot implicitly delete a locked row.
+        let collision = format!(
+            "EXISTS (SELECT 1 FROM {table} WHERE is_builtin
+                     AND (id = NEW.id OR trim(name) = trim(NEW.name) COLLATE NOCASE))"
+        );
+        db.execute_batch(&format!(
+            "CREATE TRIGGER {table}_lock_insert BEFORE INSERT ON {table}
+             WHEN NEW.is_builtin OR {collision}
+             BEGIN SELECT RAISE(ABORT, 'Catalogue entry is locked'); END;
+             CREATE TRIGGER {table}_lock_update BEFORE UPDATE ON {table}
+             WHEN OLD.is_builtin OR NEW.is_builtin OR {collision}
+             BEGIN SELECT RAISE(ABORT, 'Catalogue entry is locked'); END;
+             CREATE TRIGGER {table}_lock_delete BEFORE DELETE ON {table}
+             WHEN OLD.is_builtin
+             BEGIN SELECT RAISE(ABORT, 'Catalogue entry is locked'); END;"
+        ))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog;
+
+    #[test]
+    fn migration_locks_the_shipped_entries_and_keeps_existing_additions_personal() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.sqlite");
+        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        let original = catalog::connect(&path).unwrap();
+        for kind in Kind::ALL {
+            original
+                .execute(
+                    &format!(
+                        "INSERT INTO {} (id, name) VALUES (9000, 'Imported')",
+                        kind.table()
+                    ),
+                    [],
+                )
+                .unwrap();
+        }
+        drop(original);
+        let (_, settings) = catalog::open(&path).unwrap();
+        for (kind, builtin_count) in [
+            (Kind::Orchestra, 40),
+            (Kind::Singer, 396),
+            (Kind::Tag, 13),
+            (Kind::MusicalType, 6),
+        ] {
+            let table = kind.table();
+            let entries = kind.entries(&settings.db).unwrap();
+            assert_eq!(
+                entries.iter().filter(|entry| entry.is_builtin).count(),
+                builtin_count
+            );
+            let personal = entries.iter().find(|entry| !entry.is_builtin).unwrap();
+            assert_eq!(personal.name, "Imported");
+            let builtin = entries.iter().find(|entry| entry.is_builtin).unwrap();
+            for sql in [
+                format!("UPDATE {table} SET name = 'Changed' WHERE id = ?1"),
+                format!("UPDATE {table} SET is_builtin = 0 WHERE id = ?1"),
+                format!("DELETE FROM {table} WHERE id = ?1"),
+                format!("INSERT OR REPLACE INTO {table} (id, name) VALUES (?1, 'Changed')"),
+            ] {
+                assert!(settings.db.execute(&sql, [builtin.id]).is_err(), "{sql}");
+            }
+            kind.save_name(&settings.db, Some(personal), "Renamed")
+                .unwrap();
+        }
+        drop(settings);
+        let (_, settings) = catalog::open(&path).unwrap();
+        for kind in Kind::ALL {
+            assert!(kind
+                .entries(&settings.db)
+                .unwrap()
+                .iter()
+                .any(|entry| { entry.id == 9000 && entry.name == "Renamed" && !entry.is_builtin }));
+        }
+    }
+
+    #[test]
+    fn removing_a_used_singer_preserves_track_credits_with_the_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.sqlite");
+        std::fs::write(&path, SHIPPED_DATABASE).unwrap();
+        let (_, mut settings) = catalog::open(&path).unwrap();
+        let tx = settings.db.transaction().unwrap();
+        let kind = Kind::Singer;
+        kind.save_name(&tx, None, "Personal singer").unwrap();
+        let entries = kind.entries(&tx).unwrap();
+        let personal = entries.iter().find(|entry| !entry.is_builtin).unwrap();
+        let builtin = entries.iter().find(|entry| entry.is_builtin).unwrap();
+        tx.execute(
+            "INSERT INTO track_singers (track_id, singer_id)
+             VALUES (1, ?1), (2, ?1), (1, ?2) ON CONFLICT DO NOTHING",
+            [personal.id, builtin.id],
+        )
+        .unwrap();
+        assert_eq!(kind.usage(&tx, personal.id).unwrap().tracks, 2);
+        assert!(kind.remove(&tx, personal, None).is_err());
+
+        kind.remove(&tx, personal, Some(builtin)).unwrap();
+        tx.commit().unwrap();
+
+        assert!(!kind
+            .entries(&settings.db)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.id == personal.id));
+        let credited_tracks = settings
+            .db
+            .query_row(
+                "SELECT count(*) FROM track_singers WHERE singer_id = ?1 AND track_id IN (1, 2)",
+                [builtin.id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(credited_tracks, 2);
+    }
+}

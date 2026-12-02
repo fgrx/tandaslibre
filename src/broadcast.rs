@@ -1,0 +1,1256 @@
+use crate::{
+    audio::{self, Playback},
+    catalog::{PlaybackMode, Settings},
+    diagnostics,
+    i18n::Language,
+    playlist_import::{self, PastSet},
+    playlists,
+    ui::DragViewport,
+};
+use rune::{Tx, Waker};
+use rune_kit::NumberFieldState;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub(crate) const MAX_SECONDS: u32 = 3600;
+const TIMING_KEYS: [&str; 3] = [
+    "broadcast_fade_seconds",
+    "broadcast_gap_seconds",
+    "broadcast_cortina_seconds",
+];
+const DEFAULT_SECONDS: [u32; 3] = [3, 2, 30];
+const AUTO_CORTINA_KEY: &str = "broadcast_auto_cortina";
+const TRIM_SILENCE_KEY: &str = "broadcast_trim_silence";
+const GRAPH_VIEW_KEY: &str = "broadcast_graph_view";
+
+#[derive(Clone)]
+pub(crate) struct Entry {
+    pub id: i64,
+    pub track: i64,
+    pub title: String,
+    pub orchestra_id: i64,
+    pub orchestra_name: String,
+    pub musical_type_id: i64,
+    pub musical_type: String,
+    pub artist: Option<String>,
+    pub rating: Option<u8>,
+    pub path: Option<PathBuf>,
+    pub cortina: bool,
+    tanda_start: bool,
+    catalog_cortina: bool,
+    pub played: bool,
+    pub speed: u8,
+    pub audio_modified: bool,
+}
+
+pub(crate) fn graph_groups(entries: &[Entry]) -> impl Iterator<Item = &[Entry]> {
+    entries.chunk_by(|left, right| !left.cortina && !right.cortina && !right.tanda_start)
+}
+
+pub(crate) fn graph_tandas(entries: &[Entry]) -> impl Iterator<Item = &[Entry]> {
+    graph_groups(entries).filter(|group| !group[0].cortina)
+}
+
+pub(crate) struct BroadcastTanda {
+    pub title: String,
+    pub orchestra: i64,
+    pub musical_type: i64,
+    pub entries: Vec<Entry>,
+}
+
+impl Entry {
+    pub fn title(&self, lang: Language) -> &str {
+        if self.title.is_empty() {
+            lang.tr("Untitled", "Sans titre", "Sin título")
+        } else {
+            &self.title
+        }
+    }
+
+    pub fn label(&self, lang: Language) -> String {
+        let title = self.title(lang);
+        let credit = self.credit();
+        if credit.is_empty() {
+            title.to_owned()
+        } else {
+            format!("{title} — {credit}")
+        }
+    }
+
+    pub fn credit(&self) -> &str {
+        self.artist.as_deref().unwrap_or(if self.catalog_cortina {
+            ""
+        } else {
+            &self.orchestra_name
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Fade {
+    start: Instant,
+    duration: Duration,
+    automatic: bool,
+}
+
+impl Fade {
+    fn gain(self, now: Instant) -> f32 {
+        if self.duration.is_zero() {
+            return 0.0;
+        }
+        let elapsed = now.saturating_duration_since(self.start);
+        (1.0 - elapsed.as_secs_f32() / self.duration.as_secs_f32()).max(0.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Edit<'a> {
+    Move {
+        ids: &'a HashSet<i64>,
+        anchor: i64,
+        after: bool,
+        whole_tanda: bool,
+    },
+    Cortina(i64, bool),
+    Remove(Removal),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Removal {
+    Track(i64),
+    Tanda(i64),
+    Clear,
+}
+
+#[derive(Default)]
+pub(crate) enum Transport {
+    #[default]
+    Idle,
+    Preparing(i64),
+    Playing {
+        id: i64,
+        fade: Option<Fade>,
+        paused_at: Option<Instant>,
+    },
+    Waiting(Instant),
+    PausedGap(Duration),
+}
+
+pub(crate) struct QueueDrag {
+    pub source: i64,
+    pub ids: HashSet<i64>,
+    pub target: Option<(i64, bool)>,
+    pub whole_tanda: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct History {
+    pub sets: Vec<(PathBuf, PastSet)>,
+    pub errors: Vec<String>,
+    loading: Option<Receiver<HistoryResult>>,
+}
+
+struct HistoryResult {
+    sets: Vec<(PathBuf, PastSet)>,
+    errors: Vec<String>,
+}
+
+impl History {
+    pub fn is_loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    pub fn load(&mut self, paths: Vec<PathBuf>, lang: Language, waker: Option<Waker>) {
+        if paths.is_empty() || self.is_loading() {
+            return;
+        }
+        self.errors.clear();
+        let (sender, receiver) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("broadcast-history".into())
+            .spawn(move || {
+                let mut result = HistoryResult {
+                    sets: Vec::new(),
+                    errors: Vec::new(),
+                };
+                for path in paths {
+                    match playlist_import::read_past_set(&path, lang) {
+                        Ok(set) => result.sets.push((path, set)),
+                        Err(error) => result.errors.push(format!("{} : {error}", path.display())),
+                    }
+                }
+                if sender.send(result).is_ok() {
+                    if let Some(wake) = waker {
+                        wake();
+                    }
+                }
+            });
+        match worker {
+            Ok(_) => self.loading = Some(receiver),
+            Err(error) => self.errors.push(error.to_string()),
+        }
+    }
+
+    pub fn poll(&mut self, lang: Language) -> bool {
+        let Some(receiver) = &self.loading else {
+            return false;
+        };
+        match receiver.try_recv() {
+            Ok(result) => {
+                self.errors = result.errors;
+                for (path, set) in result.sets {
+                    if let Some((_, previous)) =
+                        self.sets.iter_mut().find(|(file, _)| *file == path)
+                    {
+                        *previous = set;
+                    } else {
+                        self.sets.push((path, set));
+                    }
+                }
+            }
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => self.errors.push(
+                lang.tr(
+                    "Playlist loading was interrupted.",
+                    "Le chargement des playlists a été interrompu.",
+                    "La carga de las listas se interrumpió.",
+                )
+                .into(),
+            ),
+        }
+        self.loading = None;
+        true
+    }
+}
+
+pub(crate) struct Broadcast {
+    pub entries: Vec<Entry>,
+    pub playback: Playback,
+    pub transport: Transport,
+    pub pending_removal: Option<Removal>,
+    pub fields: [NumberFieldState; 3],
+    pub seconds: [u32; 3],
+    pub auto_cortina: bool,
+    pub trim_silence: bool,
+    pub graph_view: bool,
+    pub collapsed_tandas: HashSet<i64>,
+    pub pending_tandas: Vec<BroadcastTanda>,
+    pub tanda_notice: Option<String>,
+    pub scrub_position: Option<Duration>,
+    pub error: Option<String>,
+    pub history: History,
+    pub selected: HashSet<i64>,
+    pub drag: Option<QueueDrag>,
+    pub viewport: DragViewport,
+    elapsed: u64,
+    last_finished: Option<i64>,
+    waveform: Option<Waveform>,
+    next_waveform: Option<Waveform>,
+}
+
+struct Waveform {
+    path: PathBuf,
+    analysis: Option<WaveformJob>,
+    result: Option<audio::TrackAnalysis>,
+}
+
+struct WaveformJob {
+    cancelled: Arc<AtomicBool>,
+    result: Receiver<Option<audio::TrackAnalysis>>,
+}
+
+impl Waveform {
+    fn start(path: &Path, trim_silence: bool, waker: Option<Waker>) -> Self {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_path = path.to_owned();
+        let (sender, receiver) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("broadcast-waveform".into())
+            .spawn(move || {
+                let result = audio::analyze_track(&worker_path, trim_silence, &worker_cancelled);
+                if !worker_cancelled.load(Ordering::Relaxed) && sender.send(result).is_ok() {
+                    if let Some(wake) = waker {
+                        wake();
+                    }
+                }
+            });
+        Self {
+            path: path.to_owned(),
+            analysis: worker.ok().map(|_| WaveformJob {
+                cancelled,
+                result: receiver,
+            }),
+            result: None,
+        }
+    }
+
+    fn poll(&mut self) -> bool {
+        let Some(job) = &self.analysis else {
+            return false;
+        };
+        self.result = match job.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => None,
+            Err(TryRecvError::Empty) => return false,
+        };
+        self.analysis = None;
+        true
+    }
+}
+
+impl Drop for Waveform {
+    fn drop(&mut self) {
+        if let Some(job) = &self.analysis {
+            job.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Default for Broadcast {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            playback: Playback::default(),
+            transport: Transport::Idle,
+            pending_removal: None,
+            fields: DEFAULT_SECONDS.map(|value| NumberFieldState::new(Some(f64::from(value)))),
+            seconds: DEFAULT_SECONDS,
+            auto_cortina: false,
+            trim_silence: true,
+            graph_view: false,
+            collapsed_tandas: HashSet::new(),
+            pending_tandas: Vec::new(),
+            tanda_notice: None,
+            scrub_position: None,
+            error: None,
+            history: History::default(),
+            selected: HashSet::new(),
+            drag: None,
+            viewport: DragViewport::default(),
+            elapsed: 0,
+            last_finished: None,
+            waveform: None,
+            next_waveform: None,
+        }
+    }
+}
+
+impl Broadcast {
+    pub fn poll_waveform(
+        &mut self,
+        settings: &Settings,
+        tx: &mut Tx,
+        waker: Option<&Waker>,
+    ) -> bool {
+        if let Transport::Preparing(id) = self.transport {
+            let path = self
+                .entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| entry.path.as_deref());
+            let Some(path) = path else {
+                self.begin_track(settings, id, None, tx);
+                return true;
+            };
+            if self
+                .waveform
+                .as_ref()
+                .is_some_and(|waveform| waveform.path != path)
+            {
+                self.waveform = None;
+            }
+            let waveform = self
+                .waveform
+                .get_or_insert_with(|| Waveform::start(path, true, waker.cloned()));
+            waveform.poll();
+            if waveform.analysis.is_some() {
+                // The worker wakes the app on completion; also allow polling without a waker.
+                if waker.is_none() {
+                    tx.wake_after(Duration::from_millis(100));
+                }
+                return false;
+            }
+            let range = waveform
+                .result
+                .as_ref()
+                .and_then(|analysis| analysis.range.clone());
+            self.begin_track(settings, id, range, tx);
+            return true;
+        }
+
+        // Analyze the next track during playback or the gap, so trimming does not add
+        // a delay at the transition when that analysis is already complete.
+        let next_path = if self.trim_silence && !matches!(self.transport, Transport::Idle) {
+            self.next().and_then(|entry| entry.path.as_deref())
+        } else {
+            None
+        };
+        let previous_path = self
+            .next_waveform
+            .as_ref()
+            .map(|waveform| waveform.path.as_path());
+        if previous_path != next_path {
+            self.next_waveform = next_path.map(|path| Waveform::start(path, true, waker.cloned()));
+        }
+
+        let Some(playing) = &self.playback.playing else {
+            return self.waveform.take().is_some();
+        };
+        if self
+            .waveform
+            .as_ref()
+            .is_none_or(|waveform| waveform.path != playing.path)
+        {
+            self.waveform = Some(Waveform::start(&playing.path, false, waker.cloned()));
+            return true;
+        }
+        self.waveform.as_mut().is_some_and(Waveform::poll)
+    }
+
+    pub fn waveform(&self) -> Option<&Arc<[f32]>> {
+        let waveform = self.waveform.as_ref()?;
+        let playing = self.playback.playing.as_ref()?;
+        if waveform.path == playing.path {
+            waveform.result.as_ref().map(|analysis| &analysis.peaks)
+        } else {
+            None
+        }
+    }
+
+    pub fn waveform_loading(&self) -> bool {
+        self.waveform.as_ref().is_none_or(|waveform| {
+            waveform.analysis.is_some()
+                || self
+                    .playback
+                    .playing
+                    .as_ref()
+                    .is_some_and(|playing| playing.path != waveform.path)
+        })
+    }
+
+    pub fn load(&mut self, settings: &Settings) {
+        self.refresh(settings);
+        for (key, enabled, default) in [
+            (AUTO_CORTINA_KEY, &mut self.auto_cortina, false),
+            (TRIM_SILENCE_KEY, &mut self.trim_silence, true),
+            (GRAPH_VIEW_KEY, &mut self.graph_view, false),
+        ] {
+            match settings
+                .db
+                .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()
+            {
+                Ok(value) => {
+                    *enabled = value
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(default)
+                }
+                Err(error) => self.error = Some(error.to_string()),
+            }
+        }
+        for (index, key) in TIMING_KEYS.into_iter().enumerate() {
+            let value =
+                settings
+                    .db
+                    .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                        row.get::<_, String>(0)
+                    });
+            match value.optional() {
+                Ok(Some(value)) => {
+                    if let Ok(seconds) = value.parse::<u32>() {
+                        self.seconds[index] = seconds.min(MAX_SECONDS);
+                        self.fields[index].set_value(Some(f64::from(self.seconds[index])));
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => self.error = Some(error.to_string()),
+            }
+        }
+    }
+
+    pub fn refresh(&mut self, settings: &Settings) {
+        match read_entries(&settings.db) {
+            Ok(entries) => {
+                if !self.selected.is_empty() {
+                    let current = self.current();
+                    self.selected = entries
+                        .iter()
+                        .map(|entry| entry.id)
+                        .filter(|id| Some(*id) != current && self.selected.contains(id))
+                        .collect();
+                }
+                if !self.collapsed_tandas.is_empty() {
+                    let heads: HashSet<_> = graph_tandas(&entries).map(|group| group[0].id).collect();
+                    self.collapsed_tandas.retain(|id| heads.contains(id));
+                }
+                self.entries = entries;
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    pub fn set_seconds(&mut self, settings: &Settings, index: usize, value: Option<f64>) {
+        let seconds = value.map_or(self.seconds[index], |value| (value as u32).min(MAX_SECONDS));
+        if seconds != self.seconds[index] {
+            match settings.write(TIMING_KEYS[index], &seconds.to_string()) {
+                Ok(()) => self.seconds[index] = seconds,
+                Err(error) => self.error = Some(error.to_string()),
+            }
+        }
+        self.fields[index].set_value(Some(f64::from(self.seconds[index])));
+    }
+
+    pub fn toggle_auto_cortina(&mut self, settings: &Settings) {
+        let enabled = !self.auto_cortina;
+        match settings.write(AUTO_CORTINA_KEY, if enabled { "true" } else { "false" }) {
+            Ok(()) => self.auto_cortina = enabled,
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    pub fn toggle_trim_silence(&mut self, settings: &Settings) {
+        let enabled = !self.trim_silence;
+        match settings.write(TRIM_SILENCE_KEY, if enabled { "true" } else { "false" }) {
+            Ok(()) => self.trim_silence = enabled,
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    pub fn toggle_graph_view(&mut self, settings: &Settings) {
+        let enabled = !self.graph_view;
+        match settings.write(GRAPH_VIEW_KEY, if enabled { "true" } else { "false" }) {
+            Ok(()) => {
+                self.graph_view = enabled;
+                self.drag = None;
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    pub fn scrub(&mut self, id: i64, position: Duration, done: bool, lang: Language, tx: &mut Tx) {
+        if self.current() != Some(id) {
+            return;
+        }
+        self.scrub_position = (!done).then_some(position);
+        if done {
+            match self.playback.seek(position) {
+                Ok(()) => {
+                    self.elapsed = position.as_secs();
+                    tx.wake_after(Duration::ZERO);
+                }
+                Err(error) => {
+                    self.error = Some(format!(
+                        "{} : {error}",
+                        lang.tr(
+                            "Could not change the playback position",
+                            "Impossible de changer la position de lecture",
+                            "No se pudo cambiar la posición de reproducción",
+                        )
+                    ))
+                }
+            }
+        }
+    }
+
+    pub fn add(
+        &mut self,
+        settings: &Settings,
+        track: i64,
+        path: &Path,
+    ) -> Result<(), String> {
+        self.add_tracks(settings, &[(track, path)], false)
+    }
+
+    pub(crate) fn add_tracks(
+        &mut self,
+        settings: &Settings,
+        tracks: &[(i64, &Path)],
+        starts_tanda: bool,
+    ) -> Result<(), String> {
+        let tx = rusqlite::Transaction::new_unchecked(&settings.db, TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut insert = tx.prepare(
+            "INSERT INTO playlist_tracks
+                 (playlist_id, track_id, position, is_system, broadcast_path, is_cortina, broadcast_tanda_start)
+             SELECT p.id, t.id, coalesce((
+                 SELECT max(position) FROM playlist_tracks WHERE playlist_id = p.id
+             ), 0) + 1, 1, ?2, t.is_cortina, ?3
+             FROM playlists p CROSS JOIN tracks t
+             WHERE p.name = 'broadcast' AND p.is_system = 1 AND t.id = ?1"
+        ).map_err(|error| error.to_string())?;
+        for (index, &(track, path)) in tracks.iter().enumerate() {
+            let path = path.to_str().ok_or_else(|| {
+                settings.language().tr(
+                    "The file path is not valid UTF-8.",
+                    "Le chemin du fichier n’est pas en UTF-8.",
+                    "La ruta del archivo no es texto UTF-8 válido.",
+                )
+            })?;
+            let changed = insert
+                .execute(params![track, path, starts_tanda && index == 0])
+                .map_err(|error| error.to_string())?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows.to_string());
+            }
+        }
+        drop(insert);
+        tx.commit().map_err(|error| error.to_string())?;
+        self.refresh(settings);
+        Ok(())
+    }
+
+    pub fn current(&self) -> Option<i64> {
+        match self.transport {
+            Transport::Playing { id, .. } | Transport::Preparing(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn next(&self) -> Option<&Entry> {
+        let current = self.current();
+        self.entries
+            .iter()
+            .find(|entry| !entry.played && Some(entry.id) != current)
+    }
+
+    pub fn previous(&self) -> Option<i64> {
+        match self.transport {
+            Transport::Playing { id, .. } | Transport::Preparing(id) => {
+                let index = self.entries.iter().position(|entry| entry.id == id)?;
+                self.entries
+                    .get(index.checked_sub(1)?)
+                    .map(|entry| entry.id)
+            }
+            Transport::Waiting(_) | Transport::PausedGap(_) => self
+                .last_finished
+                .filter(|id| self.entries.iter().any(|entry| entry.id == *id)),
+            Transport::Idle => None,
+        }
+    }
+
+    pub fn play_previous(&mut self, settings: &Settings, tx: &mut Tx) {
+        if let Some(id) = self.previous() {
+            self.playback.playing = None;
+            self.start_track(settings, id, tx);
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        matches!(
+            self.transport,
+            Transport::Playing {
+                paused_at: Some(_),
+                ..
+            } | Transport::PausedGap(_)
+        )
+    }
+
+    pub(crate) fn set_volume(&self, percent: u8, now: Instant) {
+        let gain = match self.transport {
+            Transport::Playing {
+                fade: Some(fade),
+                paused_at,
+                ..
+            } => fade.gain(paused_at.unwrap_or(now)),
+            _ => 1.0,
+        };
+        self.playback.set_volume(f32::from(percent) / 100.0 * gain);
+    }
+
+    pub fn toggle_pause(&mut self, now: Instant, tx: &mut Tx) {
+        match &mut self.transport {
+            Transport::Playing {
+                fade, paused_at, ..
+            } => {
+                let Some(playing) = &self.playback.playing else {
+                    return;
+                };
+                if let Some(paused) = paused_at.take() {
+                    if let Some(fade) = fade {
+                        fade.start += now.saturating_duration_since(paused);
+                    }
+                    playing.player.play();
+                    tx.wake_after(Duration::from_millis(20));
+                } else {
+                    playing.player.pause();
+                    *paused_at = Some(now);
+                }
+            }
+            Transport::Waiting(until) => {
+                self.transport = Transport::PausedGap(until.saturating_duration_since(now));
+            }
+            Transport::PausedGap(remaining) => {
+                let remaining = *remaining;
+                self.transport = Transport::Waiting(now + remaining);
+                tx.wake_after(remaining);
+            }
+            Transport::Idle | Transport::Preparing(_) => {}
+        }
+    }
+
+    pub fn edit(&mut self, settings: &mut Settings, edit: Edit<'_>) {
+        let current = self.current();
+        match edit {
+            Edit::Move { ids, anchor, .. }
+                if current.is_some_and(|id| anchor == id || ids.contains(&id)) =>
+            {
+                return;
+            }
+            Edit::Remove(Removal::Track(id)) if Some(id) == current => return,
+            _ => {}
+        }
+        let result = match edit {
+            Edit::Move {
+                ids,
+                anchor,
+                after,
+                whole_tanda,
+            } => move_entries(settings, ids, anchor, after, current, whole_tanda),
+            Edit::Cortina(id, value) => settings
+                .db
+                .execute(
+                    "UPDATE playlist_tracks SET is_cortina = ?2 WHERE rowid = ?1 AND playlist_id =
+                 (SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1)",
+                    params![id, value],
+                )
+                .map(|_| ()),
+            Edit::Remove(Removal::Clear) => settings
+                .db
+                .execute(
+                    "DELETE FROM playlist_tracks WHERE playlist_id =
+                     (SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1)",
+                    [],
+                )
+                .map(|_| ()),
+            Edit::Remove(Removal::Track(id)) => {
+                let next_head = graph_tandas(&self.entries)
+                    .find(|group| group[0].id == id && group[0].tanda_start)
+                    .and_then(|group| group.get(1))
+                    .map(|entry| entry.id);
+                remove_entries(settings, [id], next_head)
+            }
+            Edit::Remove(Removal::Tanda(first)) => {
+                let Some(tanda) = graph_tandas(&self.entries).find(|group| group[0].id == first)
+                else {
+                    return;
+                };
+                if tanda.iter().any(|entry| Some(entry.id) == current) {
+                    return;
+                }
+                remove_entries(settings, tanda.iter().map(|entry| entry.id), None)
+            }
+        };
+        match result {
+            Ok(()) if matches!(edit, Edit::Remove(Removal::Clear)) => self.reset_queue(),
+            Ok(()) => {
+                self.pending_removal = None;
+                self.refresh(settings);
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    pub(crate) fn sync_track_audio(
+        &mut self,
+        settings: &Settings,
+        changed: &[i64],
+        gains: [i8; 3],
+        update_speed: bool,
+    ) {
+        self.refresh(settings);
+        let Transport::Playing { id, .. } = self.transport else {
+            return;
+        };
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.id == id && changed.contains(&entry.track))
+        {
+            self.playback.set_track_equalizer(gains);
+            if update_speed {
+                match self.playback.prepare_speed(entry.speed) {
+                    Ok(change) => self.playback.apply_speed(change),
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+        }
+    }
+
+    pub fn start(&mut self, settings: &Settings, tx: &mut Tx) {
+        if !matches!(self.transport, Transport::Idle) {
+            return;
+        }
+        self.error = None;
+        if self.next().is_none() && !self.entries.is_empty() {
+            if let Err(error) = settings.db.execute(
+                "UPDATE playlist_tracks SET broadcast_played = 0, is_last_track_played = 0
+                 WHERE playlist_id = (SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1)",
+                [],
+            ) {
+                self.error = Some(error.to_string());
+                return;
+            }
+            for entry in &mut self.entries {
+                entry.played = false;
+            }
+        }
+        self.start_next(settings, tx);
+    }
+
+    pub fn stop(&mut self) {
+        self.transport = Transport::Idle;
+        self.playback = Playback::default();
+        self.waveform = None;
+        self.next_waveform = None;
+        self.elapsed = 0;
+        self.scrub_position = None;
+    }
+
+    pub(crate) fn reset_queue(&mut self) {
+        self.stop();
+        self.entries.clear();
+        self.selected.clear();
+        self.collapsed_tandas.clear();
+        self.pending_tandas.clear();
+        self.tanda_notice = None;
+        self.pending_removal = None;
+        self.drag = None;
+        self.last_finished = None;
+        self.error = None;
+    }
+
+    pub fn skip(&mut self, settings: &Settings, fade: bool, now: Instant, tx: &mut Tx) {
+        if self.next().is_none() {
+            return;
+        }
+        match &mut self.transport {
+            Transport::Playing {
+                fade: active,
+                paused_at: None,
+                ..
+            } if fade && self.seconds[0] > 0 => {
+                if active.is_none() {
+                    *active = Some(Fade {
+                        start: now,
+                        duration: Duration::from_secs(u64::from(self.seconds[0])),
+                        automatic: false,
+                    });
+                    tx.wake_after(Duration::from_millis(20));
+                }
+            }
+            Transport::Playing { .. } | Transport::Preparing(_) => {
+                if self.complete_current(settings) {
+                    self.start_next(settings, tx);
+                } else {
+                    self.stop();
+                }
+            }
+            Transport::Waiting(_) | Transport::PausedGap(_) => self.start_next(settings, tx),
+            Transport::Idle => {}
+        }
+    }
+
+    pub fn poll(&mut self, settings: &Settings, now: Instant, tx: &mut Tx) -> bool {
+        match self.transport {
+            Transport::Idle | Transport::PausedGap(_) | Transport::Preparing(_) => false,
+            Transport::Waiting(until) => {
+                if now >= until {
+                    self.start_next(settings, tx);
+                    true
+                } else {
+                    tx.wake_after(until.duration_since(now));
+                    false
+                }
+            }
+            Transport::Playing {
+                id,
+                mut fade,
+                paused_at,
+            } => {
+                if self.playback.output_failed() {
+                    diagnostics::error("audio.broadcast", "Output stream interrupted");
+                    self.stop();
+                    self.error = Some(
+                        settings
+                            .language()
+                            .tr(
+                                "The broadcast output was interrupted.",
+                                "La sortie de diffusion a été interrompue.",
+                                "La salida de difusión se interrumpió.",
+                            )
+                            .into(),
+                    );
+                    return true;
+                }
+                let Some(playing) = self.playback.playing.as_ref() else {
+                    return false;
+                };
+                let position = playing.position();
+                let auto_due = self.auto_cortina
+                    && position >= Duration::from_secs(u64::from(self.seconds[2]))
+                    && self
+                        .entries
+                        .iter()
+                        .any(|entry| entry.id == id && entry.cortina);
+                let mut fade_changed = false;
+                if fade.is_some_and(|fade| fade.automatic) && !auto_due {
+                    fade = None;
+                    fade_changed = true;
+                    let percent = settings.audio_volume(PlaybackMode::Broadcast);
+                    self.playback.set_volume(f32::from(percent) / 100.0);
+                } else if fade.is_none()
+                    && paused_at.is_none()
+                    && !playing.player.empty()
+                    && auto_due
+                {
+                    fade = Some(Fade {
+                        start: now,
+                        duration: Duration::from_secs(u64::from(self.seconds[0])),
+                        automatic: true,
+                    });
+                    fade_changed = true;
+                }
+                if fade_changed {
+                    self.transport = Transport::Playing {
+                        id,
+                        fade,
+                        paused_at,
+                    };
+                }
+                if paused_at.is_some() {
+                    tx.wake_after(Duration::from_millis(600));
+                    return fade_changed;
+                }
+                let fading = fade.map(|fade| (fade, now.saturating_duration_since(fade.start)));
+                if playing.player.empty()
+                    || fading.is_some_and(|(fade, elapsed)| elapsed >= fade.duration)
+                {
+                    if !self.complete_current(settings) || self.next().is_none() {
+                        self.stop();
+                    } else {
+                        let gap = Duration::from_secs(u64::from(self.seconds[1]));
+                        if fade.is_some_and(|fade| !fade.automatic) || gap.is_zero() {
+                            self.start_next(settings, tx);
+                        } else {
+                            self.transport = Transport::Waiting(now + gap);
+                            tx.wake_after(gap);
+                        }
+                    }
+                    return true;
+                }
+                if fade.is_some() {
+                    self.set_volume(settings.audio_volume(PlaybackMode::Broadcast), now);
+                }
+                tx.wake_after(Duration::from_millis(if fade.is_some() { 20 } else { 100 }));
+                let elapsed = position.as_secs();
+                let changed = fade_changed || elapsed != self.elapsed;
+                self.elapsed = elapsed;
+                changed
+            }
+        }
+    }
+
+    fn complete_current(&mut self, settings: &Settings) -> bool {
+        let Some(id) = self.current() else {
+            return false;
+        };
+        self.playback.playing = None;
+        self.transport = Transport::Idle;
+        self.scrub_position = None;
+        let result = settings.db.execute(
+            "UPDATE playlist_tracks SET broadcast_played = 1 WHERE rowid = ?1 AND playlist_id =
+             (SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1)",
+            [id],
+        );
+        match result {
+            Ok(_) => {
+                self.last_finished = Some(id);
+                if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+                    entry.played = true;
+                }
+                true
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                false
+            }
+        }
+    }
+
+    fn start_next(&mut self, settings: &Settings, tx: &mut Tx) {
+        self.transport = Transport::Idle;
+        let Some(id) = self.next().map(|entry| entry.id) else {
+            self.stop();
+            return;
+        };
+        self.start_track(settings, id, tx);
+    }
+
+    fn start_track(&mut self, settings: &Settings, id: i64, tx: &mut Tx) {
+        self.selected.remove(&id);
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.ids.contains(&id))
+        {
+            self.drag = None;
+        }
+        self.waveform = None;
+        if self.trim_silence {
+            if let Some(path) = self
+                .entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| entry.path.as_deref())
+            {
+                self.waveform = self
+                    .next_waveform
+                    .take()
+                    .filter(|waveform| waveform.path == path);
+                self.transport = Transport::Preparing(id);
+                tx.wake_after(Duration::ZERO);
+                return;
+            }
+        }
+        self.begin_track(settings, id, None, tx);
+    }
+
+    fn begin_track(
+        &mut self,
+        settings: &Settings,
+        id: i64,
+        range: Option<Range<Duration>>,
+        tx: &mut Tx,
+    ) {
+        let Some(entry) = self.entries.iter().find(|entry| entry.id == id) else {
+            self.stop();
+            return;
+        };
+        let lang = settings.language();
+        let label = entry.label(lang);
+        let track = entry.track;
+        let path = entry.path.clone();
+        let mode = PlaybackMode::Broadcast;
+        self.error = None;
+        let result = match path {
+            Some(path) => settings
+                .track_audio(track)
+                .map_err(Into::into)
+                .and_then(|mut audio| {
+                    audio.speed = entry.speed;
+                    self.playback.play(label.clone(), path, settings, mode, range, audio)
+                }),
+            None => {
+                diagnostics::error("audio.broadcast", "Queue entry has no audio file");
+                Err(lang.tr(
+                    "No audio file is associated with this entry. Add the track again from the library.",
+                    "Aucun fichier audio n’est associé à cette entrée. Ajoutez de nouveau le morceau depuis la bibliothèque.",
+                    "Esta entrada no tiene archivo de audio. Añade el tema de nuevo desde la biblioteca.",
+                ).into())
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.transport = Transport::Playing {
+                    id,
+                    fade: None,
+                    paused_at: None,
+                };
+                if self.pending_removal == Some(Removal::Track(id)) {
+                    self.pending_removal = None;
+                }
+                self.elapsed = 0;
+                self.scrub_position = None;
+                if let Err(error) = settings.db.execute(
+                    "UPDATE tracks SET play_count = play_count + 1, last_played_at = CURRENT_TIMESTAMP
+                     WHERE id = ?1",
+                    [track],
+                ) {
+                    let message = lang.tr(
+                        "Could not save playback history",
+                        "Impossible d’enregistrer l’historique de lecture",
+                        "No se pudo guardar el historial de reproducción",
+                    );
+                    self.error = Some(format!("{message} : {error}"));
+                }
+                tx.wake_after(Duration::from_millis(100));
+            }
+            Err(error) => {
+                self.stop();
+                self.error = Some(format!("{label} : {error}"));
+            }
+        }
+    }
+}
+
+fn remove_entries(
+    settings: &mut Settings,
+    ids: impl IntoIterator<Item = i64>,
+    next_head: Option<i64>,
+) -> rusqlite::Result<()> {
+    let tx = settings.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut delete = tx.prepare(
+            "DELETE FROM playlist_tracks WHERE rowid = ?1 AND playlist_id =
+             (SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1)",
+        )?;
+        for id in ids {
+            delete.execute([id])?;
+        }
+    }
+    if let Some(id) = next_head {
+        tx.execute(
+            "UPDATE playlist_tracks SET broadcast_tanda_start = 1 WHERE rowid = ?1",
+            [id],
+        )?;
+    }
+    tx.commit()
+}
+
+pub(crate) fn read_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
+    db.prepare(
+         "SELECT pt.rowid, t.id, coalesce(t.title, ''), t.is_cortina,
+                coalesce(pt.broadcast_path, nullif(t.file_path, '')), pt.is_cortina,
+                 pt.broadcast_played, t.artist,
+                 CASE WHEN pt.has_broadcast_speed_override THEN pt.broadcast_speed ELSE t.playback_speed END,
+                 t.rating, (t.eq_bass != 0 OR t.eq_mid != 0 OR t.eq_treble != 0 OR t.playback_speed != 100),
+                  o.id, o.name, ty.id, ty.name, pt.broadcast_tanda_start
+         FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id
+         JOIN tracks t ON t.id = pt.track_id JOIN orchestras o ON o.id = t.primary_orchestra_id
+         JOIN musical_types ty ON ty.id = t.musical_type_id
+         WHERE p.name = 'broadcast' AND p.is_system = 1 ORDER BY pt.position",
+    )?
+    .query_map([], |row| {
+        Ok(Entry {
+            id: row.get(0)?,
+            track: row.get(1)?,
+            title: row.get(2)?,
+            catalog_cortina: row.get(3)?,
+            orchestra_id: row.get(11)?,
+            orchestra_name: row.get(12)?,
+            musical_type_id: row.get(13)?,
+            musical_type: row.get(14)?,
+            path: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
+             cortina: row.get(5)?,
+             tanda_start: row.get(15)?,
+            played: row.get(6)?,
+            artist: row.get(7)?,
+            speed: row.get(8)?,
+            rating: row.get(9)?,
+            audio_modified: row.get(10)?,
+        })
+    })?
+    .collect()
+}
+
+fn move_entries(
+    settings: &mut Settings,
+    ids: &HashSet<i64>,
+    anchor: i64,
+    after: bool,
+    current: Option<i64>,
+    whole_tanda: bool,
+) -> rusqlite::Result<()> {
+    let tx = settings
+        .db
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let playlist: i64 = tx.query_row(
+        "SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let previous = read_entries(&tx)?;
+    playlists::move_tracks(&tx, playlist, ids, anchor, after, current)?;
+    let reordered = read_entries(&tx)?;
+    if !previous
+        .iter()
+        .map(|entry| entry.id)
+        .eq(reordered.iter().map(|entry| entry.id))
+    {
+        let old_heads: HashSet<_> = previous
+            .iter()
+            .filter(|entry| entry.tanda_start)
+            .map(|entry| entry.id)
+            .collect();
+        let new_heads = if whole_tanda {
+            // Preserve each original tanda where the move creates a new adjacency.
+            let groups: HashMap<_, _> = graph_tandas(&previous)
+                .flat_map(|group| group.iter().map(|entry| (entry.id, group[0].id)))
+                .collect();
+            let mut heads = old_heads.clone();
+            for pair in reordered.windows(2) {
+                let [left, right] = [&pair[0], &pair[1]];
+                if !left.cortina && !right.cortina && groups[&left.id] != groups[&right.id] {
+                    heads.insert(right.id);
+                }
+            }
+            heads
+        } else {
+            track_move_heads(&previous, &reordered, ids, anchor, after, &old_heads)
+        };
+        let mut update = tx.prepare(
+            "UPDATE playlist_tracks SET broadcast_tanda_start = ?2 WHERE rowid = ?1",
+        )?;
+        for id in old_heads.symmetric_difference(&new_heads) {
+            update.execute(params![id, new_heads.contains(id)])?;
+        }
+    }
+    tx.commit()
+}
+
+fn track_move_heads(
+    previous: &[Entry],
+    reordered: &[Entry],
+    ids: &HashSet<i64>,
+    anchor: i64,
+    after: bool,
+    old_heads: &HashSet<i64>,
+) -> HashSet<i64> {
+    let mut heads = old_heads.clone();
+    // A boundary belongs to its tanda, even when its first track is moved out.
+    for group in graph_tandas(previous) {
+        if ids.contains(&group[0].id) && heads.remove(&group[0].id) {
+            if let Some(first) = group.iter().find(|entry| !ids.contains(&entry.id)) {
+                heads.insert(first.id);
+            }
+        }
+    }
+    // A track drop before a tanda's head, or after its leading cortina, joins the tanda.
+    if let Some(index) = reordered.iter().position(|entry| entry.id == anchor) {
+        let head_index = if !after {
+            Some(index)
+        } else if reordered[index].cortina {
+            (index + 1..reordered.len()).find(|&index| !ids.contains(&reordered[index].id))
+        } else {
+            None
+        };
+        if let Some(index) = head_index.filter(|&index| {
+            !reordered[index].cortina && heads.contains(&reordered[index].id)
+        }) {
+            let first = reordered[..index]
+                .iter()
+                .rev()
+                .take_while(|entry| !entry.cortina && ids.contains(&entry.id))
+                .last();
+            if let Some(first) = first {
+                heads.remove(&reordered[index].id);
+                heads.insert(first.id);
+            }
+        }
+    }
+    heads
+}

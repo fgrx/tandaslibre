@@ -1,0 +1,1854 @@
+use crate::{
+    audio_ui::{timestamp, volume_control, PreviewTrack, PAUSE_ICON, PLAY_ICON},
+    broadcast::{graph_tandas, Edit, Entry, QueueDrag, Removal, Transport, MAX_SECONDS},
+    catalog::{self, PlaybackMode},
+    music_ui,
+    playlist_import::{self, PastTrack},
+    track_audio_ui::{modified_label, track_button},
+    ui::{self, App, BROADCAST_TAB_ICON, HEADPHONES_ICON},
+};
+use rune::{
+    canvas_with, col, color::hex, el, icon, row, text, Cursor, Cx, Drag, El, FileDialogOptions,
+    Icon, Live, Phase, Pick, ScrollSpec, Shape, TextStyle, Tx,
+};
+use rune_kit::{
+    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider, IconButton, IconButtonVariant,
+    NumberField, Slider, Switch,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
+
+mod graph;
+
+const LIST: &str = "broadcast-list";
+const PLAYER: &str = "broadcast-player";
+pub(crate) const TRANSPORT_CONTROLS: &str = "broadcast-transport-controls";
+const PLAYER_INSET: f32 = 10.0;
+const STOP_ICON: Icon = Icon::svg(
+    "broadcast-stop-icon",
+    r#"<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></svg>"#,
+);
+const PREVIOUS_ICON: Icon = Icon::svg(
+    "broadcast-previous-icon",
+    r#"<svg viewBox="0 0 24 24"><path d="M18 5v14L8 12Zm-13 0h2v14H5z" fill="currentColor"/></svg>"#,
+);
+const NEXT_ICON: Icon = Icon::svg(
+    "broadcast-next-icon",
+    r#"<svg viewBox="0 0 24 24"><path d="M6 5v14l10-7Zm13 0h-2v14h2z" fill="currentColor"/></svg>"#,
+);
+const FADE_ICON: Icon = Icon::svg(
+    "broadcast-fade-icon",
+    r#"<svg viewBox="0 0 24 24"><path d="M4 5v14m4-11v11m4-8v8m4-5v5m4-2v2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>"#,
+);
+pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
+    let queue = &app.audio.broadcast;
+    let kit = &app.kit;
+    let lang = app.language();
+    let mut titles = HashMap::new();
+    let mut past_titles = Vec::new();
+    for (_, set) in &queue.history.sets {
+        for track in &set.tracks {
+            past_titles.push((TitleKey::new(&track.title), set.name.as_str(), track));
+        }
+    }
+    let keys: Vec<_> = queue
+        .entries
+        .iter()
+        .map(|entry| TitleKey::new(&entry.title))
+        .collect();
+    for key in &keys {
+        if !key.full.is_empty() {
+            *titles.entry(&key.full).or_insert(0) += 1;
+        }
+    }
+    if let Some(removal) = queue.pending_removal {
+        removal_dialog(app, removal, layers);
+    }
+    let render_track = |entry: &Entry, key: &TitleKey| {
+        let mut matches: Vec<(&str, &PastTrack)> = Vec::new();
+        for (candidate, name, track) in &past_titles {
+            if key.similar(candidate)
+                && !matches.iter().any(|(set, seen)| {
+                    set == name && seen.title == track.title && seen.artist == track.artist
+                })
+            {
+                matches.push((name, track));
+            }
+        }
+        track_row(
+            app,
+            entry,
+            titles.get(&key.full).is_some_and(|&count| count > 1),
+            &matches,
+        )
+    };
+    if !queue.pending_tandas.is_empty() {
+        graph::save_dialog(app, layers);
+    }
+    let content = if queue.entries.is_empty() {
+        col().w_full().child(ui::copy(
+            lang.tr(
+                "Use Add to Broadcast in Tango Music or Discover to add tracks.",
+                "Utilisez Ajouter à la diffusion dans Tango Music ou Discover pour ajouter des morceaux.",
+                "Usa Añadir a la difusión en Tango Music o Discover para añadir temas.",
+            ),
+            kit,
+        ))
+    } else if queue.graph_view {
+        graph::view(app, &keys, render_track)
+    } else {
+        col()
+            .w_full()
+            .gap(4.0)
+            .children(
+                queue
+                    .entries
+                    .iter()
+                    .zip(&keys)
+                    .map(|(entry, key)| render_track(entry, key)),
+            )
+    };
+    let viewport = queue.viewport.bind(
+        col()
+            .key(LIST)
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(content),
+    );
+    row()
+        .key("broadcast-tab-content")
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(16.0)
+        .gap(12.0)
+        .items_stretch()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .gap(10.0)
+                .child(player(app, cx))
+                .child(controls(app))
+                .children(
+                    queue
+                        .error
+                        .as_ref()
+                        .map(|error| ui::copy(error, kit).color(kit.c.danger.fg)),
+                )
+                .child(Divider::horizontal().build(kit))
+                .child(kit.scroll_bar(viewport).grow(1.0).min_h(0.0)),
+        )
+        .child(sidebar(app))
+}
+
+fn sidebar(app: &App) -> El {
+    let queue = &app.audio.broadcast;
+    let history = &queue.history;
+    let kit = &app.kit;
+    let lang = app.language();
+    let entries = history.sets.iter().map(|(path, set)| {
+        let help = path.display().to_string();
+        let path = path.clone();
+        row()
+            .w_full()
+            .center_y()
+            .gap(4.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        text(&set.name)
+                            .font(kit.ty.body_medium)
+                            .color(kit.c.text_base)
+                            .wrap()
+                            .help(help),
+                    )
+                    .child(ui::copy(
+                        format!(
+                            "{} {}",
+                            set.tracks.len(),
+                            ui::recording_unit(lang, set.tracks.len())
+                        ),
+                        kit,
+                    )),
+            )
+            .child(
+                IconButton::new(kit.glyph.close)
+                    .label(lang.tr(
+                        "Unload playlist",
+                        "Décharger la playlist",
+                        "Quitar la lista",
+                    ))
+                    .on_press(move |app: &mut App| {
+                        app.audio
+                            .broadcast
+                            .history
+                            .sets
+                            .retain(|(file, _)| *file != path);
+                    })
+                    .build(kit),
+            )
+    });
+    let content = col()
+        .w_full()
+        .padding(10.0)
+        .gap(8.0)
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .pb(12.0)
+                .child(
+                    sidebar_switch(
+                        app,
+                        Switch::new(queue.graph_view).on_toggle(|app: &mut App| {
+                            if let Ok((_, settings)) = &app.catalog {
+                                app.audio.broadcast.toggle_graph_view(settings);
+                            }
+                        }),
+                        lang.tr("Graph view", "Vue Graphe", "Vista de grafo"),
+                    )
+                    .key("broadcast-graph-view"),
+                )
+                .children(queue.graph_view.then(|| graph::save_controls(app)))
+                .child(music_ui::save_broadcast_button(app).w_full())
+                .child(music_ui::export_broadcast_button(app).w_full())
+                .child(
+                    Button::new(lang.tr(
+                        "Clear playlist…",
+                        "Vider la playlist…",
+                        "Vaciar la lista…",
+                    ))
+                    .icon(&music_ui::TRASH_ICON)
+                    .variant(ButtonVariant::Outline)
+                    .disabled(queue.entries.is_empty())
+                    .on_press(|app: &mut App| {
+                        app.audio.broadcast.pending_removal = Some(Removal::Clear);
+                    })
+                    .build(kit)
+                    .w_full()
+                    .key("broadcast-clear"),
+                ),
+        )
+        .child(seconds_field(
+            app,
+            0,
+            lang.tr("Fade", "Fondu", "Fundido"),
+            "broadcast-fade-seconds",
+        ))
+        .child(seconds_field(
+            app,
+            1,
+            lang.tr(
+                "Gap between tracks",
+                "Pause entre morceaux",
+                "Pausa entre temas",
+            ),
+            "broadcast-gap-seconds",
+        ))
+        .child(
+            sidebar_switch(
+                app,
+                Switch::new(queue.auto_cortina).on_toggle(|app: &mut App| {
+                    if let Ok((_, settings)) = &app.catalog {
+                        app.audio.broadcast.toggle_auto_cortina(settings);
+                    }
+                }),
+                lang.tr(
+                    "Auto-fade cortinas",
+                    "Fondu auto des cortinas",
+                    "Fundido auto de cortinas",
+                ),
+            )
+            .key("broadcast-auto-cortina"),
+        )
+        .child(seconds_field(
+            app,
+            2,
+            lang.tr("Fade after", "Fondu après", "Fundido tras"),
+            "broadcast-cortina-seconds",
+        ))
+        .child(
+            sidebar_switch(
+                app,
+                Switch::new(queue.trim_silence).on_toggle(|app: &mut App| {
+                    if let Ok((_, settings)) = &app.catalog {
+                        app.audio.broadcast.toggle_trim_silence(settings);
+                    }
+                }),
+                lang.tr(
+                    "Trim silence",
+                    "Couper les blancs",
+                    "Recortar silencios",
+                ),
+            )
+            .key("broadcast-trim-silence")
+            .help(lang.tr(
+                "Skip silence at the start and end of each track. Applies from the next track.",
+                "Ignore les blancs en début et fin de morceau. S’applique dès le prochain morceau.",
+                "Omite el silencio al inicio y al final de cada tema. Se aplica desde el siguiente tema.",
+            )),
+        )
+        .child(Divider::horizontal().build(kit))
+        .child(
+            text(lang.tr("Previous sets", "Sets précédents", "Sets anteriores"))
+                .font(TextStyle::new(17.0, 700.0))
+                .color(kit.c.text_base),
+        )
+        .child(ui::copy(
+            lang.tr(
+                "Load playlists from previous sets to flag possible duplicates in your queue.",
+                "Chargez les playlists des sets précédents pour repérer les doublons possibles dans la file.",
+                "Carga listas de sets anteriores para detectar posibles duplicados en la cola.",
+            ),
+            kit,
+        ))
+        .child(
+            Button::new(if history.is_loading() {
+                lang.tr("Loading…", "Chargement…", "Cargando…")
+            } else {
+                lang.tr(
+                    "Load playlists",
+                    "Charger des playlists",
+                    "Cargar listas",
+                )
+            })
+            .disabled(history.is_loading())
+            .on_press_tx(pick_history)
+            .build(kit)
+            .key("broadcast-load-history"),
+        )
+        .child(ui::copy(
+            lang.tr(
+                "Playlists loaded here are kept only for this session.",
+                "Les playlists chargées ici ne sont conservées que pour cette session.",
+                "Las listas que cargues aquí solo se conservan durante esta sesión.",
+            ),
+            kit,
+        ))
+        .children(entries)
+        .children(
+            history
+                .errors
+                .iter()
+                .map(|error| ui::copy(error, kit).color(kit.c.danger.fg)),
+        );
+    let viewport = col()
+        .key("broadcast-sidebar")
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(content);
+    col()
+        .w(210.0)
+        .min_h(0.0)
+        .fill(kit.c.layer_01)
+        .child(kit.scroll_bar(viewport).grow(1.0).min_h(0.0))
+}
+
+fn sidebar_switch(app: &App, switch: Switch, label: &str) -> El {
+    let kit = &app.kit;
+    switch.label(label).hide_label().build(kit).child(
+        text(label)
+            .font(kit.ty.ui_medium)
+            .color(kit.c.text_base)
+            .min_w(0.0)
+            .wrap()
+            .a11y_hidden(),
+    )
+}
+
+fn pick_history(app: &mut App, tx: &mut Tx) {
+    let lang = app.language();
+    tx.open_files(
+        FileDialogOptions {
+            title: lang
+                .tr(
+                    "Load previous sets",
+                    "Charger les sets précédents",
+                    "Cargar sets anteriores",
+                )
+                .into(),
+            ..Default::default()
+        }
+        .filter(
+            lang.tr(
+                "Playlist files",
+                "Fichiers de playlist",
+                "Archivos de lista",
+            ),
+            playlist_import::EXTENSIONS,
+        ),
+        |app: &mut App, result, _| match result {
+            Ok(Some(paths)) => {
+                app.audio
+                    .broadcast
+                    .history
+                    .load(paths, app.language(), app.audio.waker.clone())
+            }
+            Ok(None) => {}
+            Err(error) => app.audio.broadcast.history.errors = vec![error.to_string()],
+        },
+    );
+}
+
+fn player(app: &App, cx: &Cx<App>) -> El {
+    let queue = &app.audio.broadcast;
+    let kit = &app.kit;
+    let lang = app.language();
+    let current = queue
+        .current()
+        .and_then(|id| queue.entries.iter().find(|entry| entry.id == id));
+    let title = match queue.transport {
+        Transport::Preparing(_) => current.map_or("", |entry| entry.title(lang)),
+        Transport::Playing { .. } => queue
+            .playback
+            .playing
+            .as_ref()
+            .map_or("", |track| track.title.as_str()),
+        Transport::Waiting(_) | Transport::PausedGap(_) => lang.tr(
+            "Pause between tracks",
+            "Pause entre les morceaux",
+            "Pausa entre temas",
+        ),
+        Transport::Idle => lang.tr(
+            "Broadcast player",
+            "Lecteur de diffusion",
+            "Reproductor de difusión",
+        ),
+    };
+    let status = match queue.transport {
+        _ if queue.is_paused() => lang.tr("Paused", "En pause", "En pausa"),
+        Transport::Playing { fade: Some(_), .. } => {
+            lang.tr("Fading out", "Fondu en cours", "Fundido en curso")
+        }
+        Transport::Playing { .. } => {
+            lang.tr("Now playing", "En cours de lecture", "En reproducción")
+        }
+        Transport::Waiting(_) => queue.next().map_or("", |entry| entry.title(lang)),
+        Transport::Preparing(_) => lang.tr(
+            "Analyzing audio…",
+            "Analyse du morceau…",
+            "Analizando el audio…",
+        ),
+        Transport::Idle | Transport::PausedGap(_) => "",
+    };
+    let playing = queue.playback.playing.as_ref();
+    let mut body = col()
+        .key(PLAYER)
+        .w_full()
+        .padding(PLAYER_INSET)
+        .gap(6.0)
+        .fill(kit.c.layer_01)
+        .child(
+            row()
+                .center_y()
+                .gap(10.0)
+                .child(icon(&BROADCAST_TAB_ICON, 20.0).color(kit.c.text_accent))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(title)
+                                .font(TextStyle::new(19.0, 700.0))
+                                .color(kit.c.text_base)
+                                .truncate(),
+                        )
+                        .children((!status.is_empty()).then(|| {
+                            text(status)
+                                .font(kit.ty.ui)
+                                .color(kit.c.text_muted)
+                                .truncate()
+                        })),
+                ),
+        );
+    if let (Some(id), Some(playing)) = (queue.current(), playing) {
+        let position = queue.scrub_position.unwrap_or_else(|| playing.position());
+        let clock = timestamp(position);
+        let duration = playing.duration.filter(|duration| !duration.is_zero());
+        let progress = duration.map_or(0.0, |duration| {
+            (position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) as f32
+        });
+        body = body.child(waveform(app, Some(progress)));
+        if let Some(duration) = duration {
+            let clock = format!("{clock} / {}", timestamp(duration));
+            let width = cx.layout_size(PLAYER).map_or(386.0, |size| size[0]) - 2.0 * PLAYER_INSET;
+            body = body
+                .child(
+                    Slider::new("broadcast-seek", progress)
+                        .width(width)
+                        .control_size(ControlSize::Mini)
+                        .label(lang.tr(
+                            "Playback position",
+                            "Position de lecture",
+                            "Posición de reproducción",
+                        ))
+                        .hide_label()
+                        .value_text(&clock)
+                        .disabled(queue.playback.output_failed())
+                        .on_change_tx(move |app: &mut App, fraction, done, tx| {
+                            app.audio.broadcast.scrub(
+                                id,
+                                duration.mul_f64(fraction.into()),
+                                done,
+                                lang,
+                                tx,
+                            );
+                        })
+                        .build(kit),
+                )
+                .child(text(clock).font(kit.ty.ui).color(kit.c.text_muted));
+        } else {
+            body = body.child(text(clock).font(kit.ty.ui).color(kit.c.text_muted));
+        }
+    } else {
+        body = body.child(waveform(app, None));
+    }
+    body.child(
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .child(volume_control(app, PlaybackMode::Broadcast))
+            .children(current.map(|entry| {
+                track_button(app, entry.track, "broadcast-player-track-audio", ControlSize::Regular)
+            })),
+    )
+}
+
+fn waveform(app: &App, progress: Option<f32>) -> El {
+    const HEIGHT: f32 = 44.0;
+    let kit = &app.kit;
+    let lang = app.language();
+    let queue = &app.audio.broadcast;
+    let Some(progress) = progress else {
+        return row()
+            .key("broadcast-waveform")
+            .w_full()
+            .h(16.0)
+            .px(6.0)
+            .center_y()
+            .child(el().w_full().h(2.0).fill(kit.c.border_muted))
+            .a11y_hidden();
+    };
+    let Some(peaks) = queue.waveform().cloned() else {
+        let status = if queue.waveform_loading() {
+            lang.tr(
+                "Analyzing waveform…",
+                "Analyse de la forme d’onde…",
+                "Analizando la forma de onda…",
+            )
+        } else {
+            lang.tr(
+                "Waveform unavailable",
+                "Forme d’onde indisponible",
+                "Forma de onda no disponible",
+            )
+        };
+        return row()
+            .key("broadcast-waveform")
+            .w_full()
+            .h(HEIGHT)
+            .center_y()
+            .justify_center()
+            .child(text(status).font(kit.ty.ui).color(kit.c.text_muted));
+    };
+    let (played, unplayed) = (kit.c.text_accent, kit.c.border_muted);
+    canvas_with(move |[width, height], _| {
+        // Match the travel of the mini slider's knob (12 points in diameter).
+        let inset = 6.0;
+        let step = (width - 2.0 * inset).max(0.0) / peaks.len() as f32;
+        peaks
+            .iter()
+            .enumerate()
+            .fold(Shape::new(), |shape, (index, peak)| {
+                let x = index as f32 + 0.5;
+                let bar_height = 2.0 + peak * (height - 2.0);
+                let color = if x / peaks.len() as f32 <= progress {
+                    played
+                } else {
+                    unplayed
+                };
+                shape.rect(
+                    [
+                        inset + (x - 0.36) * step,
+                        (height - bar_height) / 2.0,
+                        step * 0.72,
+                        bar_height,
+                    ],
+                    color,
+                )
+            })
+    })
+    .key("broadcast-waveform")
+    .w_full()
+    .h(HEIGHT)
+    .role("image")
+    .label(lang.tr(
+        "Audio waveform",
+        "Forme d’onde audio",
+        "Forma de onda de audio",
+    ))
+}
+
+fn controls(app: &App) -> El {
+    let queue = &app.audio.broadcast;
+    let kit = &app.kit;
+    let lang = app.language();
+    let running = !matches!(queue.transport, Transport::Idle);
+    let paused = queue.is_paused();
+    let can_skip = running && queue.next().is_some();
+    let skipping_with_fade =
+        !paused && matches!(queue.transport, Transport::Playing { fade: Some(_), .. });
+    let skip_button = |icon, label, fade, key| {
+        IconButton::new(icon)
+            .label(label)
+            .help(label)
+            .disabled(!can_skip || (fade && skipping_with_fade))
+            .on_press_tx(move |app: &mut App, tx| {
+                if let Ok((_, settings)) = &app.catalog {
+                    app.audio.broadcast.skip(settings, fade, Instant::now(), tx);
+                }
+            })
+            .build(kit)
+            .key(key)
+    };
+    let (icon, label, key) = if !running {
+        let label = if queue.entries.is_empty() || queue.next().is_some() {
+            lang.tr(
+                "Start broadcast",
+                "Lancer la diffusion",
+                "Iniciar la difusión",
+            )
+        } else {
+            lang.tr(
+                "Play the list again",
+                "Rejouer la liste",
+                "Volver a reproducir la lista",
+            )
+        };
+        (&PLAY_ICON, label, "broadcast-start")
+    } else if paused {
+        (
+            &PLAY_ICON,
+            lang.tr("Resume", "Reprendre", "Reanudar"),
+            "broadcast-resume",
+        )
+    } else {
+        (
+            &PAUSE_ICON,
+            lang.tr("Pause", "Mettre en pause", "Pausar"),
+            "broadcast-pause",
+        )
+    };
+    row()
+        .key(TRANSPORT_CONTROLS)
+        .w_full()
+        .justify_center()
+        .gap(8.0)
+        .child(
+            IconButton::new(&PREVIOUS_ICON)
+                .label(lang.tr("Previous track", "Piste précédente", "Tema anterior"))
+                .disabled(queue.previous().is_none())
+                .on_press_tx(|app: &mut App, tx| {
+                    if let Ok((_, settings)) = &app.catalog {
+                        app.audio.broadcast.play_previous(settings, tx);
+                    }
+                })
+                .build(kit)
+                .key("broadcast-previous"),
+        )
+        .child(
+            IconButton::new(&STOP_ICON)
+                .label(lang.tr("Stop", "Arrêter", "Detener"))
+                .disabled(!running)
+                .on_press(|app: &mut App| app.audio.broadcast.stop())
+                .build(kit)
+                .key("broadcast-stop"),
+        )
+        .child(
+            IconButton::new(icon)
+                .label(label)
+                .variant(IconButtonVariant::Submit)
+                .disabled(
+                    (queue.entries.is_empty() && !running)
+                        || matches!(queue.transport, Transport::Preparing(_)),
+                )
+                .on_press_tx(move |app: &mut App, tx| {
+                    if let Ok((_, settings)) = &app.catalog {
+                        if running {
+                            app.audio.broadcast.toggle_pause(Instant::now(), tx);
+                        } else {
+                            app.audio.broadcast.start(settings, tx);
+                        }
+                    }
+                })
+                .build(kit)
+                .key(key),
+        )
+        .child(skip_button(
+            &NEXT_ICON,
+            lang.tr("Next track", "Piste suivante", "Tema siguiente"),
+            false,
+            "broadcast-next",
+        ))
+        .child(skip_button(
+            &FADE_ICON,
+            lang.tr(
+                "Fade to next",
+                "Suivante avec fondu",
+                "Siguiente con fundido",
+            ),
+            true,
+            "broadcast-fade-next",
+        ))
+}
+
+fn seconds_field(app: &App, index: usize, label: &str, key: &'static str) -> El {
+    let kit = &app.kit;
+    let field = NumberField::new(&app.audio.broadcast.fields[index])
+        .integer()
+        .stepper(true)
+        .range(0.0..=f64::from(MAX_SECONDS))
+        .label(label)
+        .width(Some(90.0))
+        .on_edit(move |app: &mut App| &mut app.audio.broadcast.fields[index])
+        .on_commit(move |app: &mut App, value| {
+            if let Ok((_, settings)) = &app.catalog {
+                app.audio.broadcast.set_seconds(settings, index, value);
+            }
+        })
+        .build(kit)
+        .key(key);
+    row()
+        .w_full()
+        .center_y()
+        .gap(4.0)
+        .child(
+            text(label)
+                .font(kit.ty.ui_medium)
+                .color(kit.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(field)
+        .child(text("(secs)").font(kit.ty.ui_medium).color(kit.c.text_base))
+}
+
+struct TitleKey {
+    full: String,
+    base: String,
+}
+
+impl TitleKey {
+    fn new(title: &str) -> Self {
+        let base = title.split(['(', '[']).next().unwrap_or(title);
+        let base = base.split(" - ").next().unwrap_or(base);
+        Self {
+            full: catalog::key(title),
+            base: catalog::key(base),
+        }
+    }
+
+    fn similar(&self, other: &Self) -> bool {
+        if self.full.is_empty() || other.full.is_empty() {
+            return false;
+        }
+        self.full == other.full
+            || (self.base.len() >= 3 && self.base == other.base)
+            || one_edit_apart(&self.base, &other.base)
+    }
+}
+
+fn one_edit_apart(left: &str, right: &str) -> bool {
+    if left.len().min(right.len()) < 6 || left.len().abs_diff(right.len()) > 4 {
+        return false;
+    }
+    let (mut left, mut right) = (left.chars(), right.chars());
+    loop {
+        let (a, b) = (left.next(), right.next());
+        match (a, b) {
+            (Some(a), Some(b)) if a == b => continue,
+            (Some(a), Some(b)) => {
+                let (l, r) = (left.as_str(), right.as_str());
+                return l == r
+                    || l.strip_prefix(b) == Some(r)
+                    || r.strip_prefix(a) == Some(l)
+                    || match (left.next(), right.next()) {
+                        (Some(c), Some(d)) => a == d && b == c && left.as_str() == right.as_str(),
+                        _ => false,
+                    };
+            }
+            (None, None) => return false,
+            _ => return left.as_str().is_empty() && right.as_str().is_empty(),
+        }
+    }
+}
+
+struct TrackDrop {
+    id: i64,
+    rect: Live<[f32; 4]>,
+}
+
+fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut Tx) {
+    let queue = &mut app.audio.broadcast;
+    if queue.current() == Some(id) || drag.cancelled() {
+        queue.drag = None;
+        return;
+    }
+    let dropping = drag.phase == Phase::Up;
+    if drag.phase == Phase::Down {
+        let ids = if whole_tanda {
+            let Some(group) =
+                crate::broadcast::graph_tandas(&queue.entries).find(|group| group[0].id == id)
+            else {
+                return;
+            };
+            if group.iter().any(|entry| Some(entry.id) == queue.current()) {
+                return;
+            }
+            group.iter().map(|entry| entry.id).collect()
+        } else if queue.selected.contains(&id) {
+            queue.selected.clone()
+        } else {
+            HashSet::from([id])
+        };
+        queue.drag = Some(QueueDrag {
+            source: id,
+            ids,
+            target: None,
+            whole_tanda,
+        });
+        return;
+    }
+    let Some(state) = &mut queue.drag else {
+        return;
+    };
+    if drag.dx.hypot(drag.dy) <= 4.0 {
+        if dropping {
+            queue.drag = None;
+        } else {
+            state.target = None;
+        }
+        return;
+    }
+    let [x, y] = drag.window_point();
+    if !dropping {
+        queue.viewport.scroll_near_edge(LIST, [x, y], tx);
+    }
+    tx.element_at_in_with(
+        LIST,
+        x,
+        y,
+        Pick::new().interactive(true),
+        move |app: &mut App, hit, _| {
+            let queue = &mut app.audio.broadcast;
+            let Some(state) = queue.drag.as_ref().filter(|drag| drag.source == id) else {
+                return;
+            };
+            let target = hit.and_then(|hit| {
+                let track = hit.data::<TrackDrop>();
+                let (anchor, after) = match hit.data::<graph::CardDrop>() {
+                    Some(card) if state.whole_tanda || track.is_none() => card.anchor(y),
+                    _ => {
+                        let track = track?;
+                        let [_, top, _, height] = track.rect.get();
+                        (track.id, y >= top + height / 2.0)
+                    }
+                };
+                (!state.ids.contains(&anchor)
+                    && queue.current() != Some(anchor)
+                    && (!state.whole_tanda || graph::can_drop_tanda(queue, state, anchor, after)))
+                    .then_some((anchor, after))
+            });
+            if dropping {
+                if let (Some(state), Some((anchor, after)), Ok((_, settings))) =
+                    (queue.drag.take(), target, &mut app.catalog)
+                {
+                    queue.edit(
+                        settings,
+                        Edit::Move {
+                            ids: &state.ids,
+                            anchor,
+                            after,
+                            whole_tanda: state.whole_tanda,
+                        },
+                    );
+                }
+            } else if let Some(drag) = &mut queue.drag {
+                drag.target = target;
+            }
+        },
+    );
+}
+
+fn cortina_background(dark: bool) -> rune::Color {
+    hex(if dark { "#233c59" } else { "#dceaff" }).unwrap()
+}
+
+fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrack)]) -> El {
+    let queue = &app.audio.broadcast;
+    let kit = &app.kit;
+    let lang = app.language();
+    let id = entry.id;
+    let current = queue.current() == Some(id);
+    let cortina = entry.cortina;
+    let orange = hex(if kit.dark { "#ffb170" } else { "#934000" }).unwrap();
+    let title_color = if !past.is_empty() {
+        orange
+    } else if duplicate {
+        kit.c.danger.fg
+    } else if entry.played && !current {
+        kit.c.text_muted
+    } else {
+        kit.c.text_base
+    };
+    let background = if entry.cortina {
+        cortina_background(kit.dark)
+    } else if entry.played && !current {
+        hex(if kit.dark { "#302e30" } else { "#eae7e5" }).unwrap()
+    } else {
+        kit.c.layer_01
+    };
+    let past_warning = (!past.is_empty()).then(|| {
+        lang.tr(
+            "Similar title in a previous set",
+            "Titre similaire dans un set précédent",
+            "Título parecido en un set anterior",
+        )
+    });
+    let detail = [
+        past_warning,
+        Some(entry.credit()).filter(|credit| !credit.is_empty()),
+        entry
+            .played
+            .then(|| lang.tr("Played", "Joué", "Reproducido")),
+        duplicate.then(|| lang.tr("Duplicate title", "Titre en double", "Título duplicado")),
+        entry.cortina.then_some("Cortina"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let mut detail_help = detail.clone();
+    for (set, track) in past {
+        let artist = track.artist.as_deref().unwrap_or_else(|| {
+            lang.tr("Unknown artist", "Artiste inconnu", "Artista desconocido")
+        });
+        detail_help.push_str(&format!("\n{set} : {artist} — {}", track.title));
+    }
+    let moving = queue
+        .drag
+        .as_ref()
+        .is_some_and(|drag| drag.ids.contains(&id));
+    let insertion = queue
+        .drag
+        .as_ref()
+        .filter(|drag| !drag.whole_tanda)
+        .and_then(|drag| drag.target)
+        .filter(|(anchor, _)| *anchor == id && !current);
+    let line = |after| {
+        el().w_full()
+            .h(2.0)
+            .opacity(if insertion == Some((id, after)) {
+                1.0
+            } else {
+                0.0
+            })
+            .fill(kit.c.text_accent)
+    };
+    let description = row()
+        .key("broadcast-drag-track")
+        .hit()
+        .grow(1.0)
+        .center_y()
+        .min_w(0.0)
+        .gap(8.0)
+        .children((!current).then(|| {
+            icon(&ui::GRIP_ICON, 16.0)
+                .color(kit.c.text_accent)
+                .a11y_hidden()
+        }))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row().center_y().gap(6.0).min_w(0.0)
+                        .child(text(entry.title(lang))
+                            .font(if current {
+                                TextStyle::new(21.0, 750.0)
+                            } else {
+                                kit.ty.body_medium
+                            })
+                            .color(title_color)
+                            .help(entry.title(lang))
+                            .min_w(0.0)
+                            .shrink()
+                            .max_lines(1))
+                        .children(modified_label(app, entry.audio_modified)),
+                )
+                .child(
+                    text(detail)
+                        .font(kit.ty.ui)
+                        .color(if past_warning.is_some() {
+                            orange
+                        } else if duplicate {
+                            kit.c.danger.fg
+                        } else {
+                            kit.c.text_muted
+                        })
+                        .key(if past_warning.is_some() {
+                            "broadcast-past-matches"
+                        } else {
+                            "broadcast-track-description"
+                        })
+                        .help(detail_help)
+                        .max_lines(1),
+                ),
+        );
+    let description = if current {
+        description
+    } else {
+        description
+            .cursor(if moving {
+                Cursor::Grabbing
+            } else {
+                Cursor::Grab
+            })
+            .help(lang.tr(
+                "Drag to reorder. Check tracks to move them together.",
+                "Fais glisser pour réordonner. Coche les morceaux pour les déplacer ensemble.",
+                "Arrastra para reordenar. Marca los temas para moverlos juntos.",
+            ))
+            .on_drag(move |app: &mut App, drag, tx| drag_entries(app, id, false, drag, tx))
+    };
+    let rect = Live::new([0.0; 4]);
+    col()
+        .key(format!("broadcast-track-{id}"))
+        .hit()
+        .drawn_rect_into(&rect)
+        .data(TrackDrop { id, rect })
+        .w_full()
+        .child(line(false))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .px(10.0)
+                .py(if current { 10.0 } else { 5.0 })
+                .gap(8.0)
+                .fill(background)
+                .opacity(if moving { 0.55 } else { 1.0 })
+                .child(
+                    Checkbox::new(!current && queue.selected.contains(&id))
+                        .disabled(current)
+                        .on_toggle(move |app: &mut App| {
+                            let queue = &mut app.audio.broadcast;
+                            if queue.current() != Some(id) && !queue.selected.remove(&id) {
+                                queue.selected.insert(id);
+                            }
+                        })
+                        .build(kit)
+                        .label(format!(
+                            "{} : {}",
+                            lang.tr(
+                                "Select to move",
+                                "Sélectionner pour déplacer",
+                                "Seleccionar para mover",
+                            ),
+                            entry.title(lang),
+                        ))
+                        .key("broadcast-select-track"),
+                )
+                .child(description)
+                .child(music_ui::rating_summary(app, entry.rating))
+                .child(music_ui::track_details_button(
+                    app,
+                    format!("broadcast-track-details-{id}"),
+                    entry.track,
+                ))
+                .child(track_button(app, entry.track, "track-audio-settings-button", ControlSize::Large))
+                .child(
+                    Switch::new(cortina)
+                        .label("Cortina")
+                        .on_toggle(move |app: &mut App| {
+                            if let Ok((_, settings)) = &mut app.catalog {
+                                app.audio
+                                    .broadcast
+                                    .edit(settings, Edit::Cortina(id, !cortina));
+                            }
+                        })
+                        .build(kit)
+                        .key("broadcast-cortina-toggle"),
+                )
+                .child(
+                    IconButton::new(&HEADPHONES_ICON)
+                        .control_size(ControlSize::Large)
+                        .label(lang.tr("Preview", "Préécouter", "Escuchar"))
+                        .help(lang.tr(
+                            "Play on the preview output",
+                            "Lire sur la sortie d’écoute",
+                            "Reproducir en la salida de escucha",
+                        ))
+                        .disabled(entry.path.is_none())
+                        .on_press(move |app: &mut App| {
+                            if let Ok((_, settings)) = &app.catalog {
+                                if let Some(entry) = app
+                                    .audio
+                                    .broadcast
+                                    .entries
+                                    .iter()
+                                    .find(|entry| entry.id == id)
+                                {
+                                    if let Some(path) = &entry.path {
+                                        app.audio.play_preview(
+                                            PreviewTrack {
+                                                id: entry.track,
+                                                playlist_entry: None,
+                                            },
+                                            entry.label(settings.language()),
+                                            path.clone(),
+                                            settings,
+                                        );
+                                    }
+                                }
+                            }
+                        })
+                        .build(kit)
+                        .key("broadcast-preview"),
+                )
+                .child(music_ui::broadcast_actions(app, id)),
+        )
+        .child(line(true))
+}
+
+fn removal_dialog(app: &App, removal: Removal, layers: &mut Vec<El>) {
+    let kit = &app.kit;
+    let lang = app.language();
+    let queue = &app.audio.broadcast;
+    let remove = lang.tr("Remove", "Retirer", "Quitar");
+    let (title, description, confirm, disabled) = match removal {
+        Removal::Track(id) => {
+            let Some(entry) = queue.entries.iter().find(|entry| entry.id == id) else {
+                return;
+            };
+            (
+                lang.tr(
+                    "Remove from Broadcast?",
+                    "Retirer de la diffusion ?",
+                    "¿Quitar de la difusión?",
+                ),
+                entry.label(lang),
+                remove,
+                queue.current() == Some(id),
+            )
+        }
+        Removal::Tanda(first) => {
+            let Some(entries) = graph_tandas(&queue.entries).find(|group| group[0].id == first)
+            else {
+                return;
+            };
+            (
+                lang.tr(
+                    "Remove this tanda from Broadcast?",
+                    "Retirer cette tanda de la diffusion ?",
+                    "¿Quitar esta tanda de la difusión?",
+                ),
+                graph::tanda_title(entries, lang).0,
+                remove,
+                entries.iter().any(|entry| Some(entry.id) == queue.current()),
+            )
+        }
+        Removal::Clear => (
+            lang.tr(
+                "Clear the Broadcast playlist?",
+                "Vider la playlist de diffusion ?",
+                "¿Vaciar la lista de difusión?",
+            ),
+            lang.tr(
+                "This removes all tracks from the Broadcast playlist and stops playback.",
+                "Tous les morceaux seront retirés de la playlist de diffusion et la lecture sera arrêtée.",
+                "Se quitarán todos los temas de la lista de difusión y se detendrá la reproducción.",
+            )
+            .to_owned(),
+            lang.tr("Clear playlist", "Vider la playlist", "Vaciar la lista"),
+            queue.entries.is_empty(),
+        ),
+    };
+    let close = |app: &mut App| app.audio.broadcast.pending_removal = None;
+    Dialog::new("broadcast-confirm-remove", title)
+        .open(true)
+        .fit()
+        .description(description)
+        .close_label(lang.close())
+        .on_close(close)
+        .child(
+            row()
+                .padding(12.0)
+                .justify_end()
+                .gap(8.0)
+                .child(ui::action(lang.cancel()).on_press(close).build(kit))
+                .child(
+                    ui::action(confirm)
+                        .variant(ButtonVariant::Danger)
+                        .disabled(disabled)
+                        .on_press(move |app: &mut App| {
+                            close(app);
+                            if let Ok((_, settings)) = &mut app.catalog {
+                                app.audio.broadcast.edit(settings, Edit::Remove(removal));
+                            }
+                        })
+                        .build(kit)
+                        .key("broadcast-remove-confirm"),
+                ),
+        )
+        .build(kit, layers);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+    use std::{
+        fs,
+        sync::{mpsc, Arc},
+        time::Duration,
+    };
+
+    #[test]
+    fn graph_groups_moves_and_saves_tandas_from_the_broadcast_queue() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("graph.sqlite");
+        fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        let mut app = App::new(catalog::open(&path));
+        let (_, settings) = app.catalog.as_mut().unwrap();
+        settings.set_language(crate::i18n::Language::French).unwrap();
+        settings.db.execute_batch(
+            "INSERT INTO orchestras (id, name) VALUES (9000, 'D’Arienzo'), (9001, 'Biagi');
+             INSERT INTO track_orchestras (track_id, orchestra_id) VALUES (1, 9000), (2, 9000), (3, 9001);
+             UPDATE tracks SET is_cortina = (id = 6) WHERE id BETWEEN 1 AND 7;
+             UPDATE tracks SET musical_type_id = 1, primary_orchestra_id = 9000 WHERE id = 1;
+             UPDATE tracks SET musical_type_id = 2, primary_orchestra_id = 9000 WHERE id = 2;
+             UPDATE tracks SET musical_type_id = 2, primary_orchestra_id = 9001 WHERE id = 3;",
+        ).unwrap();
+        let source = [6, 1, 1, 2, 3, 3, 6, 6, 4, 5, 6, 7, 6];
+        for track in source {
+            let file = directory.path().join(format!("{track}.flac"));
+            fs::write(&file, []).unwrap();
+            app.audio.broadcast.add(settings, track, &file).unwrap();
+        }
+        let ids: Vec<_> = app.audio.broadcast.entries.iter().map(|entry| entry.id).collect();
+        let first = format!("broadcast-tanda-{}", ids[1]);
+        let second = format!("broadcast-tanda-{}", ids[8]);
+        let baseline = tanda_count(&app);
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || app)
+            .headless_runtime((1050.0, 1550.0), Env::default());
+        rt.frame(0.0);
+        let click = |rt: &mut Runtime<App>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+        };
+        click(&mut rt, "t-broadcast");
+        let ([_, top, _, height], _) = rt.presented("broadcast-tab-content").unwrap();
+        let ([sidebar_x, sidebar_top, _, sidebar_height], _) =
+            rt.presented("broadcast-sidebar").unwrap();
+        let ([player_x, player_top, player_width, _], _) = rt.presented(PLAYER).unwrap();
+        assert!((sidebar_top - player_top).abs() <= 1.0);
+        assert!((sidebar_height - (height - 32.0)).abs() <= 1.0);
+        assert!((sidebar_top - top - 16.0).abs() <= 1.0);
+        assert!(player_x + player_width < sidebar_x);
+        assert!(rt.find(&first).is_none());
+        click(&mut rt, "broadcast-graph-view");
+        assert!(rt.find(&first).is_some());
+        assert!(rt.find(&second).is_some());
+        let ([tanda_x, _, tanda_width, _], _) = rt.presented(&first).unwrap();
+        let cortina = format!("broadcast-card-{}", ids[6]);
+        let ([cortina_x, _, cortina_width, _], _) = rt.presented(&cortina).unwrap();
+        let ([graph_x, _, graph_width, _], _) = rt.presented("broadcast-graph").unwrap();
+        assert!((cortina_width - graph_width * 0.8).abs() <= 1.0);
+        assert!((cortina_x - graph_x - (graph_width - cortina_width) / 2.0).abs() <= 1.0);
+        assert_eq!((tanda_x, tanda_width), (cortina_x, cortina_width));
+        for index in [0, 6, 7, 10, 12] {
+            let card = format!("broadcast-card-{}", ids[index]);
+            assert!(rt.find(&card).is_some(), "missing {card}");
+            assert!(rt.find(&format!("{card}/broadcast-save-tanda")).is_none());
+        }
+        let solo = format!("broadcast-tanda-{}", ids[11]);
+        assert!(rt.find(&format!("{solo}/broadcast-save-tanda")).is_some());
+        assert!(rt.find(&format!("{solo}/broadcast-collapse-tanda")).is_some());
+        assert_eq!(tanda_count(&rt.state), baseline);
+
+        let collapse = format!("{first}/broadcast-collapse-tanda");
+        let first_track = format!("{first}/broadcast-track-{}", ids[1]);
+        assert!(rt.find(&first_track).is_some());
+        click(&mut rt, &collapse);
+        assert!(rt.find(&first_track).is_none());
+        let (x, y) = rt.find(&format!("{first}/broadcast-drag-tanda")).unwrap();
+        let (target_x, target_y) = rt.find(&cortina).unwrap();
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_move(target_x, target_y + 12.0);
+        rt.frame(0.05);
+        assert_eq!(rt.state.audio.broadcast.drag.as_ref().unwrap().target, Some((ids[6], true)));
+        rt.pointer_up(target_x, target_y + 12.0);
+        rt.frame(0.3);
+        let order = [0, 6, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12];
+        assert!(rt.state.audio.broadcast.entries.iter().map(|entry| entry.id)
+            .eq(order.map(|index| ids[index])));
+        for (target, offset, anchor, after, heads) in [
+            (&second, 12.0, ids[9], true, [ids[8], ids[1], ids[11]]),
+            (&second, -12.0, ids[8], false, [ids[1], ids[8], ids[11]]),
+            (&cortina, 12.0, ids[6], true, [ids[1], ids[8], ids[11]]),
+        ] {
+            let (x, y) = rt.find(&format!("{first}/broadcast-drag-tanda")).unwrap();
+            let (target_x, target_y) = rt.find(target).unwrap();
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_move(target_x, target_y + offset);
+            rt.frame(0.05);
+            assert_eq!(
+                rt.state.audio.broadcast.drag.as_ref().unwrap().target,
+                Some((anchor, after))
+            );
+            rt.pointer_up(target_x, target_y + offset);
+            rt.frame(0.3);
+            assert!(rt.find(&first).is_some());
+            assert!(rt.find(&second).is_some());
+            let reopened = App::new(catalog::open(&path));
+            let groups: Vec<_> = graph_tandas(&reopened.audio.broadcast.entries).collect();
+            assert!(groups.iter().map(|group| group[0].id).eq(heads));
+            for (head, len) in [(ids[1], 5), (ids[8], 2)] {
+                assert_eq!(
+                    groups.iter().find(|group| group[0].id == head).unwrap().len(),
+                    len
+                );
+            }
+        }
+        click(&mut rt, &collapse);
+        assert!(rt.find(&first_track).is_some());
+        assert!(rt.find(&format!("{first_track}/track-audio-settings-button")).is_some());
+
+        let last_track = format!("{second}/broadcast-track-{}", ids[9]);
+        let second_track = format!("{second}/broadcast-track-{}", ids[8]);
+        let (x, y) = rt.find(&format!("{last_track}/broadcast-drag-track")).unwrap();
+        let (target_x, target_y) = rt.find(&second_track).unwrap();
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_move(target_x, target_y - 10.0);
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.audio.broadcast.drag.as_ref().unwrap().target,
+            Some((ids[8], false))
+        );
+        rt.pointer_up(target_x, target_y - 10.0);
+        rt.frame(0.3);
+        assert_eq!(rt.state.audio.broadcast.entries[8].id, ids[9]);
+        assert_eq!(rt.state.audio.broadcast.entries[9].id, ids[8]);
+        let reordered_tanda = graph_tandas(&rt.state.audio.broadcast.entries)
+            .find(|group| group[0].id == ids[9])
+            .unwrap();
+        assert!(reordered_tanda.iter().map(|entry| entry.id).eq([ids[9], ids[8]]));
+
+        click(&mut rt, &format!("{first}/broadcast-save-tanda"));
+        assert!(rt.find("tanda-name").is_some());
+        let ([_, _, width, height], _) = rt.presented("music-create-tanda-dialog").unwrap();
+        assert!((width - 600.0).abs() <= 1.0);
+        assert!(height > 500.0, "dialog height: {height}");
+        assert_eq!(tanda_count(&rt.state), baseline);
+        rt.set_viewport((640.0, 480.0), 1.0);
+        rt.frame(0.3);
+        click(&mut rt, "tanda-create");
+        assert_eq!(tanda_count(&rt.state), baseline + 1);
+        rt.set_viewport((1050.0, 1550.0), 1.0);
+        rt.frame(0.3);
+        let (_, settings) = rt.state.catalog.as_ref().unwrap();
+        let (title, orchestra, musical_type): (String, i64, i64) = settings.db.query_row(
+            "SELECT title, primary_orchestra_id, musical_type_id FROM tandas ORDER BY id DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!((title.as_str(), orchestra, musical_type), ("Valses et tango, D’Arienzo et Biagi", 9000, 2));
+        let saved_paths = settings.db.prepare(
+            "SELECT t.file_path FROM tanda_tracks tt JOIN tracks t ON t.id = tt.track_id
+             WHERE tt.tanda_id = (SELECT max(id) FROM tandas) ORDER BY tt.position",
+        ).unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap();
+        assert!(saved_paths.iter().map(|path| {
+            std::path::Path::new(path).file_stem().unwrap().to_str().unwrap()
+        }).eq(["1", "1", "2", "3", "3"]));
+
+        click(&mut rt, "broadcast-save-all-tandas");
+        assert_eq!(rt.state.audio.broadcast.pending_tandas.len(), 3);
+        assert_eq!(tanda_count(&rt.state), baseline + 1);
+        click(&mut rt, "broadcast-confirm-save-tandas");
+        assert_eq!(tanda_count(&rt.state), baseline + 3);
+        assert_eq!(
+            rt.state.audio.broadcast.tanda_notice.as_deref(),
+            Some("Enregistrées : 2 · Doublons ignorés : 1")
+        );
+        click(&mut rt, "broadcast-save-all-tandas");
+        click(&mut rt, "broadcast-confirm-save-tandas");
+        assert_eq!(tanda_count(&rt.state), baseline + 3);
+
+        click(
+            &mut rt,
+            &format!("broadcast-track-{}/broadcast-cortina-toggle", ids[12]),
+        );
+        assert!(!rt.state.audio.broadcast.entries.last().unwrap().cortina);
+        let final_tanda = format!("broadcast-tanda-{}", ids[11]);
+        for id in &ids[11..] {
+            assert!(rt.find(&format!("{final_tanda}/broadcast-track-{id}")).is_some());
+        }
+        click(&mut rt, &format!("{final_tanda}/broadcast-collapse-tanda"));
+        click(&mut rt, &format!("{final_tanda}/broadcast-save-tanda"));
+        click(&mut rt, "tanda-create");
+        assert_eq!(tanda_count(&rt.state), baseline + 4);
+
+        click(&mut rt, &format!("{final_tanda}/broadcast-remove-tanda"));
+        assert!(rt.state.audio.broadcast.pending_removal == Some(Removal::Tanda(ids[11])));
+        click(&mut rt, "broadcast-remove-confirm");
+        assert!(rt.find(&final_tanda).is_none());
+        assert_eq!(
+            rt.state.audio.broadcast.entries.iter().map(|entry| entry.id).collect::<HashSet<_>>(),
+            ids[..11].iter().copied().collect(),
+        );
+        assert_eq!(tanda_count(&rt.state), baseline + 4);
+        let reopened = App::new(catalog::open(&path));
+        assert!(reopened.audio.broadcast.graph_view);
+        assert_eq!(reopened.audio.broadcast.entries.len(), 11);
+
+        click(&mut rt, "broadcast-clear");
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.3);
+        assert_eq!(rt.state.audio.broadcast.entries.len(), 11);
+
+        let (_, settings) = rt.state.catalog.as_mut().unwrap();
+        let queue = &mut rt.state.audio.broadcast;
+        queue.edit(
+            settings,
+            Edit::Move {
+                ids: &ids[1..6].iter().copied().collect(),
+                anchor: ids[8],
+                after: true,
+                whole_tanda: true,
+            },
+        );
+        queue.edit(settings, Edit::Remove(Removal::Track(ids[1])));
+        let groups: Vec<_> = graph_tandas(&queue.entries)
+            .map(|group| group.iter().map(|entry| entry.id).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(groups, [vec![ids[9], ids[8]], ids[2..6].to_vec()]);
+
+        rt.state.audio.broadcast.transport = Transport::PausedGap(Duration::from_secs(2));
+        click(&mut rt, "broadcast-clear");
+        click(&mut rt, "broadcast-remove-confirm");
+        assert!(matches!(rt.state.audio.broadcast.transport, Transport::Idle));
+        assert!(rt.state.audio.broadcast.entries.is_empty());
+        assert!(App::new(catalog::open(&path)).audio.broadcast.entries.is_empty());
+        assert_eq!(tanda_count(&rt.state), baseline + 4);
+    }
+
+    fn tanda_count(app: &App) -> i64 {
+        let (_, settings) = app.catalog.as_ref().unwrap();
+        settings.db.query_row("SELECT count(*) FROM tandas", [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn broadcast_moves_selected_occurrences_together_without_moving_the_playing_track() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("broadcast.sqlite");
+        fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        let audio_file = directory.path().join("track.flac");
+        fs::write(&audio_file, []).unwrap();
+        let mut app = App::new(catalog::open(&path));
+        let (_, settings) = app.catalog.as_ref().unwrap();
+        let queue = &mut app.audio.broadcast;
+        for track in [1, 2, 2, 1, 2] {
+            queue
+                .add(settings, track, &audio_file)
+                .unwrap();
+        }
+        let entries: Vec<_> = queue.entries.iter().map(|entry| entry.id).collect();
+        let [a, b, current, d, e] = entries[..] else {
+            panic!("expected five entries");
+        };
+        queue.transport = Transport::Playing {
+            id: current,
+            fade: None,
+            paused_at: None,
+        };
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || app)
+            .headless_runtime((960.0, 900.0), Env::default());
+        rt.frame(0.0);
+        let click = |rt: &mut Runtime<App>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+        };
+        click(&mut rt, "t-broadcast");
+        for id in [d, current, a] {
+            click(
+                &mut rt,
+                &format!("broadcast-track-{id}/broadcast-select-track"),
+            );
+        }
+        assert_eq!(rt.state.audio.broadcast.selected, HashSet::from([a, d]));
+
+        let (x, y) = rt
+            .find(&format!("broadcast-track-{d}/broadcast-drag-track"))
+            .unwrap();
+        let (_, current_y) = rt.find(&format!("broadcast-track-{current}")).unwrap();
+        let (_, anchor_y) = rt.find(&format!("broadcast-track-{e}")).unwrap();
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, current_y);
+        rt.frame(0.05);
+        assert_eq!(rt.state.audio.broadcast.drag.as_ref().unwrap().target, None);
+        rt.pointer_move(x, anchor_y + 5.0);
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.audio.broadcast.drag.as_ref().unwrap().target,
+            Some((e, true))
+        );
+        rt.pointer_up(x, anchor_y + 5.0);
+        rt.frame(0.3);
+
+        let queue = &rt.state.audio.broadcast;
+        assert_eq!(queue.current(), Some(current));
+        assert_eq!(queue.selected, HashSet::from([a, d]));
+        let order = [b, e, current, a, d];
+        assert!(queue.entries.iter().map(|entry| entry.id).eq(order));
+        let mut reopened = App::new(catalog::open(&path));
+        let (_, settings) = reopened.catalog.as_mut().unwrap();
+        let queue = &mut reopened.audio.broadcast;
+        assert!(queue.entries.iter().map(|entry| entry.id).eq(order));
+        queue.transport = Transport::Playing {
+            id: current,
+            fade: None,
+            paused_at: None,
+        };
+        queue.edit(
+            settings,
+            Edit::Move {
+                ids: &HashSet::from([a, current]),
+                anchor: b,
+                after: false,
+                whole_tanda: false,
+            },
+        );
+        assert!(queue.entries.iter().map(|entry| entry.id).eq(order));
+    }
+
+    #[test]
+    fn broadcast_queue_persists_but_past_sets_only_mark_matches_in_the_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("broadcast.sqlite");
+        fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
+        let local_file = directory.path().join("recording.flac");
+        fs::write(&local_file, []).unwrap();
+        let db = catalog::connect(&db_path).unwrap();
+        db.execute(
+            "UPDATE tracks SET is_user_track = 1, is_local = 1, title = 'Café du bal', file_path = ?1,
+                    rating = 4, comments = 'Broadcast cortina comment'
+             WHERE id = 1",
+            [local_file.to_str().unwrap()],
+        ).unwrap();
+        let app_path = db_path.clone();
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&app_path)))
+            .headless_runtime((640.0, 600.0), Env::default());
+        runtime.frame(0.0);
+        let click = |runtime: &mut Runtime<App>, key: &str| {
+            let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.3);
+        };
+        click(&mut runtime, "t-music");
+        click(&mut runtime, "music-track-0-0/broadcast_output");
+        click(&mut runtime, "music-track-0-0/broadcast_output");
+        click(&mut runtime, "t-broadcast");
+        let queue = &runtime.state.audio.broadcast;
+        assert_eq!(queue.entries.len(), 2);
+        let (a, b) = (queue.entries[0].id, queue.entries[1].id);
+        let row_a = format!("broadcast-track-{a}");
+        assert!(queue.entries.iter().all(|entry| entry.speed == 100));
+        db.execute(
+            "UPDATE playlist_tracks SET broadcast_speed = 109, has_broadcast_speed_override = 1 WHERE rowid = ?1",
+            [a],
+        ).unwrap();
+        let adjust = |runtime: &mut Runtime<App>, key, value| {
+            use rune::accesskit::{Action, ActionData};
+            assert!(runtime.accessibility_action(key, Action::SetValue, Some(ActionData::NumericValue(value))));
+            runtime.frame(0.3);
+        };
+        click(&mut runtime, &format!("{row_a}/track-audio-settings-button"));
+        assert!(runtime.elements().iter().any(|item| item.text.as_deref()
+            == Some("Saving replaces any previous speed set for this track in the Broadcast queue.")));
+        adjust(&mut runtime, "track-audio-speed", 102.0);
+        adjust(&mut runtime, "track-eq-bass", 3.0);
+        click(&mut runtime, "track-audio-save");
+        assert_eq!(runtime.state.audio.broadcast.entries[0].speed, 102);
+        assert_eq!(runtime.state.audio.broadcast.entries[1].speed, 102);
+        assert!(runtime.find(&format!("{row_a}/broadcast-drag-track/track-modified")).is_some());
+        let (_, saved) = catalog::open(&db_path).unwrap();
+        assert_eq!(saved.track_audio(1).unwrap().gains, [3, 0, 0]);
+        assert!(!saved.has_track_speed_override(1).unwrap());
+        assert!(runtime
+            .find(&format!("{row_a}/broadcast-preview"))
+            .is_some());
+        let menu_a = format!("{row_a}/broadcast-track-actions-{a}-trigger");
+        click(&mut runtime, &format!("{row_a}/broadcast-cortina-toggle"));
+        assert!(runtime.find(&format!("{row_a}/rating-summary")).is_some());
+        let info = format!("broadcast-track-details-{a}");
+        let other_info = format!("broadcast-track-details-{b}");
+        assert!(runtime.find(&other_info).is_some());
+        for _ in 0..8 {
+            runtime.frame(0.15);
+        }
+        let other_row = runtime.find(&format!("broadcast-track-{b}")).unwrap();
+        let (x, y) = runtime.find(&info).unwrap();
+        runtime.pointer_move(x, y);
+        runtime.frame(0.3);
+        let open_row = runtime.find(&format!("broadcast-track-{b}")).unwrap();
+        assert!((open_row.1 - other_row.1).abs() < 0.5);
+        for value in ["Broadcast cortina comment", "4/5", "Never played"] {
+            assert!(
+                runtime.elements().iter().any(|element| {
+                    !element.exiting
+                        && element.path.contains("track-details-panel")
+                        && element.text.as_deref() == Some(value)
+                }),
+                "Missing detail: {value}"
+            );
+        }
+        runtime.pointer_move(0.0, 0.0);
+        runtime.frame(0.3);
+        runtime.frame(0.3);
+        let (x, y) = runtime
+            .find(&format!("{row_a}/broadcast-drag-track"))
+            .unwrap();
+        let (target_x, target_y) = runtime.find(&format!("broadcast-track-{b}")).unwrap();
+        runtime.pointer_move(x, y);
+        runtime.pointer_down(x, y);
+        runtime.frame(0.05);
+        runtime.pointer_move(target_x, target_y + 5.0);
+        runtime.frame(0.05);
+        runtime.pointer_up(target_x, target_y + 5.0);
+        runtime.frame(0.3);
+        assert_eq!(runtime.state.audio.broadcast.entries[0].id, b);
+        assert!(runtime.state.audio.broadcast.entries[1].cortina);
+        let stored = crate::broadcast::read_entries(&db).unwrap();
+        assert_eq!((stored[0].speed, stored[1].speed), (102, 102));
+        click(&mut runtime, "broadcast-gap-seconds/stepper/increment");
+        assert_eq!(runtime.state.audio.broadcast.seconds[1], 3);
+        assert!(!runtime.state.audio.broadcast.auto_cortina);
+        assert_eq!(runtime.state.audio.broadcast.seconds[2], 30);
+        click(&mut runtime, "broadcast-auto-cortina");
+        click(&mut runtime, "broadcast-cortina-seconds/stepper/increment");
+        assert!(runtime.state.audio.broadcast.auto_cortina);
+        assert_eq!(runtime.state.audio.broadcast.seconds[2], 31);
+        assert!(runtime.state.audio.broadcast.trim_silence);
+        click(&mut runtime, "broadcast-trim-silence");
+        assert!(!runtime.state.audio.broadcast.trim_silence);
+
+        runtime.update(|app, _| {
+            app.audio.broadcast.transport = Transport::Playing {
+                id: b,
+                fade: None,
+                paused_at: None,
+            };
+        });
+        runtime.frame(0.3);
+        click(&mut runtime, "broadcast-player/broadcast-player-track-audio");
+        click(&mut runtime, "track-audio-reset");
+        assert!(runtime.state.audio.broadcast.entries.iter().all(|entry| entry.speed == 100));
+        assert_eq!(saved.track_audio(1).unwrap(), catalog::TrackAudio::default());
+        click(
+            &mut runtime,
+            &format!("broadcast-track-actions-{b}-trigger"),
+        );
+        assert!(runtime.find("broadcast-cortina").is_some());
+        assert!(runtime.find("broadcast-remove").is_none());
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        runtime.frame(0.3);
+        runtime.state.audio.broadcast.stop();
+        runtime.frame(0.3);
+
+        let alternate = directory.path().join("alternate.flac");
+        fs::write(&alternate, []).unwrap();
+        db.execute(
+            "UPDATE tracks SET is_cortina = 1, artist = 'Artiste de la cortina' WHERE id = 2",
+            [],
+        )
+        .unwrap();
+        let (_, settings) = runtime.state.catalog.as_ref().unwrap();
+        runtime
+            .state
+            .audio
+            .broadcast
+            .add(settings, 2, &alternate)
+            .unwrap();
+        let (_, settings) = runtime.state.catalog.as_mut().unwrap();
+        let queue = &mut runtime.state.audio.broadcast;
+        assert!(queue.entries[2].cortina);
+        assert_eq!(queue.entries[2].credit(), "Artiste de la cortina");
+        assert!(!queue.entries[0].cortina);
+        let c = queue.entries[2].id;
+        queue.transport = Transport::Playing {
+            id: a,
+            fade: None,
+            paused_at: None,
+        };
+        queue.edit(settings, Edit::Remove(Removal::Track(a)));
+        queue.edit(
+            settings,
+            Edit::Move {
+                ids: &HashSet::from([c]),
+                anchor: b,
+                after: false,
+                whole_tanda: false,
+            },
+        );
+        assert!(queue.entries.iter().map(|entry| entry.id).eq([c, a, b]));
+        queue.edit(
+            settings,
+            Edit::Move {
+                ids: &HashSet::from([c]),
+                anchor: b,
+                after: true,
+                whole_tanda: false,
+            },
+        );
+        assert!(queue.entries.iter().map(|entry| entry.id).eq([b, a, c]));
+        queue.stop();
+        runtime.frame(0.3);
+        click(&mut runtime, "broadcast-export-playlist");
+        assert_eq!(runtime.file_dialog().unwrap().0, rune::FileDialogKind::Save);
+        let exported = directory.path().join("broadcast.m3u8");
+        runtime.resolve_file_dialog(Some(exported.clone())).unwrap();
+        runtime.frame(0.3);
+        let contents = fs::read_to_string(exported).unwrap();
+        assert!(contents.starts_with("#EXTM3U\n#PLAYLIST:"));
+        assert!(contents.lines().skip(2).eq([
+            local_file.to_str().unwrap(),
+            local_file.to_str().unwrap(),
+            alternate.to_str().unwrap(),
+        ]));
+
+        click(&mut runtime, "broadcast-save-playlist");
+        click(&mut runtime, "music-edit-name");
+        for character in "Saved broadcast".chars() {
+            runtime.key(KeyEvent {
+                key: Key::Text(character.to_string()),
+                mods: Mods::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+        }
+        click(&mut runtime, "music-edit-create");
+        let saved: Vec<_> = db.prepare(
+            "SELECT t.file_path, pt.is_cortina FROM playlists p JOIN playlist_tracks pt ON p.id = pt.playlist_id
+             JOIN tracks t ON t.id = pt.track_id WHERE p.name = 'Saved broadcast' AND p.is_system = 0 ORDER BY pt.position"
+        ).unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))
+            .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(
+            saved,
+            [
+                (local_file.to_str().unwrap().to_owned(), false),
+                (local_file.to_str().unwrap().to_owned(), true),
+                (alternate.to_str().unwrap().to_owned(), true),
+            ]
+        );
+        let copied = runtime
+            .state
+            .catalog
+            .as_ref()
+            .unwrap()
+            .0
+            .music_tracks
+            .iter()
+            .find(|track| track.file_path.as_deref() == Some(alternate.as_path()))
+            .unwrap();
+        assert!(copied.is_cortina);
+        assert_eq!(copied.artist.as_deref(), Some("Artiste de la cortina"));
+
+        let m3u = directory.path().join("Milonga.m3u8");
+        fs::write(
+            &m3u,
+            "#EXTM3U\n#EXTINF:42,Orquesta Anterior - CAFE DU BALS (1938)\nmissing.flac\n",
+        )
+        .unwrap();
+        let pls = directory.path().join("Domingo.pls");
+        fs::write(
+            &pls,
+            "[playlist]\nFile1=not-current.mp3\nTitle1=Otro Artista - Otro tema\n",
+        )
+        .unwrap();
+        let (sender, wake) = mpsc::channel();
+        runtime.state.audio.waker = Some(Arc::new(move || {
+            let _ = sender.send(());
+        }));
+        let (x, y) = runtime.find("broadcast-sidebar").unwrap();
+        runtime.wheel(x, y, -280.0);
+        runtime.frame(0.3);
+        click(&mut runtime, "broadcast-load-history");
+        runtime
+            .resolve_file_dialog_files(Some(vec![m3u, pls]))
+            .unwrap();
+        runtime.frame(0.3);
+        wake.recv_timeout(Duration::from_secs(2)).unwrap();
+        runtime.frame(0.3);
+        let loaded = &runtime.state.audio.broadcast.history.sets;
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].1.name, "Milonga");
+        assert_eq!(
+            loaded[0].1.tracks[0].artist.as_deref(),
+            Some("Orquesta Anterior")
+        );
+        assert!(runtime
+            .find(&format!(
+                "{row_a}/broadcast-drag-track/broadcast-past-matches"
+            ))
+            .is_some());
+
+        let (x, y) = runtime.find("broadcast-list").unwrap();
+        runtime.wheel(x, y, -280.0);
+        runtime.frame(0.3);
+        click(&mut runtime, &menu_a);
+        click(&mut runtime, "broadcast-remove");
+        assert_eq!(runtime.state.audio.broadcast.entries.len(), 3);
+        assert!(runtime.state.audio.broadcast.pending_removal == Some(Removal::Track(a)));
+        click(&mut runtime, "broadcast-remove-confirm");
+        assert!(local_file.is_file());
+        let reopened = App::new(catalog::open(&db_path));
+        assert_eq!(reopened.audio.broadcast.entries.len(), 2);
+        assert_eq!(reopened.audio.broadcast.entries[0].id, b);
+        assert_eq!(reopened.audio.broadcast.seconds[1], 3);
+        assert!(reopened.audio.broadcast.auto_cortina);
+        assert!(!reopened.audio.broadcast.trim_silence);
+        assert_eq!(reopened.audio.broadcast.seconds[2], 31);
+        assert!(reopened.audio.broadcast.history.sets.is_empty());
+    }
+}

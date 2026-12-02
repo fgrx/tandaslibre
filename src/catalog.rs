@@ -1,0 +1,1227 @@
+use crate::i18n::Language;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+
+pub(crate) const SHIPPED_DATABASE: &[u8] = include_bytes!("../tangodb.sqlite");
+
+pub struct Orchestra {
+    pub id: i64,
+    pub name: String,
+    pub count: usize,
+}
+
+pub struct Track {
+    pub id: i64,
+    pub(crate) audio: TrackAudio,
+    pub is_local: bool,
+    pub is_cortina: bool,
+    pub file_path: Option<PathBuf>,
+    pub rating: Option<u8>,
+    pub title: String,
+    pub artist: Option<String>,
+    pub date: String,
+    pub added_at: Option<String>,
+    pub year: Option<i32>,
+    pub track_type: String,
+    pub genre: Option<String>,
+    pub bpm: Option<f64>,
+    pub comments: Option<String>,
+    pub primary: String,
+    pub orchestras: Vec<i64>,
+    pub orchestra_names: Vec<String>,
+    pub singers: Vec<String>,
+    pub tags: Vec<String>,
+    pub search: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrackAudio {
+    pub(crate) gains: [i8; 3],
+    pub(crate) speed: u8,
+}
+
+impl Default for TrackAudio {
+    fn default() -> Self {
+        Self {
+            gains: [0; 3],
+            speed: crate::audio::NORMAL_SPEED,
+        }
+    }
+}
+
+impl TrackAudio {
+    fn read(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            gains: [row.get(offset)?, row.get(offset + 1)?, row.get(offset + 2)?],
+            speed: row.get(offset + 3)?,
+        })
+    }
+}
+
+impl Track {
+    pub(crate) fn credit(&self) -> &str {
+        self.artist
+            .as_deref()
+            .unwrap_or(if self.is_cortina { "" } else { &self.primary })
+    }
+
+    pub(crate) fn can_find_file(&self) -> bool {
+        self.file_path.is_some() || !key(&self.title).is_empty()
+    }
+}
+
+pub struct Catalog {
+    pub orchestras: Vec<Orchestra>,
+    pub tracks: Vec<Track>,
+    pub music_tracks: Vec<Track>,
+    pub years: (i32, i32),
+}
+
+impl Catalog {
+    pub(crate) fn find_track(&self, id: i64) -> Option<&Track> {
+        self.music_tracks
+            .iter()
+            .chain(&self.tracks)
+            .find(|track| track.id == id)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum PlaybackMode {
+    Preview,
+    Broadcast,
+}
+
+impl PlaybackMode {
+    pub const ALL: [Self; 2] = [Self::Preview, Self::Broadcast];
+
+    pub(crate) fn output_key(self) -> &'static str {
+        match self {
+            Self::Preview => "preview_output",
+            Self::Broadcast => "broadcast_output",
+        }
+    }
+
+    fn volume_key(self) -> &'static str {
+        match self {
+            Self::Preview => "preview_volume",
+            Self::Broadcast => "broadcast_volume",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    Database,
+    Music,
+    Cortinas,
+    Tandas,
+    Broadcast,
+}
+
+impl Tab {
+    pub const ALL: [Self; 5] = [
+        Self::Music,
+        Self::Cortinas,
+        Self::Tandas,
+        Self::Broadcast,
+        Self::Database,
+    ];
+
+    pub(crate) fn is_music_library(self) -> bool {
+        matches!(self, Self::Music | Self::Cortinas)
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Database => "database",
+            Self::Music => "music",
+            Self::Cortinas => "cortinas",
+            Self::Tandas => "tandas",
+            Self::Broadcast => "broadcast",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tab| tab.id() == id)
+    }
+}
+
+pub struct Settings {
+    pub(crate) db: Connection,
+    database_path: PathBuf,
+    music_directory: Option<PathBuf>,
+    audio_outputs: [Option<String>; 2],
+    audio_volumes: [u8; 2],
+    broadcast_eq: [i8; 3],
+    language: Language,
+    dark_mode: bool,
+    tab_order: [Tab; Tab::ALL.len()],
+}
+
+impl Settings {
+    pub(crate) fn reset_personal_data(&mut self) -> rusqlite::Result<Catalog> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "DELETE FROM playlist_folders;
+             DELETE FROM playlists WHERE NOT is_system;
+             DELETE FROM playlist_tracks WHERE playlist_id IN (
+                 SELECT id FROM playlists WHERE is_system AND name = 'broadcast'
+             );
+             DELETE FROM tandas;
+             DELETE FROM tracks WHERE is_user_track;",
+        )?;
+
+        // A retained catalogue track can reference a personal entry. Give required
+        // references their built-in defaults and unlink optional ones before deleting.
+        tx.execute(
+            "UPDATE tracks SET musical_type_id = (
+                 SELECT id FROM musical_types WHERE is_builtin AND name = ?1 COLLATE NOCASE
+             ) WHERE musical_type_id IN (SELECT id FROM musical_types WHERE NOT is_builtin)",
+            [crate::library::OTHER_TYPE],
+        )?;
+        tx.execute(
+            "UPDATE tracks SET primary_orchestra_id = (
+                 SELECT id FROM orchestras WHERE is_builtin AND name = ?1 COLLATE NOCASE
+             ) WHERE primary_orchestra_id IN (SELECT id FROM orchestras WHERE NOT is_builtin)",
+            [crate::library::UNKNOWN_ORCHESTRA],
+        )?;
+        tx.execute_batch(
+            "INSERT INTO track_orchestras (track_id, orchestra_id)
+             SELECT t.id, t.primary_orchestra_id FROM tracks t
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM track_orchestras link
+                 WHERE link.track_id = t.id AND link.orchestra_id = t.primary_orchestra_id
+             );
+             DELETE FROM track_orchestras
+             WHERE orchestra_id IN (SELECT id FROM orchestras WHERE NOT is_builtin);
+             DELETE FROM track_singers
+             WHERE singer_id IN (SELECT id FROM singers WHERE NOT is_builtin);
+             DELETE FROM track_tags
+             WHERE tag_id IN (SELECT id FROM tags WHERE NOT is_builtin);",
+        )?;
+        for kind in crate::reference_data::Kind::ALL {
+            tx.execute(
+                &format!("DELETE FROM {} WHERE NOT is_builtin", kind.table()),
+                [],
+            )?;
+        }
+
+        let catalog = read(&tx)?;
+        tx.commit()?;
+        Ok(catalog)
+    }
+
+    pub(crate) fn set_track_rating(&self, track: i64, rating: Option<u8>) -> rusqlite::Result<()> {
+        let changed = self.db.execute(
+            "UPDATE tracks SET rating = ?2 WHERE id = ?1 AND is_local = 1",
+            params![track, rating],
+        )?;
+        if changed == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn track_audio(&self, id: i64) -> rusqlite::Result<TrackAudio> {
+        self.db.query_row(
+            "SELECT eq_bass, eq_mid, eq_treble, playback_speed FROM tracks WHERE id = ?1",
+            [id],
+            |row| TrackAudio::read(row, 0),
+        )
+    }
+
+    pub(crate) fn set_track_audio(&self, id: i64, audio: TrackAudio) -> rusqlite::Result<()> {
+        let [bass, mid, treble] = audio.gains;
+        let tx = self.db.unchecked_transaction()?;
+        let updated = tx.execute(
+            "UPDATE tracks SET eq_bass = ?2, eq_mid = ?3, eq_treble = ?4, playback_speed = ?5 WHERE id = ?1",
+            params![id, bass, mid, treble, audio.speed],
+        )?;
+        if updated == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        tx.execute(
+            "UPDATE playlist_tracks SET has_broadcast_speed_override = 0
+             WHERE track_id = ?1 AND has_broadcast_speed_override AND playlist_id = (
+                 SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1
+             )",
+            [id],
+        )?;
+        tx.commit()
+    }
+
+    pub(crate) fn has_track_speed_override(&self, id: i64) -> rusqlite::Result<bool> {
+        self.db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id
+             WHERE pt.track_id = ?1 AND pt.has_broadcast_speed_override AND p.is_system AND p.name = 'broadcast')",
+            [id],
+            |row| row.get(0),
+        )
+    }
+
+    pub(crate) fn set_tanda_eq(
+        &self,
+        id: i64,
+        [bass, mid, treble]: [i8; 3],
+    ) -> rusqlite::Result<Vec<i64>> {
+        // A single UPDATE is atomic and uses the current membership in SQLite.
+        let changed = self
+            .db
+            .prepare(
+                "UPDATE tracks SET eq_bass = ?2, eq_mid = ?3, eq_treble = ?4
+                 WHERE id IN (SELECT track_id FROM tanda_tracks WHERE tanda_id = ?1)
+                 RETURNING id",
+            )?
+            .query_map(params![id, bass, mid, treble], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if changed.is_empty() {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn tanda_eq_values(&self, id: i64) -> rusqlite::Result<Vec<[i8; 3]>> {
+        self.db
+            .prepare(
+                "SELECT DISTINCT t.eq_bass, t.eq_mid, t.eq_treble FROM tanda_tracks tt
+                 JOIN tracks t ON t.id = tt.track_id WHERE tt.tanda_id = ?1",
+            )?
+            .query_map([id], |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?]))?
+            .collect()
+    }
+
+    pub(crate) fn refresh_local_tracks(&self, catalog: &mut Catalog) -> rusqlite::Result<()> {
+        let local_ids = self
+            .db
+            .prepare("SELECT id FROM tracks WHERE is_user_track = 0 AND is_local = 1")?
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<Result<HashSet<_>, _>>()?;
+        catalog.music_tracks = read_tracks(&self.db, true)?;
+        for track in &mut catalog.tracks {
+            track.is_local = local_ids.contains(&track.id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        self.db.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn language(&self) -> Language {
+        self.language
+    }
+
+    pub fn set_language(&mut self, language: Language) -> rusqlite::Result<()> {
+        self.write("language", language.code())?;
+        self.language = language;
+        Ok(())
+    }
+
+    pub fn dark_mode(&self) -> bool {
+        self.dark_mode
+    }
+
+    pub fn set_dark_mode(&mut self, enabled: bool) -> rusqlite::Result<()> {
+        self.write("dark_mode", if enabled { "true" } else { "false" })?;
+        self.dark_mode = enabled;
+        Ok(())
+    }
+
+    pub fn tab_order(&self) -> [Tab; Tab::ALL.len()] {
+        self.tab_order
+    }
+
+    pub fn move_tab(&mut self, tab: Tab, to: usize) -> rusqlite::Result<()> {
+        let mut order = self.tab_order;
+        let from = order.iter().position(|item| *item == tab).unwrap();
+        if to >= order.len() || from == to {
+            return Ok(());
+        }
+        if from < to {
+            order[from..=to].rotate_left(1);
+        } else {
+            order[to..=from].rotate_right(1);
+        }
+        self.write("tab_order", &order.map(Tab::id).join(","))?;
+        self.tab_order = order;
+        Ok(())
+    }
+
+    pub fn music_directory(&self) -> Option<&Path> {
+        self.music_directory.as_deref()
+    }
+
+    pub fn database_path(&self) -> &Path {
+        &self.database_path
+    }
+
+    pub fn set_music_directory(&mut self, directory: PathBuf) -> Result<(), Box<dyn Error>> {
+        let value = directory.to_str().ok_or(self.language.tr(
+            "The path is not valid UTF-8.",
+            "Le chemin n’est pas du texte UTF-8.",
+            "La ruta no es texto UTF-8 válido.",
+        ))?;
+        self.write("music_directory", value)?;
+        self.music_directory = Some(directory);
+        Ok(())
+    }
+
+    pub fn audio_output(&self, mode: PlaybackMode) -> Option<&str> {
+        self.audio_outputs[mode as usize].as_deref()
+    }
+
+    pub(crate) fn audio_volume(&self, mode: PlaybackMode) -> u8 {
+        self.audio_volumes[mode as usize]
+    }
+
+    pub(crate) fn set_audio_volume(
+        &mut self,
+        mode: PlaybackMode,
+        value: u8,
+        done: bool,
+    ) -> rusqlite::Result<()> {
+        self.audio_volumes[mode as usize] = value;
+        if done {
+            self.write(mode.volume_key(), &value.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn broadcast_eq(&self) -> [i8; 3] {
+        self.broadcast_eq
+    }
+
+    pub(crate) fn set_broadcast_eq(&mut self, gains: [i8; 3], done: bool) -> rusqlite::Result<()> {
+        self.broadcast_eq = gains;
+        if done {
+            let [bass, mid, treble] = gains;
+            self.write("broadcast_eq", &format!("{bass},{mid},{treble}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn set_audio_output(
+        &mut self,
+        mode: PlaybackMode,
+        device_id: Option<String>,
+    ) -> rusqlite::Result<()> {
+        let key = mode.output_key();
+        if let Some(id) = &device_id {
+            self.write(key, id)?;
+        } else {
+            self.db
+                .execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        }
+        self.audio_outputs[mode as usize] = device_id;
+        Ok(())
+    }
+}
+
+pub fn key(text: &str) -> String {
+    text.nfkd()
+        .filter(|&c| !is_combining_mark(c) && c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .replace('œ', "oe")
+        .replace('æ', "ae")
+        .replace('ß', "ss")
+}
+
+pub(crate) fn search_words(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(key)
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+pub fn youtube(track: &Track) -> url::Url {
+    let mut url = url::Url::parse("https://www.youtube.com/results").unwrap();
+    url.query_pairs_mut().append_pair(
+        "search_query",
+        &format!("{} {}", track.credit(), track.title),
+    );
+    url
+}
+
+pub fn spotify(track: &Track) -> url::Url {
+    let mut url = url::Url::parse("https://open.spotify.com/search").unwrap();
+    url.path_segments_mut()
+        .unwrap()
+        .push(&format!("{} {}", track.credit(), track.title));
+    url
+}
+
+pub fn load(path: Option<PathBuf>) -> Result<(Catalog, Settings), Box<dyn Error>> {
+    let path = match path {
+        Some(path) => path,
+        None => {
+            let project = directories::ProjectDirs::from("", "", "TangoDB")
+                .ok_or("Could not find the user data directory.")?;
+            let directory = project.data_local_dir();
+            let path = directory.join("tangodb.sqlite");
+            if !path.try_exists()? {
+                fs::create_dir_all(directory)?;
+                let mut file = tempfile::NamedTempFile::new_in(directory)?;
+                file.write_all(SHIPPED_DATABASE)?;
+                file.as_file().sync_all()?;
+                // A second instance may have installed the same catalogue in the meantime.
+                match file.persist_noclobber(&path) {
+                    Ok(_) => {}
+                    Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            path
+        }
+    };
+    open(&path)
+}
+
+pub(crate) fn connect(path: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    Ok(db)
+}
+
+pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
+    let path = std::path::absolute(path)?;
+    let mut db = connect(&path)?;
+    if db.is_readonly("main")? {
+        return Err(format!("{} is read-only; settings cannot be saved.", path.display()).into());
+    }
+    migrate(&mut db)?;
+    let catalog = read(&db)?;
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS settings (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)",
+        [],
+    )?;
+    let read_setting = |key| {
+        db.query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()
+    };
+    let music_directory = read_setting("music_directory")?.map(PathBuf::from);
+    let audio_outputs = [
+        read_setting(PlaybackMode::Preview.output_key())?,
+        read_setting(PlaybackMode::Broadcast.output_key())?,
+    ];
+    let read_volume = |mode: PlaybackMode| -> rusqlite::Result<u8> {
+        Ok(read_setting(mode.volume_key())?
+            .and_then(|value| value.parse::<u8>().ok())
+            .filter(|&value| value <= 100)
+            .unwrap_or(100))
+    };
+    let audio_volumes = [
+        read_volume(PlaybackMode::Preview)?,
+        read_volume(PlaybackMode::Broadcast)?,
+    ];
+    let mut broadcast_eq = [0; 3];
+    if let Some(value) = read_setting("broadcast_eq")? {
+        for (gain, value) in broadcast_eq.iter_mut().zip(value.split(',')) {
+            if let Ok(value) = value.parse::<i8>() {
+                *gain = value.clamp(-crate::equalizer::MAX_GAIN, crate::equalizer::MAX_GAIN);
+            }
+        }
+    }
+    let language = read_setting("language")?
+        .as_deref()
+        .and_then(Language::from_code)
+        .unwrap_or_default();
+    let dark_mode = read_setting("dark_mode")?.as_deref() == Some("true");
+    let mut tab_order = Tab::ALL;
+    if let Some(value) = read_setting("tab_order")? {
+        // Ignore unknown and duplicate IDs. Tabs absent from older settings stay at the end.
+        let mut next = 0;
+        for tab in value.split(',').filter_map(Tab::from_id) {
+            if let Some(offset) = tab_order[next..].iter().position(|item| *item == tab) {
+                tab_order[next..=next + offset].rotate_right(1);
+                next += 1;
+            }
+        }
+    }
+    Ok((
+        catalog,
+        Settings {
+            db,
+            database_path: path,
+            music_directory,
+            audio_outputs,
+            audio_volumes,
+            broadcast_eq,
+            language,
+            dark_mode,
+            tab_order,
+        },
+    ))
+}
+
+fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
+    let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (has_legacy_user_track, has_user_track, has_local_storage_flag) = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'isUserTrack'),
+                EXISTS (SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'is_user_track'),
+                EXISTS (SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'is_local')",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, bool>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        },
+    )?;
+    if has_legacy_user_track {
+        transaction.execute(
+            "ALTER TABLE tracks RENAME COLUMN isUserTrack TO is_user_track",
+            [],
+        )?;
+    } else if !has_user_track {
+        transaction.execute_batch(include_str!("track_metadata.sql"))?;
+    }
+    if !has_local_storage_flag {
+        transaction.execute_batch(include_str!("track_local_storage.sql"))?;
+    }
+    let (has_cortina, has_artist): (bool, bool) = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'is_cortina'),
+                EXISTS (SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'artist')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if !has_cortina {
+        transaction.execute(
+            "ALTER TABLE tracks ADD COLUMN is_cortina INTEGER NOT NULL DEFAULT 0
+                CHECK (is_cortina IN (0, 1))",
+            [],
+        )?;
+    }
+    if !has_artist {
+        transaction.execute("ALTER TABLE tracks ADD COLUMN artist TEXT", [])?;
+    }
+    let (has_legacy_genres, has_musical_types): (bool, bool) = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'musical_genres'),
+                EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'musical_types')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if has_legacy_genres {
+        transaction.execute_batch(include_str!("track_details.sql"))?;
+    }
+    if (has_legacy_genres || has_musical_types)
+        && !crate::reference_data::Kind::MusicalType.has_origin(&transaction)?
+        && transaction.query_row(
+            "SELECT EXISTS (SELECT 1 FROM musical_types WHERE trim(name) = 'Cortina' COLLATE NOCASE)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        transaction.execute_batch(include_str!("cortina_status.sql"))?;
+    }
+    let (has_tandas, has_tanda_orchestra, has_tanda_date): (bool, bool, bool) = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'tandas'),
+                EXISTS (SELECT 1 FROM pragma_table_info('tandas') WHERE name = 'primary_orchestra_id'),
+                EXISTS (SELECT 1 FROM pragma_table_info('tandas') WHERE name = 'created_at')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if has_tandas && !has_tanda_orchestra {
+        transaction.execute(
+            "ALTER TABLE tandas ADD COLUMN primary_orchestra_id INTEGER
+             REFERENCES orchestras(id) ON DELETE SET NULL",
+            [],
+        )?;
+    }
+    if has_tandas && !has_tanda_date {
+        transaction.execute("ALTER TABLE tandas ADD COLUMN created_at TEXT", [])?;
+    }
+    transaction.execute_batch(include_str!("playlists.sql"))?;
+    let has_playlist_metadata = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlists') WHERE name = 'is_system')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_playlist_metadata {
+        transaction.execute_batch(include_str!("playlist_metadata.sql"))?;
+    }
+    transaction.execute_batch(include_str!("playlist_folders.sql"))?;
+    let (has_playlist_order, has_playlist_description): (bool, bool) = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlists') WHERE name = 'sort_position'),
+                EXISTS (SELECT 1 FROM pragma_table_info('playlists') WHERE name = 'description')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if !has_playlist_order {
+        transaction.execute("ALTER TABLE playlists ADD COLUMN sort_position INTEGER", [])?;
+    }
+    if !has_playlist_description {
+        transaction.execute("ALTER TABLE playlists ADD COLUMN description TEXT", [])?;
+    }
+    let has_playlist_cortina = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlists') WHERE name = 'is_cortina')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_playlist_cortina {
+        transaction.execute_batch(include_str!("playlist_cortinas.sql"))?;
+    }
+    let has_folder_cortina = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlist_folders') WHERE name = 'is_cortina')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_folder_cortina {
+        crate::playlists::migrate_folder_types(&transaction)?;
+    }
+    let has_broadcast_details = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlist_tracks') WHERE name = 'broadcast_path')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_broadcast_details {
+        transaction.execute_batch(
+            "ALTER TABLE playlist_tracks ADD COLUMN broadcast_path TEXT;
+             ALTER TABLE playlist_tracks ADD COLUMN is_cortina INTEGER NOT NULL DEFAULT 0
+                 CHECK (is_cortina IN (0, 1));
+             ALTER TABLE playlist_tracks ADD COLUMN broadcast_played INTEGER NOT NULL DEFAULT 0
+                 CHECK (broadcast_played IN (0, 1));
+             UPDATE playlist_tracks AS entry SET broadcast_played = 1
+             WHERE EXISTS (
+                 SELECT 1 FROM playlists p JOIN playlist_tracks last ON last.playlist_id = p.id
+                 WHERE p.id = entry.playlist_id AND p.name = 'broadcast' AND p.is_system = 1
+                     AND last.is_last_track_played = 1 AND entry.position <= last.position
+             );",
+        )?;
+    }
+    let has_broadcast_speed = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlist_tracks') WHERE name = 'broadcast_speed')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_broadcast_speed {
+        transaction.execute_batch(
+            "ALTER TABLE playlist_tracks ADD COLUMN broadcast_speed INTEGER NOT NULL DEFAULT 100
+                 CHECK (broadcast_speed BETWEEN 80 AND 120);",
+        )?;
+    }
+    let has_speed_override = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlist_tracks') WHERE name = 'has_broadcast_speed_override')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_speed_override {
+        transaction.execute_batch(
+            "ALTER TABLE playlist_tracks ADD COLUMN has_broadcast_speed_override INTEGER NOT NULL DEFAULT 0
+                 CHECK (has_broadcast_speed_override IN (0, 1));
+             UPDATE playlist_tracks SET has_broadcast_speed_override = 1 WHERE broadcast_speed != 100;",
+        )?;
+    }
+    let has_tanda_start = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlist_tracks') WHERE name = 'broadcast_tanda_start')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_tanda_start {
+        transaction.execute_batch(
+            "ALTER TABLE playlist_tracks ADD COLUMN broadcast_tanda_start INTEGER NOT NULL DEFAULT 0
+                 CHECK (broadcast_tanda_start IN (0, 1));",
+        )?;
+    }
+    let has_track_audio = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'playback_speed')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_track_audio {
+        transaction.execute_batch(include_str!("track_audio.sql"))?;
+    } else if transaction.query_row(
+        "SELECT instr(sql, 'CHECK (playback_speed BETWEEN 80 AND 120)') > 0
+         FROM sqlite_schema WHERE type = 'table' AND name = 'tracks'",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        transaction.execute_batch(include_str!("track_speed_limit.sql"))?;
+    }
+    crate::reference_data::migrate(&transaction)?;
+    transaction.commit()
+}
+
+pub(crate) fn read(db: &Connection) -> rusqlite::Result<Catalog> {
+    let mut orchestras = db
+        .prepare(
+            "SELECT o.id,o.name FROM orchestras o
+             WHERE trim(o.name) != ?1 COLLATE NOCASE AND (o.ranking IS NOT NULL OR EXISTS (
+                 SELECT 1 FROM track_orchestras link JOIN tracks t ON t.id = link.track_id
+                 WHERE link.orchestra_id = o.id AND t.is_user_track = 0 AND t.is_cortina = 0
+             ))
+             ORDER BY ranking NULLS LAST,name COLLATE NOCASE,id",
+        )?
+        .query_map([crate::library::UNKNOWN_ORCHESTRA], |r| {
+            Ok(Orchestra {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                count: 0,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let tracks = read_tracks(db, false)?;
+    let mut counts = HashMap::new();
+    for id in tracks.iter().flat_map(|track| &track.orchestras) {
+        *counts.entry(*id).or_insert(0) += 1;
+    }
+    for orchestra in &mut orchestras {
+        orchestra.count = counts.get(&orchestra.id).copied().unwrap_or(0);
+    }
+    let years = tracks.iter().filter_map(|t| t.year);
+    let range = (years.clone().min().unwrap_or(0), years.max().unwrap_or(0));
+    Ok(Catalog {
+        orchestras,
+        tracks,
+        music_tracks: read_tracks(db, true)?,
+        years: range,
+    })
+}
+
+pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Result<Vec<Track>> {
+    let mut singers: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut q = db.prepare(
+        "SELECT ts.track_id, s.name FROM track_singers ts
+         JOIN singers s ON s.id = ts.singer_id JOIN tracks t ON t.id = ts.track_id
+         WHERE t.is_user_track = ?1 AND (NOT ?1 OR t.is_local = 1)
+         ORDER BY s.name",
+    )?;
+    for row in q.query_map([user_tracks], |r| Ok((r.get(0)?, r.get(1)?)))? {
+        let (track, name) = row?;
+        singers.entry(track).or_default().push(name);
+    }
+    let mut tags: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut q = db.prepare(
+        "SELECT link.track_id, tag.name FROM track_tags link
+         JOIN tags tag ON tag.id = link.tag_id JOIN tracks t ON t.id = link.track_id
+         WHERE t.is_user_track = ?1 AND (NOT ?1 OR t.is_local = 1)",
+    )?;
+    for row in q.query_map([user_tracks], |r| Ok((r.get(0)?, r.get(1)?)))? {
+        let (track, name) = row?;
+        tags.entry(track).or_default().push(name);
+    }
+    let mut links: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
+    let mut q = db.prepare(
+        "SELECT link.track_id, o.id, o.name FROM track_orchestras link
+         JOIN orchestras o ON o.id = link.orchestra_id JOIN tracks t ON t.id = link.track_id
+         WHERE t.is_user_track = ?1 AND (NOT ?1 OR t.is_local = 1)
+           AND t.is_cortina = 0 AND trim(o.name) != ?2 COLLATE NOCASE
+         ORDER BY o.id",
+    )?;
+    for row in q.query_map(
+        params![user_tracks, crate::library::UNKNOWN_ORCHESTRA],
+        |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))),
+    )? {
+        let (track, orchestra) = row?;
+        links.entry(track).or_default().push(orchestra);
+    }
+    let mut q = db.prepare("SELECT t.id,t.title,t.date,ty.name,o.name,t.is_local,
+            CASE WHEN ?1 THEN t.file_path END, t.rating, t.is_cortina, t.artist, t.genre,
+             t.bpm, t.comments, datetime(t.added_at), t.eq_bass, t.eq_mid, t.eq_treble, t.playback_speed
+         FROM tracks t
+        JOIN musical_types ty ON ty.id=t.musical_type_id JOIN orchestras o ON o.id=t.primary_orchestra_id
+        WHERE t.is_user_track = ?1 AND (NOT ?1 OR t.is_local = 1)
+        ORDER BY t.date IS NULL,t.date,t.title COLLATE NOCASE,t.id")?;
+    let mut tracks = Vec::new();
+    let mut rows = q.query([user_tracks])?;
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, i64>(0)?;
+        let title = row.get::<_, Option<String>>(1)?.unwrap_or_default();
+        let artist: Option<String> = row.get(9)?;
+        let date = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+        let year = date.get(..4).and_then(|v| v.parse().ok());
+        let (ids, names): (Vec<_>, Vec<_>) =
+            links.remove(&id).unwrap_or_default().into_iter().unzip();
+        let singers = singers.remove(&id).unwrap_or_default();
+        let tags = tags.remove(&id).unwrap_or_default();
+        let search = names
+            .iter()
+            .chain(&singers)
+            .chain(tags.iter().filter(|_| user_tracks))
+            .chain(std::iter::once(&title))
+            .chain(&artist)
+            .map(|s| key(s))
+            .collect::<Vec<_>>()
+            .join(" ");
+        tracks.push(Track {
+            id,
+            audio: TrackAudio::read(row, 14)?,
+            is_local: row.get(5)?,
+            is_cortina: row.get(8)?,
+            file_path: row
+                .get::<_, Option<String>>(6)?
+                .filter(|path| !path.trim().is_empty())
+                .map(PathBuf::from),
+            rating: row.get(7)?,
+            title,
+            artist,
+            date,
+            added_at: row.get(13)?,
+            year,
+            track_type: row.get(3)?,
+            genre: row.get(10)?,
+            bpm: row.get(11)?,
+            comments: row.get(12)?,
+            primary: row.get(4)?,
+            orchestras: ids,
+            orchestra_names: names,
+            singers,
+            tags,
+            search,
+        });
+    }
+    Ok(tracks)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_existing_playlists_and_creates_broadcast_once() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE tracks (
+                 id INTEGER PRIMARY KEY,
+                 is_cortina INTEGER NOT NULL DEFAULT 0
+             ) STRICT;
+             INSERT INTO tracks (id, is_cortina) VALUES (1, 0), (2, 1);",
+        )
+        .unwrap();
+        db.execute_batch(include_str!("playlists.sql")).unwrap();
+        db.execute_batch(include_str!("playlist_folders.sql"))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO playlists (id, name) VALUES (1, 'Soirée'), (2, 'Cortinas'), (3, 'Empty');
+             INSERT INTO playlist_tracks (playlist_id, position, track_id)
+             VALUES (1, 1, 1), (1, 2, 2), (2, 1, 2);
+             INSERT INTO playlist_folders (id, name)
+             VALUES (1, 'Mixed'), (2, 'Cortinas only'), (3, 'Empty'), (4, 'Music only');
+             INSERT INTO playlist_folder_playlists (folder_id, playlist_id)
+             VALUES (1, 1), (1, 2), (2, 2), (4, 1);",
+        )
+        .unwrap();
+
+        migrate(&mut db).unwrap();
+        migrate(&mut db).unwrap();
+
+        let broadcast_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM playlists
+                 WHERE name = 'broadcast' AND is_system = 1 AND created_at = updated_at",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(broadcast_count, 1);
+        let original_track_kept: bool = db
+            .query_row(
+                "SELECT track_id = 1 AND is_system = 0 AND is_last_track_played = 0
+                 FROM playlist_tracks WHERE playlist_id = 1 AND position = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(original_track_kept);
+        let types = db
+            .prepare("SELECT is_cortina FROM playlists ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, bool>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(types, [false, true, false, false]);
+        let folders = db
+            .prepare(
+                "SELECT f.id, f.name, f.is_cortina, pf.playlist_id FROM playlist_folders f
+                 LEFT JOIN playlist_folder_playlists pf ON pf.folder_id = f.id ORDER BY f.id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<(i64, String, bool, Option<i64>)>>>()
+            .unwrap();
+        assert_eq!(
+            folders,
+            [
+                (1, "Mixed".into(), false, Some(1)),
+                (2, "Cortinas only".into(), true, Some(2)),
+                (3, "Empty".into(), false, None),
+                (4, "Music only".into(), false, Some(1)),
+                (5, "Mixed".into(), true, Some(2)),
+            ]
+        );
+        for sql in [
+            "INSERT INTO playlist_folder_playlists VALUES (3, 2)",
+            "UPDATE playlist_folder_playlists SET folder_id = 3 WHERE folder_id = 2",
+            "UPDATE playlist_folders SET is_cortina = 0 WHERE id = 2",
+            "UPDATE playlists SET is_cortina = 0 WHERE id = 2",
+        ] {
+            assert!(db.execute(sql, []).is_err());
+        }
+        assert!(db
+            .execute(
+                "INSERT INTO playlist_tracks (playlist_id, position, track_id) VALUES (2, 2, 1)",
+                [],
+            )
+            .is_err());
+        assert!(db
+            .execute("UPDATE tracks SET is_cortina = 0 WHERE id = 2", [])
+            .is_err());
+    }
+
+    #[test]
+    fn migrates_track_metadata_without_inventing_addition_dates() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE tracks (id INTEGER PRIMARY KEY) STRICT;
+             INSERT INTO tracks (id) VALUES (1);",
+        )
+        .unwrap();
+
+        migrate(&mut db).unwrap();
+        migrate(&mut db).unwrap();
+
+        let existing_track_has_defaults = db
+            .query_row(
+                "SELECT bpm IS NULL AND play_count = 0 AND added_at IS NULL
+                        AND last_played_at IS NULL AND file_path IS NULL AND is_user_track = 0
+                          AND is_local = 0 AND is_cortina = 0 AND artist IS NULL
+                          AND eq_bass = 0 AND eq_mid = 0 AND eq_treble = 0 AND playback_speed = 100
+                 FROM tracks WHERE id = 1",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap();
+        assert!(existing_track_has_defaults);
+
+        db.execute(
+            "INSERT INTO tracks (id, bpm, is_user_track) VALUES (2, 62.5, 1)",
+            [],
+        )
+        .unwrap();
+        let added_at = db
+            .query_row("SELECT added_at FROM tracks WHERE id = 2", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap();
+        assert_eq!(added_at.len(), 19);
+    }
+
+    #[test]
+    fn raises_the_saved_speed_limit_without_resetting_existing_values() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute("CREATE TABLE tracks (id INTEGER PRIMARY KEY) STRICT", [])
+            .unwrap();
+        db.execute_batch(include_str!("track_audio.sql")).unwrap();
+        db.execute_batch(
+            "ALTER TABLE tracks DROP COLUMN playback_speed;
+             ALTER TABLE tracks ADD COLUMN playback_speed INTEGER NOT NULL DEFAULT 100
+                 CHECK (playback_speed BETWEEN 80 AND 120);
+             INSERT INTO tracks (id, playback_speed) VALUES (1, 117);",
+        ).unwrap();
+
+        migrate(&mut db).unwrap();
+        let speed = |db: &Connection| {
+            db.query_row("SELECT playback_speed FROM tracks WHERE id = 1", [], |row| {
+                row.get::<_, u8>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(speed(&db), 117);
+        db.execute("UPDATE tracks SET playback_speed = 130", [])
+            .unwrap();
+        assert!(db.execute("UPDATE tracks SET playback_speed = 131", []).is_err());
+        assert!(db.execute("UPDATE tracks SET playback_speed = 79", []).is_err());
+        migrate(&mut db).unwrap();
+        assert_eq!(speed(&db), 130);
+    }
+
+    #[test]
+    fn opens_bundled_catalog_without_losing_associations() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tangodb.sqlite");
+        let connection =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let db = read(&connection).unwrap();
+        assert!(!db.tracks.is_empty());
+        let rankings = connection
+            .prepare("SELECT id, coalesce(ranking, 6) FROM orchestras")
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, u8>(1)?)))
+            .unwrap()
+            .collect::<Result<HashMap<_, _>, _>>()
+            .unwrap();
+        assert!(db.orchestras.iter().map(|o| rankings[&o.id]).is_sorted());
+        assert!(db.tracks.iter().all(|t| !t.orchestras.is_empty()));
+        assert_eq!(
+            db.orchestras.iter().map(|o| o.count).sum::<usize>(),
+            db.tracks.iter().map(|t| t.orchestras.len()).sum::<usize>()
+        );
+        assert!(db.tracks.iter().any(|t| t.singers.len() > 1));
+        assert!(db.tracks.iter().any(|t| t.singers.is_empty()));
+    }
+
+    #[test]
+    fn excludes_user_tracks_from_the_catalog_and_orchestra_counts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalogue.sqlite");
+        fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        let original = read(&connection).unwrap();
+        let id = connection
+            .query_row("SELECT min(id) FROM tracks", [], |row| row.get::<_, i64>(0))
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE tracks SET is_user_track = 1, title = 'Private test track' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "ALTER TABLE tracks RENAME COLUMN is_user_track TO isUserTrack",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+
+        let (db, _) = open(&path).unwrap();
+        assert_eq!(db.tracks.len(), original.tracks.len() - 1);
+        assert!(db.tracks.iter().all(|t| t.title != "Private test track"));
+        assert_eq!(
+            db.orchestras.iter().map(|o| o.count).sum::<usize>(),
+            db.tracks.iter().map(|t| t.orchestras.len()).sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn migrates_existing_catalog_and_restores_audio_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalogue.sqlite");
+        fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+
+        let legacy = connect(&path).unwrap();
+        legacy.execute_batch(
+            "BEGIN;
+             DROP INDEX musical_type_unique_name;
+             ALTER TABLE musical_types RENAME TO musical_genres;
+             CREATE UNIQUE INDEX musical_genre_unique_name ON musical_genres(trim(name) COLLATE NOCASE);
+             ALTER TABLE tracks RENAME COLUMN musical_type_id TO musical_genre_id;
+             ALTER TABLE tandas RENAME COLUMN musical_type_id TO musical_genre_id;
+             ALTER TABLE tracks DROP COLUMN genre;
+             ALTER TABLE tracks DROP COLUMN comments;
+             UPDATE tracks SET is_cortina = 1 WHERE id = 1;
+             INSERT INTO musical_genres (name) VALUES ('Cortina');
+             UPDATE tracks SET musical_genre_id = (
+                 SELECT id FROM musical_genres WHERE name = 'Cortina'
+             ) WHERE id = 2;
+             COMMIT;",
+        ).unwrap();
+        let former_artist: String = legacy.query_row(
+            "SELECT o.name FROM tracks t JOIN orchestras o ON o.id = t.primary_orchestra_id WHERE t.id = 1",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        drop(legacy);
+
+        let (catalog, mut settings) = open(&path).unwrap();
+        let cortina = catalog.tracks.iter().find(|track| track.id == 1).unwrap();
+        assert!(cortina.is_cortina);
+        assert_eq!(cortina.track_type, "Tango");
+        assert_eq!(cortina.genre, None);
+        assert_eq!(cortina.credit(), former_artist);
+        assert!(cortina.orchestras.is_empty());
+        let legacy_cortina = catalog.tracks.iter().find(|track| track.id == 2).unwrap();
+        assert!(legacy_cortina.is_cortina);
+        assert_eq!(legacy_cortina.track_type, "Other");
+        assert!(!settings
+            .db
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap());
+        assert_eq!(settings.music_directory(), None);
+        assert_eq!(settings.audio_output(PlaybackMode::Preview), None);
+        assert_eq!(settings.audio_output(PlaybackMode::Broadcast), None);
+        settings
+            .set_music_directory(directory.path().join("Son"))
+            .unwrap();
+        let music = directory.path().join("Bibliothèque musicale");
+        settings.set_music_directory(music.clone()).unwrap();
+        settings
+            .set_audio_output(PlaybackMode::Preview, Some("host:casque".into()))
+            .unwrap();
+        settings
+            .set_audio_output(PlaybackMode::Broadcast, Some("host:sono".into()))
+            .unwrap();
+        settings
+            .db
+            .execute_batch(
+                "INSERT INTO musical_types (name) VALUES ('Cortina');
+             UPDATE tracks SET genre = 'Soul',
+                musical_type_id = (SELECT id FROM musical_types WHERE name = 'Cortina')
+             WHERE id = 1;",
+            )
+            .unwrap();
+        drop(settings);
+
+        let (reopened, mut settings) = open(&path).unwrap();
+        let cortina = reopened.tracks.iter().find(|track| track.id == 1).unwrap();
+        assert!(cortina.is_cortina);
+        assert_eq!(cortina.track_type, "Cortina");
+        assert_eq!(cortina.genre.as_deref(), Some("Soul"));
+        assert!(settings
+            .db
+            .prepare("SELECT 1 FROM musical_types WHERE name = 'Cortina' AND NOT is_builtin")
+            .unwrap()
+            .exists([])
+            .unwrap());
+        assert_eq!(settings.music_directory(), Some(music.as_path()));
+        assert_eq!(catalog.tracks.len(), reopened.tracks.len());
+        assert_eq!(
+            settings.audio_output(PlaybackMode::Preview),
+            Some("host:casque")
+        );
+        assert_eq!(
+            settings.audio_output(PlaybackMode::Broadcast),
+            Some("host:sono")
+        );
+        settings
+            .set_audio_output(PlaybackMode::Preview, None)
+            .unwrap();
+        drop(settings);
+
+        let (_, settings) = open(&path).unwrap();
+        assert_eq!(settings.audio_output(PlaybackMode::Preview), None);
+        assert_eq!(
+            settings.audio_output(PlaybackMode::Broadcast),
+            Some("host:sono")
+        );
+    }
+}
