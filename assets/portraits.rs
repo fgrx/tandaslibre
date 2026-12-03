@@ -30,4 +30,12 @@
     (11, include_bytes!("11.jpg")),
     (15, include_bytes!("15.jpg")),
     (35, include_bytes!("35.jpg")),
+    (5, include_bytes!("5.jpg")),
+    (16, include_bytes!("16.jpg")),
+    (18, include_bytes!("18.jpg")),
+    (24, include_bytes!("24.jpg")),
+    (25, include_bytes!("25.jpg")),
+    (29, include_bytes!("29.jpg")),
+    (37, include_bytes!("37.jpg")),
+    (38, include_bytes!("38.jpg")),
 ]

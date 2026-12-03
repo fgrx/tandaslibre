@@ -1,3 +1,5 @@
+mod appearance;
+mod appearance_ui;
 mod audio;
 mod audio_ui;
 mod broadcast;
@@ -9,6 +11,8 @@ mod equalizer;
 mod fullscreen_macos;
 mod i18n;
 mod library;
+mod library_repair;
+mod library_repair_ui;
 mod mixxx;
 mod music_ui;
 mod playlist_import;
@@ -21,11 +25,14 @@ mod track_edit;
 mod track_import;
 mod ui;
 
+const APP_NAME: &str = "Tandas Libre";
+const APP_LOGO: &[u8] = include_bytes!("../assets/tands-libre.png");
+
 fn main() {
     diagnostics::info(
         "app",
         format_args!(
-            "TangoDB {} started on {}",
+            "{APP_NAME} {} started on {}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS
         ),
@@ -40,6 +47,9 @@ fn main() {
         Err(error) => diagnostics::failure("catalog", "Catalog open failed", error.as_ref()),
     }
     let app = ui::App::new(catalog);
+    if rune::set_app_icon(APP_LOGO).is_err() {
+        diagnostics::error("app", "Could not load the app icon");
+    }
     rune::App::new(ui::spec())
         .color_scheme(app.color_scheme())
         .chrome(rune::Chrome {

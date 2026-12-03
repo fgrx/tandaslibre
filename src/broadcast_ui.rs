@@ -8,7 +8,7 @@ use crate::{
     ui::{self, App, BROADCAST_TAB_ICON, HEADPHONES_ICON},
 };
 use rune::{
-    canvas_with, col, color::hex, el, icon, row, text, Cursor, Cx, Drag, El, FileDialogOptions,
+    canvas_with, col, el, icon, row, text, Cursor, Cx, Drag, El, FileDialogOptions,
     Icon, Live, Phase, Pick, ScrollSpec, Shape, TextStyle, Tx,
 };
 use rune_kit::{
@@ -24,8 +24,11 @@ mod graph;
 
 const LIST: &str = "broadcast-list";
 const PLAYER: &str = "broadcast-player";
+const PLAYER_ROW: &str = "broadcast-player-row";
 pub(crate) const TRANSPORT_CONTROLS: &str = "broadcast-transport-controls";
-const PLAYER_INSET: f32 = 10.0;
+const PLAYER_HORIZONTAL_INSET: f32 = 10.0;
+const PLAYER_ARTWORK_SIZE: f32 = 64.0;
+const PLAYER_MIN_BODY_WIDTH: f32 = 260.0;
 const STOP_ICON: Icon = Icon::svg(
     "broadcast-stop-icon",
     r#"<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></svg>"#,
@@ -90,9 +93,9 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     let content = if queue.entries.is_empty() {
         col().w_full().child(ui::copy(
             lang.tr(
-                "Use Add to Broadcast in Tango Music or Discover to add tracks.",
-                "Utilisez Ajouter à la diffusion dans Tango Music ou Discover pour ajouter des morceaux.",
-                "Usa Añadir a la difusión en Tango Music o Discover para añadir temas.",
+                "Use Add to Broadcast in Tangos or Discover to add tracks.",
+                "Utilisez Ajouter à la diffusion dans Tangos ou Découverte pour ajouter des morceaux.",
+                "Usa Añadir a la difusión en Tangos o Descubrir para añadir temas.",
             ),
             kit,
         ))
@@ -132,7 +135,6 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
                 .min_h(0.0)
                 .gap(10.0)
                 .child(player(app, cx))
-                .child(controls(app))
                 .children(
                     queue
                         .error
@@ -439,12 +441,19 @@ fn player(app: &App, cx: &Cx<App>) -> El {
         Transport::Idle | Transport::PausedGap(_) => "",
     };
     let playing = queue.playback.playing.as_ref();
+    let width = cx.layout_size(PLAYER_ROW).map_or(386.0, |size| size[0]);
+    let artwork = current
+        .filter(|_| width >= PLAYER_MIN_BODY_WIDTH + PLAYER_ARTWORK_SIZE)
+        .and_then(|entry| app.player_artwork(entry.orchestra_id, entry.cortina));
+    let body_width = width - artwork.as_ref().map_or(0.0, |_| PLAYER_ARTWORK_SIZE);
     let mut body = col()
         .key(PLAYER)
-        .w_full()
-        .padding(PLAYER_INSET)
-        .gap(6.0)
-        .fill(kit.c.layer_01)
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .px(PLAYER_HORIZONTAL_INSET)
+        .py(4.0)
+        .gap(3.0)
         .child(
             row()
                 .center_y()
@@ -457,17 +466,25 @@ fn player(app: &App, cx: &Cx<App>) -> El {
                         .gap(2.0)
                         .child(
                             text(title)
-                                .font(TextStyle::new(19.0, 700.0))
+                                .font(TextStyle::new(17.0, 700.0))
                                 .color(kit.c.text_base)
                                 .truncate(),
                         )
                         .children((!status.is_empty()).then(|| {
                             text(status)
-                                .font(kit.ty.ui)
+                                .font(kit.ty.ui_compact)
                                 .color(kit.c.text_muted)
                                 .truncate()
                         })),
-                ),
+                )
+                .children(current.map(|entry| {
+                    track_button(
+                        app,
+                        entry.track,
+                        "broadcast-player-track-audio",
+                        ControlSize::Regular,
+                    )
+                })),
         );
     if let (Some(id), Some(playing)) = (queue.current(), playing) {
         let position = queue.scrub_position.unwrap_or_else(|| playing.position());
@@ -476,67 +493,99 @@ fn player(app: &App, cx: &Cx<App>) -> El {
         let progress = duration.map_or(0.0, |duration| {
             (position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) as f32
         });
-        body = body.child(waveform(app, Some(progress)));
+        let clock = match duration {
+            Some(duration) => format!("{clock} / {}", timestamp(duration)),
+            None => clock,
+        };
+        // Keep the clock beside the timeline so the transport fits without an extra row.
+        const CLOCK_WIDTH: f32 = 88.0;
+        const TIMELINE_GAP: f32 = 8.0;
+        let mut timeline = col()
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(waveform(app, Some(progress)));
         if let Some(duration) = duration {
-            let clock = format!("{clock} / {}", timestamp(duration));
-            let width = cx.layout_size(PLAYER).map_or(386.0, |size| size[0]) - 2.0 * PLAYER_INSET;
-            body = body
-                .child(
-                    Slider::new("broadcast-seek", progress)
-                        .width(width)
-                        .control_size(ControlSize::Mini)
-                        .label(lang.tr(
-                            "Playback position",
-                            "Position de lecture",
-                            "Posición de reproducción",
-                        ))
-                        .hide_label()
-                        .value_text(&clock)
-                        .disabled(queue.playback.output_failed())
-                        .on_change_tx(move |app: &mut App, fraction, done, tx| {
-                            app.audio.broadcast.scrub(
-                                id,
-                                duration.mul_f64(fraction.into()),
-                                done,
-                                lang,
-                                tx,
-                            );
-                        })
-                        .build(kit),
-                )
-                .child(text(clock).font(kit.ty.ui).color(kit.c.text_muted));
-        } else {
-            body = body.child(text(clock).font(kit.ty.ui).color(kit.c.text_muted));
+            let seek_width =
+                body_width - 2.0 * PLAYER_HORIZONTAL_INSET - CLOCK_WIDTH - TIMELINE_GAP;
+            timeline = timeline.child(
+                Slider::new("broadcast-seek", progress)
+                    .width(seek_width.max(1.0))
+                    .control_size(ControlSize::Mini)
+                    .label(lang.tr(
+                        "Playback position",
+                        "Position de lecture",
+                        "Posición de reproducción",
+                    ))
+                    .hide_label()
+                    .value_text(&clock)
+                    .disabled(queue.playback.output_failed())
+                    .on_change_tx(move |app: &mut App, fraction, done, tx| {
+                        app.audio.broadcast.scrub(
+                            id,
+                            duration.mul_f64(fraction.into()),
+                            done,
+                            lang,
+                            tx,
+                        );
+                    })
+                    .build(kit),
+            );
         }
+        body = body.child(
+            row().center_y().gap(TIMELINE_GAP).child(timeline).child(
+                text(clock)
+                    .font(kit.ty.ui)
+                    .color(kit.c.text_muted)
+                    .align(rune::Align::End)
+                    .w(CLOCK_WIDTH)
+                    .truncate(),
+            ),
+        );
     } else {
         body = body.child(waveform(app, None));
     }
-    body.child(
+    let volume = volume_control(app, PlaybackMode::Broadcast);
+    // Reserve room for both groups even when the player's artwork is visible.
+    let toolbar = if width >= 520.0 {
         row()
             .w_full()
             .center_y()
-            .justify_between()
-            .gap(8.0)
-            .child(volume_control(app, PlaybackMode::Broadcast))
-            .children(current.map(|entry| {
-                track_button(app, entry.track, "broadcast-player-track-audio", ControlSize::Regular)
-            })),
-    )
+            .gap(12.0)
+            .child(controls(app).w(0.0).grow(1.0))
+            .child(volume)
+    } else {
+        col()
+            .w_full()
+            .gap(3.0)
+            .child(controls(app))
+            .child(row().w_full().justify_center().child(volume))
+    };
+    row()
+        .key(PLAYER_ROW)
+        .w_full()
+        .center_y()
+        .fill(kit.c.layer_01)
+        .children(artwork.map(|artwork| {
+            artwork
+                .key("broadcast-player-artwork")
+                .size(PLAYER_ARTWORK_SIZE, PLAYER_ARTWORK_SIZE)
+        }))
+        .child(body.child(toolbar))
 }
 
 fn waveform(app: &App, progress: Option<f32>) -> El {
-    const HEIGHT: f32 = 44.0;
+    const HEIGHT: f32 = 16.0;
     let kit = &app.kit;
     let lang = app.language();
     let queue = &app.audio.broadcast;
     let Some(progress) = progress else {
-        return row()
+        return el()
             .key("broadcast-waveform")
             .w_full()
-            .h(16.0)
-            .px(6.0)
-            .center_y()
-            .child(el().w_full().h(2.0).fill(kit.c.border_muted))
+            .h(2.0)
+            .fill(kit.c.border_muted)
             .a11y_hidden();
     };
     let Some(peaks) = queue.waveform().cloned() else {
@@ -559,7 +608,12 @@ fn waveform(app: &App, progress: Option<f32>) -> El {
             .h(HEIGHT)
             .center_y()
             .justify_center()
-            .child(text(status).font(kit.ty.ui).color(kit.c.text_muted));
+            .child(
+                text(status)
+                    .font(kit.ty.ui_compact)
+                    .color(kit.c.text_muted)
+                    .truncate(),
+            );
     };
     let (played, unplayed) = (kit.c.text_accent, kit.c.border_muted);
     canvas_with(move |[width, height], _| {
@@ -765,32 +819,7 @@ impl TitleKey {
         }
         self.full == other.full
             || (self.base.len() >= 3 && self.base == other.base)
-            || one_edit_apart(&self.base, &other.base)
-    }
-}
-
-fn one_edit_apart(left: &str, right: &str) -> bool {
-    if left.len().min(right.len()) < 6 || left.len().abs_diff(right.len()) > 4 {
-        return false;
-    }
-    let (mut left, mut right) = (left.chars(), right.chars());
-    loop {
-        let (a, b) = (left.next(), right.next());
-        match (a, b) {
-            (Some(a), Some(b)) if a == b => continue,
-            (Some(a), Some(b)) => {
-                let (l, r) = (left.as_str(), right.as_str());
-                return l == r
-                    || l.strip_prefix(b) == Some(r)
-                    || r.strip_prefix(a) == Some(l)
-                    || match (left.next(), right.next()) {
-                        (Some(c), Some(d)) => a == d && b == c && left.as_str() == right.as_str(),
-                        _ => false,
-                    };
-            }
-            (None, None) => return false,
-            _ => return left.as_str().is_empty() && right.as_str().is_empty(),
-        }
+            || catalog::one_edit_apart(&self.base, &other.base)
     }
 }
 
@@ -891,10 +920,6 @@ fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut
     );
 }
 
-fn cortina_background(dark: bool) -> rune::Color {
-    hex(if dark { "#233c59" } else { "#dceaff" }).unwrap()
-}
-
 fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrack)]) -> El {
     let queue = &app.audio.broadcast;
     let kit = &app.kit;
@@ -902,20 +927,23 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrac
     let id = entry.id;
     let current = queue.current() == Some(id);
     let cortina = entry.cortina;
-    let orange = hex(if kit.dark { "#ffb170" } else { "#934000" }).unwrap();
-    let title_color = if !past.is_empty() {
-        orange
-    } else if duplicate {
+    let colors = app.broadcast_colors;
+    let missing = !entry.path.as_deref().is_some_and(crate::audio::local_file_available);
+    let title_color = if missing {
         kit.c.danger.fg
+    } else if !past.is_empty() {
+        colors.previous_set
+    } else if duplicate {
+        colors.duplicate
     } else if entry.played && !current {
         kit.c.text_muted
     } else {
         kit.c.text_base
     };
     let background = if entry.cortina {
-        cortina_background(kit.dark)
+        colors.cortina
     } else if entry.played && !current {
-        hex(if kit.dark { "#302e30" } else { "#eae7e5" }).unwrap()
+        colors.played
     } else {
         kit.c.layer_01
     };
@@ -927,6 +955,7 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrac
         )
     });
     let detail = [
+        missing.then(|| ui::missing_file_label(lang)),
         past_warning,
         Some(entry.credit()).filter(|credit| !credit.is_empty()),
         entry
@@ -1001,10 +1030,12 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrac
                 .child(
                     text(detail)
                         .font(kit.ty.ui)
-                        .color(if past_warning.is_some() {
-                            orange
-                        } else if duplicate {
+                        .color(if missing {
                             kit.c.danger.fg
+                        } else if past_warning.is_some() {
+                             colors.previous_set
+                        } else if duplicate {
+                             colors.duplicate
                         } else {
                             kit.c.text_muted
                         })
@@ -1101,7 +1132,7 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrac
                             "Lire sur la sortie d’écoute",
                             "Reproducir en la salida de escucha",
                         ))
-                        .disabled(entry.path.is_none())
+                        .disabled(missing)
                         .on_press(move |app: &mut App| {
                             if let Ok((_, settings)) = &app.catalog {
                                 if let Some(entry) = app
@@ -1116,6 +1147,7 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrac
                                             PreviewTrack {
                                                 id: entry.track,
                                                 playlist_entry: None,
+                                                as_cortina: entry.cortina,
                                             },
                                             entry.label(settings.language()),
                                             path.clone(),
@@ -1225,6 +1257,48 @@ mod tests {
         sync::{mpsc, Arc},
         time::Duration,
     };
+
+    #[test]
+    fn broadcast_player_with_artwork_leaves_room_for_the_queue() {
+        let directory = tempfile::tempdir().unwrap();
+        let audio_file = directory.path().join("track.flac");
+        fs::write(&audio_file, []).unwrap();
+
+        for size in [(640.0, 480.0), (1080.0, 740.0)] {
+            let path = directory.path().join(format!("broadcast-{}.sqlite", size.0));
+            fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+            let mut app = App::new(catalog::open(&path));
+            let (_, settings) = app.catalog.as_ref().unwrap();
+            let queue = &mut app.audio.broadcast;
+            // This track has a portrait taller than it is wide.
+            queue.add(settings, 4660, &audio_file).unwrap();
+            let id = queue.entries.last().unwrap().id;
+            queue.transport = Transport::Playing {
+                id,
+                fade: None,
+                paused_at: None,
+            };
+            app.active_tab = catalog::Tab::Broadcast;
+            let mut runtime = rune::App::new(ui::spec())
+                .init(move || app)
+                .headless_runtime(size, Env::default());
+            runtime.frame(0.0);
+            for _ in 0..3 {
+                runtime.update(|_, _| {});
+                runtime.frame(0.3);
+            }
+
+            let ([_, _, artwork_width, artwork_height], _) =
+                runtime.presented("broadcast-player-artwork").unwrap();
+            assert!((artwork_width - PLAYER_ARTWORK_SIZE).abs() <= 1.0);
+            assert!((artwork_height - PLAYER_ARTWORK_SIZE).abs() <= 1.0);
+            let ([_, _, _, player_height], _) = runtime.presented(PLAYER_ROW).unwrap();
+            let ([_, _, _, queue_height], _) = runtime.presented(LIST).unwrap();
+            assert!(player_height <= 128.0, "player height: {player_height}");
+            assert!(queue_height > player_height, "queue height: {queue_height}");
+            assert!(runtime.find(&format!("broadcast-track-{id}")).is_some());
+        }
+    }
 
     #[test]
     fn graph_groups_moves_and_saves_tandas_from_the_broadcast_queue() {
@@ -1837,6 +1911,7 @@ mod tests {
         runtime.wheel(x, y, -280.0);
         runtime.frame(0.3);
         click(&mut runtime, &menu_a);
+        assert!(runtime.find("music-menu-delete-track").is_none());
         click(&mut runtime, "broadcast-remove");
         assert_eq!(runtime.state.audio.broadcast.entries.len(), 3);
         assert!(runtime.state.audio.broadcast.pending_removal == Some(Removal::Track(a)));

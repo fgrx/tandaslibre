@@ -1262,18 +1262,24 @@ fn track_text(app: &App, track: Option<&Track>, show_file: bool) -> El {
     let kit = &app.kit;
     let lang = app.language();
     let title = track_title(track, lang);
+    let missing = track.is_some_and(Track::missing_file);
+    let title = if missing {
+        format!("{} — {title}", ui::missing_file_label(lang))
+    } else {
+        title.to_owned()
+    };
     let mut content = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
         row()
             .center_y()
             .gap(6.0)
             .child(
-                text(title)
+                text(&title)
                     .grow(1.0)
                     .min_w(0.0)
                     .font(kit.ty.body_medium)
-                    .color(kit.c.text_base)
+                    .color(if missing { kit.c.danger.fg } else { kit.c.text_base })
                     .max_lines(1)
-                    .help(title),
+                    .help(&title),
             )
             .children(track.and_then(|track| crate::track_audio_ui::modified_label(
                 app, track.audio != catalog::TrackAudio::default(),
@@ -1297,7 +1303,7 @@ fn track_text(app: &App, track: Option<&Track>, show_file: bool) -> El {
         content = content.children((!details.is_empty()).then(|| {
             text(&details)
                 .font(kit.ty.body)
-                .color(kit.c.text_muted)
+                .color(if missing { kit.c.danger.fg } else { kit.c.text_muted })
                 .max_lines(1)
                 .help(details)
         }));
@@ -1306,6 +1312,7 @@ fn track_text(app: &App, track: Option<&Track>, show_file: bool) -> El {
 }
 
 fn search_controls(app: &App, layers: &mut Vec<El>) -> El {
+    let kit = &app.kit;
     let lang = app.language();
     let filters = &app.music.tanda_filters;
     let tandas = &app.music.tandas;
@@ -1335,57 +1342,66 @@ fn search_controls(app: &App, layers: &mut Vec<El>) -> El {
                 "Buscar por tanda, tema, orquesta, cantante o etiqueta…",
             ),
             |s| &mut s.music.tanda_filters.query,
+            false,
         ))
         .child(
             row()
                 .center_y()
                 .flex_wrap()
                 .gap(8.0)
-                .child(ui::name_filter(
-                    app,
-                    "tandas-orchestra-filter",
-                    (
-                        lang.tr("Orchestra", "Orchestre", "Orquesta"),
-                        lang.tr(
-                            "All orchestras",
-                            "Tous les orchestres",
-                            "Todas las orquestas",
+                .child(
+                    ui::name_select(
+                        app,
+                        "tandas-orchestra-filter",
+                        (
+                            lang.tr("Orchestra", "Orchestre", "Orquesta"),
+                            lang.tr(
+                                "All orchestras",
+                                "Tous les orchestres",
+                                "Todas las orquestas",
+                            ),
                         ),
-                    ),
-                    orchestras,
-                    &filters.orchestra,
-                    |s, value| s.music.tanda_filters.orchestra = value,
-                    layers,
-                ))
-                .child(ui::name_filter(
-                    app,
-                    "tandas-type-filter",
-                    (
-                        lang.tr("Type", "Type", "Tipo"),
-                        lang.tr("All types", "Tous les types", "Todos los tipos"),
-                    ),
-                    types,
-                    &filters.musical_type,
-                    |s, value| s.music.tanda_filters.musical_type = value,
-                    layers,
-                ))
-                .child(ui::name_filter(
-                    app,
-                    "tandas-tag-filter",
-                    ui::tag_labels(lang),
-                    tags,
-                    &filters.tag,
-                    |s, value| s.music.tanda_filters.tag = value,
-                    layers,
-                ))
-                .child(ui::rating_select(
-                    app,
-                    "tandas-rating-filter",
-                    SelectAppearance::Inline,
-                    filters.stars,
-                    |s, stars| s.music.tanda_filters.stars = stars,
-                    layers,
-                ))
+                        orchestras,
+                        &filters.orchestra,
+                        |s, value| s.music.tanda_filters.orchestra = value,
+                    )
+                    .build(kit, layers),
+                )
+                .child(
+                    ui::name_select(
+                        app,
+                        "tandas-type-filter",
+                        (
+                            lang.tr("Type", "Type", "Tipo"),
+                            lang.tr("All types", "Tous les types", "Todos los tipos"),
+                        ),
+                        types,
+                        &filters.musical_type,
+                        |s, value| s.music.tanda_filters.musical_type = value,
+                    )
+                    .build(kit, layers),
+                )
+                .child(
+                    ui::name_select(
+                        app,
+                        "tandas-tag-filter",
+                        ui::tag_labels(lang),
+                        tags,
+                        &filters.tag,
+                        |s, value| s.music.tanda_filters.tag = value,
+                    )
+                    .build(kit, layers),
+                )
+                .child(
+                    ui::rating_select(
+                        app,
+                        "tandas-rating-filter",
+                        SelectAppearance::Inline,
+                        filters.stars,
+                        |s, stars| s.music.tanda_filters.stars = stars,
+                    )
+                    .build(kit, layers),
+                )
                 .child(
                     ui::action(lang.tr(
                         "Reset filters",
@@ -1410,11 +1426,7 @@ fn search_controls(app: &App, layers: &mut Vec<El>) -> El {
 pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     let kit = &app.kit;
     let lang = app.language();
-    let mut content = col().grow(1.0).min_h(0.0).padding(24.0).gap(10.0).child(
-        text("Tandas")
-            .font(TextStyle::new(30.0, 670.0))
-            .color(kit.c.text_base),
-    );
+    let mut content = col().grow(1.0).min_h(0.0).px(24.0).py(16.0).gap(12.0);
     if app.music.tandas.is_empty() {
         return content.child(ui::copy(
             lang.tr(
@@ -1545,7 +1557,7 @@ fn card(app: &App, tanda: &Tanda, tracks: &HashMap<i64, &Track>, width: f32) -> 
         .padding(12.0)
         .gap(6.0)
         .radius(8.0)
-        .border(1.0, kit.c.border_muted)
+        .border(1.0, kit.c.bg_accent)
         .fill(kit.c.layer_01)
         .child(
             row()
@@ -1695,6 +1707,7 @@ fn preview_tanda(app: &mut App, id: i64) {
         tanda.tracks.iter().map(|&id| PreviewTrack {
             id,
             playlist_entry: None,
+            as_cortina: false,
         }),
     );
 }

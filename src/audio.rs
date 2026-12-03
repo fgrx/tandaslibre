@@ -27,9 +27,16 @@ use std::{
 };
 use walkdir::WalkDir;
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod output_volume;
+
 pub(crate) const NORMAL_SPEED: u8 = 100;
 pub(crate) const MIN_SPEED: u8 = 80;
 pub(crate) const MAX_SPEED: u8 = 130;
+
+pub(crate) fn local_file_available(path: &Path) -> bool {
+    path.is_absolute() && path.is_file()
+}
 
 fn speed_factor(percent: u8) -> f32 {
     f32::from(percent) / f32::from(NORMAL_SPEED)
@@ -215,13 +222,17 @@ impl Name {
     }
 
     pub fn phrases(&self) -> impl Iterator<Item = &str> {
+        self.phrase_ranges().map(|range| &self.key[range])
+    }
+
+    pub(crate) fn phrase_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {
         self.boundaries
             .iter()
             .enumerate()
             .flat_map(move |(i, &start)| {
                 self.boundaries[i + 1..]
                     .iter()
-                    .map(move |&end| &self.key[start..end])
+                    .map(move |&end| start..end)
             })
     }
 }
@@ -254,6 +265,16 @@ impl CreditName {
 
     pub fn surname_in(&self, source: &Name) -> bool {
         !self.short.is_empty() && source.occurrences(&self.short).next().is_some()
+    }
+
+    pub(crate) fn similar_phrase(&self, phrase: &str) -> bool {
+        phrase == self.full
+            || phrase == self.reversed
+            || (phrase == self.short && self.short.chars().count() >= 4)
+            || (phrase.chars().count() >= 6
+                && [&self.full, &self.reversed, &self.short].into_iter().any(|key| {
+                    key.chars().count() >= 6 && catalog::one_edit_apart(phrase, key)
+                }))
     }
 }
 
@@ -481,19 +502,27 @@ struct Output {
     id: Option<DeviceId>,
     sink: MixerDeviceSink,
     failed: Arc<AtomicBool>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    broadcast_volume: Option<output_volume::MaximumVolume>,
 }
 
 impl Output {
-    fn open(device: cpal::Device, id: Option<DeviceId>) -> Result<Self, Box<dyn Error>> {
+    fn open(device: &cpal::Device, id: Option<DeviceId>) -> Result<Self, Box<dyn Error>> {
         let failed = Arc::new(AtomicBool::new(false));
         let stream_failed = Arc::clone(&failed);
-        let sink = DeviceSinkBuilder::from_device(device)?
+        let sink = DeviceSinkBuilder::from_device(device.clone())?
             .with_error_callback(move |error| {
                 stream_failed.store(true, Ordering::Relaxed);
                 eprintln!("Audio output error: {error}");
             })
             .open_sink_or_fallback()?;
-        Ok(Self { id, sink, failed })
+        Ok(Self {
+            id,
+            sink,
+            failed,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            broadcast_volume: None,
+        })
     }
 }
 
@@ -570,6 +599,12 @@ pub struct Playback {
 }
 
 impl Playback {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn maintain_output_volume(&mut self, now: std::time::Instant) -> Option<Duration> {
+        let volume = self.output.as_mut()?.broadcast_volume.as_mut()?;
+        Some(volume.maintain(now))
+    }
+
     pub fn output_failed(&self) -> bool {
         self.output
             .as_ref()
@@ -681,10 +716,15 @@ impl Playback {
         let output = match &self.output {
             Some(output) if id.is_some() && output.id == id && !self.output_failed() => output,
             _ => {
-                let output = Output::open(device, id).inspect_err(|error| {
+                let output = Output::open(&device, id).inspect_err(|error| {
                     diagnostics::failure(component, "Could not open audio output", error.as_ref());
                 })?;
-                self.output.insert(output)
+                let output = self.output.insert(output);
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                if mode == PlaybackMode::Broadcast {
+                    output.broadcast_volume = output_volume::MaximumVolume::set(&device);
+                }
+                output
             }
         };
         self.equalizer = Some(Equalizer::for_playback(
@@ -987,13 +1027,19 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let db_path = directory.path().join("audio-settings.sqlite");
         fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
-        let mut app = ui::App::new(catalog::open(&db_path));
+        let catalog = catalog::open(&db_path);
+        assert_eq!(
+            catalog.as_ref().unwrap().1.audio_volume(PlaybackMode::Broadcast),
+            70
+        );
+        let mut app = ui::App::new(catalog);
         let (player, _source) = Player::new();
         player.append(rodio::source::SineWave::new(440.0));
         app.audio.set_preview_for_test(
             PreviewTrack {
                 id: 1,
                 playlist_entry: None,
+                as_cortina: false,
             },
             Playing {
                 title: "Preview track".into(),
@@ -1014,6 +1060,7 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(0.3);
 
+        assert!(runtime.find("broadcast-volume-popover-trigger").is_none());
         let (x, y) = runtime.find("broadcast-volume").unwrap();
         runtime.pointer_down(x, y);
         runtime.frame(0.3);
@@ -1106,6 +1153,7 @@ mod tests {
             PreviewTrack {
                 id: 1,
                 playlist_entry: None,
+                as_cortina: false,
             },
             Playing {
                 title: "Test preview".into(),
@@ -1124,12 +1172,12 @@ mod tests {
             "music-menu-create-playlist",
             "music-menu-edit-track",
             "music-menu-youtube",
-            "music-menu-spotify",
             "music-menu-reveal",
             "music-menu-delete-track",
         ] {
             assert!(runtime.find(key).is_some(), "Missing control: {key}");
         }
+        assert!(runtime.find("music-menu-spotify").is_none());
         click(&mut runtime, "music-menu-add-existing");
         click(&mut runtime, "music-add-to-10");
         let (_, settings) = runtime.state.catalog.as_mut().unwrap();
@@ -1141,6 +1189,11 @@ mod tests {
             .unwrap();
         assert_eq!(playlist.tracks.len(), 1);
         assert_eq!(playlist.tracks[0].track, 3);
+
+        click(&mut runtime, "t-broadcast");
+        click(&mut runtime, "preview-track-actions-trigger");
+        assert!(runtime.find("music-menu-reveal").is_some());
+        assert!(runtime.find("music-menu-delete-track").is_none());
     }
 
     #[test]
@@ -1174,6 +1227,7 @@ mod tests {
                 PreviewTrack {
                     id: 1,
                     playlist_entry: None,
+                    as_cortina: false,
                 },
                 Playing {
                     title: "Test preview".into(),
@@ -1260,6 +1314,7 @@ mod tests {
                 PreviewTrack {
                     id: 2,
                     playlist_entry: Some((21, 41)),
+                    as_cortina: false,
                 },
                 Playing {
                     title: "First in playlist".into(),
@@ -1286,7 +1341,7 @@ mod tests {
         source.by_ref().take(1000).for_each(drop);
         runtime.frame(0.3);
         assert!(!is_highlighted(&runtime, None));
-        assert!(has_notice(&runtime, "Second in playlist"));
+        assert!(has_notice(&runtime, "Cortina in playlist"));
     }
 
     #[test]
@@ -1344,6 +1399,7 @@ mod tests {
             PreviewTrack {
                 id: 1,
                 playlist_entry: None,
+                as_cortina: false,
             },
             Playing {
                 title: "Preview track".into(),
@@ -1452,7 +1508,7 @@ mod tests {
         queue.poll(&settings, now + Duration::from_millis(1500), &mut tx);
         assert_eq!(
             queue.playback.playing.as_ref().unwrap().player.volume(),
-            0.5
+            0.35
         );
         queue.toggle_pause(now + Duration::from_millis(1500), &mut tx);
         queue.poll(&settings, now + Duration::from_secs(3), &mut tx);

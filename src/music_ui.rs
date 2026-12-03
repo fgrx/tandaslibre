@@ -1,6 +1,6 @@
 use crate::{
     audio_ui::{PreviewTrack, FOLDER_ICON},
-    catalog::{self, Tab, Track},
+    catalog::{self, ListeningService, Tab, Track},
     diagnostics,
     i18n::Language,
     library,
@@ -31,6 +31,18 @@ const TRACK_SCROLL: &str = "music-tracks-scroll";
 const TRACK_GRIP_WIDTH: f32 = 24.0;
 const TRACK_DETAILS_PANEL: &str = "track-details-panel";
 const TRACK_DETAILS_CLOSE_DELAY: Duration = Duration::from_millis(200);
+const DEEZER_ICON: Icon = Icon::svg(
+    "tangodb-deezer",
+    r#"<svg viewBox="0 0 24 24"><path d="M1 7v3m2.8-6v10m2.8-12v15m2.7-13v16m2.7-12v14m2.7-18v16m2.7-18v15m2.8-13v10m2.8-7v3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>"#,
+);
+const APPLE_MUSIC_ICON: Icon = Icon::svg(
+    "tangodb-apple-music",
+    r#"<svg viewBox="0 0 24 24"><path d="M6 1h12a5 5 0 0 1 5 5v12a5 5 0 0 1-5 5H6a5 5 0 0 1-5-5V6a5 5 0 0 1 5-5Zm4 7v7.1a3 2 0 1 0 1.5 1.7v-6.3l5-1.1v4.3a3 2 0 1 0 1.5 1.7V6.2Z" fill="currentColor" fill-rule="evenodd"/></svg>"#,
+);
+const LINK_ICON: Icon = Icon::svg(
+    "tangodb-listening-link",
+    r#"<svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71m2.25 5.82a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
+);
 const INFO_ICON: Icon = Icon::svg(
     "tangodb-track-info",
     r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></svg>"#,
@@ -49,6 +61,14 @@ const PLAYLIST_ICON: Icon = Icon::svg(
 const ADD_ICON: Icon = Icon::svg(
     "tangodb-add",
     r#"<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>"#,
+);
+const CORTINA_MARKER_ICON: Icon = Icon::svg(
+    "tangodb-cortina-marker",
+    r#"<svg viewBox="0 0 24 24"><path d="M5 21V4m0 1c5-4 9 4 14 0v10c-5 4-9-4-14 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
+);
+const REMOVE_FROM_LIST_ICON: Icon = Icon::svg(
+    "tangodb-remove-from-list",
+    r#"<svg viewBox="0 0 24 24"><path d="M4 6h10M4 12h8M4 18h10m2-6h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>"#,
 );
 pub(crate) const EDIT_ICON: Icon = Icon::svg(
     "tangodb-edit",
@@ -137,7 +157,6 @@ struct MusicResult {
     index: usize,
     track: i64,
     entry: Option<PlaylistTrack>,
-    missing_file: bool,
 }
 
 impl MusicResult {
@@ -189,6 +208,7 @@ enum MusicDialog {
 
 enum ImportDialog {
     Source,
+    MissingFiles(Vec<String>),
     Mixxx {
         source: mixxx::Source,
         selected: HashSet<i64>,
@@ -378,12 +398,10 @@ impl MusicUi {
     pub fn refresh_results(&mut self, tracks: &[Track], cortinas_only: bool, tx: &mut Tx) -> bool {
         let scope_changed = self.scope.is_none();
         if scope_changed {
-            let eligible_tracks = tracks
-                .iter()
-                .enumerate()
-                .filter(|(_, track)| track.is_cortina == cortinas_only);
             let scope: Vec<_> = if let Some(playlist) = self.active_playlist() {
-                let by_id: HashMap<_, _> = eligible_tracks.map(|(i, t)| (t.id, i)).collect();
+                // A playlist in Music can contain both music and cortinas.
+                let by_id: HashMap<_, _> =
+                    tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
                 playlist
                     .tracks
                     .iter()
@@ -392,20 +410,18 @@ impl MusicUi {
                             index,
                             track: entry.track,
                             entry: Some(*entry),
-                            missing_file: tracks[index]
-                                .file_path
-                                .as_ref()
-                                .is_some_and(|path| !path.is_absolute() || !path.is_file()),
                         })
                     })
                     .collect()
             } else {
-                eligible_tracks
+                tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, track)| track.is_cortina == cortinas_only)
                     .map(|(index, track)| MusicResult {
                         index,
                         track: track.id,
                         entry: None,
-                        missing_file: false,
                     })
                     .collect()
             };
@@ -629,6 +645,7 @@ fn finish_import(app: &mut App, imports: &[playlist_import::Import], cortinas_on
             playlists,
             tracks,
             imported,
+            missing_files,
         }) => {
             diagnostics::info(
                 "import.playlists",
@@ -652,7 +669,8 @@ fn finish_import(app: &mut App, imports: &[playlist_import::Import], cortinas_on
                 app.music.select(active);
             }
             app.music.invalidate();
-            app.music.import_dialog = None;
+            app.music.import_dialog =
+                (!missing_files.is_empty()).then_some(ImportDialog::MissingFiles(missing_files));
         }
         Err(error) => {
             let from_mixxx = matches!(app.music.import_dialog, Some(ImportDialog::Mixxx { .. }));
@@ -796,54 +814,36 @@ fn selected_label(lang: Language, count: usize) -> String {
     format!("{count} {unit}")
 }
 
-fn selection_toolbar(app: &App, count: usize, unit: &str, layers: &mut Vec<El>) -> El {
+fn select_all_checkbox(app: &App, count: usize) -> El {
+    let lang = app.language();
+    let unit = if count == 1 {
+        lang.tr("track", "morceau", "tema")
+    } else {
+        lang.tr("tracks", "morceaux", "temas")
+    };
+    let select = lang.tr("Select", "Sélectionner", "Seleccionar");
+    let selected = app.music.selected.len();
+    let all = count > 0 && selected == count;
+    Checkbox::new(all)
+        .label(format!("{select} {count} {unit}"))
+        .indeterminate(selected > 0 && !all)
+        .disabled(count == 0)
+        .on_toggle(move |app: &mut App| {
+            app.music.clear_selection();
+            if !all {
+                app.music
+                    .selected
+                    .extend(app.music.results.iter().map(|result| result.key()));
+            }
+        })
+        .build(&app.kit)
+        .key("music-select-all")
+}
+
+fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
     let kit = &app.kit;
     let lang = app.language();
     let selected = app.music.selected.len();
-    let mut toolbar = row()
-        .center_y()
-        .gap(8.0)
-        .children((count > 0).then(|| {
-            let all = selected == count;
-            Checkbox::new(all)
-                .on_toggle(move |app: &mut App| {
-                    app.music.clear_selection();
-                    if !all {
-                        app.music
-                            .selected
-                            .extend(app.music.results.iter().map(|result| result.key()));
-                    }
-                })
-                .build(kit)
-                .key("music-select-all")
-                .label(lang.tr(
-                    "Select all visible tracks",
-                    "Sélectionner tous les morceaux affichés",
-                    "Seleccionar todos los temas visibles",
-                    ))
-        }))
-        .child(
-            text(format!("{count} {unit}"))
-                .font(kit.ty.ui)
-                .color(kit.c.text_muted),
-        );
-    if selected == 0 {
-        return toolbar.children(app.music.can_reorder_tracks().then(|| {
-            let hint = lang.tr(
-                "Drag the handles on the left to reorder",
-                "Glisse les poignées à gauche pour réordonner",
-                "Arrastra los controles de la izquierda para reordenar",
-            );
-            row()
-                .key("music-track-reorder-hint")
-                .min_w(0.0)
-                .shrink()
-                .center_y()
-                .gap(4.0)
-                .child(icon(&ui::GRIP_ICON, 16.0).color(kit.c.text_accent).a11y_hidden())
-                .child(text(hint).font(kit.ty.ui).color(kit.c.text_base).truncate().help(hint))
-        }));
-    }
     let label = lang.tr(
         "Selection actions",
         "Actions de la sélection",
@@ -851,7 +851,9 @@ fn selection_toolbar(app: &App, count: usize, unit: &str, layers: &mut Vec<El>) 
     );
     let open = app.music.selection_menu;
     let key = "music-selection-actions";
-    toolbar = toolbar
+    let toolbar = row()
+        .center_y()
+        .gap(8.0)
         .child(
             text(selected_label(lang, selected))
                 .font(kit.ty.ui)
@@ -1098,8 +1100,6 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
     let playlist = app.music.active_playlist();
     let title = playlist.map_or(all_tracks(app), |p| &p.name);
     let count = app.music.results.len();
-    let selected_count = app.music.selected.len();
-    let count_label = ui::recording_unit(lang, count);
     let reorder = app.music.can_reorder_tracks();
     let description = playlist.and_then(|p| p.description.as_deref());
     let has_tracks = app.music.scope.as_ref().is_some_and(|scope| !scope.is_empty());
@@ -1112,18 +1112,22 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
             Language::French => format!("Entrées ignorées : {count}."),
             Language::Spanish => format!("Entradas omitidas: {count}."),
         });
+    let search_and_filters = ui::track_filters(app, true, layers)
+        .px(16.0)
+        .pt(16.0)
+        .pb(10.0);
     let mut content =
         col()
             .grow(1.0)
             .min_w(0.0)
             .min_h(0.0)
-            .child(ui::track_search(app, true, layers))
             .child(
                 col()
                     .w_full()
                     .px(16.0)
-                    .py(10.0)
-                    .gap(4.0)
+                    .pt(16.0)
+                    .pb(10.0)
+                    .gap(8.0)
                     .child(
                         row()
                             .w_full()
@@ -1139,6 +1143,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                                     .truncate()
                                     .help(title),
                             )
+                            .child(select_all_checkbox(app, count))
                             .children(playlist.map(|_| {
                                 let label = lang.tr(
                                     "Preview the playlist",
@@ -1157,22 +1162,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                     .children(description.map(|description| {
                         ui::copy(description, kit).max_lines(3).help(description)
                     }))
-                    .child(ui::track_filters(app, true, layers))
-                    .child(selection_toolbar(app, count, count_label, layers))
-                    .children(
-                        (reorder && (2..count).contains(&selected_count)).then(|| {
-                            ui::copy(
-                                lang.tr(
-                                    "Drag a selected track by its handle to move the whole selection.",
-                                    "Glisse un morceau sélectionné par sa poignée pour déplacer le bloc.",
-                                    "Arrastra un tema seleccionado por su control para mover todo el bloque.",
-                                ),
-                                kit,
-                            )
-                            .key("music-track-block-hint")
-                            .wrap()
-                        }),
-                    )
+                    .children((!app.music.selected.is_empty()).then(|| selection_toolbar(app, layers)))
                     .children(skipped.map(|message| ui::copy(message, kit))),
             )
             .child(Divider::horizontal().build(kit));
@@ -1237,46 +1227,46 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
             list
         });
     }
-    row()
+    col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(sidebar(app))
-        .child(col().w(1.0).h_full().fill(kit.c.border_muted))
-        .child(content)
+        .child(search_and_filters)
+        .child(Divider::horizontal().build(kit))
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(sidebar(app))
+                .child(col().w(1.0).h_full().fill(kit.c.border_muted))
+                .child(content),
+        )
 }
 
 pub(crate) fn track_sort_control(app: &App, layers: &mut Vec<El>) -> El {
     let lang = app.language();
-    let kit = &app.kit;
-    let select = ui::select(
+    let label = lang.tr(
+        "Sort by date added",
+        "Tri par date d’ajout",
+        "Ordenar por fecha de adición",
+    );
+    ui::select(
         app,
         "music-track-sort",
-        lang.tr(
-            "Sort by date added",
-            "Tri par date d’ajout",
-            "Ordenar por fecha de adición",
-        ),
+        label,
         TrackSort::OPTIONS
             .iter()
             .map(|sort| sort.label(lang).to_owned())
             .collect(),
-        Some(app.music.track_sort as usize),
-        TrackSort::Usual.label(lang),
+        (app.music.track_sort != TrackSort::Usual).then_some(app.music.track_sort as usize),
+        lang.tr("Date added", "Tri par date", "Fecha de alta"),
         |app, index| app.music.set_track_sort(TrackSort::OPTIONS[index]),
     )
     .appearance(SelectAppearance::Field)
-    .width(164.0)
-    .build(kit, layers);
-    row()
-        .center_y()
-        .gap(6.0)
-        .child(
-            text(lang.tr("Date added", "Date d’ajout", "Fecha de adición"))
-                .font(kit.ty.ui)
-                .color(kit.c.text_muted),
-        )
-        .child(select)
+    .width(124.0)
+    .build(&app.kit, layers)
+    .help(label)
 }
 
 fn preview_playlist(app: &mut App) {
@@ -1293,6 +1283,7 @@ fn preview_playlist(app: &mut App) {
         .map(|entry| PreviewTrack {
             id: entry.track,
             playlist_entry: Some((playlist.id, entry.id)),
+            as_cortina: false,
         });
     app.audio.preview_sequence(catalog, settings, tracks);
 }
@@ -1311,7 +1302,7 @@ pub(crate) fn track_grip(app: &App, row_index: usize) -> Option<El> {
 
 fn playlist_track_row(app: &App, i: usize) -> El {
     let result = app.music.results[i];
-    let row = ui::track_row(app, result.index, Some(i), result.missing_file);
+    let row = ui::track_row(app, result.index, Some(i));
     let (Some(entry), Some(drag)) = (result.entry, &app.music.track_drag) else {
         return row;
     };
@@ -2141,14 +2132,62 @@ fn track_details_overlay(app: &App, layers: &mut Vec<El>) {
         kit,
         popover::raised(kit, surface, kit.radius.md),
         &details.anchor,
-        Placement::BottomEnd,
+        Placement::LeftStart,
         4.0,
     ));
 }
 
-pub(crate) fn track_action_button(app: &App, index: usize, music_row: Option<usize>) -> El {
-    let menu = music_row.map_or(TrackMenu::Catalog(index), |row| TrackMenu::Music { index, row });
-    track_actions(app, menu)
+pub(crate) fn track_action_button(app: &App, index: usize, row: usize) -> El {
+    track_actions(app, TrackMenu::Music { index, row })
+}
+
+pub(crate) fn catalog_track_context(content: El, index: usize) -> El {
+    let menu = TrackMenu::Catalog(index);
+    content
+        .key(format!("{}-trigger", menu.key()))
+        .on_secondary_press(move |app: &mut App, _, _| {
+            load_playlists(app);
+            app.music.track_menu = Some(menu);
+        })
+}
+
+fn listening_action(service: ListeningService, lang: Language) -> (&'static Icon, String) {
+    let icon = match service {
+        ListeningService::YouTube => &YOUTUBE_ICON,
+        ListeningService::Spotify => &SPOTIFY_ICON,
+        ListeningService::Deezer => &DEEZER_ICON,
+        ListeningService::AppleMusic => &APPLE_MUSIC_ICON,
+        ListeningService::Custom => &LINK_ICON,
+    };
+    if service == ListeningService::Custom {
+        return (
+            icon,
+            lang.tr(
+                "Open custom URL",
+                "Ouvrir l’URL personnalisée",
+                "Abrir la URL personalizada",
+            )
+            .into(),
+        );
+    }
+    let label = format!(
+        "{} {}",
+        lang.tr("Listen on", "Écouter sur", "Escuchar en"),
+        service.name(lang),
+    );
+    (icon, label)
+}
+
+pub(crate) fn listening_button(app: &App, service: ListeningService, url: url::Url) -> El {
+    let (icon, label) = listening_action(service, app.language());
+    IconButton::new(icon)
+        .control_size(ControlSize::Large)
+        .variant(IconButtonVariant::Ghost)
+        .label(&label)
+        .help(label)
+        .on_press(move |app: &mut App| app.open_in_browser(&url))
+        .build(&app.kit)
+        .key(format!("listen-{}", service.id()))
 }
 
 pub(crate) fn broadcast_actions(app: &App, id: i64) -> El {
@@ -2226,7 +2265,7 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
     let Some(target) = app.music.track_menu else {
         return;
     };
-    let Ok((db, _)) = &app.catalog else { return };
+    let Ok((db, settings)) = &app.catalog else { return };
     let entry = target.broadcast_entry(app);
     let preview = if target == TrackMenu::Preview {
         let Some(preview) = app.audio.preview_track() else { return };
@@ -2277,6 +2316,7 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
                 )
             })
             .key("broadcast-cortina")
+            .icon(&CORTINA_MARKER_ICON)
             .on_select(move |app: &mut App| {
                 app.music.track_menu = None;
                 if let Ok((_, settings)) = &mut app.catalog {
@@ -2294,6 +2334,7 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
                     "Quitar de la difusión…",
                 ))
                 .key("broadcast-remove")
+                .icon(&REMOVE_FROM_LIST_ICON)
                 .on_select(move |app: &mut App| {
                     app.music.track_menu = None;
                     if app.audio.broadcast.current() != Some(id) {
@@ -2343,62 +2384,46 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
             )
             .separator();
     }
-    if let Some(recording) = recording {
-        let youtube_url = catalog::youtube(recording);
-        let spotify_url = catalog::spotify(recording);
-        menu = menu
-            .item(
-                MenuItem::new(lang.tr(
-                    "Listen on YouTube",
-                    "Écouter sur YouTube",
-                    "Escuchar en YouTube",
-                ))
-                .key("music-menu-youtube")
-                .icon(&YOUTUBE_ICON)
-                .on_select(move |s: &mut App| {
-                    s.music.track_menu = None;
-                    s.open_in_browser(&youtube_url);
-                }),
-            )
-            .item(
-                MenuItem::new(lang.tr(
-                    "Listen on Spotify",
-                    "Écouter sur Spotify",
-                    "Escuchar en Spotify",
-                ))
-                .key("music-menu-spotify")
-                .icon(&SPOTIFY_ICON)
-                .on_select(move |s: &mut App| {
-                    s.music.track_menu = None;
-                    s.open_in_browser(&spotify_url);
+    if let Some(recording) = recording.filter(|_| !matches!(target, TrackMenu::Catalog(_))) {
+        for (service, url) in settings.listening_links(recording) {
+            let (icon, label) = listening_action(service, lang);
+            menu = menu.item(
+                MenuItem::new(label)
+                .key(format!("music-menu-{}", service.id()))
+                .icon(icon)
+                .on_select(move |app: &mut App| {
+                    app.music.track_menu = None;
+                    app.open_in_browser(&url);
                 }),
             );
+        }
     }
     if !is_local {
-        menu.build(&app.kit, layers);
+        if settings.listening_services().next().is_some() {
+            menu.build(&app.kit, layers);
+        }
         return;
     }
-    menu = menu
-        .item(
-            MenuItem::new(lang.tr(
-                "Open file location",
-                "Ouvrir l’emplacement du morceau",
-                "Abrir la ubicación del archivo",
-            ))
-            .key("music-menu-reveal")
-            .icon(&FOLDER_ICON)
-            .disabled(
-                preview.is_none()
-                    && !recording.is_some_and(Track::can_find_file)
-                    && entry.and_then(|entry| entry.path.as_ref()).is_none(),
-            )
-            .on_select(move |s| manage_track(s, target, TrackManagement::Reveal)),
+    menu = menu.item(
+        MenuItem::new(lang.tr(
+            "Open file location",
+            "Ouvrir l’emplacement du morceau",
+            "Abrir la ubicación del archivo",
+        ))
+        .key("music-menu-reveal")
+        .icon(&FOLDER_ICON)
+        .disabled(
+            preview.is_none()
+                && !recording.is_some_and(Track::can_find_file)
+                && entry.and_then(|entry| entry.path.as_ref()).is_none(),
         )
-        .separator();
-    if current {
+        .on_select(move |s| manage_track(s, target, TrackManagement::Reveal)),
+    );
+    if matches!(target, TrackMenu::Broadcast(_)) || app.active_tab == Tab::Broadcast {
         menu.build(&app.kit, layers);
         return;
     }
+    menu = menu.separator();
     let playlist_entry = target
         .music_row()
         .and_then(|row| Some((app.music.active?, app.music.results.get(row)?.entry?)))
@@ -2423,6 +2448,7 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
                 "Quitar de la lista",
             ))
             .key("music-menu-remove-track")
+            .icon(&REMOVE_FROM_LIST_ICON)
             .on_select(move |s: &mut App| {
                 s.music.track_menu = None;
                 save(
@@ -2437,8 +2463,6 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
     }
     let can_delete = if preview.is_some() {
         preview_music.is_some_and(has_absolute_file)
-    } else if let Some(entry) = entry {
-        entry.path.as_ref().is_some_and(|path| path.is_absolute())
     } else if matches!(target, TrackMenu::Music { .. }) {
         recording.is_some_and(has_absolute_file)
     } else {
@@ -2678,6 +2702,7 @@ fn confirm_deletion(app: &mut App, deletion: &Deletion) {
                     app.music.invalidate();
                     app.music.clear_selection();
                     app.music.close_dialog();
+                    app.discovery_files_changed();
                     if let Some(message) = warning {
                         app.error = Some((
                             lang.tr(
@@ -2800,6 +2825,66 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
     let lang = app.language();
     let close = |s: &mut App| s.music.import_dialog = None;
     match state {
+        ImportDialog::MissingFiles(files) => {
+            let paths = col()
+                .key("music-import-missing-paths")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .padding(12.0)
+                .gap(8.0)
+                .scroll(ScrollSpec::default())
+                .children(files.iter().map(|path| {
+                    ui::copy(path, kit).wrap_anywhere().color(kit.c.danger.fg)
+                }));
+            Dialog::new(
+                "music-import-missing-files",
+                lang.tr(
+                    "Files missing from the import",
+                    "Fichiers introuvables à l’import",
+                    "Archivos no encontrados al importar",
+                ),
+            )
+            .open(true)
+            .description(lang.tr(
+                "The playlists were imported. Use Missing files in Settings → Management to find and reconnect the files below.",
+                "L’import est terminé. Utilisez la section Fichiers manquants dans Réglages → Gestion pour retrouver et rattacher les fichiers ci-dessous.",
+                "La importación ha terminado. Usa Archivos faltantes en Ajustes → Gestión para encontrar y volver a vincular los archivos de abajo.",
+            ))
+            .close_label(lang.close())
+            .on_close(close)
+            .child(kit.scroll_bar(paths).grow(1.0).min_h(0.0))
+            .child(
+                row()
+                    .padding(12.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .justify_end()
+                    .child(
+                        ui::action(lang.close())
+                            .on_press(close)
+                            .build(kit)
+                            .key("music-import-missing-close"),
+                    )
+                    .child(
+                        ui::action(lang.tr(
+                            "Open Management settings",
+                            "Ouvrir les réglages de gestion",
+                            "Abrir los ajustes de gestión",
+                        ))
+                        .variant(ButtonVariant::Submit)
+                        .on_press_tx(|app: &mut App, tx| {
+                            app.open_settings_section(Some(
+                                crate::reference_ui::SettingsSection::Management,
+                            ));
+                            tx.scroll_into_view("repair-check");
+                        })
+                        .build(kit)
+                        .key("music-import-missing-management"),
+                    ),
+            )
+            .build(kit, layers);
+        }
         ImportDialog::Source => {
             Dialog::new("music-import-source", import_label(lang))
                 .open(true)
@@ -3255,17 +3340,54 @@ mod tests {
             rt.pointer_up(x, y);
             rt.frame(0.3);
         };
+        let bounds = |rt: &Runtime<App>, key: &str| {
+            rt.elements()
+                .iter()
+                .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .rect
+        };
+        let check_search_layout = |rt: &Runtime<App>| {
+            let first_row = [
+                "music-search",
+                "music-type-trigger",
+                "music-orchestra-filter-trigger",
+                "music-voice-trigger",
+            ];
+            let second_row = [
+                "music-tag-filter-trigger",
+                "music-rating-filter-trigger",
+                "music-year-0",
+                "music-year-1",
+                "music-track-sort-trigger",
+                "music-reset-filters",
+            ];
+            let [_, search_y, _, search_height] = bounds(rt, "music-search");
+            let [_, filters_y, _, filters_height] = bounds(rt, "music-reset-filters");
+            let [_, sidebar_y, _, _] = bounds(rt, PLAYLIST_SIDEBAR);
+            let [_, tracks_y, _, _] = bounds(rt, TRACK_SCROLL);
+            for (keys, center_y) in [
+                (&first_row[..], search_y + search_height / 2.0),
+                (&second_row[..], filters_y + filters_height / 2.0),
+            ] {
+                let mut right = 16.0;
+                for key in keys {
+                    let [x, y, width, height] = bounds(rt, key);
+                    assert!(x >= right && x + width <= 624.0, "{key}: {x}..{}", x + width);
+                    assert!(
+                        (y + height / 2.0 - center_y).abs() <= 1.0,
+                        "{key} is on a different row",
+                    );
+                    right = x + width;
+                }
+            }
+            assert!(search_y + search_height <= filters_y);
+            assert!(filters_y + filters_height <= sidebar_y);
+            assert!(filters_y + filters_height <= tracks_y);
+        };
         let sort = |rt: &mut Runtime<App>, option| {
-            let elements = rt.elements();
-            let bounds = |key: &str| {
-                elements
-                    .iter()
-                    .find(|element| !element.exiting && element.key.as_deref() == Some(key))
-                    .unwrap_or_else(|| panic!("missing {key}"))
-                    .rect
-            };
-            let [x, y, width, _] = bounds("music-track-sort-trigger");
-            let [year_x, year_y, year_width, _] = bounds("music-year-1");
+            let [x, y, width, _] = bounds(rt, "music-track-sort-trigger");
+            let [year_x, year_y, year_width, _] = bounds(rt, "music-year-1");
             assert!(x >= 0.0 && x + width <= 640.0);
             assert!(y > year_y || x >= year_x + year_width);
             click(rt, "music-track-sort-trigger");
@@ -3284,11 +3406,16 @@ mod tests {
         };
 
         click(&mut rt, "t-music");
+        check_search_layout(&rt);
         assert!(!has_date(&rt, "2024-06-03"));
         sort(&mut rt, "option1");
         assert_eq!(visible(&rt), [2, 3, 1]);
         click(&mut rt, "music-playlist-root-21/select-playlist");
         assert_eq!(visible(&rt), [2, 3, 1]);
+        let [count_x, count_y, count_w, count_h] = bounds(&rt, "music-select-all");
+        let [preview_x, preview_y, _, preview_h] = bounds(&rt, "playlist-preview");
+        assert!(count_x + count_w <= preview_x);
+        assert!((count_y + count_h / 2.0 - preview_y - preview_h / 2.0).abs() <= 1.0);
         assert!(rt.find("music-track-drag-lane").is_none());
         sort(&mut rt, "option2");
         assert_eq!(visible(&rt), [3, 2, 1]);
@@ -3301,6 +3428,7 @@ mod tests {
         );
 
         click(&mut rt, "t-cortinas");
+        check_search_layout(&rt);
         assert!(!has_date(&rt, "2021-12-11"));
         let info = "music-library-details-4";
         for _ in 0..8 {
@@ -3359,7 +3487,7 @@ mod tests {
         assert!(rt.find("music-track-drag-lane").is_none());
         assert!(rt.find("music-track-reorder-hint").is_none());
         click(&mut rt, "music-playlist-root-21/select-playlist");
-        assert!(rt.find("music-track-reorder-hint").is_some());
+        assert!(rt.find("music-track-reorder-hint").is_none());
         click(&mut rt, "music-select-track-0");
         let before = rt.state.music.active_playlist().unwrap().tracks.clone();
         let key = format!("music-playlist-track-{}/music-track-grip", before[0].id);
@@ -3382,7 +3510,7 @@ mod tests {
         assert_eq!(rt.state.music.active_playlist().unwrap().tracks, before);
 
         click(&mut rt, "music-select-track-2");
-        assert!(rt.find("music-track-block-hint").is_some());
+        assert!(rt.find("music-track-block-hint").is_none());
         let second_grip = format!("music-playlist-track-{}/music-track-grip", before[2].id);
         let (x, y) = rt.find(&second_grip).unwrap();
         let [_, top, _, height] = rt.state.music.track_viewport.rect.get();
@@ -3581,7 +3709,7 @@ mod tests {
 
         click(&mut rt, "t-cortinas");
         assert_eq!(rt.state.music.results.len(), 2);
-        click(&mut rt, "music-select-all");
+        click(&mut rt, "music-select-all/content/label");
         reclassify(&mut rt);
         assert!(rt.state.error.is_none());
         assert!(rt.state.music.results.is_empty());
@@ -3865,7 +3993,11 @@ mod tests {
         click(&mut rt, "music-mixxx-playlist-1");
         click(&mut rt, "music-mixxx-confirm");
         assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
-        assert!(rt.state.music.import_dialog.is_none());
+        assert!(matches!(
+            &rt.state.music.import_dialog,
+            Some(ImportDialog::MissingFiles(files)) if files == &[missing.to_str().unwrap()]
+        ));
+        click(&mut rt, "music-import-missing-close");
         let items = &rt.state.music.playlists.items;
         assert_eq!(items.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Same tracks", "Empty"]);
         let playlist = rt.state.music.active_playlist().unwrap();
@@ -3874,8 +4006,23 @@ mod tests {
         assert_eq!(playlist.tracks.iter().map(|entry| entry.track).collect::<Vec<_>>(), [imported, 1, imported, milonga]);
         assert!(items[1].tracks.is_empty());
         assert_eq!(rt.state.music.import_skipped.get(&playlist.id), Some(&1));
-        assert_eq!(rt.state.music.results.len(), 2);
-        assert!(rt.state.music.results.iter().any(|row| row.track == 1 && !row.missing_file));
+        assert_eq!(
+            rt.state.music.results
+                .iter()
+                .map(|row| row.entry.unwrap())
+                .collect::<Vec<_>>(),
+            playlist.tracks
+        );
+        for index in [0, 2] {
+            let entry = playlist.tracks[index];
+            assert!(rt.find(&format!("music-playlist-track-{}", entry.id)).is_some());
+        }
+        assert!(rt.elements().iter().any(|element| {
+            !element.exiting
+                && element.text.as_deref().is_some_and(|text| {
+                    text.starts_with(ui::missing_file_label(rt.state.language()))
+                })
+        }));
         let (catalog, _) = rt.state.catalog.as_ref().unwrap();
         let milonga = catalog.music_tracks.iter().find(|track| track.id == milonga).unwrap();
         assert_eq!(milonga.primary, "Rodolfo BIAGI");
@@ -3948,6 +4095,22 @@ mod tests {
         click(&mut rt, "music-import-file");
         rt.resolve_file_dialog(Some(playlist_path)).unwrap();
         rt.frame(0.3);
+        assert!(matches!(
+            &rt.state.music.import_dialog,
+            Some(ImportDialog::MissingFiles(files))
+                if files == &[directory.path().join("absent.mp3").to_str().unwrap()]
+        ));
+        click(&mut rt, "music-import-missing-management");
+        assert!(matches!(
+            rt.state.audio.reference_panel_mut().map(|panel| &panel.section),
+            Some(crate::reference_ui::SettingsSection::Management)
+        ));
+        assert!(rt.find("repair-check").is_some());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.3);
 
         let playlist = rt.state.music.active_playlist().unwrap();
         assert_eq!(playlist.name, "Milonga");
@@ -3965,7 +4128,6 @@ mod tests {
             [added_id, 1, missing_id, added_id]
         );
         assert_eq!(rt.state.music.results.len(), 4);
-        assert!(rt.state.music.results[2].missing_file);
         assert_eq!(rt.state.music.import_skipped.get(&playlist.id), Some(&1));
 
         let (_, mut settings) = catalog::open(&path).unwrap();
@@ -3973,6 +4135,15 @@ mod tests {
             settings.playlists().unwrap().items[0].tracks,
             playlist.tracks
         );
+        click(&mut rt, "music-all-tracks");
+        assert!(rt.elements().iter().any(|element| {
+            !element.exiting
+                && element.text.as_deref().is_some_and(|text| {
+                    text.starts_with(ui::missing_file_label(rt.state.language()))
+                        && text.ends_with("absent")
+                })
+        }));
+        click(&mut rt, &format!("music-playlist-root-{playlist_id}/select-playlist"));
         let edit = format!("music-playlist-root-{playlist_id}/edit-playlist");
         click(&mut rt, &edit);
         click(&mut rt, "music-export-playlist");
@@ -4077,7 +4248,7 @@ mod tests {
         let app_path = path.clone();
         let mut rt = rune::App::new(ui::spec())
             .init(move || App::new(catalog::open(&app_path)))
-            .headless_runtime((640.0, 480.0), Env::default());
+            .headless_runtime((640.0, 560.0), Env::default());
         rt.frame(0.0);
         let click = |rt: &mut Runtime<App>, key: &str| {
             let (x, y) = rt
@@ -4120,7 +4291,10 @@ mod tests {
             rt.frame(1.0 / 60.0);
             rt.pointer_move(to_x, to_y + dy);
             rt.frame(1.0 / 60.0);
-            assert!(rt.state.music.drop_target().is_some());
+            assert!(
+                rt.state.music.drop_target().is_some(),
+                "could not drag {from} to {to}"
+            );
             rt.pointer_up(to_x, to_y + dy);
             rt.frame(0.3);
         };
@@ -4299,7 +4473,9 @@ mod tests {
         type_text(&mut rt, "À jouer en fin de soirée");
         click(&mut rt, "music-track-save");
         assert!(rt.state.music.track_form.is_none());
-        assert!(result_ids(&rt).is_empty());
+        assert_eq!(result_ids(&rt), [1]);
+        click(&mut rt, "music-all-tracks");
+        assert!(!result_ids(&rt).contains(&1));
 
         let (catalog, mut settings) = catalog::open(&path).unwrap();
         let edited = catalog.music_tracks.iter().find(|t| t.id == 1).unwrap();
@@ -4420,7 +4596,7 @@ mod tests {
             assert_eq!(track_positions(playlist), [(1, 1)]);
         }
         click(&mut rt, other_playlist);
-        assert_eq!(result_ids(&rt), [2]);
+        assert_eq!(result_ids(&rt), [2, 1]);
         click(&mut rt, "t-cortinas");
         assert!(rt.find(&grouped_cortina).is_some());
     }
@@ -4574,9 +4750,8 @@ mod tests {
         click(&mut rt, "music-track-0-0/rating-stars/star-2");
 
         click(&mut rt, "music-track-actions-0-trigger");
-        let (_, youtube_y) = rt.find("music-menu-youtube").unwrap();
-        let (_, spotify_y) = rt.find("music-menu-spotify").unwrap();
-        assert!(youtube_y < spotify_y);
+        assert!(rt.find("music-menu-youtube").is_some());
+        assert!(rt.find("music-menu-spotify").is_none());
         assert!(rt.find("music-menu-reveal").is_some());
         rt.key(KeyEvent {
             key: Key::Escape,

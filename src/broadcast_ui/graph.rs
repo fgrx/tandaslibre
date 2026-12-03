@@ -1,4 +1,4 @@
-use super::{cortina_background, drag_entries, TitleKey};
+use super::{drag_entries, TitleKey};
 use crate::{
     broadcast::{graph_groups, graph_tandas, Broadcast, BroadcastTanda, Entry, QueueDrag, Removal},
     i18n::Language,
@@ -109,12 +109,12 @@ fn card(
         "Cortina".to_owned()
     };
     let border = if cortina {
-        rune::color::hex(if kit.dark { "#79adf3" } else { "#3c73c5" }).unwrap()
+        app.broadcast_colors.cortina_border
     } else {
         kit.c.text_accent
     };
     let background = if cortina {
-        cortina_background(kit.dark)
+        app.broadcast_colors.cortina
     } else {
         kit.c.layer_01
     };

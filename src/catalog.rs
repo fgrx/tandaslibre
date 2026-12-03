@@ -34,6 +34,7 @@ pub struct Track {
     pub bpm: Option<f64>,
     pub comments: Option<String>,
     pub primary: String,
+    pub(crate) primary_orchestra_id: i64,
     pub orchestras: Vec<i64>,
     pub orchestra_names: Vec<String>,
     pub singers: Vec<String>,
@@ -75,6 +76,12 @@ impl Track {
     pub(crate) fn can_find_file(&self) -> bool {
         self.file_path.is_some() || !key(&self.title).is_empty()
     }
+
+    pub(crate) fn missing_file(&self) -> bool {
+        self.file_path
+            .as_deref()
+            .is_some_and(|path| !crate::audio::local_file_available(path))
+    }
 }
 
 pub struct Catalog {
@@ -93,7 +100,7 @@ impl Catalog {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackMode {
     Preview,
     Broadcast,
@@ -101,6 +108,13 @@ pub enum PlaybackMode {
 
 impl PlaybackMode {
     pub const ALL: [Self; 2] = [Self::Preview, Self::Broadcast];
+
+    pub(crate) fn default_volume(self) -> u8 {
+        match self {
+            Self::Preview => 100,
+            Self::Broadcast => 70,
+        }
+    }
 
     pub(crate) fn output_key(self) -> &'static str {
         match self {
@@ -119,8 +133,8 @@ impl PlaybackMode {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
-    #[default]
     Database,
+    #[default]
     Music,
     Cortinas,
     Tandas,
@@ -155,6 +169,94 @@ impl Tab {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListeningService {
+    YouTube,
+    Spotify,
+    Deezer,
+    AppleMusic,
+    Custom,
+}
+
+impl ListeningService {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::YouTube,
+        Self::Spotify,
+        Self::Deezer,
+        Self::AppleMusic,
+        Self::Custom,
+    ];
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::YouTube => "youtube",
+            Self::Spotify => "spotify",
+            Self::Deezer => "deezer",
+            Self::AppleMusic => "apple-music",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub(crate) fn name(self, lang: Language) -> &'static str {
+        match self {
+            Self::YouTube => "YouTube",
+            Self::Spotify => "Spotify",
+            Self::Deezer => "Deezer",
+            Self::AppleMusic => "Apple Music",
+            Self::Custom => lang.tr("Custom URL", "URL personnalisée", "URL personalizada"),
+        }
+    }
+
+    fn settings_key(self) -> String {
+        format!("listening-service-{}", self.id())
+    }
+
+    pub(crate) fn search_url(self, track: &Track, custom_url: Option<&url::Url>) -> Option<url::Url> {
+        let credit = match self {
+            Self::Deezer | Self::AppleMusic | Self::Custom if !track.is_cortina => &track.primary,
+            _ => track.credit(),
+        };
+        let term = format!("{credit} {}", track.title);
+        Some(match self {
+            Self::YouTube => {
+                let mut url = url::Url::parse("https://www.youtube.com/results").unwrap();
+                url.query_pairs_mut().append_pair("search_query", &term);
+                url
+            }
+            Self::Spotify | Self::Deezer => {
+                let base = if self == Self::Spotify {
+                    "https://open.spotify.com/search"
+                } else {
+                    "https://www.deezer.com/search"
+                };
+                let mut url = url::Url::parse(base).unwrap();
+                url.path_segments_mut().unwrap().push(&term);
+                url
+            }
+            Self::AppleMusic => {
+                let mut url = url::Url::parse("https://music.apple.com/fr/search").unwrap();
+                url.set_query(Some(&format!("term={}", encoded_search_term(&term))));
+                url
+            }
+            Self::Custom => {
+                let base = custom_url?;
+                url::Url::parse(&format!("{base}{}", encoded_search_term(&term))).ok()?
+            }
+        })
+    }
+}
+
+fn encoded_search_term(term: &str) -> String {
+    let encoded: String = url::form_urlencoded::byte_serialize(term.as_bytes()).collect();
+    encoded.replace('+', "%20")
+}
+
+pub(crate) fn parse_custom_listening_url(value: &str) -> Option<url::Url> {
+    url::Url::parse(value.trim())
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+}
+
 pub struct Settings {
     pub(crate) db: Connection,
     database_path: PathBuf,
@@ -163,7 +265,10 @@ pub struct Settings {
     audio_volumes: [u8; 2],
     broadcast_eq: [i8; 3],
     language: Language,
+    listening_services: [bool; ListeningService::ALL.len()],
+    custom_listening_url: Option<url::Url>,
     dark_mode: bool,
+    palettes: [crate::appearance::Palette; 2],
     tab_order: [Tab; Tab::ALL.len()],
 }
 
@@ -333,6 +438,59 @@ impl Settings {
         Ok(())
     }
 
+    pub(crate) fn listening_service_enabled(&self, service: ListeningService) -> bool {
+        self.listening_services[service as usize]
+    }
+
+    pub(crate) fn listening_services(&self) -> impl Iterator<Item = ListeningService> + '_ {
+        ListeningService::ALL
+            .into_iter()
+            .filter(|&service| self.listening_service_enabled(service))
+            .filter(|&service| {
+                service != ListeningService::Custom || self.custom_listening_url.is_some()
+            })
+    }
+
+    pub(crate) fn listening_links<'a>(
+        &'a self,
+        track: &'a Track,
+    ) -> impl Iterator<Item = (ListeningService, url::Url)> + 'a {
+        self.listening_services().filter_map(move |service| {
+            service
+                .search_url(track, self.custom_listening_url.as_ref())
+                .map(|url| (service, url))
+        })
+    }
+
+    pub(crate) fn custom_listening_url(&self) -> Option<&url::Url> {
+        self.custom_listening_url.as_ref()
+    }
+
+    pub(crate) fn set_custom_listening_url(
+        &mut self,
+        url: Option<url::Url>,
+    ) -> rusqlite::Result<()> {
+        self.write(
+            "custom_listening_url",
+            url.as_ref().map_or("", url::Url::as_str),
+        )?;
+        self.custom_listening_url = url;
+        Ok(())
+    }
+
+    pub(crate) fn set_listening_service(
+        &mut self,
+        service: ListeningService,
+        enabled: bool,
+    ) -> rusqlite::Result<()> {
+        self.write(
+            &service.settings_key(),
+            if enabled { "true" } else { "false" },
+        )?;
+        self.listening_services[service as usize] = enabled;
+        Ok(())
+    }
+
     pub fn dark_mode(&self) -> bool {
         self.dark_mode
     }
@@ -340,6 +498,16 @@ impl Settings {
     pub fn set_dark_mode(&mut self, enabled: bool) -> rusqlite::Result<()> {
         self.write("dark_mode", if enabled { "true" } else { "false" })?;
         self.dark_mode = enabled;
+        Ok(())
+    }
+
+    pub(crate) fn palette(&self) -> crate::appearance::Palette {
+        self.palettes[usize::from(self.dark_mode)]
+    }
+
+    pub(crate) fn set_palette(&mut self, palette: crate::appearance::Palette) -> rusqlite::Result<()> {
+        self.write(crate::appearance::settings_key(self.dark_mode), &palette.encode())?;
+        self.palettes[usize::from(self.dark_mode)] = palette;
         Ok(())
     }
 
@@ -443,29 +611,37 @@ pub fn key(text: &str) -> String {
         .replace('ß', "ss")
 }
 
+pub(crate) fn one_edit_apart(left: &str, right: &str) -> bool {
+    if left.len().min(right.len()) < 6 || left.len().abs_diff(right.len()) > 4 {
+        return false;
+    }
+    let (mut left, mut right) = (left.chars(), right.chars());
+    loop {
+        let (a, b) = (left.next(), right.next());
+        match (a, b) {
+            (Some(a), Some(b)) if a == b => continue,
+            (Some(a), Some(b)) => {
+                let (l, r) = (left.as_str(), right.as_str());
+                return l == r
+                    || l.strip_prefix(b) == Some(r)
+                    || r.strip_prefix(a) == Some(l)
+                    || match (left.next(), right.next()) {
+                        (Some(c), Some(d)) => a == d && b == c && left.as_str() == right.as_str(),
+                        _ => false,
+                    };
+            }
+            (None, None) => return false,
+            _ => return left.as_str().is_empty() && right.as_str().is_empty(),
+        }
+    }
+}
+
 pub(crate) fn search_words(query: &str) -> Vec<String> {
     query
         .split_whitespace()
         .map(key)
         .filter(|word| !word.is_empty())
         .collect()
-}
-
-pub fn youtube(track: &Track) -> url::Url {
-    let mut url = url::Url::parse("https://www.youtube.com/results").unwrap();
-    url.query_pairs_mut().append_pair(
-        "search_query",
-        &format!("{} {}", track.credit(), track.title),
-    );
-    url
-}
-
-pub fn spotify(track: &Track) -> url::Url {
-    let mut url = url::Url::parse("https://open.spotify.com/search").unwrap();
-    url.path_segments_mut()
-        .unwrap()
-        .push(&format!("{} {}", track.credit(), track.title));
-    url
 }
 
 pub fn load(path: Option<PathBuf>) -> Result<(Catalog, Settings), Box<dyn Error>> {
@@ -512,7 +688,7 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
         "CREATE TABLE IF NOT EXISTS settings (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)",
         [],
     )?;
-    let read_setting = |key| {
+    let read_setting = |key: &str| {
         db.query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
             row.get::<_, String>(0)
         })
@@ -527,7 +703,7 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
         Ok(read_setting(mode.volume_key())?
             .and_then(|value| value.parse::<u8>().ok())
             .filter(|&value| value <= 100)
-            .unwrap_or(100))
+            .unwrap_or_else(|| mode.default_volume()))
     };
     let audio_volumes = [
         read_volume(PlaybackMode::Preview)?,
@@ -545,7 +721,26 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
         .as_deref()
         .and_then(Language::from_code)
         .unwrap_or_default();
+    let mut listening_services = [false; ListeningService::ALL.len()];
+    for service in ListeningService::ALL {
+        listening_services[service as usize] =
+            match read_setting(&service.settings_key())?.as_deref() {
+                Some("true") => true,
+                Some("false") => false,
+                _ => service == ListeningService::YouTube,
+            };
+    }
+    let custom_listening_url = read_setting("custom_listening_url")?
+        .as_deref()
+        .and_then(parse_custom_listening_url);
     let dark_mode = read_setting("dark_mode")?.as_deref() == Some("true");
+    let read_palette = |dark| -> rusqlite::Result<_> {
+        Ok(read_setting(crate::appearance::settings_key(dark))?
+            .as_deref()
+            .map(crate::appearance::Palette::read)
+            .unwrap_or_default())
+    };
+    let palettes = [read_palette(false)?, read_palette(true)?];
     let mut tab_order = Tab::ALL;
     if let Some(value) = read_setting("tab_order")? {
         // Ignore unknown and duplicate IDs. Tabs absent from older settings stay at the end.
@@ -567,7 +762,10 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
             audio_volumes,
             broadcast_eq,
             language,
+            listening_services,
+            custom_listening_url,
             dark_mode,
+            palettes,
             tab_order,
         },
     ))
@@ -759,6 +957,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
         transaction.execute_batch(include_str!("track_speed_limit.sql"))?;
     }
     crate::reference_data::migrate(&transaction)?;
+    crate::library_repair::migrate(&transaction)?;
     transaction.commit()
 }
 
@@ -837,7 +1036,8 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
     }
     let mut q = db.prepare("SELECT t.id,t.title,t.date,ty.name,o.name,t.is_local,
             CASE WHEN ?1 THEN t.file_path END, t.rating, t.is_cortina, t.artist, t.genre,
-             t.bpm, t.comments, datetime(t.added_at), t.eq_bass, t.eq_mid, t.eq_treble, t.playback_speed
+             t.bpm, t.comments, datetime(t.added_at), t.eq_bass, t.eq_mid, t.eq_treble, t.playback_speed,
+             o.id
          FROM tracks t
         JOIN musical_types ty ON ty.id=t.musical_type_id JOIN orchestras o ON o.id=t.primary_orchestra_id
         WHERE t.is_user_track = ?1 AND (NOT ?1 OR t.is_local = 1)
@@ -883,6 +1083,7 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
             bpm: row.get(11)?,
             comments: row.get(12)?,
             primary: row.get(4)?,
+            primary_orchestra_id: row.get(18)?,
             orchestras: ids,
             orchestra_names: names,
             singers,

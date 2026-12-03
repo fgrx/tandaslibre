@@ -1,20 +1,25 @@
 use crate::{
+    appearance::Palette,
+    appearance_ui,
     audio::{self, OutputDevice, Playback},
     broadcast::Broadcast,
-    catalog::{Catalog, PlaybackMode, Settings, Track},
+    catalog::{Catalog, ListeningService, PlaybackMode, Settings, Track},
     diagnostics,
     i18n::Language,
     library::{self, ScanReport},
-    music_ui, reference_ui,
+    library_repair_ui::Repair,
+    music_ui,
+    reference_ui::{self, SettingsSection},
     track_audio_ui::equalizer_sliders,
     ui::{self, action, copy, App, BROADCAST_TAB_ICON, HEADPHONES_ICON},
 };
 use rune::{
-    col, icon, row, spacer, text, Cx, El, FileDialogOptions, HasPopup, Icon, ScrollSpec, Tx, Waker,
+    col, icon, row, spacer, text, Cx, El, FileDialogOptions, HasPopup, Icon, ScrollSpec, TextEdit, Tx,
+    Waker,
 };
 use rune_kit::{
     ButtonVariant, ControlSize, Dialog, Divider, IconButton, IconButtonVariant, Kit,
-    Placement, Popover, SelectAppearance, Slider, Spinner, Switch,
+    Placement, Popover, SelectAppearance, Slider, Spinner, Switch, TextInput,
 };
 use std::{
     collections::VecDeque,
@@ -30,7 +35,8 @@ use std::{
 
 const PLAYERS: &str = "audio-players";
 const PLAYER_INSET: f32 = 10.0;
-const PLAYERS_INSET: f32 = 24.0;
+const PREVIEW_ARTWORK_SIZE: f32 = 44.0;
+const PREVIEW_MIN_BODY_WIDTH: f32 = 360.0;
 
 const VOLUME_ICON: Icon = Icon::svg(
     "tangodb-volume",
@@ -65,6 +71,7 @@ pub struct AudioUi {
     pub(crate) waker: Option<Waker>,
     dialog: Option<AudioDialog>,
     scan: Option<LibraryScan>,
+    pub(crate) repair: Repair,
     preview: Playback,
     preview_track: Option<PreviewTrack>,
     preview_queue: VecDeque<PreviewTrack>,
@@ -75,19 +82,30 @@ pub struct AudioUi {
     pub(crate) broadcast: Broadcast,
 }
 
-fn preview_volume_label(lang: Language) -> &'static str {
-    lang.tr("Preview volume", "Volume de préécoute", "Volumen de preescucha")
+fn volume_label(mode: PlaybackMode, lang: Language) -> &'static str {
+    match mode {
+        PlaybackMode::Preview => lang.tr(
+            "Preview volume",
+            "Volume de préécoute",
+            "Volumen de preescucha",
+        ),
+        PlaybackMode::Broadcast => lang.tr(
+            "Broadcast volume",
+            "Volume de diffusion",
+            "Volumen de difusión",
+        ),
+    }
 }
 
 fn preview_volume_button(app: &App, layers: &mut Vec<El>) -> El {
-    let label = preview_volume_label(app.language());
+    let label = volume_label(PlaybackMode::Preview, app.language());
     let open = app.audio.preview_volume_open;
     let trigger = IconButton::new(&VOLUME_ICON)
         .label(label)
         .help(label)
         .control_size(ControlSize::Large)
         .variant(IconButtonVariant::Ghost)
-        .on_press(|app: &mut App| {
+        .on_press(move |app: &mut App| {
             app.audio.preview_volume_open = !app.audio.preview_volume_open;
         })
         .build(&app.kit)
@@ -112,6 +130,7 @@ enum LibraryScan {
 enum AudioDialog {
     Settings {
         error: Option<String>,
+        custom_url_draft: Option<TextEdit>,
         outputs: Result<Vec<OutputDevice>, rodio::cpal::DevicesError>,
         references: reference_ui::Panel,
         confirm_reset: bool,
@@ -139,6 +158,7 @@ struct Search {
 pub(crate) struct PreviewTrack {
     pub id: i64,
     pub playlist_entry: Option<(i64, i64)>, // (playlist ID, entry row ID)
+    pub as_cortina: bool, // the broadcast entry marks this as a cortina
 }
 
 #[derive(Clone, Copy)]
@@ -163,14 +183,18 @@ struct PlayerStatus {
 }
 
 impl AudioUi {
-    pub fn settings(&mut self) {
+    pub fn settings(&mut self, section: Option<SettingsSection>) {
         if !matches!(self.dialog, Some(AudioDialog::Settings { .. })) {
             self.dialog = Some(AudioDialog::Settings {
                 error: None,
+                custom_url_draft: None,
                 outputs: audio::output_devices(),
                 references: reference_ui::Panel::default(),
                 confirm_reset: false,
             });
+        }
+        if let (Some(section), Some(panel)) = (section, self.reference_panel_mut()) {
+            panel.section = section;
         }
     }
 
@@ -195,6 +219,7 @@ impl AudioUi {
                 FileAction::Preview(PreviewTrack {
                     id: track.id,
                     playlist_entry,
+                    as_cortina: false,
                 })
             }
             PlaybackMode::Broadcast => FileAction::Queue(track.id),
@@ -218,7 +243,7 @@ impl AudioUi {
             return;
         }
         let Some(directory) = settings.music_directory().map(PathBuf::from) else {
-            self.settings();
+            self.settings(Some(SettingsSection::Management));
             return;
         };
         let wake = self.waker.clone();
@@ -593,7 +618,13 @@ impl AudioUi {
         window_size: Option<[f32; 2]>,
         layers: &mut Vec<El>,
     ) {
-        let kit = &app.kit;
+        let in_appearance = matches!(&self.dialog, Some(AudioDialog::Settings { references, .. })
+            if matches!(references.section, SettingsSection::Appearance(_)));
+        let low_contrast = in_appearance
+            && settings.palette().low_contrast(&app.kit, app.broadcast_colors);
+        // Keep the color controls and reset readable when the chosen palette isn't.
+        let fallback = low_contrast.then(|| Palette::default().build(settings.dark_mode()).0);
+        let kit = fallback.as_ref().unwrap_or(&app.kit);
         let lang = settings.language();
         let can_reset = self.can_reset(app);
         let mut select_layers = Vec::new();
@@ -606,14 +637,30 @@ impl AudioUi {
                 reset_confirmation(app, error.as_deref(), layers);
                 return;
             }
-            Some(AudioDialog::Settings { references, .. }) if references.kind.is_some() => {
+            Some(AudioDialog::Settings {
+                references:
+                    references @ reference_ui::Panel {
+                        section: SettingsSection::Appearance(panel),
+                        ..
+                    },
+                ..
+            }) => {
+                let body = panel.view(app, settings, kit, low_contrast);
+                settings_window(app, kit, references, body, None, window_size)
+            }
+            Some(AudioDialog::Settings { references, .. })
+                if matches!(references.section, SettingsSection::Reference(_)) =>
+            {
                 let body = references.view(app, settings, &mut select_layers);
-                settings_window(app, references, body, None, window_size, can_reset)
+                settings_window(app, kit, references, body, None, window_size)
             }
             Some(AudioDialog::Settings {
                 error,
-                outputs,
-                references,
+                references:
+                    references @ reference_ui::Panel {
+                        section: SettingsSection::Management,
+                        ..
+                    },
                 ..
             }) => {
                 let scanning = matches!(self.scan, Some(LibraryScan::Running(_)));
@@ -632,9 +679,6 @@ impl AudioUi {
                     .padding(16.0)
                     .gap(8.0)
                     .w_full()
-                    .child(language_picker(app, kit, lang, &mut select_layers))
-                    .child(dark_mode_switch(settings, kit))
-                    .child(Divider::horizontal().build(kit))
                     .child(
                         text(lang.tr(
                             "Music library folder",
@@ -644,25 +688,34 @@ impl AudioUi {
                         .font(kit.ty.body_medium)
                         .color(kit.c.text_base),
                     )
-                    .child(copy(directory, kit))
+                    .child(copy(directory, kit).wrap_anywhere())
                     .child(
                         row()
                             .gap(8.0)
+                            .flex_wrap()
                             .child(
                                 action(lang.tr(
                                     "Choose a folder…",
                                     "Choisir un dossier…",
                                     "Elegir una carpeta…",
                                 ))
-                                .disabled(scanning)
+                                .disabled(scanning || self.repair.busy())
                                 .on_press_tx(pick_folder)
                                 .build(kit),
                             )
                             .child(
-                                action(lang.tr("Scan", "Scanner", "Escanear"))
-                                    .disabled(scanning || settings.music_directory().is_none())
-                                    .on_press(scan_library)
-                                    .build(kit),
+                                action(lang.tr(
+                                    "Scan library",
+                                    "Analyser la bibliothèque",
+                                    "Escanear biblioteca",
+                                ))
+                                .disabled(
+                                    scanning
+                                        || self.repair.busy()
+                                        || settings.music_directory().is_none(),
+                                )
+                                .on_press(scan_library)
+                                .build(kit),
                             ),
                     );
                 match &self.scan {
@@ -713,7 +766,50 @@ impl AudioUi {
                     }
                     None => {}
                 }
-                body = body.child(Divider::horizontal().build(kit));
+                body = body
+                    .child(Divider::horizontal().build(kit))
+                    .child(
+                        text(lang.tr("Reset", "Réinitialisation", "Restablecimiento"))
+                            .font(kit.ty.body_medium)
+                            .color(kit.c.text_base),
+                    )
+                    .child(copy(
+                        lang.tr(
+                            "This button opens a confirmation dialog. Confirming permanently removes imported tracks, playlists, tandas and custom data from the app and clears the broadcast queue. Your audio files stay on disk.",
+                            "Ce bouton ouvre une fenêtre de confirmation. Si vous confirmez, vos morceaux importés, vos playlists, vos tandas et vos données personnalisées seront supprimés de l’application de façon définitive. La file de diffusion sera vidée. Vos fichiers audio resteront sur le disque.",
+                            "Este botón abre un cuadro de confirmación. Si confirmas, se eliminarán definitivamente de la aplicación los temas importados, las listas, las tandas y los datos personalizados, y se vaciará la cola de difusión. Tus archivos de audio se conservarán en el disco.",
+                        ),
+                        kit,
+                    ))
+                    .child(row().child(
+                        action(lang.tr(
+                            "Reset application…",
+                            "Réinitialiser l’application…",
+                            "Restablecer la aplicación…",
+                        ))
+                        .variant(ButtonVariant::Danger)
+                        .disabled(!can_reset)
+                        .on_press(|app: &mut App| set_reset_confirmation(app, true))
+                        .build(kit)
+                        .key("reset-application"),
+                    ))
+                    .child(Divider::horizontal().build(kit))
+                    .child(self.repair.view(app, settings, can_reset));
+                settings_window(app, kit, references, body.into(), error.as_deref(), window_size)
+            }
+            Some(AudioDialog::Settings {
+                custom_url_draft,
+                error,
+                outputs,
+                references,
+                ..
+            }) => {
+                let mut body = col()
+                    .padding(16.0)
+                    .gap(8.0)
+                    .w_full()
+                    .child(language_picker(app, kit, lang, &mut select_layers))
+                    .child(Divider::horizontal().build(kit));
                 let devices = match outputs {
                     Ok(devices) => devices.as_slice(),
                     Err(error) => {
@@ -764,21 +860,16 @@ impl AudioUi {
                 );
                 body = body
                     .child(Divider::horizontal().build(kit))
-                    .child(broadcast_equalizer(app, settings))
+                    .child(listening_service_settings(settings, custom_url_draft.as_ref(), kit))
                     .child(Divider::horizontal().build(kit))
-                    .child(
-                        text(lang.tr("Diagnostics", "Diagnostic", "Diagnóstico"))
-                            .font(kit.ty.body_medium)
-                            .color(kit.c.text_base),
-                    )
-                    .child(row().child(export_log_button(lang, kit)));
+                    .child(broadcast_equalizer(app, settings));
                 settings_window(
                     app,
+                    kit,
                     references,
                     body.into(),
                     error.as_deref(),
                     window_size,
-                    can_reset,
                 )
             }
             Some(AudioDialog::Searching(search)) => {
@@ -879,19 +970,36 @@ impl AudioUi {
 
     pub fn preview_player(&self, app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> Option<El> {
         let kit = &app.kit;
-        let seek_width = cx.layout_size(PLAYERS).map_or(640.0, |size| size[0])
-            - 2.0 * (PLAYERS_INSET + PLAYER_INSET);
-        let player = self.preview_controls(app, seek_width, layers)?;
+        let width = cx.layout_size(PLAYERS).map_or(640.0, |size| size[0]);
+        let artwork = self
+            .preview_track
+            .filter(|_| width >= PREVIEW_MIN_BODY_WIDTH + PREVIEW_ARTWORK_SIZE)
+            .and_then(|preview| {
+                let (catalog, _) = app.catalog.as_ref().ok()?;
+                let track = catalog.find_track(preview.id)?;
+                app.player_artwork(
+                    track.primary_orchestra_id,
+                    preview.as_cortina || track.is_cortina,
+                )
+            });
+        let body_width = width - artwork.as_ref().map_or(0.0, |_| PREVIEW_ARTWORK_SIZE);
+        let player = self.preview_controls(app, (body_width - 2.0 * PLAYER_INSET).max(1.0), layers)?;
         Some(
             col()
-                .key(PLAYERS)
                 .w_full()
-                .px(PLAYERS_INSET)
-                .py(6.0)
-                .gap(4.0)
                 .fill(kit.c.layer_01)
                 .child(Divider::horizontal().build(kit))
-                .child(player),
+                .child(
+                    row()
+                        .key(PLAYERS)
+                        .w_full()
+                        .center_y()
+                        .children(artwork.map(|art| {
+                            art.key("preview-player-artwork")
+                                .size(PREVIEW_ARTWORK_SIZE, PREVIEW_ARTWORK_SIZE)
+                        }))
+                        .child(player),
+                ),
         )
     }
 
@@ -943,7 +1051,14 @@ impl AudioUi {
             || elapsed.clone(),
             |duration| format!("{elapsed} / {}", timestamp(duration)),
         );
-        let mut body = col().w_full().px(PLAYER_INSET).py(4.0).gap(3.0).child(
+        let mut body = col()
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .px(PLAYER_INSET)
+            .py(4.0)
+            .gap(3.0);
+        body = body.child(
             row()
                 .center_y()
                 .gap(8.0)
@@ -1001,15 +1116,14 @@ impl AudioUi {
         );
         if status.failed {
             body = body.child(
-                copy(
-                    lang.tr(
-                        "Audio output was interrupted.",
-                        "La sortie audio a été interrompue.",
-                        "La salida de audio se interrumpió.",
-                    ),
-                    kit,
-                )
+                text(lang.tr(
+                    "Audio output was interrupted.",
+                    "La sortie audio a été interrompue.",
+                    "La salida de audio se interrumpió.",
+                ))
+                .font(kit.ty.ui)
                 .color(kit.c.danger.fg)
+                .w_full()
                 .truncate(),
             );
         } else if let Some(duration) = duration {
@@ -1104,8 +1218,10 @@ impl AudioUi {
         }
     }
 
-    fn can_reset(&self, app: &App) -> bool {
-        !matches!(self.scan, Some(LibraryScan::Running(_))) && app.track_import.is_none()
+    pub(crate) fn can_reset(&self, app: &App) -> bool {
+        !matches!(self.scan, Some(LibraryScan::Running(_)))
+            && !self.repair.busy()
+            && app.track_import.is_none()
     }
 
     fn clear_preview(&mut self) {
@@ -1169,36 +1285,30 @@ fn update_broadcast_equalizer(app: &mut App, gains: [i8; 3], done: bool) {
 pub(crate) fn volume_control(app: &App, mode: PlaybackMode) -> El {
     let lang = app.language();
     let kit = &app.kit;
-    let (key, label) = match mode {
-        PlaybackMode::Preview => ("preview-volume", preview_volume_label(lang)),
-        PlaybackMode::Broadcast => (
-            "broadcast-volume",
-            lang.tr(
-                "Broadcast volume",
-                "Volume de diffusion",
-                "Volumen de difusión",
-            ),
-        ),
+    let key = match mode {
+        PlaybackMode::Preview => "preview-volume",
+        PlaybackMode::Broadcast => "broadcast-volume",
     };
-    let percent = app
-        .catalog
-        .as_ref()
-        .map_or(100, |(_, settings)| settings.audio_volume(mode));
+    let percent = app.catalog.as_ref().map_or_else(
+        |_| mode.default_volume(),
+        |(_, settings)| settings.audio_volume(mode),
+    );
     let value = format!("{percent} %");
     row()
         .center_y()
         .gap(8.0)
-        .children(
-            matches!(mode, PlaybackMode::Broadcast)
-                .then(|| text("Volume").font(kit.ty.ui).color(kit.c.text_muted)),
-        )
+        .children((mode == PlaybackMode::Broadcast).then(|| {
+            icon(&VOLUME_ICON, 16.0)
+                .color(kit.c.text_muted)
+                .a11y_hidden()
+        }))
         .child(
             Slider::new(key, f32::from(percent))
                 .range(0.0..=100.0)
                 .step(1.0)
                 .width(118.0)
                 .control_size(ControlSize::Mini)
-                .label(label)
+                .label(volume_label(mode, lang))
                 .hide_label()
                 .value_text(&value)
                 .disabled(app.catalog.is_err())
@@ -1222,7 +1332,13 @@ pub(crate) fn volume_control(app: &App, mode: PlaybackMode) -> El {
                 })
                 .build(kit),
         )
-        .child(text(value).font(kit.ty.ui).color(kit.c.text_base).w(48.0))
+        .child(
+            text(value)
+                .font(kit.ty.ui)
+                .color(kit.c.text_base)
+                .w(40.0)
+                .a11y_hidden(),
+        )
 }
 
 fn set_reset_confirmation(app: &mut App, open: bool) {
@@ -1322,6 +1438,7 @@ fn reset_application(app: &mut App) {
     match settings.reset_personal_data() {
         Ok(updated) => {
             app.audio.scan = None;
+            app.audio.repair = Repair::default();
             app.audio.clear_preview();
             app.audio.broadcast.reset_queue();
             app.music.reset_library();
@@ -1351,18 +1468,179 @@ fn reset_application(app: &mut App) {
     }
 }
 
+fn listening_service_settings(
+    settings: &Settings,
+    custom_url_draft: Option<&TextEdit>,
+    kit: &Kit,
+) -> El {
+    let lang = settings.language();
+    col()
+        .gap(4.0)
+        .child(
+            text(lang.tr(
+                "Online listening links",
+                "Liens d’écoute en ligne",
+                "Enlaces de escucha en línea",
+            ))
+            .font(kit.ty.body_medium)
+            .color(kit.c.text_base),
+        )
+        .children(ListeningService::ALL.map(|service| {
+            Switch::new(settings.listening_service_enabled(service))
+                .label(service.name(lang))
+                .standard()
+                .on_toggle_tx(move |app: &mut App, tx| {
+                    let (Ok((_, settings)), Some(AudioDialog::Settings { error, .. })) =
+                        (&mut app.catalog, &mut app.audio.dialog)
+                    else {
+                        return;
+                    };
+                    let enabled = !settings.listening_service_enabled(service);
+                    *error =
+                        settings
+                            .set_listening_service(service, enabled)
+                            .err()
+                            .map(|failure| {
+                                let message = lang.tr(
+                                    "Could not save listening preferences",
+                                    "Impossible d’enregistrer les préférences d’écoute",
+                                    "No se pudieron guardar las preferencias de escucha",
+                                );
+                                format!("{message}: {failure}")
+                            });
+                    if error.is_none() {
+                        app.listening_services_changed();
+                        if service == ListeningService::Custom && enabled {
+                            tx.scroll_into_view("custom-listening-url-editor");
+                        }
+                    }
+                })
+                .build(kit)
+                .w_full()
+                .max_w(260.0)
+                .justify_between()
+                .key(format!("listening-service-{}", service.id()))
+        }))
+        .children(
+            settings
+                .listening_service_enabled(ListeningService::Custom)
+                .then(|| custom_listening_url_editor(settings, custom_url_draft, kit)),
+        )
+        .into()
+}
+
+fn custom_listening_url_editor(settings: &Settings, draft: Option<&TextEdit>, kit: &Kit) -> El {
+    let lang = settings.language();
+    let saved = TextEdit::new(settings.custom_listening_url().map_or("", url::Url::as_str));
+    col()
+        .key("custom-listening-url-editor")
+        .gap(4.0)
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    TextInput::new(draft.unwrap_or(&saved))
+                        .label(ListeningService::Custom.name(lang))
+                        .placeholder("https://example.com/search?q=")
+                        .on_edit(|app: &mut App| {
+                            let (
+                                Ok((_, settings)),
+                                Some(AudioDialog::Settings {
+                                    custom_url_draft, ..
+                                }),
+                            ) = (&app.catalog, &mut app.audio.dialog)
+                            else {
+                                unreachable!("custom URL field is only shown in Settings");
+                            };
+                            custom_url_draft.get_or_insert_with(|| {
+                                TextEdit::new(
+                                    settings.custom_listening_url().map_or("", url::Url::as_str),
+                                )
+                            })
+                        })
+                        .on_submit(save_custom_listening_url)
+                        .build(kit)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .key("custom-listening-url"),
+                )
+                .child(
+                    action(lang.tr("Save", "Enregistrer", "Guardar"))
+                        .variant(ButtonVariant::Outline)
+                        .disabled(draft.is_none_or(|draft| draft.text.trim() == saved.text))
+                        .on_press_tx(save_custom_listening_url)
+                        .build(kit)
+                        .key("save-custom-listening-url"),
+                ),
+        )
+        .child(copy(
+            lang.tr(
+                "The orchestra and track title are appended to this URL.",
+                "Le nom de l’orchestre et le titre du morceau sont ajoutés à la fin de cette URL.",
+                "El nombre de la orquesta y el título del tema se añaden al final de esta URL.",
+            ),
+            kit,
+        ))
+        .into()
+}
+
+fn save_custom_listening_url(app: &mut App, _: &mut Tx) {
+    let (
+        Ok((_, settings)),
+        Some(AudioDialog::Settings {
+            custom_url_draft,
+            error,
+            ..
+        }),
+    ) = (&mut app.catalog, &mut app.audio.dialog)
+    else {
+        return;
+    };
+    let Some(draft) = custom_url_draft.as_ref() else {
+        return;
+    };
+    let lang = settings.language();
+    let url = crate::catalog::parse_custom_listening_url(&draft.text);
+    if url.is_none() && !draft.text.trim().is_empty() {
+        *error = Some(
+            lang.tr(
+                "Enter a valid URL starting with https:// or http://.",
+                "Saisissez une URL valide commençant par https:// ou http://.",
+                "Introduce una URL válida que empiece por https:// o http://.",
+            )
+            .into(),
+        );
+        return;
+    }
+    match settings.set_custom_listening_url(url) {
+        Ok(()) => {
+            *error = None;
+            *custom_url_draft = None;
+            app.listening_services_changed();
+        }
+        Err(failure) => {
+            let message = lang.tr(
+                "Could not save the custom URL",
+                "Impossible d’enregistrer l’URL personnalisée",
+                "No se pudo guardar la URL personalizada",
+            );
+            *error = Some(format!("{message}: {failure}"));
+        }
+    }
+}
+
 fn settings_window(
     app: &App,
+    kit: &Kit,
     references: &reference_ui::Panel,
     body: El,
     error: Option<&str>,
     window_size: Option<[f32; 2]>,
-    can_reset: bool,
 ) -> Dialog {
     let [window_width, window_height] = window_size.unwrap_or([640.0, 480.0]);
     let width = (window_width - 32.0).min(840.0);
-    let viewport_height = (window_height - 150.0).clamp(160.0, 520.0);
-    let kit = &app.kit;
+    let viewport_height = (window_height - 160.0).clamp(320.0, 550.0);
     let lang = app.language();
     let viewport = col()
         .key(references.scroll_key())
@@ -1370,11 +1648,22 @@ fn settings_window(
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(body);
+    let pane = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(kit.scroll_bar(viewport).min_h(0.0).shrink());
     let mut dialog = Dialog::new("audio-settings", lang.settings())
         .width(width)
         .fit()
-        .child(references.tabs(app, width - 24.0).px(12.0))
-        .child(kit.scroll_bar(viewport).min_h(0.0).shrink());
+        .child(
+            row()
+                .w_full()
+                .h(viewport_height)
+                .child(references.navigation(lang, kit))
+                .child(Divider::vertical().build(kit))
+                .child(pane),
+        );
     if let Some(error) = error {
         dialog = dialog.child(
             col()
@@ -1382,25 +1671,19 @@ fn settings_window(
                 .child(copy(error, kit).color(kit.c.danger.fg)),
         );
     }
-    dialog.child(Divider::horizontal().build(kit)).child(
-        row()
-            .px(16.0)
-            .py(10.0)
-            .child(
-                action(lang.tr(
-                    "Reset application…",
-                    "Réinitialiser l’application…",
-                    "Restablecer la aplicación…",
-                ))
-                .variant(ButtonVariant::Danger)
-                .disabled(!can_reset)
-                .on_press(|app: &mut App| set_reset_confirmation(app, true))
-                .build(kit)
-                .key("reset-application"),
-            )
-            .child(spacer())
-            .child(close_button(lang.close(), kit)),
-    )
+    let mut footer = row().px(16.0).py(10.0).gap(8.0);
+    match references.section {
+        SettingsSection::Management => {
+            footer = footer.child(export_log_button(lang, kit));
+        }
+        SettingsSection::Appearance(_) => {
+            footer = footer.child(appearance_ui::reset_button(app, kit));
+        }
+        _ => {}
+    }
+    dialog
+        .child(Divider::horizontal().build(kit))
+        .child(footer.child(spacer()).child(close_button(lang.close(), kit)))
 }
 
 pub(crate) fn close_dialog(app: &mut App) {
@@ -1505,41 +1788,8 @@ fn language_picker(app: &App, kit: &Kit, lang: Language, layers: &mut Vec<El>) -
         .child(field)
 }
 
-fn dark_mode_switch(settings: &Settings, kit: &Kit) -> El {
-    let label = settings
-        .language()
-        .tr("Dark mode", "Mode sombre", "Modo oscuro");
-    Switch::new(settings.dark_mode())
-        .label(label)
-        .standard()
-        .on_toggle_tx(|s: &mut App, tx| {
-            let (Ok((_, settings)), Some(AudioDialog::Settings { error, .. })) =
-                (&mut s.catalog, &mut s.audio.dialog)
-            else {
-                return;
-            };
-            let enabled = !settings.dark_mode();
-            match settings.set_dark_mode(enabled) {
-                Ok(()) => {
-                    *error = None;
-                    s.appearance_changed(enabled, tx);
-                }
-                Err(detail) => {
-                    let message = settings.language().tr(
-                        "Could not save the appearance",
-                        "Impossible d’enregistrer l’apparence",
-                        "No se pudo guardar la apariencia",
-                    );
-                    *error = Some(format!("{message}: {detail}"));
-                }
-            }
-        })
-        .build(kit)
-        .key("dark-mode")
-}
-
 fn scan_library(app: &mut App) {
-    if matches!(app.audio.scan, Some(LibraryScan::Running(_))) {
+    if matches!(app.audio.scan, Some(LibraryScan::Running(_))) || app.audio.repair.busy() {
         return;
     }
     let Ok((_, settings)) = &app.catalog else {
@@ -1592,6 +1842,9 @@ fn pick_folder(app: &mut App, tx: &mut Tx) {
             ..Default::default()
         },
         |s: &mut App, result, _| {
+            if s.audio.repair.busy() {
+                return;
+            }
             let Ok((_, settings)) = &mut s.catalog else {
                 return;
             };
@@ -1600,6 +1853,7 @@ fn pick_folder(app: &mut App, tx: &mut Tx) {
                 Ok(None) => return,
                 Ok(Some(path)) => match settings.set_music_directory(path) {
                     Ok(()) => {
+                        s.audio.repair = Repair::default();
                         if !matches!(s.audio.scan, Some(LibraryScan::Running(_))) {
                             s.audio.scan = None;
                         }

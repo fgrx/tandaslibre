@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+blake3 = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 directories = "6"
 encoding_rs = "0.8"
@@ -22,7 +23,13 @@ webbrowser = "1"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder", "NSScreen", "NSWindow"] }
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["objc2-core-audio"] }
+objc2-core-audio = { version = "0.3", default-features = false, features = ["AudioHardware"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFString"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSGeometry"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = ["Win32_Media_Audio_Endpoints", "Win32_System_Com"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 open = "5"

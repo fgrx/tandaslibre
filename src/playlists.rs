@@ -45,6 +45,7 @@ pub(crate) struct ImportedPlaylists {
     pub playlists: Playlists,
     pub tracks: Vec<Track>,
     pub imported: Vec<(i64, usize)>, // playlist ID and number of skipped entries
+    pub missing_files: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -572,7 +573,7 @@ fn insert_imported_track(
 ) -> rusqlite::Result<i64> {
     let file = &entry.file;
     let path = Path::new(file);
-    let file_tags = if path.is_absolute() && path.is_file() {
+    let file_tags = if audio::local_file_available(path) {
         audio::track_tags(path)
     } else {
         audio::TrackTags::default()
@@ -846,6 +847,22 @@ impl Settings {
         let directory = self
             .music_directory()
             .and_then(|path| path.canonicalize().ok());
+        let mut fingerprints = HashMap::new();
+        let mut missing_files = Vec::new();
+        for entry in imports.iter().flat_map(|import| &import.tracks) {
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                fingerprints.entry(entry.file.as_str())
+            {
+                let path = Path::new(&entry.file);
+                let fingerprint = if audio::local_file_available(path) {
+                    crate::library_repair::new_fingerprint(&self.db, path)?
+                } else {
+                    missing_files.push(entry.file.clone());
+                    None
+                };
+                slot.insert(fingerprint);
+            }
+        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -872,6 +889,11 @@ impl Settings {
                             track.id
                         }
                         None => {
+                            crate::library_repair::save_fingerprint(
+                                &tx,
+                                &entry.file,
+                                fingerprints.get(entry.file.as_str()).copied().flatten(),
+                            )?;
                             let id = insert_imported_track(
                                 &tx,
                                 &mut writer,
@@ -906,6 +928,7 @@ impl Settings {
             playlists,
             tracks,
             imported,
+            missing_files,
         })
     }
 
@@ -1027,20 +1050,25 @@ mod tests {
         let database = directory.path().join("music.sqlite");
         fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
         let (_, mut settings) = catalog::open(&database).unwrap();
+        let tango = directory.path().join("tango.mp3");
+        let cortina = directory.path().join("cortina.mp3");
+        let vals = directory.path().join("vals.mp3");
+        fs::write(&cortina, []).unwrap();
+        fs::create_dir(&vals).unwrap();
         settings
             .db
-            .execute_batch(
-                "UPDATE tracks SET is_user_track = 1, is_local = 1, file_path = '/music/tango.mp3'
-                 WHERE id = 1;
-                 UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = 1,
-                     file_path = '/music/cortina.mp3' WHERE id = 2;",
+            .execute(
+                "UPDATE tracks SET is_user_track = 1, is_local = 1,
+                     is_cortina = (id = 2), file_path = CASE id WHEN 1 THEN ?1 ELSE ?2 END
+                 WHERE id IN (1, 2)",
+                [tango.to_str(), cortina.to_str()],
             )
             .unwrap();
         let import = Import {
             name: "Cortinas".into(),
-            tracks: ["/music/tango.mp3", "/music/cortina.mp3", "/music/vals.mp3"]
+            tracks: [&tango, &cortina, &vals]
                 .map(|file| TrackReference {
-                    file: file.into(),
+                    file: file.to_str().unwrap().into(),
                     tags: audio::TrackTags {
                         genre: Some("Vals".into()),
                         ..Default::default()
@@ -1060,6 +1088,8 @@ mod tests {
         let result = settings.import_playlists(&[import], true).unwrap();
         let playlist = &result.playlists.items[0];
         assert!(playlist.is_cortina);
+        let missing_tango = tango.to_str().unwrap();
+        assert_eq!(result.missing_files, [missing_tango, vals.to_str().unwrap()]);
         assert_eq!(result.imported, [(playlist.id, 0)]);
         assert_eq!(playlist.tracks.len(), 3);
         assert_eq!(playlist.tracks[0].track, 1);
@@ -1069,6 +1099,21 @@ mod tests {
             assert!(track.is_cortina);
             assert_eq!(track.track_type, track_type);
         }
+
+        let issues = crate::library_repair::check(&database).unwrap();
+        assert!(issues.iter().any(|issue| issue.path == missing_tango && !issue.unavailable));
+        let relocated = directory.path().join("relocated-tango.mp3");
+        fs::write(&relocated, []).unwrap();
+        let applied = crate::library_repair::apply(
+            &database,
+            vec![(missing_tango.to_owned(), relocated.clone())],
+        )
+        .unwrap();
+        assert!(applied.repaired.contains(missing_tango));
+        let (catalog, _) = catalog::open(&database).unwrap();
+        let repaired = catalog.find_track(1).unwrap();
+        assert_eq!(repaired.file_path.as_deref(), Some(relocated.as_path()));
+        assert!(!repaired.missing_file());
     }
 
     #[test]

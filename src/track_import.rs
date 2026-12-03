@@ -25,10 +25,15 @@ pub(crate) enum State {
     WaitingForSettings(Request),
     Discovering(mpsc::Receiver<Result<Files, String>>),
     Outside(Files, Option<String>),
-    PickingFolder(Files),
+    PickingFolder(CopyFolderSource),
     Review(Review),
     Saving(mpsc::Receiver<(Review, Result<Saved, String>)>),
     Notice(String),
+}
+
+pub(crate) enum CopyFolderSource {
+    Outside(Files),
+    Review(Review),
 }
 
 pub(crate) struct Request {
@@ -265,7 +270,7 @@ fn start(app: &mut App, request: Request) {
 
 fn configure(app: &mut App) {
     if let Some(State::SettingsRequired(paths)) = app.track_import.take() {
-        app.open_settings();
+        app.open_settings_section(Some(crate::reference_ui::SettingsSection::Management));
         app.track_import = Some(State::WaitingForSettings(paths));
     }
 }
@@ -386,11 +391,23 @@ fn accept_outside(app: &mut App, only_inside: bool) {
 }
 
 fn pick_copy_folder(app: &mut App, tx: &mut Tx) {
-    let Some(State::Outside(files, _)) = app.track_import.take() else {
-        return;
+    let directory = match &app.track_import {
+        Some(State::Outside(files, _)) => files.directory.clone(),
+        Some(State::Review(review)) => {
+            let Some(folder) = &review.copy_to else {
+                return;
+            };
+            folder.clone()
+        }
+        _ => return,
     };
-    let directory = files.directory.clone();
-    app.track_import = Some(State::PickingFolder(files));
+    let source = match app.track_import.take() {
+        Some(State::Outside(files, _)) => CopyFolderSource::Outside(files),
+        Some(State::Review(review)) => CopyFolderSource::Review(review),
+        _ => unreachable!(),
+    };
+    app.open_select = None;
+    app.track_import = Some(State::PickingFolder(source));
     tx.open_folder(
         FileDialogOptions {
             title: app
@@ -405,18 +422,38 @@ fn pick_copy_folder(app: &mut App, tx: &mut Tx) {
             ..Default::default()
         },
         |app: &mut App, result, _| {
-            let Some(State::PickingFolder(files)) = app.track_import.take() else {
+            if !matches!(app.track_import, Some(State::PickingFolder(_))) {
                 return;
+            }
+            let Some(State::PickingFolder(source)) = app.track_import.take() else {
+                unreachable!();
+            };
+            let library = match &source {
+                CopyFolderSource::Outside(files) => &files.directory,
+                CopyFolderSource::Review(review) => &review.directory,
             };
             let selection = match result {
-                Ok(Some(path)) => copy_folder(&files.directory, &path, app.language()).map(Some),
+                Ok(Some(path)) => copy_folder(library, &path, app.language()).map(Some),
                 Ok(None) => Ok(None),
                 Err(error) => Err(error.to_string()),
             };
-            app.track_import = Some(match selection {
-                Ok(Some(folder)) => prepare(app, files, Some(folder)),
-                Ok(None) => State::Outside(files, None),
-                Err(error) => State::Outside(files, Some(error)),
+            app.track_import = Some(match source {
+                CopyFolderSource::Outside(files) => match selection {
+                    Ok(Some(folder)) => prepare(app, files, Some(folder)),
+                    Ok(None) => State::Outside(files, None),
+                    Err(error) => State::Outside(files, Some(error)),
+                },
+                CopyFolderSource::Review(mut review) => {
+                    match selection {
+                        Ok(Some(folder)) => {
+                            review.copy_to = Some(folder);
+                            review.error = None;
+                        }
+                        Ok(None) => {}
+                        Err(error) => review.error = Some(error),
+                    }
+                    State::Review(review)
+                }
             });
         },
     );
@@ -674,6 +711,12 @@ impl Review {
             .as_ref()
             .map(|folder| copy_folder(&self.directory, folder, lang))
             .transpose()?;
+        let fingerprints: HashMap<_, _> = self
+            .rows
+            .iter()
+            .flatten()
+            .map(|row| (&row.path, crate::library_repair::fingerprint(&row.path)))
+            .collect();
         // Each copy is removed on error until the database transaction has committed.
         let mut copies = Vec::new();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -721,6 +764,7 @@ impl Review {
                 row.path.as_path()
             };
             let path = path.to_str().expect("validated import path");
+            crate::library_repair::save_fingerprint(&tx, path, fingerprints[&row.path])?;
             if let Some(id) = already.and_then(|track| track.user_id) {
                 if is_cortina {
                     library::mark_imported_cortina(&tx, id)?;
@@ -1216,11 +1260,33 @@ fn review_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El>)
         .padding(12.0)
         .gap(8.0)
         .child(destination_controls(app, review, &mut select_layers))
-        .children(review.copy_to.as_ref().map(|folder| ui::copy(format!(
-            "{}: {}",
-            lang.tr("Copy into", "Copier dans", "Copiar a"),
-            folder.display(),
-        ), kit)))
+        .children(review.copy_to.as_ref().map(|folder| {
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text(format!(
+                        "{}: {}",
+                        lang.tr("Copy into", "Copier dans", "Copiar a"),
+                        folder.display(),
+                    ))
+                    .font(kit.ty.body.lh(20.0))
+                    .color(kit.c.text_muted)
+                    .wrap_anywhere()
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(
+                    ui::action(lang.tr(
+                        "Change folder…",
+                        "Changer de dossier…",
+                        "Cambiar de carpeta…",
+                    ))
+                    .on_press_tx(pick_copy_folder)
+                    .build(kit)
+                    .key("track-import-change-folder"),
+                )
+        }))
         .child(el().w_full().h(1.0).fill(kit.c.border_muted))
         .child(text(lang.tr("Track classification", "Classification des morceaux", "Clasificación de los temas"))
             .font(kit.ty.ui_medium).color(kit.c.text_base).wrap().w_full())
@@ -1544,7 +1610,7 @@ mod tests {
         let (catalog, mut settings) = catalog::open(&database).unwrap();
         let library = dir.path().join("Music");
         let destination = library.join("Imports");
-        fs::create_dir_all(&destination).unwrap();
+        fs::create_dir(&library).unwrap();
         settings.set_music_directory(library.clone()).unwrap();
         let inside = library.join("Inside.mp3");
         let first = dir.path().join("External.mp3");
@@ -1557,7 +1623,6 @@ mod tests {
             (&first, "source"),
             (&second, "second"),
             (&removed, "removed"),
-            (&collision, "untouched"),
         ] {
             fs::write(path, bytes).unwrap();
         }
@@ -1589,11 +1654,39 @@ mod tests {
             Some(State::Outside(_, Some(_)))
         ));
         click(&mut rt, "track-import-copy");
-        rt.resolve_file_dialog(Some(destination.clone())).unwrap();
-        wait_for(&mut rt, "track-import-confirm");
-        assert!(!copied.exists());
+        rt.resolve_file_dialog(Some(library.clone())).unwrap();
+        wait_for(&mut rt, "track-import-change-folder");
 
         review_mut(&mut rt.state).rows[3] = None;
+        click(&mut rt, "track-import-change-folder");
+        let (kind, options) = rt.file_dialog().unwrap();
+        assert_eq!(kind, rune::FileDialogKind::Folder);
+        assert_eq!(options.directory, Some(library.canonicalize().unwrap()));
+        rt.resolve_file_dialog(None).unwrap();
+        wait_for(&mut rt, "track-import-change-folder");
+        assert_eq!(
+            review_mut(&mut rt.state).copy_to,
+            Some(library.canonicalize().unwrap())
+        );
+
+        click(&mut rt, "track-import-change-folder");
+        rt.resolve_file_dialog(Some(dir.path().to_owned())).unwrap();
+        wait_for(&mut rt, "track-import-change-folder");
+        let review = review_mut(&mut rt.state);
+        assert!(review.error.is_some());
+        assert_eq!(review.copy_to, Some(library.canonicalize().unwrap()));
+
+        click(&mut rt, "track-import-change-folder");
+        fs::create_dir(&destination).unwrap();
+        fs::write(&collision, "untouched").unwrap();
+        rt.resolve_file_dialog(Some(destination.clone())).unwrap();
+        wait_for(&mut rt, "track-import-confirm");
+        let review = review_mut(&mut rt.state);
+        assert!(review.error.is_none());
+        assert_eq!(review.copy_to, Some(destination.canonicalize().unwrap()));
+        assert!(review.rows[3].is_none());
+        assert!(!copied.exists());
+
         fs::remove_file(&second).unwrap();
         click(&mut rt, "track-import-confirm");
         wait_until(
@@ -1612,6 +1705,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&first).unwrap(), "source");
         assert_eq!(fs::read_to_string(&collision).unwrap(), "untouched");
         assert_eq!(fs::read_to_string(&copied).unwrap(), "source");
+        assert!(!library.join("External.mp3").exists());
         assert!(!destination.join("Inside.mp3").exists());
         assert!(!destination.join("Removed.mp3").exists());
         let tracks = &rt.state.catalog.as_ref().unwrap().0.music_tracks;

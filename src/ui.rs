@@ -7,14 +7,14 @@ use crate::{
     track_import,
 };
 use rune::{
-    col, color::hex, el, row, spacer, text, AppSpec, ColorScheme, Cursor, Cx, El, GrowthSpec, Icon,
-    Image, ImageCache, Key, KeyEvent, Live, Mods, ScrollPos, ScrollSpec, Span, SurfaceFit, TextEdit,
-    TextStyle, Tx, Waker,
+    col, el, row, text, Align, AppSpec, Color, ColorScheme, Cursor, Cx, El, GrowthSpec, Icon,
+    Image, ImageCache, Key, KeyEvent, Live, Mods, ScrollPos, ScrollSpec, Span, SurfaceFit,
+    TextEdit, TextStyle, Tx, Waker,
 };
 use rune_kit::{
     shell::{TabDragState, TabItem, TabOrientation, TabStrip},
     Badge, Button, ButtonVariant, Card, ControlSize, Dialog, Divider, IconButton,
-    IconButtonVariant, Kit, NumberField, NumberFieldState, PaletteFocus, PaletteSeed, Placement,
+    IconButtonVariant, Kit, NumberField, NumberFieldState, Placement,
     Select, SelectAppearance, TextInput,
 };
 use std::{
@@ -282,8 +282,10 @@ pub struct App {
     pub(crate) active_tab: Tab,
     tab_drag: TabDragState,
     pub(crate) kit: Kit,
+    pub(crate) broadcast_colors: crate::appearance::BroadcastColors,
     pub(crate) music: MusicUi,
     pub(crate) track_import: Option<track_import::State>,
+    logo: Option<Image>,
     portraits: HashMap<i64, Image>,
     query: TextEdit,
     filters: TrackFilters,
@@ -291,6 +293,7 @@ pub struct App {
     last: Option<Filters>,
     results: Vec<usize>,
     results_revision: u64,
+    discovery_files: Option<HashSet<i64>>,
     credits: bool,
     pub(crate) error: Option<(&'static str, String)>,
     scope: Option<Option<i64>>,
@@ -347,7 +350,7 @@ pub fn spec() -> AppSpec<App> {
         poll: Some(App::poll),
         on_key: Some(App::shortcut),
         ..AppSpec::new(
-            "TangoDB",
+            crate::APP_NAME,
             (1080.0, 740.0),
             || App::new(catalog::load(None)),
             view,
@@ -358,22 +361,23 @@ pub fn spec() -> AppSpec<App> {
 impl App {
     pub fn new(catalog: Result<(Catalog, Settings), Box<dyn std::error::Error>>) -> Self {
         let years = catalog.as_ref().map(|(db, _)| db.years).unwrap_or_default();
-        let dark_mode = catalog
-            .as_ref()
-            .is_ok_and(|(_, settings)| settings.dark_mode());
+        let (kit, broadcast_colors) =
+            appearance(catalog.as_ref().ok().map(|(_, settings)| settings));
         let mut audio = AudioUi::default();
         if let Ok((_, settings)) = &catalog {
             audio.broadcast.load(settings);
         }
-        Self {
+        let mut app = Self {
             catalog: catalog.map_err(|e| e.to_string()),
             audio,
             open_select: None,
             active_tab: Tab::default(),
             tab_drag: TabDragState::default(),
-            kit: appearance(dark_mode),
+            kit,
+            broadcast_colors,
             music: MusicUi::default(),
             track_import: None,
+            logo: None,
             portraits: HashMap::new(),
             query: TextEdit::default(),
             filters: TrackFilters {
@@ -390,18 +394,35 @@ impl App {
             last: None,
             results: Vec::new(),
             results_revision: 0,
+            discovery_files: None,
             credits: false,
             error: None,
             scope: None,
             #[cfg(target_os = "macos")]
             windowed: None,
-        }
+        };
+        music_ui::load_playlists(&mut app);
+        app
     }
 
     fn setup(&mut self, waker: Waker) {
         self.language().apply_to_toolkit();
         self.audio.waker = Some(waker.clone());
+        if let Ok((_, settings)) = &self.catalog {
+            let database = settings.database_path().to_owned();
+            if let Err(error) = std::thread::Builder::new()
+                .name("audio-fingerprints".into())
+                .spawn(move || {
+                    if let Err(error) = crate::library_repair::backfill(&database) {
+                        crate::diagnostics::failure("library", "Could not index audio files", &error);
+                    }
+                })
+            {
+                crate::diagnostics::failure("library", "Could not start audio indexing", &error);
+            }
+        }
         let cache = ImageCache::new(waker);
+        self.logo = Some(cache.load(crate::APP_LOGO));
         self.portraits = PORTRAITS
             .iter()
             .map(|&(id, bytes)| (id, cache.load(bytes)))
@@ -413,6 +434,25 @@ impl App {
             .as_ref()
             .map(|(_, settings)| settings.language())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn player_artwork(&self, orchestra_id: i64, cortina: bool) -> Option<El> {
+        let image = if cortina {
+            self.logo.as_ref()
+        } else {
+            self.portraits.get(&orchestra_id)
+        }
+        .filter(|image| image.error().is_none())?;
+        let (fit, vertical_anchor) = if cortina {
+            (SurfaceFit::Fit, Align::Center)
+        } else {
+            (SurfaceFit::Fill, Align::Start)
+        };
+        Some(
+            el().pixels_fit(image.pixels(), fit)
+                .surface_anchor(Align::Center, vertical_anchor)
+                .a11y_hidden(),
+        )
     }
 
     pub(crate) fn language_changed(&mut self) {
@@ -429,11 +469,15 @@ impl App {
         }
     }
 
-    pub(crate) fn appearance_changed(&mut self, dark_mode: bool, tx: &mut Tx) {
-        self.kit = appearance(dark_mode);
+    pub(crate) fn appearance_changed(&mut self, tx: &mut Tx) {
+        let previous_scheme = self.color_scheme();
+        (self.kit, self.broadcast_colors) =
+            appearance(self.catalog.as_ref().ok().map(|(_, settings)| settings));
         self.results_revision += 1;
         self.music.revision += 1;
-        tx.set_color_scheme(self.color_scheme());
+        if self.color_scheme() != previous_scheme {
+            tx.set_color_scheme(self.color_scheme());
+        }
     }
 
     fn browser_error(&mut self, message: String) {
@@ -479,6 +523,13 @@ impl App {
     }
 
     pub(crate) fn open_settings(&mut self) {
+        self.open_settings_section(None);
+    }
+
+    pub(crate) fn open_settings_section(
+        &mut self,
+        section: Option<crate::reference_ui::SettingsSection>,
+    ) {
         self.credits = false;
         self.error = None;
         self.open_select = None;
@@ -486,7 +537,7 @@ impl App {
         self.audio.track_settings = None;
         self.audio.broadcast.pending_removal = None;
         self.audio.broadcast.drag = None;
-        self.audio.settings();
+        self.audio.settings(section);
     }
 
     fn gallery_active(&self) -> bool {
@@ -506,6 +557,14 @@ impl App {
         }
     }
 
+    pub(crate) fn listening_services_changed(&mut self) {
+        self.results_revision += 1;
+    }
+
+    pub(crate) fn discovery_files_changed(&mut self) {
+        self.discovery_files = None;
+    }
+
     fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let import_changed = track_import::poll(self);
         let track_details_changed = self.music.poll_track_details(now, tx);
@@ -515,18 +574,36 @@ impl App {
         let audio_changed = self.audio.poll(db, settings, tx);
         let preview_changed = self.music.sync_preview(self.audio.active_preview());
         let scan_finished = self.audio.poll_library_scan(settings, db);
-        if scan_finished {
+        let repair_finished = self.audio.repair.poll(settings, db);
+        if scan_finished || repair_finished == Some(true) {
             self.audio.broadcast.refresh(settings);
-            self.results_revision += 1;
+            self.discovery_files = None;
             self.music.invalidate();
         }
         let music_changed = self.active_tab.is_music_library()
             && self.music.refresh_results(&db.music_tracks, self.active_tab == Tab::Cortinas, tx);
+        let files_changed = self.active_tab == Tab::Database
+            && !self.gallery_active()
+            && self.discovery_files.is_none();
+        if files_changed {
+            let (db, settings) = self.catalog.as_ref().unwrap();
+            let files = if db.tracks.iter().any(|track| track.is_local) {
+                crate::library::matching_music_versions(settings, db)
+                    .map(|versions| versions.map(|(recording, _, _)| recording).collect())
+                    .unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
+            self.discovery_files = Some(files);
+            self.results_revision += 1;
+        }
         self.refresh_results(tx)
             || music_changed
+            || files_changed
             || audio_changed
             || preview_changed
             || scan_finished
+            || repair_finished.is_some()
             || import_changed
             || track_details_changed
     }
@@ -535,6 +612,7 @@ impl App {
         self.last = None;
         self.scope = None;
         self.results_revision += 1;
+        self.discovery_files = None;
         self.music.invalidate();
     }
 
@@ -624,17 +702,11 @@ impl App {
     }
 }
 
-fn appearance(dark_mode: bool) -> Kit {
-    let [bg, fg, accent, surface] = if dark_mode {
-        ["#21191c", "#f6e9e4", "#eea0b3", "#302328"]
-    } else {
-        ["#f7f1e9", "#302323", "#782b42", "#fffaf4"]
-    }
-    .map(|color| hex(color).unwrap());
-    let mut kit = Kit::from_palette_focus(PaletteSeed { bg, fg, accent }, PaletteFocus::Accent);
-    kit.c.layer_01 = surface;
-    kit.c.bg_icon_button_contrast = accent;
-    kit
+fn appearance(settings: Option<&Settings>) -> (Kit, crate::appearance::BroadcastColors) {
+    settings
+        .map(Settings::palette)
+        .unwrap_or_default()
+        .build(settings.is_some_and(Settings::dark_mode))
 }
 
 pub(crate) fn copy(label: impl Into<String>, kit: &Kit) -> El {
@@ -697,7 +769,9 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 col()
                     .grow(1.0)
                     .min_h(0.0)
-                    .child(track_search(app, false, &mut layers))
+                    .pt(16.0)
+                    .gap(12.0)
+                    .child(track_search(app, false, &mut layers).px(24.0))
                     .child(if app.gallery_active() {
                         gallery(app, db, cx)
                     } else {
@@ -756,8 +830,8 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
 
 fn tab_label(tab: Tab, lang: Language) -> &'static str {
     match tab {
-        Tab::Database => "Discover",
-        Tab::Music => "Tango Music",
+        Tab::Database => lang.tr("Discover", "Découverte", "Descubrir"),
+        Tab::Music => "Tangos",
         Tab::Cortinas => "Cortinas",
         Tab::Tandas => "Tandas",
         Tab::Broadcast => lang.tr("Broadcast", "Diffusion", "Difusión"),
@@ -796,45 +870,16 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
             lang.tr("Full screen", "Plein écran", "Pantalla completa"),
         )
     };
-    let masthead = row()
-        .w_full()
-        .center_y()
-        .gap(12.0)
-        .child(
-            text("TangoDB")
-                .font(TextStyle::new(26.0, 720.0).tracking(-1.0))
-                .color(kit.c.text_accent),
-        )
-        .child(spacer())
-        .child(
-            IconButton::new(full_screen_icon)
-                .control_size(ControlSize::Large)
-                .label(full_screen_label)
-                .on_press_tx(move |_app: &mut App, tx| {
-                    #[cfg(target_os = "macos")]
-                    if !native_full_screen {
-                        crate::fullscreen_macos::toggle(&mut _app.windowed);
-                        return;
-                    }
-                    tx.toggle_full_screen();
-                })
-                .build(kit)
-                .key("full-screen"),
-        )
-        .child(
-            IconButton::new(&SETTINGS_ICON)
-                .control_size(ControlSize::Large)
-                .label(lang.settings())
-                .shortcut(if cfg!(target_os = "macos") {
-                    "⌘,"
-                } else {
-                    "Ctrl+,"
-                })
-                .on_press(App::open_settings)
-                .build(kit)
-                .key("settings"),
-        );
-const TAB_STRIP: &str = "main-tabs";
+    const TAB_STRIP: &str = "main-tabs";
+    let compact = cx.layout_size("app-page").is_some_and(|[w, _]| w < 840.0);
+    let tab_font = TextStyle::new(if compact { 13.0 } else { 16.0 }, 600.0);
+    let mut tab_kit = kit.clone();
+    tab_kit.c.pressed = kit.c.page;
+    // The kit reserves room for a close button in selected tabs. Draw our labels in the
+    // available space while keeping the strip's accessible titles and gestures.
+    tab_kit.c.text_base = Color::TRANSPARENT;
+    tab_kit.c.text_faint = Color::TRANSPARENT;
+    let accent = kit.c.bg_accent;
     let tabs = TabStrip::new(TAB_STRIP, TabOrientation::Horizontal)
         .tabs(settings.tab_order().map(|tab| {
             let label = tab_label(tab, lang);
@@ -844,14 +889,53 @@ const TAB_STRIP: &str = "main-tabs";
             } else {
                 Cow::Borrowed(label)
             };
-            TabItem::new(tab.id(), title)
-                .icon(tab_icon(tab))
-                .closable(false)
+            let active = tab == app.active_tab;
+            let ink = if active {
+                kit.c.text_base
+            } else {
+                kit.c.text_muted
+            };
+            let item = TabItem::new(tab.id(), title.clone()).closable(false);
+            let item = if compact {
+                item
+            } else {
+                item.icon(tab_icon(tab))
+            };
+            item.decorate(move |item, _| {
+                item.child(
+                    row()
+                        .pin(
+                            Some(if compact { 8.0 } else { 28.0 }),
+                            Some(0.0),
+                            Some(4.0),
+                            Some(0.0),
+                        )
+                        .center_y()
+                        .child(
+                            text(title.into_owned())
+                                .font(tab_font)
+                                .color(ink)
+                                .w_full()
+                                .truncate(),
+                        )
+                        .a11y_hidden()
+                        .inert(),
+                )
+                .children(active.then(|| {
+                    el().pin(Some(4.0), None, Some(4.0), Some(0.0))
+                        .h(2.0)
+                        .radius(1.0)
+                        .fill(accent)
+                        .a11y_hidden()
+                        .inert()
+                }))
+            })
         }))
         .active(Some(app.active_tab.id()))
         .label(lang.tr("Main tabs", "Onglets principaux", "Pestañas principales"))
         .viewport_width(cx.layout_size(TAB_STRIP).map(|size| size[0]))
-        .row_height(34.0)
+        .row_height(40.0)
+        .gap(4.0)
         .fill(kit.c.layer_01)
         .drag_state(&app.tab_drag, |s: &mut App| &mut s.tab_drag)
         .on_select(|s, id, _| {
@@ -862,6 +946,9 @@ const TAB_STRIP: &str = "main-tabs";
                     s.audio.broadcast.pending_removal = None;
                     s.audio.broadcast.drag = None;
                     s.active_tab = tab;
+                    if tab == Tab::Database {
+                        s.discovery_files = None;
+                    }
                     if tab.is_music_library() {
                         music_ui::load_playlists(s);
                     }
@@ -889,19 +976,51 @@ const TAB_STRIP: &str = "main-tabs";
                 }
             }
         })
-        .build(kit);
-    col()
+        .build(&tab_kit);
+    row()
         .w_full()
-        .px(24.0)
-        .py(12.0)
-        .gap(10.0)
+        .center_y()
+        .px(if compact { 12.0 } else { 24.0 })
+        .pt(8.0)
+        .gap(8.0)
         .fill(kit.c.layer_01)
-        .child(masthead)
-        .child(row().w_full().child(tabs))
+        .children(app.logo.iter().map(|logo| {
+            el().size(36.0, 36.0)
+                .pixels_fit(logo.pixels(), SurfaceFit::Fill)
+                .a11y_hidden()
+        }))
+        .child(tabs)
+        .child(
+            IconButton::new(&SETTINGS_ICON)
+                .control_size(ControlSize::Large)
+                .label(lang.settings())
+                .shortcut(if cfg!(target_os = "macos") {
+                    "⌘,"
+                } else {
+                    "Ctrl+,"
+                })
+                .on_press(App::open_settings)
+                .build(kit)
+                .key("settings"),
+        )
+        .child(
+            IconButton::new(full_screen_icon)
+                .control_size(ControlSize::Large)
+                .label(full_screen_label)
+                .on_press_tx(move |_app: &mut App, tx| {
+                    #[cfg(target_os = "macos")]
+                    if !native_full_screen {
+                        crate::fullscreen_macos::toggle(&mut _app.windowed);
+                        return;
+                    }
+                    tx.toggle_full_screen();
+                })
+                .build(kit)
+                .key("full-screen"),
+        )
 }
 
-pub(crate) fn track_search(app: &App, music: bool, layers: &mut Vec<El>) -> El {
-    let kit = &app.kit;
+fn track_search(app: &App, music: bool, layers: &mut Vec<El>) -> El {
     let lang = app.language();
     let edit: fn(&mut App) -> &mut TextEdit;
     let (key, query, label) = if music {
@@ -924,11 +1043,7 @@ pub(crate) fn track_search(app: &App, music: bool, layers: &mut Vec<El>) -> El {
         )
     };
     let placeholder = if music {
-        lang.tr(
-            "Search by title, orchestra, artist, singer, or tag…",
-            "Rechercher par titre, orchestre, artiste, chanteur ou tag…",
-            "Buscar por título, orquesta, artista, cantante o etiqueta…",
-        )
+        lang.tr("Search tracks…", "Rechercher…", "Buscar temas…")
     } else {
         lang.tr(
             "Search for an orchestra, track, or singer…",
@@ -936,10 +1051,7 @@ pub(crate) fn track_search(app: &App, music: bool, layers: &mut Vec<El>) -> El {
             "Busca una orquesta, un título o un cantante…",
         )
     };
-    search_bar(app, key, query, label, placeholder, edit)
-        .px(if music { 16.0 } else { 24.0 })
-        .pb(12.0)
-        .fill(kit.c.layer_01)
+    search_bar(app, key, query, label, placeholder, edit, music)
         .children((!music).then(|| rating_filter(app, false, layers)))
 }
 
@@ -950,50 +1062,51 @@ pub(crate) fn search_bar(
     label: &str,
     placeholder: &str,
     edit: fn(&mut App) -> &mut TextEdit,
+    inline_clear: bool,
 ) -> El {
     let kit = &app.kit;
     let lang = app.language();
+    let clear_label = lang.tr("Clear", "Effacer", "Borrar");
+    let mut field_kit = kit.clone();
+    field_kit.c.bg_base = kit.c.layer_01;
+    field_kit.c.text_faint = kit.c.text_muted;
+    let clear = move |s: &mut App, tx: &mut Tx| {
+        edit(s).clear();
+        tx.focus(key, true);
+    };
+    let mut input = TextInput::new(query)
+        .label(label)
+        .placeholder(placeholder)
+        .leading_icon(kit.glyph.search)
+        .height(40.0)
+        .width(None)
+        .on_edit(edit);
+    if inline_clear {
+        if !query.text.is_empty() {
+            input = input.trailing(
+                IconButton::new(kit.glyph.clear)
+                    .label(clear_label)
+                    .help(clear_label)
+                    .on_press_tx(clear)
+                    .build(kit)
+                    .key("clear-search"),
+            );
+        }
+        return input.build(&field_kit).key(key);
+    }
     row()
         .w_full()
         .center_y()
         .gap(10.0)
+        .child(input.build(&field_kit).key(key).grow(1.0).shrink())
         .child(
-            TextInput::new(query)
-                .label(label)
-                .placeholder(placeholder)
-                .leading_icon(kit.glyph.search)
-                .height(40.0)
-                .width(None)
-                .on_edit(edit)
-                .build(kit)
-                .key(key)
-                .grow(1.0)
-                .shrink(),
-        )
-        .child(
-            action(lang.tr("Clear", "Effacer", "Borrar"))
+            action(clear_label)
                 .variant(ButtonVariant::Ghost)
                 .disabled(query.text.is_empty())
-                .on_press_tx(move |s: &mut App, tx| {
-                    edit(s).clear();
-                    tx.focus(key, true);
-                })
+                .on_press_tx(clear)
                 .build(kit)
                 .key("clear-search"),
         )
-}
-
-fn heading(title: &str, subtitle: String, kit: &Kit) -> El {
-    col()
-        .gap(5.0)
-        .w_full()
-        .child(
-            text(title)
-                .font(TextStyle::new(30.0, 670.0).tracking(-0.75))
-                .color(kit.c.text_base)
-                .truncate(),
-        )
-        .child(text(subtitle).font(kit.ty.body).color(kit.c.text_muted))
 }
 
 fn gallery(app: &App, db: &Catalog, cx: &Cx<App>) -> El {
@@ -1024,10 +1137,10 @@ fn gallery(app: &App, db: &Catalog, cx: &Cx<App>) -> El {
         .scroll(ScrollSpec::default())
         .child(
             col()
-                .gap(18.0)
-                .padding(24.0)
-                .child(heading(
-                    lang.tr("Orchestras", "Les orchestres", "Orquestas"),
+                .gap(12.0)
+                .px(24.0)
+                .pb(24.0)
+                .child(copy(
                     format!(
                         "{orchestras} {orchestra_unit}  ·  {tracks} {}",
                         recording_unit(lang, tracks)
@@ -1064,16 +1177,11 @@ fn orchestra_card(app: &App, orchestra: &Orchestra) -> El {
         .take(2)
         .filter_map(|word| word.chars().next())
         .collect();
-    let frame = el()
-        .w_full()
-        .h(102.0)
-        .radius(7.0)
-        .clip_rounded(7.0)
-        .fill(if kit.dark {
-            kit.c.layer_03
-        } else {
-            hex("#ead8cf").unwrap()
-        })
+    const PORTRAIT_SIZE: f32 = 96.0;
+    const PORTRAIT_BORDER: f32 = 2.0;
+    let portrait = el()
+        .size(PORTRAIT_SIZE, PORTRAIT_SIZE)
+        .radius(PORTRAIT_SIZE / 2.0)
         .center()
         .a11y_hidden();
     let photo = if let Some(image) = app
@@ -1081,29 +1189,35 @@ fn orchestra_card(app: &App, orchestra: &Orchestra) -> El {
         .get(&id)
         .filter(|image| image.error().is_none())
     {
-        frame.pixels_fit(image.pixels(), SurfaceFit::Fit)
+        let image_size = PORTRAIT_SIZE - 2.0 * PORTRAIT_BORDER;
+        portrait.border(PORTRAIT_BORDER, kit.c.bg_accent).child(
+            el().size(image_size, image_size)
+                .radius(image_size / 2.0)
+                .pixels_fit(image.pixels(), SurfaceFit::Fill)
+                .surface_anchor(Align::Center, Align::Start),
+        )
     } else {
-        frame.child(
+        portrait.border(1.0, kit.c.border_muted).child(
             text(initials)
                 .font(TextStyle::new(32.0, 700.0))
                 .color(kit.c.text_accent),
         )
     };
-    Card::new()
-        .accent(kit.c.bg_accent)
+    col()
+        .padding(12.0)
+        .gap(4.0)
+        .items_center()
+        .radius(kit.radius.md)
+        .child(photo.mb(4.0))
         .child(
-            col()
-                .gap(8.0)
-                .child(photo)
-                .child(
-                    text(&orchestra.name)
-                        .font(kit.ty.body_medium)
-                        .color(kit.c.text_base)
-                        .truncate(),
-                )
-                .child(row().child(Badge::new(format!("{count} {unit}")).build(kit))),
+            text(&orchestra.name)
+                .w_full()
+                .font(kit.ty.body_medium)
+                .color(kit.c.text_base)
+                .align(Align::Center)
+                .truncate(),
         )
-        .build(kit)
+        .child(Badge::new(format!("{count} {unit}")).build(kit))
         .key(format!("orchestra-{id}"))
         .fill(kit.c.layer_01)
         .border(1.0, kit.c.border_muted)
@@ -1171,7 +1285,8 @@ fn repertoire(app: &App, db: &Catalog, layers: &mut Vec<El>) -> El {
         .key("repertoire")
         .grow(1.0)
         .min_h(0.0)
-        .padding(24.0)
+        .px(24.0)
+        .pb(24.0)
         .gap(12.0)
         .child(
             row()
@@ -1216,7 +1331,7 @@ fn repertoire(app: &App, db: &Catalog, layers: &mut Vec<El>) -> El {
         app.results.len(),
         app.results_revision,
         |s: &App, index| Cow::Owned(format!("track-{}", s.results[index])),
-        |s: &App, index| track_row(s, s.results[index], None, false),
+        |s: &App, index| track_row(s, s.results[index], None),
     ));
     view
 }
@@ -1250,6 +1365,11 @@ pub(crate) fn track_list(
     };
     kit.scroll_bar(viewport).grow(1.0).min_h(0.0)
 }
+
+const BROOM_ICON: Icon = Icon::svg(
+    "tangodb-reset-track-filters",
+    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m14 10 6-7M7 11l6 5m-5-6 6 0 3 4-5 7-9-6Zm1 5-3 3"/></svg>"#,
+);
 
 pub(crate) fn track_filters(app: &App, music: bool, layers: &mut Vec<El>) -> El {
     let kit = &app.kit;
@@ -1295,13 +1415,14 @@ pub(crate) fn track_filters(app: &App, music: bool, layers: &mut Vec<El>) -> El 
         let options = std::iter::once(all.into())
             .chain(choices.orchestras.iter().map(|(_, name)| name.clone()))
             .collect();
+        let label = lang.tr("Orchestra", "Orchestre", "Orquesta");
         select(
             app,
             orchestra_key,
-            lang.tr("Orchestra", "Orchestre", "Orquesta"),
+            label,
             options,
-            Some(current),
-            all,
+            Some(current).filter(|&index| !music || index != 0),
+            if music { label } else { all },
             move |s, index| {
                 let state = edit(s);
                 state.values.orchestra = index
@@ -1336,13 +1457,14 @@ pub(crate) fn track_filters(app: &App, music: bool, layers: &mut Vec<El>) -> El 
         .into_iter()
         .chain(choices.singers.iter().cloned())
         .collect();
+    let type_label = lang.tr("Type", "Type", "Tipo");
     let track_type = select(
         app,
         type_key,
-        lang.tr("Type", "Type", "Tipo"),
+        type_label,
         type_options,
-        Some(track_type.map_or(0, |index| index + 1)),
-        all_types,
+        track_type.map(|index| index + 1).or((!music).then_some(0)),
+        if music { type_label } else { all_types },
         move |s, index| {
             let state = edit(s);
             state.values.track_type = index
@@ -1354,13 +1476,18 @@ pub(crate) fn track_filters(app: &App, music: bool, layers: &mut Vec<El>) -> El 
     .appearance(appearance)
     .width(118.0)
     .build(kit, layers);
+    let voice_label = if music {
+        lang.tr("Singer", "Chanteur", "Cantante")
+    } else {
+        lang.tr("Voice", "Voix", "Voz")
+    };
     let voice = select(
         app,
         voice_key,
-        lang.tr("Voice", "Voix", "Voz"),
+        voice_label,
         voice_options,
-        voice,
-        all_voices,
+        voice.filter(|&index| !music || index != 0),
+        if music { voice_label } else { all_voices },
         move |s, index| {
             let state = edit(s);
             state.values.voice = match index {
@@ -1379,83 +1506,113 @@ pub(crate) fn track_filters(app: &App, music: bool, layers: &mut Vec<El>) -> El 
     .width(118.0)
     .build(kit, layers);
 
-    let filters = row()
+    let years = state.bounds.unwrap_or_default();
+    let year_range = row()
+        .center_y()
+        .gap(5.0)
+        .children((!music).then(|| {
+            text(lang.tr("From", "De", "De"))
+                .font(kit.ty.ui)
+                .color(kit.c.text_muted)
+        }))
+        .child(year_field(
+            kit,
+            state,
+            edit,
+            0,
+            lang.tr("First year", "Première année", "Primer año"),
+            (years.0, values.years.1),
+            music,
+        ))
+        .child(
+            text(if music { "–" } else { lang.tr("to", "à", "a") })
+                .font(kit.ty.ui)
+                .color(kit.c.text_muted),
+        )
+        .child(year_field(
+            kit,
+            state,
+            edit,
+            1,
+            lang.tr("Last year", "Dernière année", "Último año"),
+            (values.years.0, years.1),
+            music,
+        ));
+    let reset_label = lang.tr(
+        "Reset filters",
+        "Réinitialiser les filtres",
+        "Restablecer los filtros",
+    );
+    let reset = move |s: &mut App| {
+        let orchestra = if music { None } else { s.browsed_orchestra };
+        edit(s).reset(orchestra);
+    };
+    if music {
+        let search = track_search(app, true, layers).grow(1.0).min_w(0.0).shrink();
+        let (tag_label, all_tags) = tag_labels(lang);
+        let mut tag = name_select(
+            app,
+            "music-tag-filter",
+            (tag_label, all_tags),
+            choices.tags.iter().cloned(),
+            &values.tag,
+            |s, tag| s.music.filters.values.tag = tag,
+        );
+        if values.tag.is_none() {
+            tag = tag.current(None).placeholder(tag_label);
+        }
+        return col()
+            .w_full()
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(search)
+                    .child(track_type)
+                    .children(orchestra)
+                    .child(voice),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .child(tag.build(kit, layers).min_w(96.0).shrink())
+                    .child(rating_filter(app, true, layers))
+                    .child(year_range)
+                    .child(music_ui::track_sort_control(app, layers))
+                    .child(
+                        IconButton::new(&BROOM_ICON)
+                            .variant(IconButtonVariant::Ghost)
+                            .help(reset_label)
+                            .on_press(reset)
+                            .build(kit)
+                            .key(reset_key),
+                    ),
+            );
+    }
+    row()
         .grow(1.0)
         .min_w(0.0)
         .center_y()
         .flex_wrap()
         .gap(8.0)
+        .justify_end()
         .children(orchestra)
         .child(track_type)
         .child(voice)
-        .children(music.then(|| {
-            name_filter(
-                app,
-                "music-tag-filter",
-                tag_labels(lang),
-                choices.tags.iter().cloned(),
-                &values.tag,
-                |s, tag| s.music.filters.values.tag = tag,
-                layers,
-            )
-        }))
-        .children(music.then(|| rating_filter(app, true, layers)))
-        .child({
-            let years = state.bounds.unwrap_or_default();
-            row()
-                .center_y()
-                .gap(5.0)
-                .child(
-                    text(lang.tr("From", "De", "De"))
-                        .font(kit.ty.ui)
-                        .color(kit.c.text_muted),
-                )
-                .child(year_field(
-                    kit,
-                    state,
-                    edit,
-                    0,
-                    lang.tr("First year", "Première année", "Primer año"),
-                    (years.0, values.years.1),
-                    if music { "music-year-0" } else { "year-0" },
-                ))
-                .child(
-                    text(lang.tr("to", "à", "a"))
-                        .font(kit.ty.ui)
-                        .color(kit.c.text_muted),
-                )
-                .child(year_field(
-                    kit,
-                    state,
-                    edit,
-                    1,
-                    lang.tr("Last year", "Dernière année", "Último año"),
-                    (values.years.0, years.1),
-                    if music { "music-year-1" } else { "year-1" },
-                ))
-        })
-        .children(music.then(|| music_ui::track_sort_control(app, layers)))
+        .child(year_range)
         .child(
             Button::new(lang.tr("Reset", "Réinitialiser", "Restablecer"))
                 .control_size(ControlSize::Small)
                 .variant(ButtonVariant::Ghost)
-                .help(lang.tr(
-                    "Reset filters",
-                    "Réinitialiser les filtres",
-                    "Restablecer los filtros",
-                ))
-                .on_press(move |s: &mut App| {
-                    let orchestra = if music { None } else { s.browsed_orchestra };
-                    edit(s).reset(orchestra);
-                })
+                .help(reset_label)
+                .on_press(reset)
                 .build(kit)
                 .key(reset_key),
-        );
-    if music {
-        filters.w_full().grow(0.0).justify_start()
-    } else {
-        filters.justify_end()
-    }
+        )
 }
 
 pub(crate) fn tag_labels(lang: Language) -> (&'static str, &'static str) {
@@ -1465,15 +1622,14 @@ pub(crate) fn tag_labels(lang: Language) -> (&'static str, &'static str) {
     )
 }
 
-pub(crate) fn name_filter(
+pub(crate) fn name_select(
     app: &App,
     key: &'static str,
     (label, all): (&str, &str),
     names: impl IntoIterator<Item = String>,
     current: &Option<String>,
     change: impl Fn(&mut App, Option<String>) + Clone + 'static,
-    layers: &mut Vec<El>,
-) -> El {
+) -> Select {
     let names: Vec<_> = names.into_iter().collect();
     let selected = names.iter().position(|name| Some(name) == current.as_ref());
     let options = std::iter::once(all.to_owned())
@@ -1492,7 +1648,6 @@ pub(crate) fn name_filter(
     )
     .appearance(SelectAppearance::Field)
     .width(144.0)
-    .build(&app.kit, layers)
 }
 
 fn rating_filter(app: &App, music: bool, layers: &mut Vec<El>) -> El {
@@ -1501,7 +1656,7 @@ fn rating_filter(app: &App, music: bool, layers: &mut Vec<El>) -> El {
     } else {
         (&app.filters, "rating-filter", SelectAppearance::Inline)
     };
-    rating_select(
+    let mut select = rating_select(
         app,
         key,
         appearance,
@@ -1514,8 +1669,13 @@ fn rating_filter(app: &App, music: bool, layers: &mut Vec<El>) -> El {
             };
             state.values.stars = stars;
         },
-        layers,
-    )
+    );
+    if music && state.values.stars.is_none() {
+        select = select
+            .current(None)
+            .placeholder(app.language().tr("Rating", "Note", "Puntuación"));
+    }
+    select.build(&app.kit, layers)
 }
 
 pub(crate) fn rating_select(
@@ -1524,8 +1684,7 @@ pub(crate) fn rating_select(
     appearance: SelectAppearance,
     stars: Option<u8>,
     set: impl Fn(&mut App, Option<u8>) + Clone + 'static,
-    layers: &mut Vec<El>,
-) -> El {
+) -> Select {
     let lang = app.language();
     let all = lang.tr("All ratings", "Toutes les notes", "Todas las puntuaciones");
     let unrated = lang.tr("Unrated", "Sans note", "Sin puntuación");
@@ -1547,7 +1706,6 @@ pub(crate) fn rating_select(
     )
     .appearance(appearance)
     .width(124.0)
-    .build(&app.kit, layers)
 }
 
 fn year_field(
@@ -1557,14 +1715,14 @@ fn year_field(
     index: usize,
     label: &str,
     bounds: (i32, i32),
-    key: &'static str,
+    music: bool,
 ) -> El {
     NumberField::new(&state.year_fields[index])
         .integer()
         .stepper(true)
         .range(f64::from(bounds.0)..=f64::from(bounds.1))
         .label(label)
-        .width(Some(96.0))
+        .width(Some(if music { 92.0 } else { 96.0 }))
         .disabled(state.bounds.is_none())
         .on_edit(move |s: &mut App| &mut edit(s).year_fields[index])
         .on_change(move |s: &mut App, value| {
@@ -1585,7 +1743,11 @@ fn year_field(
             }
         })
         .build(kit)
-        .key(key)
+        .key(if music {
+            ["music-year-0", "music-year-1"][index]
+        } else {
+            ["year-0", "year-1"][index]
+        })
 }
 
 fn track_at(db: &Catalog, index: usize, music: bool) -> &Track {
@@ -1616,12 +1778,23 @@ fn track_comment(kit: &Kit, comment: Option<&str>) -> Option<El> {
     )
 }
 
-pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>, missing_file: bool) -> El {
-    let Ok((db, _)) = &app.catalog else {
+pub(crate) fn missing_file_label(lang: Language) -> &'static str {
+    lang.tr("Missing file", "Fichier manquant", "Archivo faltante")
+}
+
+pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El {
+    let Ok((db, settings)) = &app.catalog else {
         return el();
     };
     let music = music_row.is_some();
     let t = track_at(db, index, music);
+    let missing_file = t.missing_file();
+    let local = t.is_local
+        && (music
+            || app
+                .discovery_files
+                .as_ref()
+                .is_some_and(|files| files.contains(&t.id)));
     let kit = &app.kit;
     let lang = app.language();
     let playlist_entry = music_row.and_then(|row| app.music.playlist_entry(row));
@@ -1644,7 +1817,7 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>, missi
             format!("{credit} - {title}")
         };
         let (heading, bold_length) = if missing_file {
-            let label = lang.tr("missing file", "fichier manquant", "archivo faltante");
+            let label = missing_file_label(lang);
             (format!("{label} — {heading}"), label.len())
         } else {
             (heading, credit.len())
@@ -1683,7 +1856,12 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>, missi
             t.singers.join(", ")
         };
         (
-            text(title).font(kit.ty.body_medium),
+            text(if missing_file {
+                format!("{} — {title}", missing_file_label(lang))
+            } else {
+                title.to_owned()
+            })
+            .font(kit.ty.body_medium),
             format!("{date}  ·  {}  ·  {orchestras}  ·  {singers}", t.track_type),
         )
     };
@@ -1753,83 +1931,102 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>, missi
             kit.c.text_muted
         })
         .help(details);
+    let content = row()
+        .w_full()
+        .grow(1.0)
+        .center_y()
+        .gap(8.0)
+        .px(TRACK_ROW_PADDING)
+        .fill(if previewing {
+            kit.c.info.bg
+        } else {
+            kit.c.layer_01
+        })
+        .children(music_row.and_then(|row| music_ui::track_grip(app, row)))
+        .children(music_row.map(|row| music_ui::selection_checkbox(app, row, title)))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .shrink()
+                .gap(3.0)
+                .child(if music {
+                    row()
+                        .center_y()
+                        .gap(6.0)
+                        .min_w(0.0)
+                        .child(heading.max_lines(1).min_w(0.0).shrink())
+                        .children(crate::track_audio_ui::modified_label(
+                            app,
+                            t.audio != catalog::TrackAudio::default(),
+                        ))
+                } else {
+                    heading.truncate()
+                })
+                .child(if music {
+                    summary.max_lines(1)
+                } else {
+                    summary.truncate()
+                })
+                .children(if music {
+                    None
+                } else {
+                    track_comment(kit, t.comments.as_deref())
+                }),
+        )
+        .children(local.then(|| {
+            music_ui::rating_stars(app, t.rating, move |s, rating| {
+                music_ui::rate_track(s, id, rating)
+            })
+        }))
+        .children((music && !local).then(|| music_ui::rating_summary(app, t.rating)))
+        .children(music.then(|| {
+            let anchor = match playlist_entry {
+                Some((_, entry)) => format!("music-playlist-details-{entry}"),
+                None => format!("music-library-details-{id}"),
+            };
+            music_ui::track_details_button(app, anchor, id)
+        }))
+        .children(music.then(|| {
+            crate::track_audio_ui::track_button(
+                app,
+                id,
+                "track-audio-settings-button",
+                ControlSize::Large,
+            )
+        }))
+        .children(local.then(|| {
+            IconButton::new(&HEADPHONES_ICON)
+                .control_size(ControlSize::Large)
+                .label(lang.tr("Preview", "Écouter", "Escuchar"))
+                .help(lang.tr(
+                    "Play on the preview output",
+                    "Écouter sur la sortie d’écoute",
+                    "Reproducir en la salida de escucha",
+                ))
+                .disabled(!playable)
+                .on_press(play(PlaybackMode::Preview))
+                .build(kit)
+                .key(PlaybackMode::Preview.output_key())
+        }))
+        .children(local.then(broadcast))
+        .children(music_row.map(|row| music_ui::track_action_button(app, index, row)))
+        .children(
+            (!music && !local)
+                .then(|| settings.listening_links(t))
+                .into_iter()
+                .flatten()
+                .map(|(service, url)| music_ui::listening_button(app, service, url)),
+        );
+    let content = if !music && local {
+        music_ui::catalog_track_context(content.into(), index)
+    } else {
+        content.into()
+    };
     col()
         .w_full()
         .h(TRACK_ROW_HEIGHT)
-        .child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .center_y()
-                .gap(8.0)
-                .px(TRACK_ROW_PADDING)
-                .fill(if previewing {
-                    kit.c.info.bg
-                } else {
-                    kit.c.layer_01
-                })
-                .children(music_row.and_then(|row| music_ui::track_grip(app, row)))
-                .children(music_row.map(|row| music_ui::selection_checkbox(app, row, title)))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .shrink()
-                        .gap(3.0)
-                        .child(if music {
-                            row().center_y().gap(6.0).min_w(0.0)
-                                .child(heading.max_lines(1).min_w(0.0).shrink())
-                                .children(crate::track_audio_ui::modified_label(
-                                    app, t.audio != catalog::TrackAudio::default(),
-                                ))
-                        } else {
-                            heading.truncate()
-                        })
-                        .child(if music {
-                            summary.max_lines(1)
-                        } else {
-                            summary.truncate()
-                        })
-                        .children(if music {
-                            None
-                        } else {
-                            track_comment(kit, t.comments.as_deref())
-                        }),
-                )
-                .child(if t.is_local {
-                    music_ui::rating_stars(app, t.rating, move |s, rating| {
-                        music_ui::rate_track(s, id, rating)
-                    })
-                } else {
-                    music_ui::rating_summary(app, t.rating)
-                })
-                .children(music.then(|| {
-                    let anchor = match playlist_entry {
-                        Some((_, entry)) => format!("music-playlist-details-{entry}"),
-                        None => format!("music-library-details-{id}"),
-                    };
-                    music_ui::track_details_button(app, anchor, id)
-                }))
-                .children(music.then(|| crate::track_audio_ui::track_button(
-                    app, id, "track-audio-settings-button", ControlSize::Large,
-                )))
-                .children(t.is_local.then(|| {
-                    IconButton::new(&HEADPHONES_ICON)
-                        .control_size(ControlSize::Large)
-                        .label(lang.tr("Preview", "Écouter", "Escuchar"))
-                        .help(lang.tr(
-                            "Play on the preview output",
-                            "Écouter sur la sortie d’écoute",
-                            "Reproducir en la salida de escucha",
-                        ))
-                        .disabled(!playable)
-                        .on_press(play(PlaybackMode::Preview))
-                        .build(kit)
-                        .key(PlaybackMode::Preview.output_key())
-                }))
-                .children(t.is_local.then(broadcast))
-                .child(music_ui::track_action_button(app, index, music_row)),
-        )
+        .child(content)
         .child(Divider::horizontal().build(kit))
 }
 
@@ -1894,9 +2091,9 @@ fn credits(kit: &Kit, lang: Language, layers: &mut Vec<El>) {
     .open(true)
     .width(600.0)
     .description(lang.tr(
-        "Thumbnails resized from Wikimedia Commons images.",
-        "Vignettes redimensionnées d’après Wikimedia Commons.",
-        "Miniaturas redimensionadas a partir de imágenes de Wikimedia Commons.",
+        "Sources and licenses for the orchestra thumbnails.",
+        "Sources et licences des vignettes des orchestres.",
+        "Fuentes y licencias de las miniaturas de las orquestas.",
     ))
     .close_label(lang.close())
     .child(kit.scroll_bar(viewport).min_h(0.0).grow(1.0))
@@ -1907,6 +2104,7 @@ fn credits(kit: &Kit, lang: Language, layers: &mut Vec<El>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::color::hex;
 
     #[test]
     fn resetting_from_settings_requires_confirmation_and_preserves_the_catalogue() {
@@ -1991,8 +2189,10 @@ mod tests {
         assert!(dialog.rect[2] >= 800.0 && dialog.rect[3] >= 580.0);
         rt.set_viewport((640.0, 480.0), 1.0);
         rt.frame(0.3);
-        assert!(rt.find("reset-application").is_some());
-        click(&mut rt, "t-singers");
+        assert!(rt.find("reset-application").is_none());
+        click(&mut rt, "t-management");
+        assert!(shows(&rt, "Ce bouton ouvre une fenêtre de confirmation."));
+        assert!(shows(&rt, "Vos fichiers audio resteront sur le disque."));
         click(&mut rt, "reset-application");
         assert!(shows(&rt, "les orchestres et les chanteurs"));
         assert!(shows(&rt, "Elle videra aussi la file de diffusion."));
@@ -2262,6 +2462,8 @@ mod tests {
         assert_eq!(rt.state.catalog.as_ref().unwrap().1.tab_order(), default_order);
         let tab_positions = default_order.map(|tab| rt.find(&format!("t-{}", tab.id())).unwrap().0);
         assert!(tab_positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(rt.state.active_tab, Tab::Music);
+        click(&mut rt, "t-database");
         let first_orchestra = rt.state.catalog.as_ref().unwrap().0.orchestras[0].id;
         click(&mut rt, &format!("orchestra-{first_orchestra}"));
         assert_eq!(rt.state.browsed_orchestra, Some(first_orchestra));
@@ -2288,12 +2490,12 @@ mod tests {
         };
         for label in [
             "Discover",
-            "Tango Music",
+            "Tangos",
             "Cortinas",
             "Settings",
             "Preview",
             "Broadcast",
-            "Track actions",
+            "Listen on YouTube",
             "Rating",
             "Orchestra",
         ] {
@@ -2310,25 +2512,31 @@ mod tests {
                         && element.key.as_deref() == Some(key)
                 })
             };
-            assert!(!row_has("youtube"));
-            assert!(!row_has("spotify"));
+            assert_eq!(row_has("listen-youtube"), !local);
+            assert!(!row_has("listen-spotify"));
+            assert!(!row_has("listen-deezer"));
+            assert!(!row_has("listen-apple-music"));
+            assert!(!row_has("listen-custom"));
+            assert!(!row_has("rating-summary"));
             assert_eq!(row_has("rating-stars"), local);
             for mode in PlaybackMode::ALL {
                 assert_eq!(row_has(mode.output_key()), local);
             }
-            click(&mut rt, &format!("catalog-track-actions-{index}-trigger"));
-            assert!(rt.find("music-menu-youtube").is_some());
-            assert!(rt.find("music-menu-spotify").is_some());
-            for key in [
-                "music-menu-add-existing",
-                "music-menu-create-playlist",
-                "music-menu-edit-track",
-                "music-menu-reveal",
-                "music-menu-delete-track",
-            ] {
-                assert_eq!(rt.find(key).is_some(), local, "{key}");
-            }
             if local {
+                let (x, y) = rt.find(&format!("catalog-track-actions-{index}-trigger")).unwrap();
+                rt.secondary_down(x, y);
+                rt.secondary_up(x, y);
+                rt.frame(0.3);
+                assert!(rt.find("music-menu-youtube").is_none());
+                for key in [
+                    "music-menu-add-existing",
+                    "music-menu-create-playlist",
+                    "music-menu-edit-track",
+                    "music-menu-reveal",
+                    "music-menu-delete-track",
+                ] {
+                    assert!(rt.find(key).is_some(), "{key}");
+                }
                 click(&mut rt, "music-menu-create-playlist");
                 click(&mut rt, &format!("music-version-{music_id}"));
                 assert!(rt.find("music-edit-name").is_some());
@@ -2348,15 +2556,7 @@ mod tests {
                     )
                     .unwrap();
                 assert_eq!(added, music_id);
-            } else {
-                rt.key(KeyEvent {
-                    key: Key::Escape,
-                    mods: Mods::default(),
-                });
-                rt.frame(0.3);
-            }
-            if local {
-                click(&mut rt, &format!("track-{index}/rating-stars/star-4"));
+                click(&mut rt, &format!("catalog-track-actions-{index}-trigger/rating-stars/star-4"));
                 let rating: u8 = connection
                     .query_row("SELECT rating FROM tracks WHERE id = 4232", [], |row| row.get(0))
                     .unwrap();
@@ -2397,17 +2597,37 @@ mod tests {
         rt.frame(0.3);
         for label in [
             "Language",
-            "Music library folder",
-            "Scan",
             "Preview audio output",
             "Broadcast audio output",
         ] {
             assert!(has_label(&rt, label), "Missing control: {label}");
         }
+        let general = rt.find("t-general").unwrap();
+        let management = rt.find("t-management").unwrap();
+        let appearance = rt.find("t-appearance").unwrap();
+        assert!(general.1 < management.1 && management.1 < appearance.1);
+        assert_eq!(general.0, management.0);
+        click(&mut rt, "t-management");
+        for label in ["Music library folder", "Scan library", "Reset application…"] {
+            assert!(has_label(&rt, label), "Missing control: {label}");
+        }
+        rt.update(|_, tx| tx.scroll_into_view("repair-check"));
+        rt.frame(0.3);
+        assert!(has_label(&rt, "Check files"));
+        assert!(!has_label(&rt, "Language"));
+        click(&mut rt, "t-general");
         click(&mut rt, "language-trigger");
         click(&mut rt, "option1");
         assert!(has_label(&rt, "Langue"));
         assert_eq!(rt.state.language(), Language::French);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.3);
+        assert!(has_label(&rt, "Découverte"));
+        assert!(has_label(&rt, "Diffusion"));
+        click(&mut rt, "settings");
         click(&mut rt, "language-trigger");
         click(&mut rt, "option2");
         assert!(has_label(&rt, "Idioma"));
@@ -2419,7 +2639,57 @@ mod tests {
         });
         rt.frame(0.3);
         assert!(has_label(&rt, "Escuchar"));
-        assert!(has_label(&rt, "Discover"));
+        assert!(has_label(&rt, "Descubrir"));
+
+        click(&mut rt, "settings");
+        for id in ["youtube", "spotify", "deezer", "apple-music", "custom"] {
+            let key = format!("listening-service-{id}");
+            rt.update(|_, tx| tx.scroll_into_view(&key));
+            rt.frame(0.3);
+            click(&mut rt, &key);
+        }
+        let (_, settings) = rt.state.catalog.as_ref().unwrap();
+        assert!(!settings
+            .listening_services()
+            .any(|service| service == catalog::ListeningService::Custom));
+        rt.update(|_, tx| tx.scroll_into_view("custom-listening-url-editor"));
+        rt.frame(0.3);
+        click(&mut rt, "custom-listening-url/value/input");
+        rt.key(KeyEvent {
+            key: Key::Text("example.com".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.3);
+        click(&mut rt, "save-custom-listening-url");
+        assert!(has_label(&rt, "Introduce una URL válida que empiece por https:// o http://."));
+        click(&mut rt, "custom-listening-url/value/input");
+        rt.key(KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        let custom_url = "https://example.com/search?q=";
+        rt.key(KeyEvent {
+            key: Key::Text(custom_url.into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.3);
+        click(&mut rt, "save-custom-listening-url");
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.3);
+        let (db, _) = rt.state.catalog.as_ref().unwrap();
+        let remote = db.tracks.iter().position(|track| track.id == 7933).unwrap();
+        assert!(rt.find(&format!("track-{remote}/listen-youtube")).is_none());
+        let (spotify_x, _) = rt.find(&format!("track-{remote}/listen-spotify")).unwrap();
+        let (deezer_x, _) = rt.find(&format!("track-{remote}/listen-deezer")).unwrap();
+        let (apple_x, _) = rt.find(&format!("track-{remote}/listen-apple-music")).unwrap();
+        let (custom_x, _) = rt.find(&format!("track-{remote}/listen-custom")).unwrap();
+        assert!(spotify_x < deezer_x && deezer_x < apple_x && apple_x < custom_x);
 
         let (x, y) = rt.find("t-broadcast").unwrap();
         let (destination, _) = rt.find("t-music").unwrap();
@@ -2458,13 +2728,35 @@ mod tests {
         assert_eq!(rt.state.results.len(), 1);
         let db = &rt.state.catalog.as_ref().unwrap().0;
         assert_eq!(db.tracks[rt.state.results[0]].id, 4232);
+        let local = rt.state.results[0];
+        let local_row = format!("track-{local}");
+        let local_actions = format!("catalog-track-actions-{local}-trigger");
+        assert!(rt.find(&format!("{local_actions}/rating-stars")).is_some());
+        assert!(rt.find("listen-custom").is_none());
+        std::fs::remove_file(audio).unwrap();
+        std::fs::remove_file(directory.path().join("Julio De Caro - Quejas de bandoneón.flac"))
+            .unwrap();
+        click(&mut rt, "t-music");
+        click(&mut rt, "t-database");
+        assert!(rt.find(&local_actions).is_none());
+        assert!(rt.find(&format!("{local_row}/rating-summary")).is_none());
+        assert!(rt.find(&format!("{local_row}/listen-deezer")).is_some());
         click(&mut rt, "reset-filters");
         assert!(rt.state.gallery_active());
         drop(rt);
 
         let rt = start();
         assert_eq!(rt.state.language(), Language::Spanish);
-        assert_eq!(rt.state.active_tab, Tab::Database);
+        let (_, settings) = rt.state.catalog.as_ref().unwrap();
+        assert_eq!(
+            settings
+                .listening_services()
+                .map(|service| service.id())
+                .collect::<Vec<_>>(),
+            ["spotify", "deezer", "apple-music", "custom"],
+        );
+        assert_eq!(settings.custom_listening_url().unwrap().as_str(), custom_url);
+        assert_eq!(rt.state.active_tab, Tab::Music);
         assert_eq!(
             rt.state.catalog.as_ref().unwrap().1.tab_order(),
             expected_order
@@ -2473,7 +2765,9 @@ mod tests {
     }
 
     #[test]
-    fn dark_mode_switch_applies_and_persists_both_themes() {
+    fn appearance_applies_persists_and_resets_palettes_independently() {
+        use rune::{Key, KeyEvent, Mods};
+
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalogue.sqlite");
         std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
@@ -2492,25 +2786,71 @@ mod tests {
             rt.pointer_up(x, y);
             rt.frame(0.3);
         };
+        let enter_hex = |rt: &mut rune::Runtime<App>, value: &str| {
+            click(rt, "appearance-hex");
+            rt.key(KeyEvent {
+                key: Key::Command('a'),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            });
+            rt.key(KeyEvent {
+                key: Key::Text(value.into()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.3);
+            click(rt, "appearance-apply-hex");
+        };
 
         let mut rt = start();
         assert!(!rt.state.kit.dark);
         let light_page = rt.state.kit.c.page;
         click(&mut rt, "settings");
+        assert!(rt.find("dark-mode").is_none());
+        click(&mut rt, "t-appearance");
+        click(&mut rt, "appearance-background");
+        enter_hex(&mut rt, "invalid");
+        assert_eq!(rt.state.kit.c.page, light_page);
+        enter_hex(&mut rt, "#e9edf2");
+        assert_eq!(rt.state.kit.c.page, hex("#e9edf2").unwrap());
+        click(&mut rt, "appearance-back");
         click(&mut rt, "dark-mode");
         assert!(rt.state.kit.dark);
-        assert_ne!(rt.state.kit.c.page, light_page);
+        let dark_page = rt.state.kit.c.page;
+        let dark_accent = rt.state.kit.c.bg_accent;
+        click(&mut rt, "appearance-primary");
+        click(&mut rt, "square");
+        let custom_dark_accent = rt.state.kit.c.bg_accent;
+        assert_ne!(custom_dark_accent, dark_accent);
+        click(&mut rt, "appearance-back");
+        click(&mut rt, "appearance-background");
+        enter_hex(&mut rt, "#f6e9e4");
+        assert!(rt.find("appearance-contrast").is_some());
+        enter_hex(&mut rt, "#222f34");
+        assert_eq!(rt.state.kit.c.page, hex("#222f34").unwrap());
         drop(rt);
 
         let mut rt = start();
         assert!(rt.state.kit.dark);
+        assert_eq!(rt.state.kit.c.page, hex("#222f34").unwrap());
+        assert_eq!(rt.state.kit.c.bg_accent, custom_dark_accent);
         click(&mut rt, "settings");
+        click(&mut rt, "t-appearance");
+        click(&mut rt, "appearance-reset");
+        assert!(rt.state.kit.dark);
+        assert_eq!(rt.state.kit.c.page, dark_page);
+        assert_eq!(rt.state.kit.c.bg_accent, dark_accent);
         click(&mut rt, "dark-mode");
         assert!(!rt.state.kit.dark);
+        assert_eq!(rt.state.kit.c.page, hex("#e9edf2").unwrap());
+        click(&mut rt, "appearance-reset");
         assert_eq!(rt.state.kit.c.page, light_page);
         drop(rt);
 
-        assert!(!start().state.kit.dark);
+        let rt = start();
+        assert!(!rt.state.kit.dark);
+        assert_eq!(rt.state.kit.c.page, light_page);
     }
 
     #[test]
@@ -2633,6 +2973,7 @@ mod tests {
             title: "Sueño & café".into(),
             artist: None,
             primary: "Juan D’ARIENZO".into(),
+            primary_orchestra_id: 7,
             orchestra_names: vec!["Juan D’ARIENZO".into()],
             orchestras: vec![7, 8],
             date: "1941-02".into(),
@@ -2659,14 +3000,29 @@ mod tests {
         assert!(f.matches(&t, &words, (1900, 2000)));
         f.voice = Voice::Instrumental;
         assert!(!f.matches(&t, &words, (1900, 2000)));
-        let url = catalog::youtube(&t);
+        use catalog::ListeningService::{AppleMusic, Custom, Deezer, Spotify, YouTube};
+        let url = YouTube.search_url(&t, None).unwrap();
         assert_eq!(
             url.query_pairs().next().unwrap().1,
             "Juan D’ARIENZO Sueño & café"
         );
         assert_eq!(
-            catalog::spotify(&t).as_str(),
+            Spotify.search_url(&t, None).unwrap().as_str(),
             "https://open.spotify.com/search/Juan%20D%E2%80%99ARIENZO%20Sue%C3%B1o%20&%20caf%C3%A9"
         );
+        assert_eq!(
+            Deezer.search_url(&t, None).unwrap().as_str(),
+            "https://www.deezer.com/search/Juan%20D%E2%80%99ARIENZO%20Sue%C3%B1o%20&%20caf%C3%A9"
+        );
+        assert_eq!(
+            AppleMusic.search_url(&t, None).unwrap().as_str(),
+            "https://music.apple.com/fr/search?term=Juan%20D%E2%80%99ARIENZO%20Sue%C3%B1o%20%26%20caf%C3%A9"
+        );
+        let base = catalog::parse_custom_listening_url("https://example.com/search?type=track&q=");
+        assert_eq!(
+            Custom.search_url(&t, base.as_ref()).unwrap().as_str(),
+            "https://example.com/search?type=track&q=Juan%20D%E2%80%99ARIENZO%20Sue%C3%B1o%20%26%20caf%C3%A9"
+        );
+        assert!(catalog::parse_custom_listening_url("file:///example").is_none());
     }
 }

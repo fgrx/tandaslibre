@@ -1,19 +1,21 @@
 use crate::{
+    appearance_ui,
     catalog::{self, Settings},
     i18n::Language,
     reference_data::{Entry, Kind, Usage},
     ui::{self, action, copy, App},
 };
 use rune::{col, icon, row, text, El, Icon, TextEdit};
-use rune_kit::{
-    shell::{TabItem, TabOrientation, TabStrip},
-    ButtonVariant, SelectAppearance, TextInput,
-};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SelectAppearance, State, TextInput};
 use rusqlite::TransactionBehavior;
 
 const LOCK: Icon = Icon::svg(
     "reference-locked",
     r#"<svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3" fill="none" stroke="currentColor" stroke-width="2"/></svg>"#,
+);
+const APPEARANCE_ICON: Icon = Icon::svg(
+    "settings-appearance",
+    r#"<svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18h1a2 2 0 0 0 1.5-3.3 1.7 1.7 0 0 1 1.3-2.7H18a3 3 0 0 0 3-3 9 9 0 0 0-9-9Z" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="8" cy="11" r="1.2" fill="currentColor"/><circle cx="12" cy="7" r="1.2" fill="currentColor"/><circle cx="16.5" cy="9" r="1.2" fill="currentColor"/></svg>"#,
 );
 const ORCHESTRA_ICON: Icon = Icon::svg(
     "reference-orchestras",
@@ -32,12 +34,33 @@ const MUSICAL_TYPE_ICON: Icon = Icon::svg(
     r#"<svg viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M9 17V5l12-3v12M9 9l12-3"/><ellipse cx="6" cy="17" rx="3" ry="2.5"/><ellipse cx="18" cy="14" rx="3" ry="2.5"/></g></svg>"#,
 );
 const GENERAL: &str = "general";
+const MANAGEMENT: &str = "management";
 
 #[derive(Default)]
 pub(crate) struct Panel {
-    pub kind: Option<Kind>,
+    pub section: SettingsSection,
     edit: Option<Edit>,
     error: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) enum SettingsSection {
+    #[default]
+    General,
+    Management,
+    Appearance(appearance_ui::Panel),
+    Reference(Kind),
+}
+
+impl SettingsSection {
+    fn id(&self) -> &'static str {
+        match self {
+            Self::General => GENERAL,
+            Self::Management => MANAGEMENT,
+            Self::Appearance(_) => appearance_ui::TAB,
+            Self::Reference(kind) => kind.table(),
+        }
+    }
 }
 
 enum Edit {
@@ -52,8 +75,8 @@ enum Edit {
     },
 }
 
-fn reference_tab(kind: Kind, lang: Language) -> TabItem<'static, App> {
-    let (label, icon) = match kind {
+fn reference_tab(kind: Kind, lang: Language) -> (&'static str, &'static Icon) {
+    match kind {
         Kind::Orchestra => (
             lang.tr("Orchestras", "Orchestres", "Orquestas"),
             &ORCHESTRA_ICON,
@@ -64,49 +87,102 @@ fn reference_tab(kind: Kind, lang: Language) -> TabItem<'static, App> {
             lang.tr("Musical types", "Types musicaux", "Tipos musicales"),
             &MUSICAL_TYPE_ICON,
         ),
-    };
-    TabItem::new(kind.table(), label).icon(icon)
+    }
 }
 
 impl Panel {
-    pub fn tabs(&self, app: &App, width: f32) -> El {
-        let lang = app.language();
-        let general = TabItem::new(GENERAL, lang.tr("General", "Général", "General"))
-            .icon(&ui::SETTINGS_ICON);
-        let tabs = std::iter::once(general)
-            .chain(Kind::ALL.map(|kind| reference_tab(kind, lang)))
-            .map(|tab| tab.closable(false));
-        TabStrip::new("settings-tabs", TabOrientation::Horizontal)
-            .tabs(tabs)
-            .active(Some(self.kind.map_or(GENERAL, Kind::table)))
+    pub fn navigation(&self, lang: Language, kit: &Kit) -> El {
+        let general = (
+            GENERAL,
+            lang.tr("General", "Général", "General"),
+            &ui::SETTINGS_ICON,
+        );
+        let management = (
+            MANAGEMENT,
+            lang.tr("Management", "Gestion", "Gestión"),
+            &crate::audio_ui::FOLDER_ICON,
+        );
+        let appearance = (
+            appearance_ui::TAB,
+            lang.tr("Appearance", "Apparence", "Apariencia"),
+            &APPEARANCE_ICON,
+        );
+        let sections = [general, management, appearance]
+            .into_iter()
+            .chain(Kind::ALL.map(|kind| {
+                let (label, icon) = reference_tab(kind, lang);
+                (kind.table(), label, icon)
+            }));
+        col()
+            .key("settings-navigation")
+            .role("tablist")
             .label(lang.settings())
-            .viewport_width(Some(width))
-            .row_height(34.0)
-            .on_select(|app: &mut App, id, _| {
-                if let Some(panel) = app.audio.reference_panel_mut() {
-                    let kind = Kind::ALL.into_iter().find(|kind| kind.table() == id);
-                    if kind != panel.kind {
-                        *panel = Self {
-                            kind,
-                            ..Self::default()
-                        };
-                        app.open_select = None;
-                    }
-                }
-            })
-            .build(&app.kit)
+            .focus_group()
+            .gap(3.0)
+            .w(166.0)
+            .padding(8.0)
+            .children(sections.map(|(id, label, icon)| {
+                let active = id == self.section.id();
+                Button::new(label)
+                    .icon(icon)
+                    .control_size(ControlSize::Large)
+                    .variant(ButtonVariant::Ghost)
+                    .state(if active { State::Pressed } else { State::Rest })
+                    .on_press(move |app: &mut App| {
+                        if let Some(panel) = app.audio.reference_panel_mut() {
+                            if id != panel.section.id() {
+                                let section = match id {
+                                    GENERAL => SettingsSection::General,
+                                    MANAGEMENT => SettingsSection::Management,
+                                    appearance_ui::TAB => {
+                                        SettingsSection::Appearance(appearance_ui::Panel::default())
+                                    }
+                                    _ => {
+                                        let kind = Kind::ALL
+                                            .into_iter()
+                                            .find(|kind| kind.table() == id)
+                                            .unwrap();
+                                        SettingsSection::Reference(kind)
+                                    }
+                                };
+                                *panel = Self {
+                                    section,
+                                    ..Self::default()
+                                };
+                                app.open_select = None;
+                            }
+                        }
+                    })
+                    .build(kit)
+                    .w_full()
+                    .justify_start()
+                    .px(8.0)
+                    .key(format!("t-{id}"))
+                    .role("tab")
+                    .focus_selected(active)
+            }))
+            .into()
     }
 
     pub fn scroll_key(&self) -> &'static str {
         if self.edit.is_some() {
             return "reference-editor-scroll";
         }
-        match self.kind {
-            None => "audio-settings-scroll",
-            Some(Kind::Orchestra) => "reference-orchestras-scroll",
-            Some(Kind::Singer) => "reference-singers-scroll",
-            Some(Kind::Tag) => "reference-tags-scroll",
-            Some(Kind::MusicalType) => "reference-types-scroll",
+        match &self.section {
+            SettingsSection::General => "audio-settings-scroll",
+            SettingsSection::Management => "management-settings-scroll",
+            SettingsSection::Appearance(panel) => panel.scroll_key(),
+            SettingsSection::Reference(Kind::Orchestra) => "reference-orchestras-scroll",
+            SettingsSection::Reference(Kind::Singer) => "reference-singers-scroll",
+            SettingsSection::Reference(Kind::Tag) => "reference-tags-scroll",
+            SettingsSection::Reference(Kind::MusicalType) => "reference-types-scroll",
+        }
+    }
+
+    fn kind(&self) -> Option<Kind> {
+        match self.section {
+            SettingsSection::Reference(kind) => Some(kind),
+            _ => None,
         }
     }
 
@@ -116,7 +192,7 @@ impl Panel {
         if let Some(error) = &self.error {
             body = body.child(copy(error, kit).color(kit.c.danger.fg));
         }
-        let kind = self.kind.expect("reference tab");
+        let kind = self.kind().expect("reference tab");
         let entries = match kind.entries(&settings.db) {
             Ok(entries) => entries,
             Err(error) => {
@@ -222,7 +298,7 @@ fn prepare_delete(app: &mut App, entry: Entry) {
     let (Some(panel), Ok((_, settings))) = (app.audio.reference_panel_mut(), &app.catalog) else {
         return;
     };
-    let Some(kind) = panel.kind else { return };
+    let Some(kind) = panel.kind() else { return };
     let result = (|| {
         let usage = kind.usage(&settings.db, entry.id)?;
         let replacement = match kind.fallback().filter(|_| usage.is_used()) {
@@ -413,7 +489,7 @@ fn save(app: &mut App) {
     else {
         return;
     };
-    let (Some(kind), Some(edit)) = (panel.kind, &mut panel.edit) else {
+    let (Some(kind), Some(edit)) = (panel.kind(), &mut panel.edit) else {
         return;
     };
     let result = (|| {

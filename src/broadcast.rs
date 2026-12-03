@@ -581,6 +581,11 @@ impl Broadcast {
         tracks: &[(i64, &Path)],
         starts_tanda: bool,
     ) -> Result<(), String> {
+        let fingerprints = tracks
+            .iter()
+            .map(|&(_, path)| crate::library_repair::new_fingerprint(&settings.db, path))
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?;
         let tx = rusqlite::Transaction::new_unchecked(&settings.db, TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         let mut insert = tx.prepare(
@@ -606,6 +611,8 @@ impl Broadcast {
             if changed == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows.to_string());
             }
+            crate::library_repair::save_fingerprint(&tx, path, fingerprints[index])
+                .map_err(|error| error.to_string())?;
         }
         drop(insert);
         tx.commit().map_err(|error| error.to_string())?;
@@ -865,6 +872,10 @@ impl Broadcast {
     }
 
     pub fn poll(&mut self, settings: &Settings, now: Instant, tx: &mut Tx) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(delay) = self.playback.maintain_output_volume(now) {
+            tx.wake_after(delay);
+        }
         match self.transport {
             Transport::Idle | Transport::PausedGap(_) | Transport::Preparing(_) => false,
             Transport::Waiting(until) => {

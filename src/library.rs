@@ -70,12 +70,14 @@ pub fn scan(
             path.to_owned(),
             audio::estimate_bpm(entry.path()),
             audio::track_tags(entry.path()),
+            crate::library_repair::fingerprint(entry.path()),
         ));
     }
 
     let mut db = catalog::connect(database)?;
     // Keep decoding outside the transaction; resolve and write every association atomically.
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    crate::library_repair::migrate(&tx)?;
     let credits = FileCredits::load(&tx)?;
     let mut writer = TrackWriter::default();
     let existing_files: HashMap<_, _> = named_ids(
@@ -88,7 +90,7 @@ pub fn scan(
     .map(|(id, path)| (path, id))
     .collect();
 
-    for (file, bpm, tags) in files {
+    for (file, bpm, tags, fingerprint) in files {
         let path = Path::new(&file);
         // A track can be deleted after discovery, while the scan waits for the database lock.
         if !path.is_file() {
@@ -97,6 +99,7 @@ pub fn scan(
         }
         let (stem, classification, recording) =
             credits.identify(path, Some(&directory), &[&tags], false);
+        crate::library_repair::save_fingerprint(&tx, &file, fingerprint)?;
         if let Some(id) = existing_files.get(&file) {
             tx.prepare_cached(
                 "UPDATE tracks SET is_local = 1, bpm = coalesce(bpm, ?2) WHERE id = ?1",
@@ -122,22 +125,34 @@ pub(crate) fn music_versions(
     db: &Catalog,
     recording: i64,
 ) -> rusqlite::Result<Vec<i64>> {
+    let mut paths = HashSet::new();
+    Ok(matching_music_versions(settings, db)?
+        .filter_map(|(matched, track, path)| {
+            (matched == recording && paths.insert(path)).then_some(track)
+        })
+        .collect())
+}
+
+pub(crate) fn matching_music_versions<'a>(
+    settings: &Settings,
+    db: &'a Catalog,
+) -> rusqlite::Result<impl Iterator<Item = (i64, i64, &'a Path)>> {
     let credits = FileCredits::load(&settings.db)?;
     let directory = settings
         .music_directory()
         .and_then(|path| path.canonicalize().ok());
     // Older scans only stored the local flag on the catalog row. Match the
     // registered paths using the same rules rather than guessing from titles.
-    let mut paths = HashSet::new();
     Ok(db
         .music_tracks
         .iter()
-        .filter_map(|track| {
+        .filter_map(move |track| {
             let path = track.file_path.as_deref()?;
             let (_, _, matched) = credits.identify(path, directory.as_deref(), &[], false);
-            (matched == Some(recording) && path.is_file() && paths.insert(path)).then_some(track.id)
-        })
-        .collect())
+            matched
+                .filter(|_| path.is_file())
+                .map(|recording| (recording, track.id, path))
+        }))
 }
 
 pub(crate) struct FileCredits {
