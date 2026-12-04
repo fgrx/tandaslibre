@@ -16,9 +16,10 @@ use rune::{
     Pick, ScrollSpec, TextEdit, TextStyle, Tx,
 };
 use rune_kit::{
-    popover, Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider, IconButton,
+    popover, ButtonVariant, Checkbox, ControlSize, Dialog, Divider,
     IconButtonVariant, Menu, MenuItem, Placement, SelectAppearance, TextArea, TextInput,
 };
+use crate::appearance::{Button, IconButton, Role};
 use std::{
     borrow::Cow,
     cmp::Reverse,
@@ -58,7 +59,7 @@ const PLAYLIST_ICON: Icon = Icon::svg(
     "tangodb-playlist",
     r#"<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>"#,
 );
-pub(crate) const ORPHAN_TRACKS_ICON: Icon = Icon::svg(
+const ORPHAN_TRACKS_ICON: Icon = Icon::svg(
     "tangodb-orphan-tracks",
     r#"<svg viewBox="0 0 24 24"><path d="M9 17V5l11-2v6M9 8l11-2m-5 7 5 5m0-5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><ellipse cx="6" cy="17.5" rx="4" ry="2.5" fill="currentColor"/></svg>"#,
 );
@@ -407,11 +408,7 @@ impl MusicUi {
         self.select_scope(playlist, false, false);
     }
 
-    pub(crate) fn showing_orphans(&self) -> bool {
-        self.show_orphans
-    }
-
-    pub(crate) fn show_orphans(&mut self, show: bool) {
+    fn show_orphans(&mut self, show: bool) {
         if self.show_orphans != show {
             self.select_scope(None, show, self.show_duplicates);
         }
@@ -604,9 +601,7 @@ fn save(app: &mut App, edit: Edit<'_>) -> bool {
             if let Edit::DeleteFolder(id) = edit {
                 app.music.collapsed.remove(&id);
             }
-            if let Some(id) = created
-                .filter(|_| app.active_tab != Tab::Tandas || !app.music.showing_orphans())
-            {
+            if let Some(id) = created {
                 app.music.playlist_query.clear();
                 app.music.query.clear();
                 app.music.select(Some(id));
@@ -632,7 +627,7 @@ fn save(app: &mut App, edit: Edit<'_>) -> bool {
                 );
             if matches!(edit, Edit::AddTracks { playlist, .. } | Edit::RemoveTracks { playlist, .. }
                 if Some(playlist) == app.music.active)
-                || (app.music.showing_orphans() && membership_changed)
+                || (app.music.show_orphans && membership_changed)
             {
                 app.music.invalidate();
             }
@@ -968,10 +963,6 @@ fn all_tracks(app: &App) -> &'static str {
     }
 }
 
-pub(crate) fn orphan_tracks_label(lang: Language) -> &'static str {
-    lang.tr("Orphan tracks", "Morceaux orphelins", "Temas huérfanos")
-}
-
 fn add_track_label(lang: Language) -> &'static str {
     lang.tr(
         "Add to playlist",
@@ -1161,7 +1152,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
                 .key("music-selection-clear")
                 .on_select(|app: &mut App| app.music.clear_selection()),
         )
-        .build(kit, layers);
+        .build(&app.menu_kit(), layers);
     toolbar
 }
 
@@ -1296,16 +1287,11 @@ fn confirm_selection_deletion(app: &mut App) {
 pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
     let kit = &app.kit;
     let lang = app.language();
-    let with_sidebar = app.active_tab.is_music_library();
     let playlist = app.music.active_playlist();
-    let show_orphans = app.music.showing_orphans();
+    let show_orphans = app.music.show_orphans;
     let show_duplicates = app.music.show_duplicates;
     let show_missing_files = app.music.show_missing_files;
-    let title = if show_orphans && !with_sidebar {
-        orphan_tracks_label(lang)
-    } else {
-        playlist.map_or(all_tracks(app), |p| p.name.as_str())
-    };
+    let title = playlist.map_or(all_tracks(app), |p| p.name.as_str());
     let description = playlist.and_then(|p| p.description.as_deref());
     let count = app.music.results.len();
     let has_tracks = app.music.scope.as_ref().is_some_and(|scope| !scope.is_empty());
@@ -1318,10 +1304,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
             Language::French => format!("Entrées ignorées : {count}."),
             Language::Spanish => format!("Entradas omitidas: {count}."),
         });
-    let search_and_filters = ui::track_filters(app, true, layers)
-        .px(16.0)
-        .pt(16.0)
-        .pb(10.0);
+    let search_and_filters = ui::track_filters(app, true, layers);
     let mut content =
         col()
             .grow(1.0)
@@ -1365,14 +1348,14 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                                     .key("playlist-preview")
                             })),
                     )
-                    .children((with_sidebar && playlist.is_none()).then(|| library_toggles(app)))
+                    .children(playlist.is_none().then(|| library_toggles(app)))
                     .children(description.map(|description| {
                         ui::copy(description, kit).max_lines(3).help(description)
                     }))
                     .children((!app.music.selected.is_empty()).then(|| selection_toolbar(app, layers)))
                     .children(skipped.map(|message| ui::copy(message, kit))),
             )
-            .child(Divider::horizontal().build(kit));
+            .child(app.divider(kit, Divider::horizontal()));
     if count == 0 {
         let message = if has_tracks
             && (app.music.filters.is_constrained()
@@ -1449,22 +1432,23 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .child(list)
-                .children(with_sidebar.then(|| track_drag_lane(app, count))),
+                .child(track_drag_lane(app, count)),
         );
     }
     col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        .padding(ui::TAB_CONTENT_INSET)
+        .gap(10.0)
         .child(search_and_filters)
-        .child(Divider::horizontal().build(kit))
         .child(
             row()
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .children(with_sidebar.then(|| sidebar(app)))
-                .children(with_sidebar.then(|| col().w(1.0).h_full().fill(kit.c.border_muted)))
+                .child(sidebar(app))
+                .child(app.divider(kit, Divider::vertical()))
                 .child(content),
         )
 }
@@ -1562,13 +1546,13 @@ fn preview_playlist(app: &mut App) {
     app.audio.preview_sequence(catalog, settings, tracks);
 }
 
-pub(crate) fn track_grip(app: &App) -> El {
+pub(crate) fn track_grip(kit: &rune_kit::Kit) -> El {
     row()
         .key("music-track-grip")
         .w(TRACK_GRIP_WIDTH)
         .min_w(TRACK_GRIP_WIDTH)
         .center()
-        .child(icon(&ui::GRIP_ICON, 16.0).color(app.kit.c.text_accent))
+        .child(icon(&ui::GRIP_ICON, 16.0).color(kit.c.text_accent))
         .a11y_hidden()
 }
 
@@ -1747,7 +1731,7 @@ fn drag_track(app: &mut App, drag: &Drag, tx: &mut Tx) {
 }
 
 fn sidebar(app: &App) -> El {
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Sidebars);
     let lang = app.language();
     let music = &app.music;
     let cortinas = app.active_tab == Tab::Cortinas;
@@ -1896,7 +1880,7 @@ fn sidebar(app: &App) -> El {
                 .leading_icon(kit.glyph.search)
                 .width(None)
                 .on_edit(|s: &mut App| &mut s.music.playlist_query)
-                .build(kit)
+                .build(&app.field_kit(kit, Role::Search))
                 .key("music-playlist-search"),
         )
         .child(root_button)
@@ -1924,7 +1908,7 @@ fn sidebar_button(label: &str, icon: &'static Icon, active: bool) -> Button {
 }
 
 fn playlist_group(app: &App, items: &[&Playlist], folder: Option<i64>) -> El {
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Sidebars);
     let group = folder.map_or_else(|| "root".to_owned(), |id| id.to_string());
     let target = app.music.drop_target();
     let track_target = app
@@ -2083,7 +2067,7 @@ fn edit_playlist_button(app: &App, playlist: i64) -> El {
         .label(label)
         .help(label)
         .on_press(move |s: &mut App| s.music.open_edit(playlist))
-        .build(&app.kit)
+        .build(&app.panel_kit(Role::Sidebars))
         .key("edit-playlist")
 }
 
@@ -2106,7 +2090,7 @@ fn edit_folder_button(app: &App, id: i64) -> El {
                 s.music.dialog = Some(kind);
             }
         })
-        .build(&app.kit)
+        .build(&app.panel_kit(Role::Sidebars))
         .key("edit-folder")
 }
 
@@ -2145,7 +2129,7 @@ fn create_button(app: &App, dialog: MusicDialog, icon: &'static Icon) -> El {
         .label(label)
         .help(label)
         .on_press(move |s: &mut App| s.music.open_creation(dialog))
-        .build(&app.kit)
+        .build(&app.panel_kit(Role::Sidebars))
         .key(key)
 }
 
@@ -2219,6 +2203,7 @@ fn has_absolute_file(recording: &Track) -> bool {
 
 pub(crate) fn rating_stars(
     app: &App,
+    kit: &rune_kit::Kit,
     rating: Option<u8>,
     set: impl Fn(&mut App, Option<u8>) + Copy + 'static,
 ) -> El {
@@ -2248,7 +2233,7 @@ pub(crate) fn rating_stars(
                 .label(&action)
                 .help(&action)
                 .on_press(move |s: &mut App| set(s, (!clears).then_some(star)))
-                .build(&app.kit)
+                .build(kit)
                 .size(19.0, 24.0)
                 .key(format!("star-{star}"))
         }))
@@ -2261,11 +2246,23 @@ fn rating_label(lang: Language, rating: Option<u8>) -> String {
     )
 }
 
-pub(crate) fn rating_summary(app: &App, rating: Option<u8>) -> El {
-    let kit = &app.kit;
+pub(crate) fn rating_summary(app: &App, kit: &rune_kit::Kit, rating: Option<u8>) -> El {
+    rating_summary_with_value(app, kit, rating, |value| format!("{value}/5"))
+}
+
+pub(crate) fn compact_rating_summary(app: &App, kit: &rune_kit::Kit, rating: Option<u8>) -> El {
+    rating_summary_with_value(app, kit, rating, |value| value.to_string())
+}
+
+fn rating_summary_with_value(
+    app: &App,
+    kit: &rune_kit::Kit,
+    rating: Option<u8>,
+    format: impl FnOnce(u8) -> String,
+) -> El {
     let summary = rating_label(app.language(), rating);
     let star = if rating.is_some() { &STAR_FILLED } else { &STAR_OUTLINE };
-    let value = rating.map_or_else(|| "—".to_owned(), |value| format!("{value}/5"));
+    let value = rating.map_or_else(|| "—".to_owned(), format);
     row()
         .key("rating-summary")
         .role("group")
@@ -2308,7 +2305,7 @@ pub(crate) fn rate_track(app: &mut App, id: i64, rating: Option<u8>) {
     }
 }
 
-pub(crate) fn track_details_button(app: &App, anchor: String, track: i64) -> El {
+pub(crate) fn track_details_button(app: &App, kit: &rune_kit::Kit, anchor: String, track: i64) -> El {
     let label = app
         .language()
         .tr("Track details", "Détails de la piste", "Detalles del tema");
@@ -2363,7 +2360,7 @@ pub(crate) fn track_details_button(app: &App, anchor: String, track: i64) -> El 
                 }
             }
         })
-        .build(&app.kit)
+        .build(kit)
         .on_hover_change(hover)
         .on_focus_change({
             let anchor = anchor.clone();
@@ -2396,7 +2393,7 @@ fn track_details_overlay(app: &App, layers: &mut Vec<El>) {
     let (Some(details), Ok((catalog, settings))) = (&app.music.track_details, &app.catalog) else {
         return;
     };
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let title = lang.tr("Track details", "Détails de la piste", "Detalles del tema");
     let field = |label, value: String| {
@@ -2656,7 +2653,7 @@ pub(crate) fn save_broadcast_button(app: &App) -> El {
     ))
     .disabled(app.audio.broadcast.entries.is_empty())
     .on_press(|app: &mut App| app.music.open_creation(MusicDialog::SaveBroadcast))
-    .build(&app.kit)
+    .build(&app.panel_kit(Role::Sidebars))
     .key("broadcast-save-playlist")
 }
 
@@ -2667,7 +2664,7 @@ pub(crate) fn export_broadcast_button(app: &App) -> El {
             let export = playlists::export_broadcast(&app.audio.broadcast.entries, app.language());
             save_playlist_file(app, export, tx);
         })
-        .build(&app.kit)
+        .build(&app.panel_kit(Role::Sidebars))
         .key("broadcast-export-playlist")
 }
 
@@ -2806,7 +2803,7 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
                 ))
                 .key("music-menu-add-existing")
                 .icon(&PLAYLIST_ICON)
-                .disabled(!can_manage || if app.active_tab.is_music_library() || app.music.showing_orphans() {
+                .disabled(!can_manage || if app.active_tab.is_music_library() {
                     app.music.playlists_for(app.active_tab == Tab::Cortinas).next().is_none()
                 } else {
                     app.music.playlists.items.is_empty()
@@ -2850,7 +2847,7 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
     }
     if !is_local {
         if settings.listening_services().next().is_some() {
-            menu.build(&app.kit, layers);
+            menu.build(&app.menu_kit(), layers);
         }
         return;
     }
@@ -2870,7 +2867,7 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
         .on_select(move |s| manage_track(s, target, TrackManagement::Reveal)),
     );
     if matches!(target, TrackMenu::Broadcast(_)) || app.active_tab == Tab::Broadcast {
-        menu.build(&app.kit, layers);
+        menu.build(&app.menu_kit(), layers);
         return;
     }
     menu = menu.separator();
@@ -2938,7 +2935,7 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
         .disabled(!can_delete)
         .on_select(move |s| manage_track(s, target, TrackManagement::Delete)),
     )
-    .build(&app.kit, layers);
+    .build(&app.menu_kit(), layers);
 }
 
 fn manage_track(app: &mut App, target: TrackMenu, action: TrackManagement) {
@@ -3048,7 +3045,7 @@ fn track_version_dialog(app: &App, layers: &mut Vec<El>) {
         return;
     };
     let action = *action;
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let choices = versions.iter().filter_map(|&id| {
         let track = db.music_tracks.iter().find(|track| track.id == id)?;
@@ -3176,7 +3173,7 @@ fn confirmation_dialog(app: &App, layers: &mut Vec<El>) {
     let Some(deletion) = app.music.confirmation.clone() else {
         return;
     };
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let (title, message, target) = match &deletion {
         Deletion::Playlist(id) => (
@@ -3271,7 +3268,7 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
     let Some(state) = &app.music.import_dialog else {
         return;
     };
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let close = |s: &mut App| s.music.import_dialog = None;
     match state {
@@ -3461,7 +3458,7 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
                                 };
                                 query
                             })
-                            .build(kit)
+                            .build(&app.field_kit(kit, Role::Search))
                             .key("music-mixxx-search"),
                     ).child(
                         Checkbox::new(all_selected)
@@ -3515,7 +3512,7 @@ fn import_tandas_dialog(
     let Ok((catalog, _)) = &app.catalog else {
         return;
     };
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let titles: HashMap<_, _> = catalog
         .music_tracks
@@ -3613,7 +3610,7 @@ fn import_tandas_dialog(
 
 fn dialog(app: &App, layers: &mut Vec<El>) {
     let Some(kind) = app.music.dialog else { return };
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let dialog = Dialog::new("music-edit", playlist_dialog_label(lang, kind))
         .open(true)
@@ -3718,7 +3715,7 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
                         .on_change(|_: &mut App, tx| {
                             tx.scroll_to_instant("music-choose-playlist", 0.0, 0.0)
                         })
-                        .build(kit)
+                        .build(&app.field_kit(kit, Role::Search))
                         .key("music-add-playlist-search"),
                 ),
             )
@@ -3824,7 +3821,7 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
                             .width(None)
                             .on_edit(|s: &mut App| &mut s.music.name)
                             .on_submit(move |s, _| submit(s))
-                            .build(kit)
+                            .build(&app.field_kit(kit, Role::Form))
                             .key("music-edit-name"),
                     )
                     .children(
@@ -3836,7 +3833,7 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
                                     .width(None)
                                     .rows(3)
                                     .on_edit(|s: &mut App| &mut s.music.description)
-                                    .build(kit)
+                                    .build(&app.field_kit(kit, Role::Form))
                                     .key("music-edit-description")
                             }),
                     )
@@ -4024,8 +4021,8 @@ mod tests {
         click(&mut rt, "music-orphan-filter");
         assert_eq!(fixture_ids(&rt), [3, 4]);
 
-        click(&mut rt, "t-tandas");
-        click(&mut rt, "tandas-orphan-tracks");
+        click(&mut rt, "t-music");
+        click(&mut rt, "music-orphan-filter");
         assert_eq!(fixture_ids(&rt), [2, 5]);
         assert!(save(
             &mut rt.state,
@@ -4036,8 +4033,8 @@ mod tests {
         assert!(save(&mut rt.state, Edit::DeletePlaylist(21)));
         rt.frame(0.9);
         assert_eq!(fixture_ids(&rt), [1, 2, 5]);
-        click(&mut rt, "tandas-orphan-tracks");
-        assert!(!rt.state.music.showing_orphans());
+        click(&mut rt, "t-tandas");
+        assert!(rt.find("tandas-orphan-tracks").is_none());
         assert!(rt.find("music-search").is_none());
     }
 
@@ -4678,7 +4675,7 @@ mod tests {
         assert!(rt
             .elements()
             .iter()
-            .any(|item| item.text.as_deref() == Some("Milonga — Rodolfo BIAGI — 1941–1944")));
+            .any(|item| item.text.as_deref() == Some("Milonga · Rodolfo BIAGI · 1941–1944")));
         rt.key(KeyEvent {
             key: Key::Command('a'),
             mods: Mods {
@@ -4764,7 +4761,7 @@ mod tests {
         assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
         assert!(db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM tandas WHERE title = 'Other — Rodolfo BIAGI — 1954'
+                "SELECT EXISTS(SELECT 1 FROM tandas WHERE title = 'Other · Rodolfo BIAGI · 1954'
                     AND primary_orchestra_id = 2 AND musical_type_id = 6)",
                 [],
                 |row| row.get::<_, bool>(0),
@@ -4981,7 +4978,7 @@ mod tests {
             groups[0].tandas.iter().map(|tanda| tanda.tracks.as_slice()).collect::<Vec<_>>(),
             [&order[..3], &order[4..8], &order[9..]],
         );
-        assert_eq!(groups[0].tandas[0].title, "Tango — Unknown");
+        assert_eq!(groups[0].tandas[0].title, "Tango · Unknown");
         assert!(rt.state.music.tandas.is_empty());
 
         click(&mut rt, "music-import-tanda-0-1");

@@ -1,5 +1,5 @@
 use crate::{
-    appearance::Palette,
+    appearance::{IconButton, Role},
     appearance_ui,
     audio::{self, OutputDevice, Playback},
     broadcast::Broadcast,
@@ -18,11 +18,10 @@ use rune::{
     Waker,
 };
 use rune_kit::{
-    ButtonVariant, ControlSize, Dialog, Divider, IconButton, IconButtonVariant, Kit,
+    ButtonVariant, ControlSize, Dialog, Divider, IconButtonVariant, Kit,
     Placement, Popover, SelectAppearance, Slider, Spinner, Switch, TextInput,
 };
 use std::{
-    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -54,6 +53,14 @@ pub(crate) const PAUSE_ICON: Icon = Icon::svg(
         <rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor"/>
     </svg>"#,
 );
+pub(crate) const PREVIOUS_ICON: Icon = Icon::svg(
+    "tangodb-previous",
+    r#"<svg viewBox="0 0 24 24"><path d="M18 5v14L8 12Zm-13 0h2v14H5z" fill="currentColor"/></svg>"#,
+);
+pub(crate) const NEXT_ICON: Icon = Icon::svg(
+    "tangodb-next",
+    r#"<svg viewBox="0 0 24 24"><path d="M6 5v14l10-7Zm13 0h-2v14h2z" fill="currentColor"/></svg>"#,
+);
 const REPLAY_ICON: Icon = Icon::svg(
     "tangodb-replay",
     r#"<svg viewBox="0 0 24 24">
@@ -74,7 +81,8 @@ pub struct AudioUi {
     pub(crate) repair: Repair,
     preview: Playback,
     preview_track: Option<PreviewTrack>,
-    preview_queue: VecDeque<PreviewTrack>,
+    preview_sequence: Option<PreviewSequence>,
+    candidate_preview_error: Option<(PathBuf, String)>,
     status: Option<PlayerStatus>,
     scrub_position: Option<Duration>,
     preview_volume_open: bool,
@@ -108,7 +116,7 @@ fn preview_volume_button(app: &App, layers: &mut Vec<El>) -> El {
         .on_press(move |app: &mut App| {
             app.audio.preview_volume_open = !app.audio.preview_volume_open;
         })
-        .build(&app.kit)
+        .build(&app.panel_kit(Role::Surface))
         .has_popup(HasPopup::Dialog);
     let mut popover = Popover::new("preview-volume-popover")
         .title(label)
@@ -119,7 +127,7 @@ fn preview_volume_button(app: &App, layers: &mut Vec<El>) -> El {
     if open {
         popover = popover.child(volume_control(app, PlaybackMode::Preview));
     }
-    popover.build(&app.kit, layers)
+    popover.build(&app.panel_kit(Role::Surface), layers)
 }
 
 enum LibraryScan {
@@ -161,9 +169,19 @@ pub(crate) struct PreviewTrack {
     pub as_cortina: bool, // the broadcast entry marks this as a cortina
 }
 
+struct PreviewSequence {
+    tracks: Vec<PreviewTrack>,
+    current: Option<usize>,
+    // Keep progressing past unavailable files without losing the position of the playing track.
+    next: usize,
+}
+
 #[derive(Clone, Copy)]
 enum FileAction {
-    Preview(PreviewTrack),
+    Preview {
+        track: PreviewTrack,
+        sequence_index: Option<usize>,
+    },
     Queue(i64),
     Reveal,
 }
@@ -184,6 +202,7 @@ struct PlayerStatus {
 
 impl AudioUi {
     pub fn settings(&mut self, section: Option<SettingsSection>) {
+        self.stop_candidate_preview();
         if !matches!(self.dialog, Some(AudioDialog::Settings { .. })) {
             self.dialog = Some(AudioDialog::Settings {
                 error: None,
@@ -215,12 +234,15 @@ impl AudioUi {
     ) {
         let action = match mode {
             PlaybackMode::Preview => {
-                self.preview_queue.clear();
-                FileAction::Preview(PreviewTrack {
-                    id: track.id,
-                    playlist_entry,
-                    as_cortina: false,
-                })
+                self.preview_sequence = None;
+                FileAction::Preview {
+                    track: PreviewTrack {
+                        id: track.id,
+                        playlist_entry,
+                        as_cortina: false,
+                    },
+                    sequence_index: None,
+                }
             }
             PlaybackMode::Broadcast => FileAction::Queue(track.id),
         };
@@ -341,7 +363,10 @@ impl AudioUi {
             playing.position()
         };
         // Playback can end between checking for the next track and reading the status.
-        let ready_to_advance = !self.preview_queue.is_empty()
+        let ready_to_advance = self
+            .preview_sequence
+            .as_ref()
+            .is_some_and(|sequence| sequence.next < sequence.tracks.len())
             && self.dialog.is_none()
             && self.scrub_position.is_none();
         if !failed && (!ended || ready_to_advance) {
@@ -467,8 +492,18 @@ impl AudioUi {
 
     fn use_file(&mut self, action: FileAction, title: String, path: &Path, settings: &Settings) {
         match action {
-            FileAction::Preview(track) => {
-                self.start_preview(track, title, path.to_owned(), settings)
+            FileAction::Preview {
+                track,
+                sequence_index,
+            } => {
+                if self.start_preview(track, title, path.to_owned(), settings) {
+                    if let (Some(sequence), Some(index)) =
+                        (&mut self.preview_sequence, sequence_index)
+                    {
+                        sequence.current = Some(index);
+                        sequence.next = index + 1;
+                    }
+                }
             }
             FileAction::Queue(track) => self.queue_broadcast(settings, track, path),
             FileAction::Reveal => self.reveal(path, settings.language()),
@@ -516,8 +551,74 @@ impl AudioUi {
         path: PathBuf,
         settings: &Settings,
     ) {
-        self.preview_queue.clear();
+        self.preview_sequence = None;
         self.start_preview(track, title, path, settings);
+    }
+
+    fn toggle_candidate_preview(&mut self, path: &Path, settings: &Settings) {
+        self.candidate_preview_error = None;
+        if !self.preview.output_failed() && self.preview_track.is_none() {
+            if let Some(playing) = self
+                .preview
+                .playing
+                .as_ref()
+                .filter(|playing| playing.path == path && !playing.player.empty())
+            {
+                if playing.player.is_paused() {
+                    playing.player.play();
+                } else {
+                    playing.player.pause();
+                }
+                return;
+            }
+        }
+
+        let title = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        match self.preview.play(
+            title.into_owned(),
+            path.to_owned(),
+            settings,
+            PlaybackMode::Preview,
+            None,
+            Default::default(),
+        ) {
+            Ok(()) => {
+                self.preview_track = None;
+                if !matches!(
+                    self.dialog,
+                    Some(AudioDialog::Choose {
+                        action: FileAction::Preview {
+                            sequence_index: Some(_),
+                            ..
+                        },
+                        ..
+                    })
+                ) {
+                    self.preview_sequence = None;
+                }
+                self.scrub_position = None;
+            }
+            Err(error) => {
+                self.stop_candidate_preview();
+                let heading = settings.language().tr(
+                    "Could not preview the file",
+                    "Préécoute impossible",
+                    "No se pudo escuchar el archivo",
+                );
+                self.candidate_preview_error =
+                    Some((path.to_owned(), format!("{heading}: {error}")));
+            }
+        }
+    }
+
+    pub(crate) fn stop_candidate_preview(&mut self) {
+        self.candidate_preview_error = None;
+        if self.preview_track.is_none() && self.preview.playing.is_some() {
+            self.clear_preview_playback();
+        }
     }
 
     pub(crate) fn preview_sequence(
@@ -526,10 +627,16 @@ impl AudioUi {
         settings: &Settings,
         tracks: impl IntoIterator<Item = PreviewTrack>,
     ) {
-        self.preview_queue = tracks.into_iter().collect();
-        if self.preview_queue.is_empty() {
+        let tracks: Vec<_> = tracks.into_iter().collect();
+        if tracks.is_empty() {
+            self.preview_sequence = None;
             return;
         }
+        self.preview_sequence = Some(PreviewSequence {
+            tracks,
+            current: None,
+            next: 0,
+        });
         self.preview.playing = None;
         self.preview_track = None;
         self.scrub_position = None;
@@ -537,8 +644,30 @@ impl AudioUi {
     }
 
     fn advance_preview(&mut self, catalog: &Catalog, settings: &Settings) -> bool {
-        let Some(track) = self.preview_queue.pop_front() else {
+        let Some(sequence) = &mut self.preview_sequence else {
             return false;
+        };
+        let index = sequence.next;
+        if index >= sequence.tracks.len() {
+            return false;
+        }
+        sequence.next += 1;
+        self.play_sequence_track(index, catalog, settings);
+        true
+    }
+
+    fn previous_preview_index(&self) -> Option<usize> {
+        self.preview_sequence.as_ref()?.current?.checked_sub(1)
+    }
+
+    fn play_sequence_track(&mut self, index: usize, catalog: &Catalog, settings: &Settings) {
+        let Some(track) = self
+            .preview_sequence
+            .as_ref()
+            .and_then(|sequence| sequence.tracks.get(index))
+            .copied()
+        else {
+            return;
         };
         let lang = settings.language();
         match catalog.find_track(track.id) {
@@ -546,7 +675,15 @@ impl AudioUi {
                 if entry.can_find_file()
                     && (entry.file_path.is_some() || settings.music_directory().is_some()) =>
             {
-                self.find_track(settings, catalog, entry, FileAction::Preview(track));
+                self.find_track(
+                    settings,
+                    catalog,
+                    entry,
+                    FileAction::Preview {
+                        track,
+                        sequence_index: Some(index),
+                    },
+                );
             }
             entry => {
                 let label =
@@ -561,7 +698,6 @@ impl AudioUi {
                 );
             }
         }
-        true
     }
 
     fn start_preview(
@@ -570,7 +706,7 @@ impl AudioUi {
         title: String,
         path: PathBuf,
         settings: &Settings,
-    ) {
+    ) -> bool {
         let lang = settings.language();
         let result = settings
             .track_audio(track.id)
@@ -587,9 +723,11 @@ impl AudioUi {
                 ),
                 format!("{title}\n{error}"),
             );
+            false
         } else {
             self.preview_track = Some(track);
             self.scrub_position = None;
+            true
         }
     }
 
@@ -609,6 +747,12 @@ impl AudioUi {
     pub(crate) fn set_preview_for_test(&mut self, track: PreviewTrack, playing: audio::Playing) {
         self.preview_track = Some(track);
         self.preview.playing = Some(playing);
+        if let Some(sequence) = &mut self.preview_sequence {
+            sequence.current = sequence
+                .next
+                .checked_sub(1)
+                .filter(|&index| sequence.tracks.get(index) == Some(&track));
+        }
     }
 
     pub fn dialog(
@@ -618,13 +762,7 @@ impl AudioUi {
         window_size: Option<[f32; 2]>,
         layers: &mut Vec<El>,
     ) {
-        let in_appearance = matches!(&self.dialog, Some(AudioDialog::Settings { references, .. })
-            if matches!(references.section, SettingsSection::Appearance(_)));
-        let low_contrast = in_appearance
-            && settings.palette().low_contrast(&app.kit, app.broadcast_colors);
-        // Keep the color controls and reset readable when the chosen palette isn't.
-        let fallback = low_contrast.then(|| Palette::default().build(settings.dark_mode()).0);
-        let kit = fallback.as_ref().unwrap_or(&app.kit);
+        let kit = &app.panel_kit(Role::Surface);
         let lang = settings.language();
         let can_reset = self.can_reset(app);
         let mut select_layers = Vec::new();
@@ -645,7 +783,7 @@ impl AudioUi {
                     },
                 ..
             }) => {
-                let body = panel.view(app, settings, kit, low_contrast);
+                let body = panel.view(app, settings, kit);
                 settings_window(app, kit, references, body, None, window_size)
             }
             Some(AudioDialog::Settings { references, .. })
@@ -767,7 +905,7 @@ impl AudioUi {
                     None => {}
                 }
                 body = body
-                    .child(Divider::horizontal().build(kit))
+                    .child(app.divider(kit, Divider::horizontal()))
                     .child(
                         text(lang.tr("Reset", "Réinitialisation", "Restablecimiento"))
                             .font(kit.ty.body_medium)
@@ -793,7 +931,7 @@ impl AudioUi {
                         .build(kit)
                         .key("reset-application"),
                     ))
-                    .child(Divider::horizontal().build(kit))
+                    .child(app.divider(kit, Divider::horizontal()))
                     .child(self.repair.view(app, settings, can_reset));
                 settings_window(app, kit, references, body.into(), error.as_deref(), window_size)
             }
@@ -809,7 +947,7 @@ impl AudioUi {
                     .gap(8.0)
                     .w_full()
                     .child(language_picker(app, kit, lang, &mut select_layers))
-                    .child(Divider::horizontal().build(kit));
+                    .child(app.divider(kit, Divider::horizontal()));
                 let devices = match outputs {
                     Ok(devices) => devices.as_slice(),
                     Err(error) => {
@@ -859,9 +997,9 @@ impl AudioUi {
                     ),
                 );
                 body = body
-                    .child(Divider::horizontal().build(kit))
-                    .child(listening_service_settings(settings, custom_url_draft.as_ref(), kit))
-                    .child(Divider::horizontal().build(kit))
+                    .child(app.divider(kit, Divider::horizontal()))
+                    .child(listening_service_settings(app, settings, custom_url_draft.as_ref(), kit))
+                    .child(app.divider(kit, Divider::horizontal()))
                     .child(broadcast_equalizer(app, settings));
                 settings_window(
                     app,
@@ -908,7 +1046,7 @@ impl AudioUi {
                         .music_directory()
                         .and_then(|root| path.strip_prefix(root).ok())
                         .unwrap_or(path);
-                    action(&relative.display().to_string())
+                    let choose = action(&relative.display().to_string())
                         .variant(ButtonVariant::Outline)
                         .help(path.display().to_string())
                         .on_press(move |s: &mut App| {
@@ -924,10 +1062,23 @@ impl AudioUi {
                                 if let Some(path) = files.get(index) {
                                     s.audio.use_file(action, title, path, settings);
                                 }
+                                s.audio.stop_candidate_preview();
                             }
                         })
                         .build(kit)
                         .key(format!("file-{index}"))
+                        .grow(1.0)
+                        .min_w(0.0);
+                    col()
+                        .gap(4.0)
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(candidate_preview_button(app, path, index))
+                                .child(choose),
+                        )
+                        .children(candidate_preview_error(app, path))
                 });
                 let viewport = col()
                     .key("file-choices")
@@ -969,26 +1120,26 @@ impl AudioUi {
     }
 
     pub fn preview_player(&self, app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> Option<El> {
-        let kit = &app.kit;
+        let preview = self.preview_track?;
+        let kit = &app.panel_kit(Role::Surface);
         let width = cx.layout_size(PLAYERS).map_or(640.0, |size| size[0]);
-        let artwork = self
-            .preview_track
-            .filter(|_| width >= PREVIEW_MIN_BODY_WIDTH + PREVIEW_ARTWORK_SIZE)
-            .and_then(|preview| {
+        let artwork = (width >= PREVIEW_MIN_BODY_WIDTH + PREVIEW_ARTWORK_SIZE)
+            .then(|| {
                 let (catalog, _) = app.catalog.as_ref().ok()?;
                 let track = catalog.find_track(preview.id)?;
                 app.player_artwork(
                     track.primary_orchestra_id,
                     preview.as_cortina || track.is_cortina,
                 )
-            });
+            })
+            .flatten();
         let body_width = width - artwork.as_ref().map_or(0.0, |_| PREVIEW_ARTWORK_SIZE);
         let player = self.preview_controls(app, (body_width - 2.0 * PLAYER_INSET).max(1.0), layers)?;
         Some(
             col()
                 .w_full()
                 .fill(kit.c.layer_01)
-                .child(Divider::horizontal().build(kit))
+                .child(app.divider(kit, Divider::horizontal()))
                 .child(
                     row()
                         .key(PLAYERS)
@@ -1033,10 +1184,57 @@ impl AudioUi {
         )
     }
 
+    fn preview_skip_button(&self, app: &App, previous: bool) -> Option<El> {
+        self.preview_track?;
+        let sequence = self.preview_sequence.as_ref()?;
+        let lang = app.language();
+        let (icon, label, key, enabled) = if previous {
+            (
+                &PREVIOUS_ICON,
+                lang.tr("Previous track", "Piste précédente", "Tema anterior"),
+                "preview-previous",
+                self.previous_preview_index().is_some(),
+            )
+        } else {
+            (
+                &NEXT_ICON,
+                lang.tr("Next track", "Piste suivante", "Tema siguiente"),
+                "preview-next",
+                sequence.next < sequence.tracks.len(),
+            )
+        };
+        Some(
+            IconButton::new(icon)
+                .label(label)
+                .help(label)
+                .control_size(ControlSize::Large)
+                .variant(IconButtonVariant::Neutral)
+                .disabled(!enabled)
+                .on_press(move |app: &mut App| {
+                    let audio = &mut app.audio;
+                    let Ok((catalog, settings)) = &app.catalog else {
+                        return;
+                    };
+                    if audio.dialog.is_some() {
+                        return;
+                    }
+                    if previous {
+                        if let Some(index) = audio.previous_preview_index() {
+                            audio.play_sequence_track(index, catalog, settings);
+                        }
+                    } else {
+                        audio.advance_preview(catalog, settings);
+                    }
+                })
+                .build(&app.kit)
+                .key(key),
+        )
+    }
+
     fn preview_controls(&self, app: &App, seek_width: f32, layers: &mut Vec<El>) -> Option<El> {
         let playing = self.preview.playing.as_ref()?;
         let status = self.status?;
-        let kit = &app.kit;
+        let kit = &app.panel_kit(Role::Surface);
         let lang = app.language();
         let label = lang.tr("Preview", "Écoute", "Escucha");
         let broadcast_label = lang.tr(
@@ -1085,7 +1283,9 @@ impl AudioUi {
                         app, track.id, "preview-track-equalizer", ControlSize::Large,
                     )
                 }))
+                .children(self.preview_skip_button(app, true))
                 .children(self.preview_transport(app, ControlSize::Large))
+                .children(self.preview_skip_button(app, false))
                 .child(music_ui::preview_actions(app))
                 .child(
                     IconButton::new(&BROADCAST_TAB_ICON)
@@ -1225,17 +1425,55 @@ impl AudioUi {
     }
 
     fn clear_preview(&mut self) {
+        self.preview_sequence = None;
+        self.clear_preview_playback();
+    }
+
+    fn clear_preview_playback(&mut self) {
         self.preview = Playback::default();
         self.preview_track = None;
-        self.preview_queue.clear();
         self.status = None;
         self.scrub_position = None;
         self.preview_volume_open = false;
     }
 }
 
+pub(crate) fn candidate_preview_button(app: &App, path: &Path, index: usize) -> El {
+    let lang = app.language();
+    let audio = &app.audio;
+    let playing = audio.preview_track.is_none()
+        && !audio.preview.output_failed()
+        && audio.preview.playing.as_ref().is_some_and(|playing| {
+            playing.path == path && !playing.player.empty() && !playing.player.is_paused()
+        });
+    let (icon, label) = if playing {
+        (&PAUSE_ICON, lang.tr("Pause", "Pause", "Pausar"))
+    } else {
+        (&PLAY_ICON, lang.tr("Preview", "Préécouter", "Preescuchar"))
+    };
+    let path = path.to_owned();
+    IconButton::new(icon)
+        .label(label)
+        .help(label)
+        .control_size(ControlSize::Small)
+        .variant(IconButtonVariant::Neutral)
+        .on_press(move |app: &mut App| {
+            if let Ok((_, settings)) = &app.catalog {
+                app.audio.toggle_candidate_preview(&path, settings);
+            }
+        })
+        .build(&app.kit)
+        .key(format!("candidate-preview-{index}"))
+}
+
+pub(crate) fn candidate_preview_error(app: &App, path: &Path) -> Option<El> {
+    let (failed_path, error) = app.audio.candidate_preview_error.as_ref()?;
+    let kit = &app.panel_kit(Role::Surface);
+    (failed_path == path).then(|| copy(error, kit).color(kit.c.danger.fg).wrap_anywhere())
+}
+
 fn broadcast_equalizer(app: &App, settings: &Settings) -> El {
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let gains = settings.broadcast_eq();
     col()
@@ -1284,7 +1522,7 @@ fn update_broadcast_equalizer(app: &mut App, gains: [i8; 3], done: bool) {
 
 pub(crate) fn volume_control(app: &App, mode: PlaybackMode) -> El {
     let lang = app.language();
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let key = match mode {
         PlaybackMode::Preview => "preview-volume",
         PlaybackMode::Broadcast => "broadcast-volume",
@@ -1356,7 +1594,7 @@ fn set_reset_confirmation(app: &mut App, open: bool) {
 
 fn reset_confirmation(app: &App, error: Option<&str>, layers: &mut Vec<El>) {
     let lang = app.language();
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let mut body = col()
         .padding(16.0)
         .gap(12.0)
@@ -1469,6 +1707,7 @@ fn reset_application(app: &mut App) {
 }
 
 fn listening_service_settings(
+    app: &App,
     settings: &Settings,
     custom_url_draft: Option<&TextEdit>,
     kit: &Kit,
@@ -1524,12 +1763,12 @@ fn listening_service_settings(
         .children(
             settings
                 .listening_service_enabled(ListeningService::Custom)
-                .then(|| custom_listening_url_editor(settings, custom_url_draft, kit)),
+                .then(|| custom_listening_url_editor(app, settings, custom_url_draft, kit)),
         )
         .into()
 }
 
-fn custom_listening_url_editor(settings: &Settings, draft: Option<&TextEdit>, kit: &Kit) -> El {
+fn custom_listening_url_editor(app: &App, settings: &Settings, draft: Option<&TextEdit>, kit: &Kit) -> El {
     let lang = settings.language();
     let saved = TextEdit::new(settings.custom_listening_url().map_or("", url::Url::as_str));
     col()
@@ -1560,7 +1799,7 @@ fn custom_listening_url_editor(settings: &Settings, draft: Option<&TextEdit>, ki
                             })
                         })
                         .on_submit(save_custom_listening_url)
-                        .build(kit)
+                        .build(&app.field_kit(kit, Role::Form))
                         .grow(1.0)
                         .min_w(0.0)
                         .key("custom-listening-url"),
@@ -1661,7 +1900,7 @@ fn settings_window(
                 .w_full()
                 .h(viewport_height)
                 .child(references.navigation(lang, kit))
-                .child(Divider::vertical().build(kit))
+                .child(app.divider(kit, Divider::vertical()))
                 .child(pane),
         );
     if let Some(error) = error {
@@ -1682,11 +1921,12 @@ fn settings_window(
         _ => {}
     }
     dialog
-        .child(Divider::horizontal().build(kit))
+        .child(app.divider(kit, Divider::horizontal()))
         .child(footer.child(spacer()).child(close_button(lang.close(), kit)))
 }
 
 pub(crate) fn close_dialog(app: &mut App) {
+    app.audio.stop_candidate_preview();
     app.audio.dialog = None;
     app.open_select = None;
     crate::track_import::settings_closed(app);

@@ -1,4 +1,5 @@
 use crate::{
+    audio_ui::{candidate_preview_button, candidate_preview_error},
     catalog::{Catalog, Settings},
     diagnostics,
     i18n::Language,
@@ -6,6 +7,7 @@ use crate::{
     ui::{action, copy, App},
 };
 use rune::{col, row, text, El, FileDialogOptions, Tx, Waker};
+use crate::appearance::Role;
 use rune_kit::{ButtonVariant, ControlSize, Divider, Spinner};
 use std::{
     path::{Path, PathBuf},
@@ -63,14 +65,12 @@ impl Item {
 enum Job {
     Check,
     Search,
-    Automatic,
     Apply,
 }
 
 enum Outcome {
     Checked(Vec<Issue>),
     Searched(Search),
-    Automatic(Vec<Issue>, Search, Applied),
     Applied(Applied),
 }
 
@@ -86,11 +86,6 @@ impl Job {
                 "Searching for files…",
                 "Recherche des fichiers…",
                 "Buscando archivos…",
-            ),
-            Self::Automatic => lang.tr(
-                "Finding and repairing missing files…",
-                "Recherche et réparation des fichiers manquants…",
-                "Buscando y reparando archivos faltantes…",
             ),
             Self::Apply => lang.tr(
                 "Updating file paths…",
@@ -111,11 +106,6 @@ impl Job {
                 "Could not search for the files",
                 "Impossible de rechercher les fichiers",
                 "No se pudieron buscar los archivos",
-            ),
-            Self::Automatic => lang.tr(
-                "Could not repair the files automatically",
-                "Impossible de réparer les fichiers automatiquement",
-                "No se pudieron reparar los archivos automáticamente",
             ),
             Self::Apply => lang.tr(
                 "Could not update the file paths",
@@ -188,20 +178,7 @@ impl Repair {
                     report.set_candidates(search);
                 }
             }
-            Ok(outcome @ (Outcome::Applied(_) | Outcome::Automatic(..))) => {
-                let applied = match outcome {
-                    Outcome::Applied(applied) => applied,
-                    Outcome::Automatic(issues, search, applied) => {
-                        let mut report = Report {
-                            items: issues.into_iter().map(Item::new).collect(),
-                            ..Report::default()
-                        };
-                        report.set_candidates(search);
-                        self.report = Some(report);
-                        applied
-                    }
-                    _ => unreachable!(),
-                };
+            Ok(Outcome::Applied(applied)) => {
                 let changed = !applied.repaired.is_empty();
                 if let Some(report) = &mut self.report {
                     report
@@ -235,7 +212,7 @@ impl Repair {
     }
 
     pub(crate) fn view(&self, app: &App, settings: &Settings, can_run: bool) -> El {
-        let kit = &app.kit;
+        let kit = &app.panel_kit(Role::Surface);
         let lang = settings.language();
         let mut body = col().w_full().gap(8.0)
             .child(text(lang.tr("Missing files", "Fichiers manquants", "Archivos faltantes"))
@@ -245,13 +222,9 @@ impl Repair {
                 "Vérifiez les chemins audio enregistrés dans la bibliothèque et la file de diffusion.",
                 "Verifica las rutas de audio guardadas en la biblioteca y en la cola de difusión.",
             ), kit))
-            .child(row().gap(8.0).flex_wrap().child(
+            .child(row().child(
                 action(lang.tr("Check files", "Vérifier les fichiers", "Verificar archivos"))
                     .disabled(!can_run).on_press(check).build(kit).key("repair-check")
-            ).child(
-                action(lang.tr("Repair automatically", "Réparer automatiquement", "Reparar automáticamente"))
-                    .variant(ButtonVariant::Outline)
-                    .disabled(!can_run).on_press(automatic).build(kit).key("repair-automatic")
             ));
         if let Some((job, _)) = &self.job {
             body = body.child(
@@ -315,7 +288,7 @@ impl Report {
     }
 
     fn view(&self, app: &App, settings: &Settings, can_run: bool) -> El {
-        let kit = &app.kit;
+        let kit = &app.panel_kit(Role::Surface);
         let lang = settings.language();
         let mut body = col().gap(8.0).w_full();
         if let Some((repaired, skipped)) = self.applied {
@@ -492,7 +465,7 @@ impl Report {
     }
 
     fn item_view(&self, app: &App, item: &Item, index: usize, can_run: bool) -> El {
-        let kit = &app.kit;
+        let kit = &app.panel_kit(Role::Surface);
         let lang = app.language();
         let issue = &item.issue;
         let status = if issue.unavailable {
@@ -508,7 +481,7 @@ impl Report {
             .key(format!("repair-file-{index}"))
             .gap(4.0)
             .w_full()
-            .child(Divider::horizontal().build(kit));
+            .child(app.divider(kit, Divider::horizontal()));
         if !issue.titles.is_empty() {
             let titles = issue
                 .titles
@@ -575,7 +548,7 @@ impl Report {
             .on_press_tx(move |app: &mut App, tx| pick_replacement(app, tx, old_path.clone()))
             .build(kit),
         );
-        if item.needs_choice {
+        if item.needs_choice || (self.searched && !item.candidates.is_empty()) {
             let label = lang.tr(
                 "View suggestions…",
                 "Voir les suggestions…",
@@ -585,6 +558,7 @@ impl Report {
                 small_button(label)
                     .disabled(!can_run)
                     .on_press_tx(move |app: &mut App, tx| {
+                        app.audio.stop_candidate_preview();
                         if let Some(report) = &mut app.audio.repair.report {
                             report.reviewing = (report.reviewing != Some(index)).then_some(index);
                             if report.reviewing.is_some() {
@@ -620,37 +594,47 @@ impl Report {
                 } else {
                     lang.tr("Use this file", "Choisir ce fichier", "Elegir este archivo")
                 };
-                row()
-                    .gap(8.0)
-                    .center_y()
+                col()
+                    .gap(4.0)
                     .w_full()
                     .key(format!("repair-candidate-{choice}"))
                     .child(
-                        copy(path.display().to_string(), kit)
-                            .wrap_anywhere()
-                            .grow(1.0)
-                            .min_w(0.0),
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .w_full()
+                            .child(candidate_preview_button(app, path, choice))
+                            .child(
+                                copy(path.display().to_string(), kit)
+                                    .wrap_anywhere()
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            )
+                            .child(
+                                small_button(label)
+                                    .disabled(selected)
+                                    .on_press(move |app: &mut App| {
+                                        select_match(app, index, Some(choice))
+                                    })
+                                    .build(kit)
+                                    .key(format!("repair-choose-{choice}")),
+                            ),
                     )
-                    .child(
-                        small_button(label)
-                            .disabled(selected)
-                            .on_press(move |app: &mut App| select_match(app, index, Some(choice)))
-                            .build(kit)
-                            .key(format!("repair-choose-{choice}")),
-                    )
+                    .children(candidate_preview_error(app, path))
             }));
         }
         body.into()
     }
 }
 
-fn small_button(label: &str) -> rune_kit::Button {
+fn small_button(label: &str) -> crate::appearance::Button {
     action(label)
         .control_size(ControlSize::Small)
         .variant(ButtonVariant::Outline)
 }
 
 fn change_page(app: &mut App, page: usize) {
+    app.audio.stop_candidate_preview();
     if let Some(report) = &mut app.audio.repair.report {
         report.page = page.min(report.pages() - 1);
         report.reviewing = None;
@@ -659,6 +643,7 @@ fn change_page(app: &mut App, page: usize) {
 }
 
 fn select_match(app: &mut App, index: usize, choice: Option<usize>) {
+    app.audio.stop_candidate_preview();
     if let Some(report) = &mut app.audio.repair.report {
         if let Some(item) = report.items.get_mut(index) {
             item.selected = choice.filter(|choice| *choice < item.candidates.len());
@@ -677,6 +662,7 @@ fn check(app: &mut App) {
     };
     let database = settings.database_path().to_owned();
     app.open_select = None;
+    app.audio.stop_candidate_preview();
     app.audio.repair.start(
         Job::Check,
         app.audio.waker.clone(),
@@ -684,32 +670,6 @@ fn check(app: &mut App) {
         move || {
             library_repair::check(&database)
                 .map(Outcome::Checked)
-                .map_err(|error| error.to_string())
-        },
-    );
-}
-
-fn automatic(app: &mut App) {
-    if !app.audio.can_reset(app) {
-        return;
-    }
-    let Ok((_, settings)) = &app.catalog else {
-        return;
-    };
-    let database = settings.database_path().to_owned();
-    let roots = settings
-        .music_directory()
-        .map(Path::to_owned)
-        .into_iter()
-        .collect();
-    app.open_select = None;
-    app.audio.repair.start(
-        Job::Automatic,
-        app.audio.waker.clone(),
-        settings.language(),
-        move || {
-            library_repair::automatic(&database, roots)
-                .map(|(issues, search, applied)| Outcome::Automatic(issues, search, applied))
                 .map_err(|error| error.to_string())
         },
     );
@@ -842,6 +802,7 @@ fn search(app: &mut App, folder: Option<PathBuf>) {
         .chain(folder)
         .collect::<Vec<_>>();
     app.open_select = None;
+    app.audio.stop_candidate_preview();
     app.audio.repair.start(
         Job::Search,
         app.audio.waker.clone(),
@@ -867,6 +828,7 @@ fn apply(app: &mut App) {
     }
     let database = settings.database_path().to_owned();
     app.open_select = None;
+    app.audio.stop_candidate_preview();
     app.audio.repair.start(
         Job::Apply,
         app.audio.waker.clone(),

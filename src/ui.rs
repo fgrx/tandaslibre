@@ -13,10 +13,11 @@ use rune::{
 };
 use rune_kit::{
     shell::{TabDragState, TabItem, TabOrientation, TabStrip},
-    Badge, Button, ButtonVariant, Card, ControlSize, Dialog, Divider, IconButton,
+    Badge, ButtonVariant, Card, ControlSize, Dialog, Divider,
     IconButtonVariant, Kit, NumberField, NumberFieldState, Placement,
-    Select, SelectAppearance, TextInput,
+    Select as RuneSelect, SelectAppearance, TextInput,
 };
+use crate::appearance::{Button, IconButton, Palette, Role};
 use std::{
     borrow::Cow,
     cell::Cell,
@@ -28,6 +29,7 @@ use std::{
 const PORTRAITS: &[(i64, &[u8])] = include!("../assets/portraits.rs");
 const CREDITS: &str = include_str!("../assets/credits.tsv");
 const RESULTS: &str = "results-scroll";
+pub(crate) const TAB_CONTENT_INSET: f32 = 16.0;
 pub(crate) const TRACK_ROW_HEIGHT: f32 = 72.0;
 pub(crate) const TRACK_ROW_PADDING: f32 = 10.0;
 pub(crate) const GRIP_ICON: Icon = Icon::svg(
@@ -480,6 +482,50 @@ impl App {
         }
     }
 
+    pub(crate) fn palette(&self) -> Palette {
+        self.catalog
+            .as_ref()
+            .map(|(_, settings)| settings.palette())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn surface_kit(&self, background: Color) -> Kit {
+        self.palette().on_surface(&self.kit, background)
+    }
+
+    pub(crate) fn panel_kit(&self, role: Role) -> Kit {
+        let background = self.palette().color(role).unwrap_or(self.kit.c.layer_01);
+        let mut kit = self.surface_kit(background);
+        kit.c.layer_01 = background;
+        kit
+    }
+
+    pub(crate) fn field_kit(&self, kit: &Kit, role: Role) -> Kit {
+        let fallback = if role == Role::Search {
+            self.kit.c.layer_01
+        } else {
+            kit.c.bg_base
+        };
+        let background = self.palette().color(role).unwrap_or(fallback);
+        let mut field = self.palette().on_surface(kit, background);
+        field.c.bg_base = background;
+        field
+    }
+
+    pub(crate) fn divider(&self, kit: &Kit, divider: Divider) -> El {
+        let color = self.palette().color(Role::Separator).unwrap_or(kit.c.border_base);
+        divider.build(kit).fill(color)
+    }
+
+    pub(crate) fn menu_kit(&self) -> Kit {
+        let mut kit = self.panel_kit(Role::Surface);
+        if let Some(separator) = self.palette().color(Role::Separator) {
+            kit.c.border_muted = separator;
+            kit.c.border_weak = separator;
+        }
+        kit
+    }
+
     fn browser_error(&mut self, message: String) {
         let heading = self.language().tr(
             "Browser unavailable",
@@ -580,7 +626,7 @@ impl App {
             self.discovery_files = None;
             self.music.invalidate();
         }
-        let music_changed = (self.active_tab.is_music_library() || self.music.showing_orphans())
+        let music_changed = self.active_tab.is_music_library()
             && self.music.refresh_results(&db.music_tracks, self.active_tab == Tab::Cortinas, tx);
         let files_changed = self.active_tab == Tab::Database
             && !self.gallery_active()
@@ -721,6 +767,62 @@ pub(crate) fn action(label: &str) -> Button {
     Button::new(label).control_size(ControlSize::Large)
 }
 
+pub(crate) struct Select {
+    inner: RuneSelect,
+    palette: Palette,
+    appearance: SelectAppearance,
+}
+
+impl Select {
+    pub fn appearance(mut self, appearance: SelectAppearance) -> Self {
+        self.inner = self.inner.appearance(appearance);
+        self.appearance = appearance;
+        self
+    }
+
+    pub fn width(mut self, width: f32) -> Self {
+        self.inner = self.inner.width(width);
+        self
+    }
+
+    pub fn menu_width(mut self, width: f32) -> Self {
+        self.inner = self.inner.menu_width(width);
+        self
+    }
+
+    pub fn fill(mut self) -> Self {
+        self.inner = self.inner.fill();
+        self
+    }
+
+    pub fn current(mut self, value: Option<&str>) -> Self {
+        self.inner = self.inner.current(value);
+        self
+    }
+
+    pub fn placeholder(mut self, value: &str) -> Self {
+        self.inner = self.inner.placeholder(value);
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.inner = self.inner.disabled(disabled);
+        self
+    }
+
+    pub fn build(self, kit: &Kit, layers: &mut Vec<El>) -> El {
+        if self.appearance == SelectAppearance::Field {
+            let background = self.palette.color(Role::Form).unwrap_or(kit.c.bg_base);
+            let mut field = self.palette.on_surface(kit, background);
+            field.c.bg_base = background;
+            field.c.layer_01 = background;
+            self.inner.build(&field, layers)
+        } else {
+            self.inner.build(kit, layers)
+        }
+    }
+}
+
 pub(crate) fn select(
     app: &App,
     key: &'static str,
@@ -741,7 +843,7 @@ pub(crate) fn select(
         }
     }
     let current = selected.map(|index| options[index].as_str());
-    Select::new(key, &options)
+    let inner = RuneSelect::new(key, &options)
         .current(current)
         .placeholder(placeholder)
         .label(label)
@@ -756,7 +858,12 @@ pub(crate) fn select(
             if let Some(index) = options.iter().position(|label| label == option) {
                 choose(s, index);
             }
-        })
+        });
+    Select {
+        inner,
+        palette: app.palette(),
+        appearance: SelectAppearance::Inline,
+    }
 }
 
 fn view(app: &App, cx: &mut Cx<App>) -> El {
@@ -790,7 +897,12 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 .min_h(0.0)
                 .on_key(App::preview_shortcut)
                 .child(header(app, settings, cx))
-                .child(content.role("tabpanel").label(tab_label(app.active_tab, lang)));
+                .child(
+                    content
+                        .fill(app.palette().color(Role::Tabs).unwrap_or(kit.c.page))
+                        .role("tabpanel")
+                        .label(tab_label(app.active_tab, lang)),
+                );
             if let Some(player) = app.audio.preview_player(app, cx, &mut layers) {
                 page = page.child(player);
             }
@@ -798,7 +910,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 .dialog(app, settings, cx.layout_size("app-page"), &mut layers);
             crate::track_audio_ui::view(app, &mut layers);
             if app.credits {
-                credits(kit, lang, &mut layers);
+                credits(&app.panel_kit(Role::Surface), lang, &mut layers);
             }
             page
         }
@@ -820,7 +932,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             .description(message)
             .close_label(lang.close())
             .on_close(|s: &mut App| s.error = None)
-            .build(kit, &mut layers);
+            .build(&app.panel_kit(Role::Surface), &mut layers);
     }
     track_import::view(app, &mut layers);
     rune_kit::root(base.fill(kit.c.page), layers)
@@ -849,7 +961,10 @@ fn tab_icon(tab: Tab) -> &'static Icon {
 }
 
 fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
-    let kit = &app.kit;
+    let background = app.palette().color(Role::Tabs).unwrap_or(app.kit.c.layer_01);
+    let selected_background = app.palette().color(Role::Tabs).unwrap_or(app.kit.c.page);
+    let kit = &app.surface_kit(background);
+    let selected_kit = app.surface_kit(selected_background);
     let lang = settings.language();
     let native_full_screen = cx.is_full_screen();
     let full_screen = native_full_screen;
@@ -874,12 +989,20 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
     let compact = cx.layout_size("app-page").is_some_and(|[w, _]| w < 840.0);
     let tab_font = TextStyle::new(if compact { 13.0 } else { 16.0 }, 600.0);
     let mut tab_kit = kit.clone();
-    tab_kit.c.pressed = kit.c.page;
+    tab_kit.c.pressed = selected_background;
+    tab_kit.c.icon_base = selected_kit.c.icon_base;
     // The kit reserves room for a close button in selected tabs. Draw our labels in the
     // available space while keeping the strip's accessible titles and gestures.
     tab_kit.c.text_base = Color::TRANSPARENT;
     tab_kit.c.text_faint = Color::TRANSPARENT;
-    let accent = kit.c.bg_accent;
+    if compact {
+        tab_kit.c.border_muted = Color::TRANSPARENT;
+    }
+    if let Some(separator) = app.palette().color(Role::Separator) {
+        tab_kit.c.layer_02 = separator;
+        tab_kit.c.layer_03 = separator;
+    }
+    let accent = selected_kit.c.text_accent;
     let tabs = TabStrip::new(TAB_STRIP, TabOrientation::Horizontal)
         .tabs(settings.tab_order().map(|tab| {
             let label = tab_label(tab, lang);
@@ -891,7 +1014,7 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
             };
             let active = tab == app.active_tab;
             let ink = if active {
-                kit.c.text_base
+                selected_kit.c.text_base
             } else {
                 kit.c.text_muted
             };
@@ -936,7 +1059,7 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
         .viewport_width(cx.layout_size(TAB_STRIP).map(|size| size[0]))
         .row_height(40.0)
         .gap(4.0)
-        .fill(kit.c.layer_01)
+        .fill(background)
         .drag_state(&app.tab_drag, |s: &mut App| &mut s.tab_drag)
         .on_select(|s, id, _| {
             if let Some(tab) = Tab::from_id(id) {
@@ -984,7 +1107,7 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
         .px(if compact { 12.0 } else { 24.0 })
         .pt(8.0)
         .gap(8.0)
-        .fill(kit.c.layer_01)
+        .fill(background)
         .children(app.logo.iter().map(|logo| {
             el().size(36.0, 36.0)
                 .pixels_fit(logo.pixels(), SurfaceFit::Fill)
@@ -1068,9 +1191,7 @@ pub(crate) fn search_bar(
     let kit = &app.kit;
     let lang = app.language();
     let clear_label = lang.tr("Clear", "Effacer", "Borrar");
-    let mut field_kit = kit.clone();
-    field_kit.c.bg_base = kit.c.layer_01;
-    field_kit.c.text_faint = kit.c.text_muted;
+    let field_kit = app.field_kit(kit, Role::Search);
     let clear = move |s: &mut App, tx: &mut Tx| {
         edit(s).clear();
         tx.focus(key, true);
@@ -1089,7 +1210,7 @@ pub(crate) fn search_bar(
                     .label(clear_label)
                     .help(clear_label)
                     .on_press_tx(clear)
-                    .build(kit)
+                    .build(&field_kit)
                     .key("clear-search"),
             );
         }
@@ -1163,7 +1284,8 @@ fn gallery(app: &App, db: &Catalog, cx: &Cx<App>) -> El {
 }
 
 fn orchestra_card(app: &App, orchestra: &Orchestra) -> El {
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Cards);
+    let badge_kit = app.surface_kit(kit.c.layer_02);
     let lang = app.language();
     let id = orchestra.id;
     let count = orchestra.count;
@@ -1218,7 +1340,7 @@ fn orchestra_card(app: &App, orchestra: &Orchestra) -> El {
                 .align(Align::Center)
                 .truncate(),
         )
-        .child(Badge::new(format!("{count} {unit}")).build(kit))
+        .child(Badge::new(format!("{count} {unit}")).build(&badge_kit))
         .key(format!("orchestra-{id}"))
         .fill(kit.c.layer_01)
         .border(1.0, kit.c.border_muted)
@@ -1303,8 +1425,9 @@ fn repertoire(app: &App, db: &Catalog, layers: &mut Vec<El>) -> El {
                 .font(kit.ty.body)
                 .color(kit.c.text_muted),
         )
-        .child(Divider::horizontal().build(kit));
+        .child(app.divider(kit, Divider::horizontal()));
     if app.results.is_empty() {
+        let kit = &app.panel_kit(Role::Cards);
         return view.child(
             Card::new()
                 .accent(kit.c.bg_accent)
@@ -1508,6 +1631,7 @@ pub(crate) fn track_filters(app: &App, music: bool, layers: &mut Vec<El>) -> El 
     .build(kit, layers);
 
     let years = state.bounds.unwrap_or_default();
+    let field_kit = app.field_kit(kit, Role::Form);
     let year_range = row()
         .center_y()
         .gap(5.0)
@@ -1517,7 +1641,7 @@ pub(crate) fn track_filters(app: &App, music: bool, layers: &mut Vec<El>) -> El 
                 .color(kit.c.text_muted)
         }))
         .child(year_field(
-            kit,
+            &field_kit,
             state,
             edit,
             0,
@@ -1531,7 +1655,7 @@ pub(crate) fn track_filters(app: &App, music: bool, layers: &mut Vec<El>) -> El 
                 .color(kit.c.text_muted),
         )
         .child(year_field(
-            kit,
+            &field_kit,
             state,
             edit,
             1,
@@ -1796,7 +1920,7 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
                 .discovery_files
                 .as_ref()
                 .is_some_and(|files| files.contains(&t.id)));
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Cards);
     let lang = app.language();
     let playlist_entry = music_row.and_then(|row| app.music.playlist_entry(row));
     let previewing = music && app.music.is_previewing(t, playlist_entry);
@@ -1945,7 +2069,7 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         })
         .children(
             (music_row.is_some() && app.active_tab.is_music_library())
-                .then(|| music_ui::track_grip(app)),
+                .then(|| music_ui::track_grip(kit)),
         )
         .children(music_row.map(|row| music_ui::selection_checkbox(app, row, title)))
         .child(
@@ -1962,6 +2086,7 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
                         .child(heading.max_lines(1).min_w(0.0).shrink())
                         .children(crate::track_audio_ui::modified_label(
                             app,
+                            kit,
                             t.audio != catalog::TrackAudio::default(),
                         ))
                 } else {
@@ -1979,17 +2104,17 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
                 }),
         )
         .children(local.then(|| {
-            music_ui::rating_stars(app, t.rating, move |s, rating| {
+            music_ui::rating_stars(app, kit, t.rating, move |s, rating| {
                 music_ui::rate_track(s, id, rating)
             })
         }))
-        .children((music && !local).then(|| music_ui::rating_summary(app, t.rating)))
+        .children((music && !local).then(|| music_ui::rating_summary(app, kit, t.rating)))
         .children(music.then(|| {
             let anchor = match playlist_entry {
                 Some((_, entry)) => format!("music-playlist-details-{entry}"),
                 None => format!("music-library-details-{id}"),
             };
-            music_ui::track_details_button(app, anchor, id)
+            music_ui::track_details_button(app, kit, anchor, id)
         }))
         .children(music.then(|| {
             crate::track_audio_ui::track_button(
@@ -2031,7 +2156,7 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         .w_full()
         .h(TRACK_ROW_HEIGHT)
         .child(content)
-        .child(Divider::horizontal().build(kit))
+        .child(app.divider(kit, Divider::horizontal()))
 }
 
 fn credits(kit: &Kit, lang: Language, layers: &mut Vec<El>) {
@@ -2779,7 +2904,7 @@ mod tests {
             let path = path.clone();
             let mut rt = rune::App::new(spec())
                 .init(move || App::new(catalog::open(&path)))
-                .headless_runtime((640.0, 480.0), rune::Env::default());
+                .headless_runtime((960.0, 720.0), rune::Env::default());
             rt.frame(0.0);
             rt
         };
@@ -2819,8 +2944,16 @@ mod tests {
         enter_hex(&mut rt, "#e9edf2");
         assert_eq!(rt.state.kit.c.page, hex("#e9edf2").unwrap());
         click(&mut rt, "appearance-back");
+        click(&mut rt, "appearance-search");
+        enter_hex(&mut rt, "#131820");
+        let search = rt.state.field_kit(&rt.state.kit, Role::Search);
+        assert_eq!(search.c.bg_base, hex("#131820").unwrap());
+        assert!(search.c.text_base.luminance() > search.c.bg_base.luminance());
+        assert_ne!(rt.state.field_kit(&rt.state.kit, Role::Form).c.bg_base, search.c.bg_base);
+        click(&mut rt, "appearance-back");
         click(&mut rt, "dark-mode");
         assert!(rt.state.kit.dark);
+        assert!(rt.state.palette().color(Role::Search).is_none());
         let dark_page = rt.state.kit.c.page;
         let dark_accent = rt.state.kit.c.bg_accent;
         click(&mut rt, "appearance-primary");
@@ -2830,7 +2963,7 @@ mod tests {
         click(&mut rt, "appearance-back");
         click(&mut rt, "appearance-background");
         enter_hex(&mut rt, "#f6e9e4");
-        assert!(rt.find("appearance-contrast").is_some());
+        assert!(rt.state.kit.c.text_base.luminance() < rt.state.kit.c.page.luminance());
         enter_hex(&mut rt, "#222f34");
         assert_eq!(rt.state.kit.c.page, hex("#222f34").unwrap());
         drop(rt);
@@ -2848,8 +2981,10 @@ mod tests {
         click(&mut rt, "dark-mode");
         assert!(!rt.state.kit.dark);
         assert_eq!(rt.state.kit.c.page, hex("#e9edf2").unwrap());
+        assert_eq!(rt.state.palette().color(Role::Search), hex("#131820"));
         click(&mut rt, "appearance-reset");
         assert_eq!(rt.state.kit.c.page, light_page);
+        assert!(rt.state.palette().color(Role::Search).is_none());
         drop(rt);
 
         let rt = start();
@@ -2873,6 +3008,7 @@ mod tests {
                      comments = 'First note' || char(10) || 'Second note' WHERE id IN (1, 2, 3);
                  UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = (id = 2)
                      WHERE id IN (1, 2);
+                 UPDATE tracks SET rating = 4 WHERE id = 1;
                  INSERT INTO tandas (id, title, musical_type_id)
                  SELECT 40, 'Example tanda', musical_type_id FROM tracks WHERE id = 1;
                  INSERT INTO tanda_tracks (tanda_id, track_id, position) VALUES (40, 1, 1);
@@ -2927,10 +3063,10 @@ mod tests {
                     assert!(title < tempo && tempo < text_top("First note Second note"));
                     continue;
                 }
-                Tab::Music => "music-library-details-1".to_owned(),
-                Tab::Cortinas => "music-library-details-2".to_owned(),
-                Tab::Broadcast => format!("broadcast-track-details-{broadcast_id}"),
-                Tab::Tandas => "tanda-track-details-40-0".to_owned(),
+                Tab::Music => Some("music-library-details-1".to_owned()),
+                Tab::Cortinas => Some("music-library-details-2".to_owned()),
+                Tab::Broadcast => Some(format!("broadcast-track-details-{broadcast_id}")),
+                Tab::Tandas => None,
             };
             let metadata = ["124 BPM", "2024-06-03", "First note"];
             for value in metadata {
@@ -2942,6 +3078,16 @@ mod tests {
                     "{value:?} already visible in {tab:?}"
                 );
             }
+            let Some(details) = details else {
+                assert!(rt.find("tanda-track-details-40-0").is_none());
+                let rating = elements
+                    .iter()
+                    .find(|element| element.text.as_deref() == Some("4"))
+                    .unwrap();
+                assert!((rating.rect[1] - title).abs() < 6.0);
+                assert!(!elements.iter().any(|element| element.text.as_deref() == Some("4/5")));
+                continue;
+            };
             let (x, y) = rt.find(&details).unwrap();
             rt.pointer_move(x, y);
             rt.frame(0.3);

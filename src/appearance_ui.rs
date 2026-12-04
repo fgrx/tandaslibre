@@ -31,7 +31,7 @@ impl Panel {
         }
     }
 
-    pub fn view(&self, app: &App, settings: &Settings, kit: &Kit, low_contrast: bool) -> El {
+    pub fn view(&self, app: &App, settings: &Settings, kit: &Kit) -> El {
         let lang = settings.language();
         let mut body = col().padding(16.0).gap(12.0).w_full();
         if let Some(editor) = &self.editor {
@@ -92,7 +92,7 @@ impl Panel {
                                     &mut panel_mut(app).unwrap().editor.as_mut().unwrap().hex
                                 })
                                 .on_submit(submit_hex)
-                                .build(kit)
+                                .build(&app.field_kit(kit, Role::Form))
                                 .key("appearance-hex"),
                         )
                         .child(
@@ -121,7 +121,7 @@ impl Panel {
                         .build(kit)
                         .key("dark-mode"),
                 )
-                .child(Divider::horizontal().build(kit))
+                .child(app.divider(kit, Divider::horizontal()))
                 .child(
                     col()
                         .gap(2.0)
@@ -144,22 +144,25 @@ impl Panel {
                             app,
                             kit,
                             lang.tr("Interface", "Interface", "Interfaz"),
-                            Role::INTERFACE,
+                            &Role::INTERFACE,
+                        ))
+                        .child(group(
+                            app,
+                            kit,
+                            lang.tr(
+                                "Surfaces and fields",
+                                "Surfaces et champs",
+                                "Superficies y campos",
+                            ),
+                            &Role::SURFACES,
                         ))
                         .child(group(
                             app,
                             kit,
                             lang.tr("Status colors", "Couleurs d’état", "Colores de estado"),
-                            Role::STATUS,
+                            &Role::STATUS,
                         )),
                 );
-        }
-        if low_contrast {
-            body = body.child(copy(lang.tr(
-                "Some colors have low contrast. You can adjust them or reset this palette.",
-                "Certaines couleurs manquent de contraste. Tu peux les ajuster ou réinitialiser cette palette.",
-                "Algunos colores tienen poco contraste. Puedes ajustarlos o restablecer esta paleta.",
-            ), kit).color(kit.c.warning.fg).key("appearance-contrast"));
         }
         if let Some(error) = &self.error {
             body = body.child(copy(error, kit).color(kit.c.danger.fg));
@@ -190,13 +193,13 @@ pub(crate) fn reset_button(app: &App, kit: &Kit) -> El {
     .key("appearance-reset")
 }
 
-fn group(app: &App, kit: &Kit, title: &str, roles: [Role; 5]) -> El {
+fn group(app: &App, kit: &Kit, title: &str, roles: &[Role]) -> El {
     col()
         .w(232.0)
         .grow(1.0)
         .gap(4.0)
         .child(text(title).font(kit.ty.ui_medium).color(kit.c.text_muted))
-        .children(roles.map(|role| {
+        .children(roles.iter().copied().map(|role| {
             let label = label(role, app.language());
             let color = effective_color(app, role);
             let code = Hsv::from_color(color).hex();
@@ -267,8 +270,8 @@ fn save_color(app: &mut App, hsv: Hsv, tx: &mut Tx) {
     };
     let role = editor.role;
     let rgb = hsv.to_srgb8();
-    let previous = Hsv::from_color(effective_color(app, role)).to_srgb8();
-    if previous != rgb
+    let previous = app.palette().color(role).map(|color| Hsv::from_color(color).to_srgb8());
+    if previous != Some(rgb)
         && !save(app, tx, |settings| {
             let mut palette = settings.palette();
             palette.set(role, rgb);
@@ -323,12 +326,18 @@ fn save(
 fn effective_color(app: &App, role: Role) -> Color {
     let c = &app.kit.c;
     let broadcast = app.broadcast_colors;
+    if let Some(color) = app.palette().color(role) {
+        return color;
+    }
     match role {
-        Role::Primary => c.bg_accent,
+        Role::Primary => c.bg_icon_button_contrast,
         Role::Secondary => c.bg_button_neutral,
         Role::Background => c.page,
         Role::Surface => c.layer_01,
         Role::Text => c.text_base,
+        Role::Search | Role::Tabs | Role::Cards | Role::Sidebars => c.layer_01,
+        Role::Form => c.bg_base,
+        Role::Separator => c.border_base,
         Role::Alert => c.danger.fg,
         Role::Duplicate => broadcast.duplicate,
         Role::Cortina => broadcast.cortina,
@@ -339,11 +348,17 @@ fn effective_color(app: &App, role: Role) -> Color {
 
 fn label(role: Role, lang: Language) -> &'static str {
     match role {
-        Role::Primary => lang.tr("Primary", "Principale", "Principal"),
-        Role::Secondary => lang.tr("Secondary", "Secondaire", "Secundario"),
+        Role::Primary => lang.tr("Primary buttons", "Boutons primaires", "Botones principales"),
+        Role::Secondary => lang.tr("Secondary buttons", "Boutons secondaires", "Botones secundarios"),
         Role::Background => lang.tr("Background", "Fond", "Fondo"),
         Role::Surface => lang.tr("Panels", "Panneaux", "Paneles"),
         Role::Text => lang.tr("Text", "Texte", "Texto"),
+        Role::Search => lang.tr("Search fields", "Champs de recherche", "Campos de búsqueda"),
+        Role::Form => lang.tr("Form fields", "Champs de formulaire", "Campos de formulario"),
+        Role::Tabs => lang.tr("Tab background", "Fond des onglets", "Fondo de las pestañas"),
+        Role::Cards => lang.tr("Card background", "Fond des cartes", "Fondo de las tarjetas"),
+        Role::Sidebars => lang.tr("Side menus", "Menus latéraux", "Menús laterales"),
+        Role::Separator => lang.tr("Separators", "Séparateurs", "Separadores"),
         Role::Alert => lang.tr("Alerts", "Alertes", "Alertas"),
         Role::Duplicate => lang.tr("Duplicates", "Doublons", "Duplicados"),
         Role::Cortina => lang.tr("Cortinas", "Cortinas", "Cortinas"),
@@ -370,14 +385,40 @@ fn description(role: Role, lang: Language) -> &'static str {
             "Fondo principal de la aplicación.",
         ),
         Role::Surface => lang.tr(
-            "Background of panels, cards and dialogs.",
-            "Fond des panneaux, cartes et fenêtres de dialogue.",
-            "Fondo de los paneles, tarjetas y diálogos.",
+            "Dialog and panel background. Cards and side menus use it by default.",
+            "Fond des fenêtres de dialogue et des panneaux. Les cartes et menus latéraux l’utilisent par défaut.",
+            "Fondo de los diálogos y paneles. Las tarjetas y los menús laterales lo usan por defecto.",
         ),
         Role::Text => lang.tr(
-            "Main text throughout the application.",
-            "Texte principal de l’application.",
-            "Texto principal de la aplicación.",
+            "Preferred text color. It adapts automatically to stay readable on each background.",
+            "Couleur de texte préférée. Elle s’adapte automatiquement pour rester lisible sur chaque fond.",
+            "Color de texto preferido. Se adapta automáticamente para seguir siendo legible sobre cada fondo.",
+        ),
+        Role::Search => lang.tr(
+            "Background of search fields.",
+            "Fond des champs de recherche.",
+            "Fondo de los campos de búsqueda.",
+        ),
+        Role::Form => lang.tr(
+            "Background of inputs, text areas and field selectors.",
+            "Fond des champs de saisie, zones de texte et listes déroulantes de formulaire.",
+            "Fondo de las entradas, áreas de texto y selectores de formulario.",
+        ),
+        Role::Tabs => lang.tr(
+            "Shared background of the tab bar and tab content.",
+            "Fond commun à la barre et au contenu des onglets.",
+            "Fondo compartido por la barra y el contenido de las pestañas.",
+        ),
+        Role::Cards => lang.tr("Background of cards.", "Fond des cartes.", "Fondo de las tarjetas."),
+        Role::Sidebars => lang.tr(
+            "Shared background of the left and right menus.",
+            "Fond commun aux menus de gauche et de droite.",
+            "Fondo compartido por los menús izquierdo y derecho.",
+        ),
+        Role::Separator => lang.tr(
+            "Color of horizontal and vertical dividing lines.",
+            "Couleur des lignes de séparation horizontales et verticales.",
+            "Color de las líneas divisorias horizontales y verticales.",
         ),
         Role::Alert => lang.tr(
             "Errors and destructive actions.",

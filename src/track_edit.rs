@@ -6,7 +6,8 @@ use crate::{
     ui::{self, App},
 };
 use rune::{col, row, text, El, FileDialogOptions, ScrollSpec, TextEdit, Tx};
-use rune_kit::{Button, ButtonVariant, Dialog, SelectAppearance, Switch, TextArea, TextInput};
+use crate::appearance::{Button, Role};
+use rune_kit::{ButtonVariant, Dialog, SelectAppearance, Switch, TextArea, TextInput};
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::path::{Path, PathBuf};
 
@@ -513,7 +514,7 @@ fn name_input(
         .width(None)
         .on_edit(move |s: &mut App| edit(s).unwrap())
         .on_submit(move |s: &mut App, _| finish(s))
-        .build(&app.kit)
+        .build(&app.field_kit(&app.kit, Role::Form))
         .key(format!("{key}-new"))
 }
 
@@ -780,7 +781,8 @@ fn save(app: &mut App) {
 }
 
 pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
+    let field_kit = app.field_kit(kit, Role::Form);
     let lang = app.language();
     let orchestra_label = lang.tr(
         "Traditional tango orchestra",
@@ -872,7 +874,7 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
                     .placeholder(hint)
                     .width(None)
                     .on_edit(edit)
-                    .build(kit)
+                    .build(&field_kit)
                     .key(key),
             )
     };
@@ -1044,6 +1046,7 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
                         )
                         .child(crate::music_ui::rating_stars(
                             app,
+                            kit,
                             form.rating,
                             |s, rating| {
                                 if let Some(form) = &mut s.music.track_form {
@@ -1087,7 +1090,7 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
                         .rows(3)
                         .width(None)
                         .on_edit(|s: &mut App| &mut s.music.track_form.as_mut().unwrap().comments)
-                        .build(kit)
+                        .build(&field_kit)
                         .key("music-track-comments"),
                 ),
         );

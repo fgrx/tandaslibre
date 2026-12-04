@@ -10,6 +10,7 @@ use crate::{
     ui::{self, App},
 };
 use rune::{col, row, El, ScrollSpec, TextEdit};
+use crate::appearance::Role;
 use rune_kit::{ButtonVariant, Checkbox, Dialog, SelectAppearance, TextArea, TextInput};
 use rusqlite::{params_from_iter, types::Value, Connection, TransactionBehavior};
 use std::{collections::HashSet, error::Error};
@@ -289,7 +290,7 @@ fn form_mut(app: &mut App) -> &mut BulkForm {
 }
 
 pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let fields = [
         (
@@ -414,7 +415,8 @@ pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
 }
 
 fn editor(app: &App, form: &BulkForm, field: Field, label: &str, layers: &mut Vec<El>) -> El {
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
+    let field_kit = app.field_kit(kit, Role::Form);
     let lang = app.language();
     let input = |key, value: &TextEdit, hint, edit: fn(&mut App) -> &mut TextEdit| {
         TextInput::new(value)
@@ -422,7 +424,7 @@ fn editor(app: &App, form: &BulkForm, field: Field, label: &str, layers: &mut Ve
             .placeholder(hint)
             .width(None)
             .on_edit(edit)
-            .build(kit)
+            .build(&field_kit)
             .key(key)
     };
     match field {
@@ -467,7 +469,7 @@ fn editor(app: &App, form: &BulkForm, field: Field, label: &str, layers: &mut Ve
         Field::Bpm => input("bulk-bpm", &form.bpm, "", |app| &mut form_mut(app).bpm),
         Field::Rating => col()
             .gap(4.0)
-            .child(rating_stars(app, form.rating, |app, rating| {
+            .child(rating_stars(app, kit, form.rating, |app, rating| {
                 form_mut(app).rating = rating
             }))
             .children(
@@ -481,7 +483,7 @@ fn editor(app: &App, form: &BulkForm, field: Field, label: &str, layers: &mut Ve
             .rows(3)
             .width(None)
             .on_edit(|app: &mut App| &mut form_mut(app).comments)
-            .build(kit)
+            .build(&field_kit)
             .key("bulk-comments"),
     }
 }
@@ -543,7 +545,7 @@ fn name_choice(
                 .label(create)
                 .width(None)
                 .on_edit(move |app: &mut App| edit(form_mut(app)).draft.as_mut().unwrap())
-                .build(&app.kit)
+                .build(&app.field_kit(&app.kit, Role::Form))
                 .key(format!("{key}-new"))
         }))
         .into()

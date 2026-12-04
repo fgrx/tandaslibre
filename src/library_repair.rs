@@ -494,31 +494,6 @@ impl Search {
     }
 }
 
-pub(crate) fn automatic(
-    database: &Path,
-    roots: Vec<PathBuf>,
-) -> rusqlite::Result<(Vec<Issue>, Search, Applied)> {
-    let mut issues = check(database)?;
-    let mut matches = search(roots, &issues);
-    let fingerprints: HashMap<_, _> = issues
-        .iter()
-        .map(|issue| (&issue.path, issue.fingerprint))
-        .collect();
-    let replacements = matches
-        .unique()
-        .map(|(old, new)| (old.clone(), new.clone(), fingerprints[old]))
-        .collect();
-    let applied = apply_replacements(database, replacements)?;
-    issues.retain(|issue| !applied.repaired.contains(&issue.path));
-    matches
-        .candidates
-        .retain(|path, _| !applied.repaired.contains(path));
-    matches
-        .probable
-        .retain(|path, _| !applied.repaired.contains(path));
-    Ok((issues, matches, applied))
-}
-
 #[derive(Default)]
 pub(crate) struct Applied {
     pub repaired: HashSet<String>,
@@ -529,28 +504,13 @@ pub(crate) fn apply(
     database: &Path,
     replacements: Vec<(String, PathBuf)>,
 ) -> rusqlite::Result<Applied> {
-    apply_replacements(
-        database,
-        replacements
-            .into_iter()
-            .map(|(old, new)| (old, new, None))
-            .collect(),
-    )
-}
-
-fn apply_replacements(
-    database: &Path,
-    replacements: Vec<(String, PathBuf, Option<Fingerprint>)>,
-) -> rusqlite::Result<Applied> {
     // Check paths before taking the write lock; a disconnected drive can make stat slow.
     let mut report = Applied::default();
     let mut ready = Vec::new();
-    for (old, new, expected) in replacements {
+    for (old, new) in replacements {
         if matches!(presence(Path::new(&old)), Presence::Missing) && audio::is_audio(&new) {
             if let (Some(new_path), Some(actual)) = (new.to_str(), fingerprint(&new)) {
-                if expected.is_some_and(|expected| actual != expected)
-                    || !matches!(presence(Path::new(&old)), Presence::Missing)
-                {
+                if !matches!(presence(Path::new(&old)), Presence::Missing) {
                     report.skipped += 1;
                     continue;
                 }
@@ -745,9 +705,16 @@ mod tests {
             fs::rename(old, new).unwrap();
         }
         fs::copy(&paths[3].1, library.join("copy two.flac")).unwrap();
-        assert_eq!(check(&database).unwrap().len(), 4);
+        let issues = check(&database).unwrap();
+        assert_eq!(issues.len(), 4);
 
-        let (remaining, matches, applied) = automatic(&database, vec![library.clone()]).unwrap();
+        let matches = search(vec![library], &issues);
+        let replacements = matches
+            .unique()
+            .map(|(old, new)| (old.clone(), new.clone()))
+            .collect();
+        let applied = apply(&database, replacements).unwrap();
+        let remaining = check(&database).unwrap();
         assert_eq!(applied.repaired.len(), 3);
         let old = paths[3].0.to_str().unwrap();
         assert_eq!(remaining.len(), 1);
@@ -805,10 +772,11 @@ mod tests {
             fs::write(path, b"another version").unwrap();
         }
 
-        let (remaining, matches, applied) = automatic(&database, Vec::new()).unwrap();
+        let issues = check(&database).unwrap();
+        let matches = search(Vec::new(), &issues);
         let old = old.to_str().unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert!(applied.repaired.is_empty());
+        assert_eq!(issues.len(), 1);
+        assert_eq!(matches.unique().count(), 0);
         assert!(matches.has_probable_match(old));
         assert_eq!(
             matches.suggestions(old).unwrap(),
@@ -820,8 +788,9 @@ mod tests {
 
         let verified = temp.path().join("verified.flac");
         fs::write(&verified, b"recording with fingerprint").unwrap();
-        let (remaining, _, applied) = automatic(&database, Vec::new()).unwrap();
-        assert!(remaining.is_empty());
-        assert!(applied.repaired.contains(old));
+        let matches = search(Vec::new(), &issues);
+        let (matched, path) = matches.unique().next().unwrap();
+        assert_eq!(matched, old);
+        assert_eq!(*path, verified.canonicalize().unwrap());
     }
 }

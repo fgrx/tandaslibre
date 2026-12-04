@@ -1,5 +1,7 @@
 use crate::{
-    audio_ui::{timestamp, volume_control, PreviewTrack, PAUSE_ICON, PLAY_ICON},
+    audio_ui::{
+        timestamp, volume_control, PreviewTrack, NEXT_ICON, PAUSE_ICON, PLAY_ICON, PREVIOUS_ICON,
+    },
     broadcast::{graph_tandas, Edit, Entry, QueueDrag, Removal, Transport, MAX_SECONDS},
     catalog::{self, PlaybackMode},
     music_ui,
@@ -12,9 +14,10 @@ use rune::{
     Icon, Live, Phase, Pick, ScrollSpec, Shape, TextStyle, Tx,
 };
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Dialog, Divider, IconButton, IconButtonVariant,
+    ButtonVariant, Checkbox, ControlSize, Dialog, Divider, IconButtonVariant,
     NumberField, Slider, Switch,
 };
+use crate::appearance::{readable_tint, Button, IconButton, Role};
 use std::{
     collections::{HashMap, HashSet},
     time::Instant,
@@ -32,14 +35,6 @@ const PLAYER_MIN_BODY_WIDTH: f32 = 260.0;
 const STOP_ICON: Icon = Icon::svg(
     "broadcast-stop-icon",
     r#"<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></svg>"#,
-);
-const PREVIOUS_ICON: Icon = Icon::svg(
-    "broadcast-previous-icon",
-    r#"<svg viewBox="0 0 24 24"><path d="M18 5v14L8 12Zm-13 0h2v14H5z" fill="currentColor"/></svg>"#,
-);
-const NEXT_ICON: Icon = Icon::svg(
-    "broadcast-next-icon",
-    r#"<svg viewBox="0 0 24 24"><path d="M6 5v14l10-7Zm13 0h-2v14h2z" fill="currentColor"/></svg>"#,
 );
 const FADE_ICON: Icon = Icon::svg(
     "broadcast-fade-icon",
@@ -125,7 +120,7 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         .key("broadcast-tab-content")
         .grow(1.0)
         .min_h(0.0)
-        .padding(16.0)
+        .padding(ui::TAB_CONTENT_INSET)
         .gap(12.0)
         .items_stretch()
         .child(
@@ -141,7 +136,7 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
                         .as_ref()
                         .map(|error| ui::copy(error, kit).color(kit.c.danger.fg)),
                 )
-                .child(Divider::horizontal().build(kit))
+                .child(app.divider(kit, Divider::horizontal()))
                 .child(kit.scroll_bar(viewport).grow(1.0).min_h(0.0)),
         )
         .child(sidebar(app))
@@ -150,7 +145,7 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
 fn sidebar(app: &App) -> El {
     let queue = &app.audio.broadcast;
     let history = &queue.history;
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Sidebars);
     let lang = app.language();
     let entries = history.sets.iter().map(|(path, set)| {
         let help = path.display().to_string();
@@ -296,7 +291,7 @@ fn sidebar(app: &App) -> El {
                 "Omite el silencio al inicio y al final de cada tema. Se aplica desde el siguiente tema.",
             )),
         )
-        .child(Divider::horizontal().build(kit))
+        .child(app.divider(kit, Divider::horizontal()))
         .child(
             text(lang.tr("Previous sets", "Sets précédents", "Sets anteriores"))
                 .font(TextStyle::new(17.0, 700.0))
@@ -354,7 +349,7 @@ fn sidebar(app: &App) -> El {
 }
 
 fn sidebar_switch(app: &App, switch: Switch, label: &str) -> El {
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Sidebars);
     switch.label(label).hide_label().build(kit).child(
         text(label)
             .font(kit.ty.ui_medium)
@@ -401,7 +396,7 @@ fn pick_history(app: &mut App, tx: &mut Tx) {
 
 fn player(app: &App, cx: &Cx<App>) -> El {
     let queue = &app.audio.broadcast;
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let current = queue
         .current()
@@ -577,7 +572,7 @@ fn player(app: &App, cx: &Cx<App>) -> El {
 
 fn waveform(app: &App, progress: Option<f32>) -> El {
     const HEIGHT: f32 = 16.0;
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let queue = &app.audio.broadcast;
     let Some(progress) = progress else {
@@ -767,7 +762,7 @@ fn controls(app: &App) -> El {
 }
 
 fn seconds_field(app: &App, index: usize, label: &str, key: &'static str) -> El {
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Sidebars);
     let field = NumberField::new(&app.audio.broadcast.fields[index])
         .integer()
         .stepper(true)
@@ -780,7 +775,7 @@ fn seconds_field(app: &App, index: usize, label: &str, key: &'static str) -> El 
                 app.audio.broadcast.set_seconds(settings, index, value);
             }
         })
-        .build(kit)
+        .build(&app.field_kit(kit, Role::Form))
         .key(key);
     row()
         .w_full()
@@ -922,30 +917,32 @@ fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut
 
 fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrack)]) -> El {
     let queue = &app.audio.broadcast;
-    let kit = &app.kit;
     let lang = app.language();
     let id = entry.id;
     let current = queue.current() == Some(id);
     let cortina = entry.cortina;
     let colors = app.broadcast_colors;
-    let missing = !entry.path.as_deref().is_some_and(crate::audio::local_file_available);
-    let title_color = if missing {
-        kit.c.danger.fg
-    } else if !past.is_empty() {
-        colors.previous_set
-    } else if duplicate {
-        colors.duplicate
-    } else if entry.played && !current {
-        kit.c.text_muted
-    } else {
-        kit.c.text_base
-    };
     let background = if entry.cortina {
         colors.cortina
     } else if entry.played && !current {
         colors.played
     } else {
-        kit.c.layer_01
+        app.palette().color(Role::Cards).unwrap_or(app.kit.c.layer_01)
+    };
+    let kit = &app.surface_kit(background);
+    let previous_set_ink = readable_tint(colors.previous_set, background);
+    let duplicate_ink = readable_tint(colors.duplicate, background);
+    let missing = !entry.path.as_deref().is_some_and(crate::audio::local_file_available);
+    let title_color = if missing {
+        kit.c.danger.fg
+    } else if !past.is_empty() {
+        previous_set_ink
+    } else if duplicate {
+        duplicate_ink
+    } else if entry.played && !current {
+        kit.c.text_muted
+    } else {
+        kit.c.text_base
     };
     let past_warning = (!past.is_empty()).then(|| {
         lang.tr(
@@ -1025,7 +1022,7 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrac
                             .min_w(0.0)
                             .shrink()
                             .max_lines(1))
-                        .children(modified_label(app, entry.audio_modified)),
+                        .children(modified_label(app, kit, entry.audio_modified)),
                 )
                 .child(
                     text(detail)
@@ -1033,9 +1030,9 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrac
                         .color(if missing {
                             kit.c.danger.fg
                         } else if past_warning.is_some() {
-                             colors.previous_set
+                             previous_set_ink
                         } else if duplicate {
-                             colors.duplicate
+                             duplicate_ink
                         } else {
                             kit.c.text_muted
                         })
@@ -1103,9 +1100,10 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrac
                         .key("broadcast-select-track"),
                 )
                 .child(description)
-                .child(music_ui::rating_summary(app, entry.rating))
+                .child(music_ui::rating_summary(app, kit, entry.rating))
                 .child(music_ui::track_details_button(
                     app,
+                    kit,
                     format!("broadcast-track-details-{id}"),
                     entry.track,
                 ))
@@ -1166,7 +1164,7 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrac
 }
 
 fn removal_dialog(app: &App, removal: Removal, layers: &mut Vec<El>) {
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let queue = &app.audio.broadcast;
     let remove = lang.tr("Remove", "Retirer", "Quitar");

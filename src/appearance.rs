@@ -4,6 +4,9 @@ use rune::{
 };
 use rune_kit::{Hsv, Kit, PaletteFocus, PaletteSeed};
 
+mod buttons;
+pub(crate) use buttons::{Button, IconButton};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
     Primary,
@@ -11,6 +14,12 @@ pub(crate) enum Role {
     Background,
     Surface,
     Text,
+    Search,
+    Form,
+    Tabs,
+    Cards,
+    Sidebars,
+    Separator,
     Alert,
     Duplicate,
     Cortina,
@@ -25,6 +34,14 @@ impl Role {
         Self::Background,
         Self::Surface,
         Self::Text,
+    ];
+    pub const SURFACES: [Self; 6] = [
+        Self::Search,
+        Self::Form,
+        Self::Tabs,
+        Self::Cards,
+        Self::Sidebars,
+        Self::Separator,
     ];
     pub const STATUS: [Self; 5] = [
         Self::Alert,
@@ -41,6 +58,12 @@ impl Role {
             Self::Background => "background",
             Self::Surface => "surface",
             Self::Text => "text",
+            Self::Search => "search",
+            Self::Form => "form",
+            Self::Tabs => "tabs",
+            Self::Cards => "cards",
+            Self::Sidebars => "sidebars",
+            Self::Separator => "separator",
             Self::Alert => "alert",
             Self::Duplicate => "duplicate",
             Self::Cortina => "cortina",
@@ -51,7 +74,9 @@ impl Role {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Palette([Option<[u8; 3]>; Role::INTERFACE.len() + Role::STATUS.len()]);
+pub(crate) struct Palette(
+    [Option<[u8; 3]>; Role::INTERFACE.len() + Role::SURFACES.len() + Role::STATUS.len()],
+);
 
 impl Palette {
     pub fn read(value: &str) -> Self {
@@ -77,7 +102,7 @@ impl Palette {
     }
 
     fn roles() -> impl Iterator<Item = Role> {
-        Role::INTERFACE.into_iter().chain(Role::STATUS)
+        Role::INTERFACE.into_iter().chain(Role::SURFACES).chain(Role::STATUS)
     }
 
     pub fn set(&mut self, role: Role, rgb: [u8; 3]) {
@@ -104,9 +129,12 @@ impl Palette {
             ]
         }
         .map(|code| hex(code).unwrap());
+        let page = self.color(Role::Background).unwrap_or(bg);
+        let tab = self.color(Role::Tabs).unwrap_or(page);
+        let preferred_ink = self.color(Role::Text).unwrap_or(fg);
         let seed = PaletteSeed {
-            bg: self.color(Role::Background).unwrap_or(bg),
-            fg: self.color(Role::Text).unwrap_or(fg),
+            bg: page,
+            fg: readable_ink(preferred_ink, page),
             accent: self.color(Role::Primary).unwrap_or(accent),
         };
         let mut kit = Kit::from_palette_focus(seed, PaletteFocus::Accent);
@@ -121,11 +149,17 @@ impl Palette {
         kit.dark = dark;
         kit.c.layer_01 = self.color(Role::Surface).unwrap_or(surface);
         kit.c.bg_icon_button_contrast = seed.accent;
+        kit.c.submit_fg = readable_ink(preferred_ink, seed.accent);
+        kit.c.submit_icon = kit.c.submit_fg;
+        if kit.c.submit_fg.luminance() > seed.accent.luminance() {
+            kit.c.submit_highlight = Color::BLACK.alpha(0.20);
+        }
+        kit.c.submit_hover = feedback_ink(kit.c.submit_fg, seed.accent).alpha(0.12);
         if self.color(Role::Primary).is_some() {
             kit.c.bg_contrast = seed.accent;
-            kit.c.text_contrast = readable_ink(seed.bg, seed.accent);
-            kit.c.submit_fg = kit.c.text_contrast;
-            kit.c.submit_icon = kit.c.text_contrast;
+            kit.c.text_contrast = kit.c.submit_fg;
+            kit.c.contrast_hover = feedback_ink(kit.c.text_contrast, seed.accent).alpha(0.10);
+            kit.c.contrast_pressed = feedback_ink(kit.c.text_contrast, seed.accent).alpha(0.20);
         }
         if let Some(surface) = self.color(Role::Surface) {
             kit.c.surface_weak = surface;
@@ -151,47 +185,53 @@ impl Palette {
             played: self.color(Role::Played).unwrap_or(played),
             previous_set: self.color(Role::PreviousSet).unwrap_or(previous_set),
         };
-        (kit, broadcast)
+        (self.on_surface(&kit, tab), broadcast)
     }
 
-    pub fn low_contrast(self, kit: &Kit, broadcast: BroadcastColors) -> bool {
-        let c = &kit.c;
-        let pairs = [
-            (Role::Text, Role::Background, c.text_base, c.page),
-            (Role::Text, Role::Surface, c.text_base, c.layer_01),
-            (
-                Role::Text,
-                Role::Secondary,
-                c.text_base,
-                c.bg_button_neutral,
-            ),
-            (Role::Primary, Role::Background, c.text_accent, c.page),
-            (Role::Primary, Role::Surface, c.text_accent, c.layer_01),
-            (Role::Alert, Role::Surface, c.danger.fg, c.layer_01),
-            (
-                Role::Alert,
-                Role::Secondary,
-                c.danger.fg,
-                c.bg_button_neutral,
-            ),
-            (
-                Role::Duplicate,
-                Role::Surface,
-                broadcast.duplicate,
-                c.layer_01,
-            ),
-            (
-                Role::PreviousSet,
-                Role::Surface,
-                broadcast.previous_set,
-                c.layer_01,
-            ),
-            (Role::Text, Role::Cortina, c.text_base, broadcast.cortina),
-            (Role::Text, Role::Played, c.text_muted, broadcast.played),
-        ];
-        pairs.into_iter().any(|(fg, bg, ink, surface)| {
-            (self.color(fg).is_some() || self.color(bg).is_some()) && contrast(ink, surface) < 4.5
-        })
+    pub fn on_surface(self, kit: &Kit, surface: Color) -> Kit {
+        let mut kit = kit.clone();
+        let c = &mut kit.c;
+        let preferred = self.color(Role::Text).unwrap_or_else(|| {
+            hex(if kit.dark { "#f6e9e4" } else { "#302323" }).unwrap()
+        });
+        c.text_base = readable_ink(preferred, surface);
+        c.text_strong = c.text_base;
+        let muted = |ink| {
+            if contrast(ink, surface) >= 4.5
+                && (ink.luminance() > surface.luminance())
+                    == (c.text_base.luminance() > surface.luminance())
+            {
+                ink
+            } else {
+                let blended = c.text_base.mix(surface, 0.18);
+                if contrast(blended, surface) >= 4.5 {
+                    blended
+                } else {
+                    c.text_base
+                }
+            }
+        };
+        c.text_muted = muted(c.text_muted);
+        c.text_faint = muted(c.text_faint);
+        c.text_weak = c.text_muted;
+        c.icon_base = c.text_base;
+        c.icon_muted = c.text_muted;
+        c.icon_faint = c.text_faint;
+        c.icon_weaker = c.text_faint;
+        c.std_text = c.text_base;
+        c.std_icon = c.icon_muted;
+        c.std_icon_strong = c.icon_base;
+        c.text_accent = readable_tint(c.bg_accent, surface);
+        c.icon_accent = c.text_accent;
+        c.border_focus = c.text_accent;
+        for state in [&mut c.danger, &mut c.warning, &mut c.success, &mut c.info] {
+            state.fg = readable_tint(state.fg, surface);
+            state.icon = readable_tint(state.icon, surface);
+        }
+        let feedback = feedback_ink(c.text_base, surface);
+        c.hover = feedback.alpha(0.06);
+        c.pressed = feedback.alpha(0.10);
+        kit
     }
 }
 
@@ -217,12 +257,74 @@ fn contrast(ink: Color, surface: Color) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-fn readable_ink(preferred: Color, surface: Color) -> Color {
+pub(crate) fn readable_ink(preferred: Color, surface: Color) -> Color {
     if contrast(preferred, surface) >= 4.5 {
         preferred
     } else if contrast(Color::BLACK, surface) >= contrast(Color::WHITE, surface) {
         Color::BLACK
     } else {
         Color::WHITE
+    }
+}
+
+pub(crate) fn readable_tint(color: Color, surface: Color) -> Color {
+    if contrast(color, surface) >= 4.5 {
+        return color;
+    }
+    let ink = readable_ink(color, surface);
+    // Keep as much of the status/accent hue as the contrast allows.
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..8 {
+        let mix = (low + high) / 2.0;
+        if contrast(color.mix(ink, mix), surface) >= 4.5 {
+            high = mix;
+        } else {
+            low = mix;
+        }
+    }
+    color.mix(ink, high)
+}
+
+fn feedback_ink(ink: Color, surface: Color) -> Color {
+    if contrast(ink, surface.mix(ink, 0.20)) >= 4.5 {
+        ink
+    } else if ink.luminance() > surface.luminance() {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_palette_entries_and_new_surface_overrides_round_trip() {
+        let mut palette = Palette::read("primary=#fedcba,surface=#202327,text=#ffffff,played=#404448");
+        for (index, role) in Role::SURFACES.into_iter().enumerate() {
+            palette.set(role, [32 * index as u8, 0, 255]);
+        }
+        assert_eq!(Palette::read(&palette.encode()), palette);
+        let (kit, _) = palette.build(false);
+        assert_eq!(kit.c.layer_01, hex("#202327").unwrap());
+        assert_eq!(kit.c.bg_icon_button_contrast, hex("#fedcba").unwrap());
+    }
+
+    #[test]
+    fn neighboring_surfaces_keep_opposite_text_colors() {
+        let palette = Palette::read("tabs=#111219,cards=#ece3d1,text=#fff5dd,primary=#767676");
+        let (kit, _) = palette.build(false);
+        let tabs = palette.color(Role::Tabs).unwrap();
+        let cards = palette.color(Role::Cards).unwrap();
+        let card = palette.on_surface(&kit, cards);
+        assert!(kit.c.text_base.luminance() > tabs.luminance());
+        assert!(card.c.text_base.luminance() < cards.luminance());
+        for (kit, surface) in [(&kit, tabs), (&card, cards)] {
+            for ink in [kit.c.text_base, kit.c.text_muted, kit.c.text_faint, kit.c.text_accent] {
+                assert!(contrast(ink, surface) >= 4.5);
+            }
+        }
+        assert!(contrast(kit.c.submit_fg, kit.c.bg_icon_button_contrast) >= 4.5);
     }
 }

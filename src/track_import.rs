@@ -7,8 +7,9 @@ use crate::{
     music_ui, playlists,
     ui::{self, App},
 };
-use rune::{col, el, row, text, El, FileDialogOptions, ScrollSpec, TextEdit, Tx};
-use rune_kit::{ButtonVariant, Checkbox, Dialog, SelectAppearance, TextInput};
+use rune::{col, row, text, El, FileDialogOptions, ScrollSpec, TextEdit, Tx};
+use crate::appearance::Role;
+use rune_kit::{ButtonVariant, Checkbox, Dialog, Divider, SelectAppearance, TextInput};
 use rusqlite::{Connection, TransactionBehavior};
 use std::{
     collections::{HashMap, HashSet},
@@ -979,7 +980,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
     let Some(state) = &app.track_import else {
         return;
     };
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let dialog = Dialog::new(
         "track-import",
@@ -1099,6 +1100,7 @@ fn unassigned(lang: Language) -> &'static str {
 
 fn metadata_select(app: &App, review: &Review, field: Field, layers: &mut Vec<El>) -> El {
     let lang = app.language();
+    let kit = &app.panel_kit(Role::Surface);
     let label = field.label(lang);
     let options = &review.choices[field as usize];
     let can_create = field != Field::Type;
@@ -1143,17 +1145,17 @@ fn metadata_select(app: &App, review: &Review, field: Field, layers: &mut Vec<El
     .appearance(SelectAppearance::Field)
     .fill()
     .disabled(first.is_none() || (field != Field::Singer && review.destination.is_cortina()))
-    .build(&app.kit, layers);
+    .build(kit, layers);
     col()
         .grow(1.0)
         .min_w(0.0)
         .gap(4.0)
-        .child(ui::copy(label, &app.kit))
+        .child(ui::copy(label, kit))
         .child(control)
 }
 
 fn destination_controls(app: &App, review: &Review, layers: &mut Vec<El>) -> El {
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let label = lang.tr("Destination", "Destination", "Destino");
     let destination = ui::select(
@@ -1200,7 +1202,7 @@ fn destination_controls(app: &App, review: &Review, layers: &mut Vec<El>) -> El 
                     .label(label)
                     .width(None)
                     .on_edit(|app: &mut App| &mut review_mut(app).playlist_name)
-                    .build(kit)
+                    .build(&app.field_kit(kit, Role::Form))
                     .key("track-import-playlist-name"),
             )
         }))
@@ -1246,7 +1248,7 @@ fn destination_controls(app: &App, review: &Review, layers: &mut Vec<El>) -> El 
 
 fn review_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El>) {
     let lang = app.language();
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let editable = review
         .rows
         .iter()
@@ -1287,7 +1289,7 @@ fn review_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El>)
                     .key("track-import-change-folder"),
                 )
         }))
-        .child(el().w_full().h(1.0).fill(kit.c.border_muted))
+        .child(app.divider(kit, Divider::horizontal()))
         .child(text(lang.tr("Track classification", "Classification des morceaux", "Clasificación de los temas"))
             .font(kit.ty.ui_medium).color(kit.c.text_base).wrap().w_full())
         .child(ui::copy(lang.tr(
@@ -1400,7 +1402,7 @@ fn review_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El>)
 }
 
 fn track_row(app: &App, review: &Review, index: usize, track: &TrackRow) -> El {
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let title_label = lang.tr("Title", "Titre", "Título");
     let path = track.path.to_string_lossy();
@@ -1465,7 +1467,7 @@ fn track_row(app: &App, review: &Review, index: usize, track: &TrackRow) -> El {
             .label(title_label)
             .width(None)
             .on_edit(move |app: &mut App| &mut review_mut(app).rows[index].as_mut().unwrap().title)
-            .build(kit)
+            .build(&app.field_kit(kit, Role::Form))
             .key(format!("track-import-title-{index}"))
     };
     row()
@@ -1497,7 +1499,7 @@ fn track_row(app: &App, review: &Review, index: usize, track: &TrackRow) -> El {
 }
 
 fn new_name_dialog(app: &App, draft: &NewName, layers: &mut Vec<El>) {
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let label = lang.tr("Name", "Nom", "Nombre");
     let cancel = |app: &mut App| review_mut(app).new_name = None;
@@ -1518,7 +1520,7 @@ fn new_name_dialog(app: &App, draft: &NewName, layers: &mut Vec<El>) {
                         .on_edit(|app: &mut App| {
                             &mut review_mut(app).new_name.as_mut().unwrap().input
                         })
-                        .build(kit)
+                        .build(&app.field_kit(kit, Role::Form))
                         .key("track-import-new-name-input"),
                 )
                 .child(

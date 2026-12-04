@@ -6,7 +6,8 @@ use crate::{
     ui::{self, App},
 };
 use rune::{col, row, text, El, HasPopup, Icon, ScrollSpec};
-use rune_kit::{ButtonVariant, ControlSize, Dialog, IconButton, Slider};
+use crate::appearance::{IconButton, Role};
+use rune_kit::{ButtonVariant, ControlSize, Dialog, Slider};
 
 pub(crate) const EQUALIZER_ICON: Icon = Icon::svg(
     "tangodb-equalizer",
@@ -114,14 +115,14 @@ pub(crate) fn tanda_button(app: &App, id: i64, empty: bool) -> El {
     Target::Tanda(id).button(app, "tanda-equalizer", ControlSize::Regular, empty)
 }
 
-pub(crate) fn modified_label(app: &App, modified: bool) -> Option<El> {
+pub(crate) fn modified_label(app: &App, kit: &rune_kit::Kit, modified: bool) -> Option<El> {
     modified.then(|| {
         text(
             app.language()
                 .tr("Track modified", "Piste modifiée", "Pista modificada"),
         )
-        .font(app.kit.ty.ui)
-        .color(app.kit.c.text_muted)
+        .font(kit.ty.ui)
+        .color(kit.c.text_muted)
         .key("track-modified")
     })
 }
@@ -131,7 +132,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
         return;
     };
     let lang = app.language();
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let description = match editor.target {
         Target::Track(_) => lang.tr(
             "These settings are saved for Preview and Broadcast.",
@@ -296,7 +297,7 @@ fn save(app: &mut App, reset: bool) {
 }
 
 fn speed_slider(app: &App, speed: u8) -> El {
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let label = app.language().tr("Speed", "Vitesse", "Velocidad");
     let value = format!("{speed} %");
     row()
@@ -334,7 +335,7 @@ pub(crate) fn equalizer_sliders(
     gains: [i8; 3],
     on_change: impl Fn(&mut App, usize, i8, bool) + Copy + 'static,
 ) -> El {
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let labels = [
         lang.tr("Bass", "Graves", "Graves"),

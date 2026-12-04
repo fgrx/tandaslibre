@@ -7,7 +7,8 @@ use crate::{
     ui::{self, App},
 };
 use rune::{col, el, icon, row, text, Cursor, El, Icon, Live, ScrollSpec};
-use rune_kit::{ControlSize, Dialog, IconButton, IconButtonVariant};
+use crate::appearance::{IconButton, Role};
+use rune_kit::{ControlSize, Dialog, IconButtonVariant};
 
 const CONNECTOR: Icon = Icon::svg(
     "broadcast-graph-connector",
@@ -93,7 +94,6 @@ fn card(
     render_track: &impl Fn(&Entry, &TitleKey) -> El,
 ) -> El {
     let queue = &app.audio.broadcast;
-    let kit = &app.kit;
     let lang = app.language();
     let first = entries[0].id;
     let last = entries[entries.len() - 1].id;
@@ -108,15 +108,16 @@ fn card(
     } else {
         "Cortina".to_owned()
     };
+    let background = if cortina {
+        app.broadcast_colors.cortina
+    } else {
+        app.palette().color(Role::Cards).unwrap_or(app.kit.c.layer_01)
+    };
+    let kit = &app.surface_kit(background);
     let border = if cortina {
         app.broadcast_colors.cortina_border
     } else {
         kit.c.text_accent
-    };
-    let background = if cortina {
-        app.broadcast_colors.cortina
-    } else {
-        kit.c.layer_01
     };
     let insertion = queue
         .drag
@@ -319,7 +320,7 @@ fn join_names<'a>(names: impl Iterator<Item = &'a str>, lang: Language) -> Strin
 
 pub(super) fn save_controls(app: &App) -> El {
     let queue = &app.audio.broadcast;
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Sidebars);
     let lang = app.language();
     col()
         .w_full()
@@ -353,7 +354,7 @@ pub(super) fn save_controls(app: &App) -> El {
 }
 
 pub(super) fn save_dialog(app: &App, layers: &mut Vec<El>) {
-    let kit = &app.kit;
+    let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let close = |app: &mut App| app.audio.broadcast.pending_tandas.clear();
     let drafts = &app.audio.broadcast.pending_tandas;

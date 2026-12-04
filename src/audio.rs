@@ -1293,7 +1293,7 @@ mod tests {
             .unwrap();
         let mut runtime = rune::App::new(ui::spec())
             .init(move || ui::App::new(catalog::open(&path)))
-            .headless_runtime((900.0, 600.0), Env::default());
+            .headless_runtime((640.0, 600.0), Env::default());
         runtime.frame(0.0);
         let click = |runtime: &mut Runtime<ui::App>, key: &str| {
             let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
@@ -1316,28 +1316,42 @@ mod tests {
         click(&mut runtime, "playlist-preview");
         assert!(has_notice(&runtime, "First in playlist"));
 
-        // Simulate the first file playing without a system audio device.
-        let (player, mut source) = Player::new();
-        player.append(rodio::source::SineWave::new(440.0).take_duration(Duration::from_millis(1)));
-        runtime.update(|app, _| {
-            app.audio.set_preview_for_test(
-                PreviewTrack {
-                    id: 2,
-                    playlist_entry: Some((21, 41)),
-                    as_cortina: false,
-                },
-                Playing {
-                    title: "First in playlist".into(),
-                    path: directory.path().join("first.wav"),
-                    player,
-                    duration: None,
-                    speed: NORMAL_SPEED,
-                    start: Duration::ZERO,
-                    range: None,
-                },
-            );
-        });
-        click(&mut runtime, "audio-notice-dialog/header/close");
+        // Simulate playback without a system audio device.
+        let simulate_playback = |runtime: &mut Runtime<ui::App>, id, entry, title: &str| {
+            let (player, source) = Player::new();
+            player
+                .append(rodio::source::SineWave::new(440.0).take_duration(Duration::from_millis(1)));
+            runtime.update(|app, _| {
+                app.audio.set_preview_for_test(
+                    PreviewTrack {
+                        id,
+                        playlist_entry: Some((21, entry)),
+                        as_cortina: false,
+                    },
+                    Playing {
+                        title: title.into(),
+                        path: directory.path().join("track.wav"),
+                        player,
+                        duration: Some(Duration::from_secs(180)),
+                        speed: NORMAL_SPEED,
+                        start: Duration::ZERO,
+                        range: None,
+                    },
+                );
+            });
+            click(runtime, "audio-notice-dialog/header/close");
+            source
+        };
+        let mut source = simulate_playback(&mut runtime, 2, 41, "First in playlist");
+        let disabled = |runtime: &Runtime<ui::App>, label: &str| {
+            let tree = runtime.accessibility_tree();
+            let (_, node) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .unwrap_or_else(|| panic!("missing {label}"));
+            node.is_disabled()
+        };
         let is_highlighted = |runtime: &Runtime<ui::App>, entry| {
             let (catalog, _) = runtime.state.catalog.as_ref().unwrap();
             let track = catalog.find_track(2).unwrap();
@@ -1347,11 +1361,43 @@ mod tests {
         assert!(is_highlighted(&runtime, Some((21, 41))));
         assert!(!is_highlighted(&runtime, Some((21, 42))));
         assert!(!has_notice(&runtime, "Second in playlist"));
+        assert!(disabled(&runtime, "Previous track"));
+        assert!(!disabled(&runtime, "Next track"));
 
         source.by_ref().take(1000).for_each(drop);
         runtime.frame(0.3);
         assert!(!is_highlighted(&runtime, None));
         assert!(has_notice(&runtime, "Cortina in playlist"));
+
+        let _source = simulate_playback(&mut runtime, 3, 43, "Cortina in playlist");
+        click(&mut runtime, "preview-next");
+        assert!(has_notice(&runtime, "Second in playlist"));
+
+        let _source = simulate_playback(&mut runtime, 1, 42, "Second in playlist");
+        assert!(!disabled(&runtime, "Previous track"));
+        assert!(disabled(&runtime, "Next track"));
+        click(&mut runtime, "preview-previous");
+        assert!(has_notice(&runtime, "Cortina in playlist"));
+
+        click(&mut runtime, "audio-notice-dialog/header/close");
+        runtime.update(|app, _| {
+            let (_, settings) = app.catalog.as_ref().unwrap();
+            app.audio.play_preview(
+                PreviewTrack {
+                    id: 1,
+                    playlist_entry: Some((21, 42)),
+                    as_cortina: false,
+                },
+                "Second in playlist".into(),
+                directory.path().join("track.wav"),
+                settings,
+            );
+        });
+        runtime.frame(0.3);
+        click(&mut runtime, "audio-notice-dialog/header/close");
+        assert!(runtime.find("transport").is_some());
+        assert!(runtime.find("preview-previous").is_none());
+        assert!(runtime.find("preview-next").is_none());
     }
 
     #[test]
