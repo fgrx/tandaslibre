@@ -1,7 +1,13 @@
 use crate::{audio, i18n::Language};
 use encoding_rs::{Encoding, WINDOWS_1252};
 use roxmltree::{Document, Node};
-use std::{collections::BTreeMap, error::Error, fs, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    error::Error,
+    fs,
+    path::Path,
+    time::Duration,
+};
 use url::Url;
 
 pub(crate) const EXTENSIONS: &[&str] = &["m3u", "m3u8", "pls", "xspf", "wpl"];
@@ -15,6 +21,7 @@ pub(crate) struct Import {
 }
 
 pub(crate) struct TrackReference {
+    pub position: usize, // zero-based position in the source, including skipped references
     pub file: String,
     pub tags: audio::TrackTags,
     pub mixxx: Option<MixxxMetadata>,
@@ -69,9 +76,11 @@ pub(crate) fn read(path: &Path, lang: Language) -> Result<Import, Box<dyn Error>
     let count = entries.len();
     let tracks: Vec<_> = entries
         .into_iter()
-        .filter_map(|entry| {
+        .enumerate()
+        .filter_map(|(position, entry)| {
             let file = entry.file?;
             Some(TrackReference {
+                position,
                 file,
                 tags: audio::TrackTags {
                     title: entry.title,
@@ -97,6 +106,72 @@ pub(crate) fn read(path: &Path, lang: Language) -> Result<Import, Box<dyn Error>
         tracks,
         skipped,
     })
+}
+
+pub(crate) fn detect_tandas(
+    tracks: &[(usize, i64)],
+    mut duration: impl FnMut(i64) -> Option<Duration>,
+) -> Vec<Vec<i64>> {
+    const MIN_TRACKS: usize = 3;
+    if tracks.len() < MIN_TRACKS + 2 {
+        return Vec::new();
+    }
+    let mut counts = HashMap::new();
+    for &(_, track) in tracks {
+        *counts.entry(track).or_insert(0) += 1;
+    }
+    if !counts.values().any(|&count| count > 1) {
+        return Vec::new();
+    }
+
+    let mut tandas = Vec::new();
+    // A reference discarded during import leaves a gap. Never join tracks across it.
+    for run in tracks.chunk_by(|a, b| a.0 + 1 == b.0) {
+        if run.len() < MIN_TRACKS + 1 || !run.iter().any(|(_, track)| counts[track] > 1) {
+            continue;
+        }
+        let durations: Vec<_> = run.iter().map(|&(_, track)| duration(track)).collect();
+        let separators: Vec<_> = run
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, track))| {
+                let length = durations[index]?;
+                if counts[track] < 2 {
+                    return None;
+                }
+                let before = index
+                    .checked_sub(MIN_TRACKS)
+                    .map(|start| &durations[start..index]);
+                let after = durations.get(index + 1..index + 1 + MIN_TRACKS);
+                [before, after]
+                    .into_iter()
+                    .flatten()
+                    .any(|group| group.iter().all(|track| track.is_some_and(|time| time > length)))
+                    .then_some((index, length))
+            })
+            .collect();
+        let mut start = 0;
+        let mut previous = None;
+        for (end, next) in separators
+            .into_iter()
+            .map(|(index, length)| (index, Some(length)))
+            .chain(std::iter::once((run.len(), None)))
+        {
+            let boundary = previous.max(next);
+            if end - start >= MIN_TRACKS
+                && boundary.is_some_and(|length| {
+                    durations[start..end]
+                        .iter()
+                        .all(|track| track.is_some_and(|time| time > length))
+                })
+            {
+                tandas.push(run[start..end].iter().map(|&(_, track)| track).collect());
+            }
+            start = end + 1;
+            previous = next;
+        }
+    }
+    tandas
 }
 
 pub(crate) fn read_past_set(path: &Path, lang: Language) -> Result<PastSet, Box<dyn Error>> {
@@ -418,6 +493,29 @@ fn local_file(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_multiple_cortinas_without_proposing_short_or_incomplete_groups() {
+        let tracks: Vec<_> = [1, 2, 3, 90, 4, 5, 6, 91, 7, 8, 90, 9, 10, 11, 91, 12, 13, 14]
+            .into_iter()
+            .enumerate()
+            .map(|(index, track)| {
+                // An unsupported reference was skipped between tracks 12 and 13.
+                (index + usize::from(track == 13 || track == 14), track)
+            })
+            .collect();
+        let duration = |track| Some(Duration::from_secs(match track {
+            90 => 20,
+            91 => 35,
+            _ => 120,
+        }));
+        assert_eq!(
+            detect_tandas(&tracks, duration),
+            [vec![1, 2, 3], vec![4, 5, 6], vec![9, 10, 11]],
+        );
+        assert!(detect_tandas(&tracks, |_| Some(Duration::from_secs(120))).is_empty());
+        assert!(detect_tandas(&tracks, |track| (track < 90).then(|| Duration::from_secs(120))).is_empty());
+    }
 
     #[test]
     fn reads_numbered_entries_xml_locations_and_embedded_titles() {

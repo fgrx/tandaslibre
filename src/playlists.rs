@@ -1067,7 +1067,10 @@ mod tests {
         let import = Import {
             name: "Cortinas".into(),
             tracks: [&tango, &cortina, &vals]
-                .map(|file| TrackReference {
+                .into_iter()
+                .enumerate()
+                .map(|(position, file)| TrackReference {
+                    position,
                     file: file.to_str().unwrap().into(),
                     tags: audio::TrackTags {
                         genre: Some("Vals".into()),
@@ -1082,7 +1085,7 @@ mod tests {
                         last_played_at: None,
                     }),
                 })
-                .into(),
+                .collect(),
             skipped: 0,
         };
         let result = settings.import_playlists(&[import], true).unwrap();

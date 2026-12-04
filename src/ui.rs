@@ -580,7 +580,7 @@ impl App {
             self.discovery_files = None;
             self.music.invalidate();
         }
-        let music_changed = self.active_tab.is_music_library()
+        let music_changed = (self.active_tab.is_music_library() || self.music.showing_orphans())
             && self.music.refresh_results(&db.music_tracks, self.active_tab == Tab::Cortinas, tx);
         let files_changed = self.active_tab == Tab::Database
             && !self.gallery_active()
@@ -945,6 +945,7 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
                     s.audio.track_settings = None;
                     s.audio.broadcast.pending_removal = None;
                     s.audio.broadcast.drag = None;
+                    s.music.clear_library_toggles();
                     s.active_tab = tab;
                     if tab == Tab::Database {
                         s.discovery_files = None;
@@ -1942,7 +1943,10 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         } else {
             kit.c.layer_01
         })
-        .children(music_row.and_then(|row| music_ui::track_grip(app, row)))
+        .children(
+            (music_row.is_some() && app.active_tab.is_music_library())
+                .then(|| music_ui::track_grip(app)),
+        )
         .children(music_row.map(|row| music_ui::selection_checkbox(app, row, title)))
         .child(
             col()

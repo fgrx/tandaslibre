@@ -1,12 +1,14 @@
 use crate::{
-    catalog,
+    catalog::{self, Settings},
     i18n::Language,
     library::{named_id, UNKNOWN_ORCHESTRA},
+    library_repair::{self, Fingerprint},
     ui::{self, App},
 };
-use rune::{col, row, text, El, ScrollSpec, TextEdit};
+use rune::{col, row, text, El, FileDialogOptions, ScrollSpec, TextEdit, Tx};
 use rune_kit::{Button, ButtonVariant, Dialog, SelectAppearance, Switch, TextArea, TextInput};
 use rusqlite::{params, Connection, TransactionBehavior};
+use std::path::{Path, PathBuf};
 
 pub(crate) mod bulk;
 
@@ -129,6 +131,8 @@ fn read_names(db: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
 
 pub(crate) struct TrackForm {
     id: i64,
+    file_path: Option<PathBuf>,
+    replacement: Option<PathBuf>,
     title: TextEdit,
     artist: TextEdit,
     is_cortina: bool,
@@ -153,7 +157,7 @@ impl TrackForm {
     fn read(db: &Connection, id: i64) -> rusqlite::Result<Self> {
         let (mut form, orchestra_id) = db.query_row(
             "SELECT t.title, t.date, ty.name, o.id, t.bpm, t.rating, t.artist, t.is_cortina,
-                    t.genre, t.comments
+                    t.genre, t.comments, t.file_path
              FROM tracks t JOIN musical_types ty ON ty.id = t.musical_type_id
              LEFT JOIN orchestras o ON o.id = t.primary_orchestra_id
                 AND trim(o.name) != ?2 COLLATE NOCASE
@@ -166,6 +170,10 @@ impl TrackForm {
                 let is_cortina = row.get(7)?;
                 let form = Self {
                     id,
+                    file_path: row.get::<_, Option<String>>(10)?
+                        .filter(|path| !path.trim().is_empty())
+                        .map(PathBuf::from),
+                    replacement: None,
                     title: TextEdit::new(&title.unwrap_or_default()),
                     artist: TextEdit::new(&row.get::<_, Option<String>>(6)?.unwrap_or_default()),
                     is_cortina,
@@ -630,6 +638,95 @@ fn validate_date(
     Ok(())
 }
 
+pub(crate) fn audio_file_dialog(settings: &Settings, current: Option<&Path>) -> FileDialogOptions {
+    FileDialogOptions {
+        title: settings.language().tr(
+            "Choose the audio file",
+            "Choisir le fichier audio",
+            "Elegir el archivo de audio",
+        ).into(),
+        directory: current
+            .and_then(Path::parent)
+            .filter(|parent| parent.is_absolute() && parent.is_dir())
+            .or_else(|| settings.music_directory())
+            .map(Path::to_owned),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn audio_file_path(path: &Path, lang: Language) -> Result<&str, &'static str> {
+    path.to_str()
+        .filter(|_| {
+            crate::audio::is_audio(path)
+                && crate::audio::local_file_available(path)
+                && std::fs::File::open(path).is_ok()
+        })
+        .ok_or_else(|| lang.tr(
+            "Choose an accessible audio file.",
+            "Choisissez un fichier audio accessible.",
+            "Elige un archivo de audio accesible.",
+        ))
+}
+
+pub(crate) fn write_audio_file(
+    db: &Connection,
+    id: i64,
+    old_path: Option<&Path>,
+    new_path: &str,
+    fingerprint: Option<Fingerprint>,
+    lang: Language,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let old_path = old_path.and_then(Path::to_str);
+    let updated = db.execute(
+        "UPDATE tracks SET file_path = ?1
+         WHERE id = ?2 AND is_user_track = 1 AND is_local = 1
+           AND (file_path IS ?3 OR (?3 IS NULL AND trim(file_path) = ''))",
+        params![new_path, id, old_path],
+    )?;
+    if updated == 0 {
+        return Err(lang.tr(
+            "The track changed. Open its details again.",
+            "La piste a changé. Rouvrez ses détails.",
+            "El tema cambió. Vuelve a abrir sus detalles.",
+        ).into());
+    }
+    db.execute(
+        "UPDATE playlist_tracks SET broadcast_path = ?1 WHERE track_id = ?2 AND broadcast_path = ?3
+         AND playlist_id IN (SELECT id FROM playlists WHERE is_system = 1 AND name = 'broadcast')",
+        params![new_path, id, old_path],
+    )?;
+    library_repair::save_fingerprint(db, new_path, fingerprint)?;
+    Ok(())
+}
+
+fn pick_audio_file(app: &mut App, tx: &mut Tx) {
+    let (Some(form), Ok((_, settings))) = (&app.music.track_form, &app.catalog) else {
+        return;
+    };
+    let id = form.id;
+    let lang = settings.language();
+    app.open_select = None;
+    tx.open_file(
+        audio_file_dialog(settings, form.replacement.as_deref().or(form.file_path.as_deref())),
+        move |app: &mut App, result, _| {
+            let Some(form) = app.music.track_form.as_mut().filter(|form| form.id == id) else {
+                return;
+            };
+            match result {
+                Ok(Some(path)) => match audio_file_path(&path, lang) {
+                    Ok(_) => {
+                        form.replacement = Some(path).filter(|path| Some(path) != form.file_path.as_ref());
+                        form.error = None;
+                    }
+                    Err(error) => form.error = Some(error.into()),
+                },
+                Ok(None) => {}
+                Err(error) => form.error = Some(error.to_string()),
+            }
+        },
+    );
+}
+
 fn save(app: &mut App) {
     let lang = app.language();
     let (Some(form), Ok((catalog, settings))) = (&mut app.music.track_form, &mut app.catalog)
@@ -643,6 +740,9 @@ fn save(app: &mut App) {
         } else {
             parse_bpm(&form.bpm, lang)?
         };
+        let replacement = form.replacement.as_deref().map(|path| {
+            audio_file_path(path, lang).map(|name| (name, library_repair::fingerprint(path)))
+        }).transpose()?;
         let tx = settings
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -650,6 +750,10 @@ fn save(app: &mut App) {
             check_can_unmark_cortina(&tx, form.id, lang)?;
         }
         validate_date(&tx, optional(&form.date), lang)?;
+        let file_changed = replacement.is_some();
+        if let Some((path, fingerprint)) = replacement {
+            write_audio_file(&tx, form.id, form.file_path.as_deref(), path, fingerprint, lang)?;
+        }
         form.finish_type_draft();
         if !form.is_cortina {
             form.finish_orchestra_draft();
@@ -657,15 +761,19 @@ fn save(app: &mut App) {
         form.write(&tx, bpm)?;
         let tracks = catalog::read_tracks(&tx, true)?;
         tx.commit()?;
-        Ok::<_, Box<dyn std::error::Error>>(tracks)
+        Ok::<_, Box<dyn std::error::Error>>((tracks, file_changed))
     })();
     match result {
-        Ok(tracks) => {
+        Ok((tracks, file_changed)) => {
             catalog.music_tracks = tracks;
             app.audio.broadcast.refresh(settings);
             app.open_select = None;
             app.music.close_dialog();
-            app.music.invalidate();
+            if file_changed {
+                app.tracks_imported();
+            } else {
+                app.music.invalidate();
+            }
         }
         Err(error) => form.error = Some(error.to_string()),
     }
@@ -769,6 +877,12 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
             )
     };
     let comments = lang.tr("Comments", "Commentaires", "Comentarios");
+    let file_label = lang.tr("Audio file", "Fichier audio", "Archivo de audio");
+    let path = form.replacement.as_ref().or(form.file_path.as_ref());
+    let file_path = path.map_or_else(
+        || lang.tr("No file attached", "Aucun fichier associé", "Ningún archivo asociado").into(),
+        |path| path.display().to_string(),
+    );
     let fields = col()
         .w_full()
         .padding(FIELDS_PADDING)
@@ -802,6 +916,29 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
                                 .a11y_hidden(),
                         )
                         .key("music-track-cortina"),
+                ),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    col().grow(1.0).min_w(0.0).gap(4.0)
+                        .child(text(file_label).font(kit.ty.ui_medium).color(kit.c.text_base))
+                        .child(
+                            text(file_path)
+                                .font(kit.ty.body)
+                                .color(kit.c.text_muted)
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(
+                    Button::new(lang.tr("Change file…", "Changer de fichier…", "Cambiar archivo…"))
+                        .icon(&crate::audio_ui::FOLDER_ICON)
+                        .variant(ButtonVariant::Outline)
+                        .on_press_tx(pick_audio_file)
+                        .build(kit)
+                        .key("music-track-edit-change-file"),
                 ),
         )
         .child(

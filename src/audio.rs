@@ -298,6 +298,16 @@ pub(crate) struct TrackAnalysis {
     pub range: Option<Range<Duration>>,
 }
 
+pub(crate) fn track_duration(path: &Path) -> Option<Duration> {
+    if !local_file_available(path) {
+        return None;
+    }
+    decoder_at(path, Duration::ZERO, None)
+        .ok()?
+        .total_duration()
+        .filter(|duration| !duration.is_zero())
+}
+
 pub(crate) fn analyze_track(
     path: &Path,
     trim_silence: bool,

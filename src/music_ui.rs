@@ -58,9 +58,25 @@ const PLAYLIST_ICON: Icon = Icon::svg(
     "tangodb-playlist",
     r#"<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>"#,
 );
+pub(crate) const ORPHAN_TRACKS_ICON: Icon = Icon::svg(
+    "tangodb-orphan-tracks",
+    r#"<svg viewBox="0 0 24 24"><path d="M9 17V5l11-2v6M9 8l11-2m-5 7 5 5m0-5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><ellipse cx="6" cy="17.5" rx="4" ry="2.5" fill="currentColor"/></svg>"#,
+);
+const DUPLICATE_TRACKS_ICON: Icon = Icon::svg(
+    "tangodb-duplicate-tracks",
+    r#"<svg viewBox="0 0 24 24"><path d="M8 6V4a1 1 0 0 1 1-1h11a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><rect x="3" y="8" width="13" height="13" rx="1" fill="none" stroke="currentColor" stroke-width="2"/></svg>"#,
+);
 const ADD_ICON: Icon = Icon::svg(
     "tangodb-add",
     r#"<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>"#,
+);
+const TRACK_ACTIONS_ICON: Icon = Icon::svg(
+    "tangodb-track-actions",
+    r#"<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="6" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="18" cy="12" r="1.5"/></svg>"#,
+);
+const IMPORT_ICON: Icon = Icon::svg(
+    "tangodb-import",
+    r#"<svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
 );
 const CORTINA_MARKER_ICON: Icon = Icon::svg(
     "tangodb-cortina-marker",
@@ -96,6 +112,7 @@ pub(crate) struct MusicUi {
     pub(crate) bulk_track_form: Option<track_edit::bulk::BulkForm>,
     playlists: Playlists,
     playlist_query: TextEdit,
+    add_playlist_query: TextEdit,
     import_skipped: HashMap<i64, usize>,
     import_dialog: Option<ImportDialog>,
     name: TextEdit,
@@ -106,6 +123,8 @@ pub(crate) struct MusicUi {
     pub(crate) tandas: Vec<Tanda>,
     pub(crate) tanda_filters: TandaFilters,
     pub(crate) expanded_tanda_details: HashSet<i64>,
+    pub(crate) tanda_viewport: ui::DragViewport,
+    pub(crate) tanda_drag: Option<(i64, tandas::TrackDrag)>,
     track_menu: Option<TrackMenu>,
     track_details: Option<TrackDetails>,
     track_versions: Option<(TrackManagement, Vec<i64>)>,
@@ -115,6 +134,9 @@ pub(crate) struct MusicUi {
     track_viewport: ui::DragViewport,
     collapsed: HashSet<i64>,
     active: Option<i64>,
+    show_orphans: bool,
+    show_duplicates: bool,
+    show_missing_files: bool,
     scope: Option<Vec<MusicResult>>,
     last: Option<Filters>,
     track_sort: TrackSort,
@@ -176,6 +198,7 @@ enum TrackMenu {
 struct TrackDetails {
     anchor: String,
     track: i64,
+    pinned: bool,
     close_at: Option<f64>,
 }
 
@@ -209,6 +232,11 @@ enum MusicDialog {
 enum ImportDialog {
     Source,
     MissingFiles(Vec<String>),
+    Tandas {
+        groups: Vec<tandas::ImportTandaGroup>,
+        unchecked: HashSet<(usize, usize)>,
+        missing_files: Vec<String>,
+    },
     Mixxx {
         source: mixxx::Source,
         selected: HashSet<i64>,
@@ -230,9 +258,10 @@ struct PlaylistDrag {
 }
 
 struct TrackDrag {
-    playlist: i64,
+    source: MusicResult,
     ids: HashSet<i64>,
     target: Option<(i64, bool)>, // (entry, insert after)
+    playlist_target: Option<(i64, Option<i64>)>, // (playlist, folder)
 }
 
 impl MusicUi {
@@ -274,6 +303,7 @@ impl MusicUi {
 
     pub fn close_dialog(&mut self) {
         self.dialog = None;
+        self.add_playlist_query.clear();
         self.import_dialog = None;
         self.confirmation = None;
         self.tanda_form = None;
@@ -342,6 +372,11 @@ impl MusicUi {
         self.dialog = Some(dialog);
     }
 
+    fn open_add_dialog(&mut self, dialog: MusicDialog) {
+        self.add_playlist_query.focused = true;
+        self.dialog = Some(dialog);
+    }
+
     fn open_edit(&mut self, id: i64) {
         if let Some(playlist) = self.playlists.items.iter().find(|p| p.id == id) {
             self.name = TextEdit::new(&playlist.name);
@@ -366,9 +401,42 @@ impl MusicUi {
     }
 
     fn select(&mut self, playlist: Option<i64>) {
-        if self.active != playlist {
+        if self.show_missing_files {
+            self.set_missing_files(false);
+        }
+        self.select_scope(playlist, false, false);
+    }
+
+    pub(crate) fn showing_orphans(&self) -> bool {
+        self.show_orphans
+    }
+
+    pub(crate) fn show_orphans(&mut self, show: bool) {
+        if self.show_orphans != show {
+            self.select_scope(None, show, self.show_duplicates);
+        }
+    }
+
+    pub(crate) fn clear_library_toggles(&mut self) {
+        if self.show_orphans || self.show_duplicates || self.show_missing_files {
+            self.select(None);
+        }
+    }
+
+    fn set_missing_files(&mut self, show: bool) {
+        self.show_missing_files = show;
+        self.clear_selection();
+        self.invalidate();
+    }
+
+    fn select_scope(&mut self, playlist: Option<i64>, show_orphans: bool, show_duplicates: bool) {
+        if (self.active, self.show_orphans, self.show_duplicates)
+            != (playlist, show_orphans, show_duplicates)
+        {
             self.clear_selection();
             self.active = playlist;
+            self.show_orphans = show_orphans;
+            self.show_duplicates = show_duplicates;
             self.invalidate();
         }
     }
@@ -414,10 +482,27 @@ impl MusicUi {
                     })
                     .collect()
             } else {
+                let duplicates = self.show_duplicates.then(|| {
+                    duplicate_tracks(tracks.iter().filter(|track| track.is_cortina == cortinas_only))
+                });
+                let assigned: HashSet<_> = if self.show_orphans {
+                    self.playlists
+                        .items
+                        .iter()
+                        .flat_map(|playlist| playlist.tracks.iter().map(|entry| entry.track))
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
                 tracks
                     .iter()
                     .enumerate()
-                    .filter(|(_, track)| track.is_cortina == cortinas_only)
+                    .filter(|(_, track)| {
+                        track.is_cortina == cortinas_only
+                            && !assigned.contains(&track.id)
+                            && duplicates.as_ref().is_none_or(|ids| ids.contains(&track.id))
+                            && (!self.show_missing_files || track.missing_file())
+                    })
                     .map(|(index, track)| MusicResult {
                         index,
                         track: track.id,
@@ -467,6 +552,24 @@ impl MusicUi {
     }
 }
 
+fn duplicate_tracks<'a>(tracks: impl Iterator<Item = &'a Track>) -> HashSet<i64> {
+    let mut first_by_credit = HashMap::new();
+    let mut duplicates = HashSet::new();
+    for track in tracks {
+        let title = catalog::key(&track.title);
+        if title.is_empty() {
+            continue;
+        }
+        let key = (title, catalog::key(track.credit()));
+        let first = *first_by_credit.entry(key).or_insert(track.id);
+        if first != track.id {
+            duplicates.insert(first);
+            duplicates.insert(track.id);
+        }
+    }
+    duplicates
+}
+
 pub(crate) fn load_playlists(app: &mut App) {
     let Ok((_, settings)) = &mut app.catalog else {
         return;
@@ -474,10 +577,12 @@ pub(crate) fn load_playlists(app: &mut App) {
     match settings.playlists() {
         Ok(playlists) => {
             app.music.playlists = playlists;
-            if !app.music.active_playlist().is_some_and(|playlist| {
-                !app.active_tab.is_music_library()
-                    || playlist.is_cortina == (app.active_tab == Tab::Cortinas)
-            }) {
+            if app.music.active.is_some()
+                && !app.music.active_playlist().is_some_and(|playlist| {
+                    !app.active_tab.is_music_library()
+                        || playlist.is_cortina == (app.active_tab == Tab::Cortinas)
+                })
+            {
                 app.music.select(None);
             }
             app.music.invalidate();
@@ -499,7 +604,9 @@ fn save(app: &mut App, edit: Edit<'_>) -> bool {
             if let Edit::DeleteFolder(id) = edit {
                 app.music.collapsed.remove(&id);
             }
-            if let Some(id) = created {
+            if let Some(id) = created
+                .filter(|_| app.active_tab != Tab::Tandas || !app.music.showing_orphans())
+            {
                 app.music.playlist_query.clear();
                 app.music.query.clear();
                 app.music.select(Some(id));
@@ -518,8 +625,14 @@ fn save(app: &mut App, edit: Edit<'_>) -> bool {
             if app.music.active.is_some() && app.music.active_playlist().is_none() {
                 app.music.select(None);
             }
+            let membership_changed = created.is_some()
+                || matches!(
+                    edit,
+                    Edit::AddTracks { .. } | Edit::RemoveTracks { .. } | Edit::DeletePlaylist(_)
+                );
             if matches!(edit, Edit::AddTracks { playlist, .. } | Edit::RemoveTracks { playlist, .. }
                 if Some(playlist) == app.music.active)
+                || (app.music.showing_orphans() && membership_changed)
             {
                 app.music.invalidate();
             }
@@ -548,9 +661,9 @@ fn playlist_error(app: &mut App, error: rusqlite::Error) {
 
 fn import_label(lang: Language) -> &'static str {
     lang.tr(
-        "Import a playlist",
-        "Importer une playlist",
-        "Importar una lista",
+        "Import playlists",
+        "Importer des playlists",
+        "Importar listas",
     )
 }
 
@@ -558,7 +671,7 @@ fn pick_playlist(app: &mut App, tx: &mut Tx) {
     app.music.import_dialog = None;
     let lang = app.language();
     let cortinas_only = app.active_tab == Tab::Cortinas;
-    tx.open_file(
+    tx.open_files(
         FileDialogOptions {
             title: import_label(lang).into(),
             ..Default::default()
@@ -573,15 +686,19 @@ fn pick_playlist(app: &mut App, tx: &mut Tx) {
         ),
         move |s: &mut App, result, _| {
             let lang = s.language();
-            let import = || -> Result<_, Box<dyn std::error::Error>> {
-                let Some(path) = result? else {
-                    return Ok(None);
-                };
-                Ok(Some(playlist_import::read(&path, lang)?))
+            let imports = || -> Result<_, Box<dyn std::error::Error>> {
+                result?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|path| {
+                        playlist_import::read(&path, lang)
+                            .map_err(|error| format!("{}: {error}", path.display()).into())
+                    })
+                    .collect::<Result<Vec<_>, _>>()
             };
-            match import() {
-                Ok(None) => {}
-                Ok(Some(import)) => finish_import(s, &[import], cortinas_only),
+            match imports() {
+                Ok(imports) if imports.is_empty() => {}
+                Ok(imports) => finish_import(s, &imports, cortinas_only),
                 Err(error) => import_error(s, error, false),
             }
         },
@@ -637,6 +754,7 @@ fn import_from_mixxx(app: &mut App) {
 }
 
 fn finish_import(app: &mut App, imports: &[playlist_import::Import], cortinas_only: bool) {
+    let lang = app.language();
     let Ok((catalog, settings)) = &mut app.catalog else {
         return;
     };
@@ -669,12 +787,89 @@ fn finish_import(app: &mut App, imports: &[playlist_import::Import], cortinas_on
                 app.music.select(active);
             }
             app.music.invalidate();
-            app.music.import_dialog =
-                (!missing_files.is_empty()).then_some(ImportDialog::MissingFiles(missing_files));
+            let groups = if cortinas_only {
+                Vec::new()
+            } else {
+                let source = imported
+                    .iter()
+                    .zip(imports)
+                    .filter_map(|(&(id, _), source)| {
+                        let playlist = app.music.playlists.items.iter().find(|p| p.id == id)?;
+                        Some((playlist, source))
+                    });
+                match tandas::suggest_from_import(&settings.db, catalog, source) {
+                    Ok(groups) => groups,
+                    Err(error) => {
+                        let label = lang.tr(
+                            "Could not detect tandas",
+                            "Impossible de détecter les tandas",
+                            "No se pudieron detectar las tandas",
+                        );
+                        app.error = Some((label, error.to_string()));
+                        Vec::new()
+                    }
+                }
+            };
+            app.music.import_dialog = if groups.is_empty() {
+                (!missing_files.is_empty()).then_some(ImportDialog::MissingFiles(missing_files))
+            } else {
+                Some(ImportDialog::Tandas {
+                    groups,
+                    unchecked: HashSet::new(),
+                    missing_files,
+                })
+            };
         }
         Err(error) => {
             let from_mixxx = matches!(app.music.import_dialog, Some(ImportDialog::Mixxx { .. }));
             import_error(app, error, from_mixxx);
+        }
+    }
+}
+
+fn close_import_tandas(app: &mut App) {
+    if let Some(ImportDialog::Tandas { missing_files, .. }) = &mut app.music.import_dialog {
+        let missing_files = std::mem::take(missing_files);
+        app.music.import_dialog =
+            (!missing_files.is_empty()).then_some(ImportDialog::MissingFiles(missing_files));
+    }
+}
+
+fn save_import_tandas(app: &mut App) {
+    let (
+        Some(ImportDialog::Tandas { groups, unchecked, .. }),
+        Ok((_, settings)),
+    ) = (&app.music.import_dialog, &mut app.catalog)
+    else {
+        return;
+    };
+    let mut selected = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(group, item)| {
+            item.tandas
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, tanda)| {
+                    (!unchecked.contains(&(group, index))).then_some(tanda)
+                })
+        })
+        .peekable();
+    if selected.peek().is_none() {
+        return;
+    }
+    match tandas::save_import(settings, selected) {
+        Ok(()) => {
+            close_import_tandas(app);
+            tandas::load(app);
+        }
+        Err(error) => {
+            let label = app.language().tr(
+                "Could not save the tandas",
+                "Impossible d’enregistrer les tandas",
+                "No se pudieron guardar las tandas",
+            );
+            app.error = Some((label, error.to_string()));
         }
     }
 }
@@ -771,6 +966,10 @@ fn all_tracks(app: &App) -> &'static str {
         ),
         _ => app.language().tr("All tracks", "Tous les morceaux", "Todos los temas"),
     }
+}
+
+pub(crate) fn orphan_tracks_label(lang: Language) -> &'static str {
+    lang.tr("Orphan tracks", "Morceaux orphelins", "Temas huérfanos")
 }
 
 fn add_track_label(lang: Language) -> &'static str {
@@ -880,7 +1079,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
         .selection()
         .all(|result| has_absolute_file(&tracks[result.index]));
     let active = app.music.active;
-    let mark_as_cortina = app.active_tab == Tab::Music;
+    let mark_as_cortina = app.active_tab != Tab::Cortinas;
     Menu::new(key)
         .label(label)
         .open(true)
@@ -910,7 +1109,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
                 )
                 .on_select(|app: &mut App| {
                     app.music.selection_menu = false;
-                    app.music.dialog = Some(MusicDialog::AddSelection);
+                    app.music.open_add_dialog(MusicDialog::AddSelection);
                 }),
         )
         .item(
@@ -1097,11 +1296,18 @@ fn confirm_selection_deletion(app: &mut App) {
 pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
     let kit = &app.kit;
     let lang = app.language();
+    let with_sidebar = app.active_tab.is_music_library();
     let playlist = app.music.active_playlist();
-    let title = playlist.map_or(all_tracks(app), |p| &p.name);
-    let count = app.music.results.len();
-    let reorder = app.music.can_reorder_tracks();
+    let show_orphans = app.music.showing_orphans();
+    let show_duplicates = app.music.show_duplicates;
+    let show_missing_files = app.music.show_missing_files;
+    let title = if show_orphans && !with_sidebar {
+        orphan_tracks_label(lang)
+    } else {
+        playlist.map_or(all_tracks(app), |p| p.name.as_str())
+    };
     let description = playlist.and_then(|p| p.description.as_deref());
+    let count = app.music.results.len();
     let has_tracks = app.music.scope.as_ref().is_some_and(|scope| !scope.is_empty());
     let skipped = app
         .music
@@ -1159,6 +1365,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                                     .key("playlist-preview")
                             })),
                     )
+                    .children((with_sidebar && playlist.is_none()).then(|| library_toggles(app)))
                     .children(description.map(|description| {
                         ui::copy(description, kit).max_lines(3).help(description)
                     }))
@@ -1175,6 +1382,26 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                 "No tracks match the search and filters.",
                 "Aucun morceau ne correspond à la recherche et aux filtres.",
                 "Ningún tema coincide con la búsqueda y los filtros.",
+            )
+        } else if show_missing_files {
+            lang.tr(
+                "No tracks with missing files match the active filters.",
+                "Aucun morceau avec un fichier introuvable ne correspond aux filtres actifs.",
+                "Ningún tema con un archivo no encontrado coincide con los filtros activos.",
+            )
+        } else if show_duplicates && show_orphans {
+            lang.tr(
+                "No duplicates without a playlist.",
+                "Aucun doublon sans playlist.",
+                "No hay duplicados sin lista.",
+            )
+        } else if show_duplicates {
+            lang.tr("No duplicates found.", "Aucun doublon trouvé.", "No se encontraron duplicados.")
+        } else if show_orphans {
+            lang.tr(
+                "No tracks without a playlist.",
+                "Aucun morceau sans playlist.",
+                "No hay temas sin lista.",
             )
         } else if app.active_tab == Tab::Cortinas {
             if playlist.is_some() {
@@ -1204,7 +1431,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
         let list = ui::track_list(
             kit,
             TRACK_SCROLL,
-            reorder.then_some(&app.music.track_viewport),
+            Some(&app.music.track_viewport),
             count,
             app.music.revision,
             |s, i| {
@@ -1216,16 +1443,14 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
             },
             playlist_track_row,
         );
-        content = content.child(if reorder {
+        content = content.child(
             col()
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .child(list)
-                .child(track_drag_lane(app, count))
-        } else {
-            list
-        });
+                .children(with_sidebar.then(|| track_drag_lane(app, count))),
+        );
     }
     col()
         .w_full()
@@ -1238,9 +1463,58 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(sidebar(app))
-                .child(col().w(1.0).h_full().fill(kit.c.border_muted))
+                .children(with_sidebar.then(|| sidebar(app)))
+                .children(with_sidebar.then(|| col().w(1.0).h_full().fill(kit.c.border_muted)))
                 .child(content),
+        )
+}
+
+fn library_toggles(app: &App) -> El {
+    let lang = app.language();
+    let show_orphans = app.music.show_orphans;
+    let show_duplicates = app.music.show_duplicates;
+    let show_missing_files = app.music.show_missing_files;
+    let toggle = |label, icon, active| {
+        Button::new(label)
+            .icon(icon)
+            .control_size(ControlSize::Small)
+            .variant(if active { ButtonVariant::Contrast } else { ButtonVariant::Outline })
+    };
+    row()
+        .flex_wrap()
+        .gap(8.0)
+        .child(
+            toggle(
+                lang.tr("Without a playlist only", "Sans playlist uniquement", "Solo sin lista"),
+                &ORPHAN_TRACKS_ICON,
+                show_orphans,
+            )
+            .on_press(move |s: &mut App| s.music.show_orphans(!show_orphans))
+            .build(&app.kit)
+            .checked(show_orphans)
+            .key("music-orphan-filter"),
+        )
+        .child(
+            toggle(
+                lang.tr("Show duplicates", "Voir les doublons", "Ver duplicados"),
+                &DUPLICATE_TRACKS_ICON,
+                show_duplicates,
+            )
+            .on_press(move |s: &mut App| s.music.select_scope(None, show_orphans, !show_duplicates))
+            .build(&app.kit)
+            .checked(show_duplicates)
+            .key("music-duplicate-filter"),
+        )
+        .child(
+            toggle(
+                lang.tr("Missing files", "Fichiers introuvables", "Archivos no encontrados"),
+                &FOLDER_ICON,
+                show_missing_files,
+            )
+            .on_press(move |s: &mut App| s.music.set_missing_files(!show_missing_files))
+            .build(&app.kit)
+            .checked(show_missing_files)
+            .key("music-missing-files-filter"),
         )
 }
 
@@ -1288,30 +1562,41 @@ fn preview_playlist(app: &mut App) {
     app.audio.preview_sequence(catalog, settings, tracks);
 }
 
-pub(crate) fn track_grip(app: &App, row_index: usize) -> Option<El> {
-    (app.music.can_reorder_tracks() && app.music.results[row_index].entry.is_some()).then(|| {
-        row()
-            .key("music-track-grip")
-            .w(TRACK_GRIP_WIDTH)
-            .min_w(TRACK_GRIP_WIDTH)
-            .center()
-            .child(icon(&ui::GRIP_ICON, 16.0).color(app.kit.c.text_accent))
-            .a11y_hidden()
-    })
+pub(crate) fn track_grip(app: &App) -> El {
+    row()
+        .key("music-track-grip")
+        .w(TRACK_GRIP_WIDTH)
+        .min_w(TRACK_GRIP_WIDTH)
+        .center()
+        .child(icon(&ui::GRIP_ICON, 16.0).color(app.kit.c.text_accent))
+        .a11y_hidden()
 }
 
 fn playlist_track_row(app: &App, i: usize) -> El {
     let result = app.music.results[i];
     let row = ui::track_row(app, result.index, Some(i));
-    let (Some(entry), Some(drag)) = (result.entry, &app.music.track_drag) else {
+    let Some(drag) = &app.music.track_drag else {
         return row;
     };
-    let insertion = drag.target.filter(|(anchor, _)| *anchor == entry.id);
-    row.opacity(if drag.ids.contains(&entry.id) { 0.55 } else { 1.0 })
+    let insertion = drag
+        .target
+        .filter(|(anchor, _)| result.entry.is_some_and(|entry| entry.id == *anchor));
+    let dragging = result.key() == drag.source.key()
+        || (drag.playlist_target.is_none()
+            && result
+                .entry
+                .is_some_and(|entry| drag.ids.contains(&entry.id)));
+    row.opacity(if dragging { 0.55 } else { 1.0 })
         .children(insertion.map(|(_, after)| {
-            el()
-                .key("music-track-insertion")
-                .absolute(0.0, if after { ui::TRACK_ROW_HEIGHT - 2.0 } else { 0.0 })
+            el().key("music-track-insertion")
+                .absolute(
+                    0.0,
+                    if after {
+                        ui::TRACK_ROW_HEIGHT - 2.0
+                    } else {
+                        0.0
+                    },
+                )
                 .w_full()
                 .h(2.0)
                 .fill(app.kit.c.text_accent)
@@ -1321,8 +1606,7 @@ fn playlist_track_row(app: &App, i: usize) -> El {
 
 fn track_drag_lane(app: &App, count: usize) -> El {
     // The gesture lives outside the virtual rows so it survives scrolling the source offscreen.
-    el()
-        .key("music-track-drag-lane")
+    el().key("music-track-drag-lane")
         .pin(Some(ui::TRACK_ROW_PADDING), Some(0.0), None, Some(0.0))
         .w(TRACK_GRIP_WIDTH)
         .max_h(count as f32 * ui::TRACK_ROW_HEIGHT)
@@ -1332,16 +1616,30 @@ fn track_drag_lane(app: &App, count: usize) -> El {
         } else {
             Cursor::Grab
         })
-        .help(app.language().tr(
-            "Drag to reorder",
-            "Faire glisser pour changer l’ordre",
-            "Arrastra para cambiar el orden",
-        ))
-        .on_drag(|s: &mut App, drag, tx| drag_playlist_track(s, drag, tx))
+        .help(if app.music.can_reorder_tracks() {
+            app.language().tr(
+                "Drag to reorder or add to another playlist",
+                "Faire glisser pour changer l’ordre ou ajouter à une autre playlist",
+                "Arrastra para cambiar el orden o añadir a otra lista",
+            )
+        } else {
+            app.language().tr(
+                "Drag onto a playlist to add this track",
+                "Faire glisser sur une playlist pour y ajouter ce morceau",
+                "Arrastra sobre una lista para añadir este tema",
+            )
+        })
+        .on_drag(|s: &mut App, drag, tx| drag_track(s, drag, tx))
 }
 
-fn drag_playlist_track(app: &mut App, drag: &Drag, tx: &mut Tx) {
+fn drag_track(app: &mut App, drag: &Drag, tx: &mut Tx) {
     let music = &mut app.music;
+    if drag.cancelled() {
+        if music.track_drag.take().is_some() {
+            music.revision += 1;
+        }
+        return;
+    }
     let [x, y] = drag.window_point();
     let [left, top, width, height] = music.track_viewport.rect.get();
     let target = if (left..left + width).contains(&x) && (top..top + height).contains(&y) {
@@ -1351,64 +1649,101 @@ fn drag_playlist_track(app: &mut App, drag: &Drag, tx: &mut Tx) {
         music
             .results
             .get(index)
-            .and_then(|result| result.entry)
-            .map(|entry| (entry, after))
+            .copied()
+            .map(|result| (result, after))
     } else {
         None
     };
-    let moved = drag.dx.hypot(drag.dy) > 4.0;
-    let destination = |state: &TrackDrag| {
-        target
-            .filter(|(entry, _)| moved && !state.ids.contains(&entry.id))
-            .map(|(entry, after)| (entry.id, after))
+    if drag.phase == Phase::Down {
+        if let Some((source, _)) = target {
+            let ids = if music.selected.contains(&source.key()) {
+                music
+                    .selection()
+                    .filter_map(|result| result.entry.map(|entry| entry.id))
+                    .collect()
+            } else {
+                source.entry.map(|entry| entry.id).into_iter().collect()
+            };
+            music.track_drag = Some(TrackDrag {
+                source,
+                ids,
+                target: None,
+                playlist_target: None,
+            });
+            music.revision += 1;
+        }
+        return;
+    }
+    let Some(state) = &music.track_drag else {
+        return;
     };
-    match drag.phase {
-        Phase::Down => {
-            if let (Some(playlist), Some((entry, _))) = (music.active, target) {
-                let ids = if music.selected.contains(&(entry.track, Some(entry.id))) {
-                    music.selection()
-                        .filter_map(|result| result.entry.map(|entry| entry.id))
-                        .collect()
-                } else {
-                    HashSet::from([entry.id])
+    let dropping = drag.phase == Phase::Up;
+    let moved = drag.dx.hypot(drag.dy) > 4.0;
+    let track = state.source.track;
+    let reorder = music.can_reorder_tracks();
+    let insertion = target
+        .and_then(|(result, after)| Some((result.entry?.id, after)))
+        .filter(|(entry, _)| moved && reorder && !state.ids.contains(entry));
+    if moved && !dropping {
+        if reorder {
+            music
+                .track_viewport
+                .scroll_near_edge(TRACK_SCROLL, [x, y], tx);
+        }
+        music.viewport.scroll_near_edge(PLAYLIST_SCROLL, [x, y], tx);
+    }
+    tx.element_at_in_with(
+        PLAYLIST_SIDEBAR,
+        x,
+        y,
+        Pick::new().interactive(true),
+        move |s: &mut App, hit, _| {
+            let playlist_target = hit.filter(|_| moved).and_then(|hit| {
+                let DropZone::Playlist { id, folder } = *hit.data::<DropZone>()? else {
+                    return None;
                 };
-                music.track_drag = Some(TrackDrag {
-                    playlist,
-                    ids,
-                    target: None,
-                });
-                music.revision += 1;
-            }
-        }
-        Phase::Move => {
-            if let Some(state) = &mut music.track_drag {
-                let target = destination(state);
-                if state.target != target {
-                    state.target = target;
-                    music.revision += 1;
-                }
-                if moved {
-                    music.track_viewport.scroll_near_edge(TRACK_SCROLL, [x, y], tx);
-                }
-            }
-        }
-        Phase::Up => {
-            if let Some(state) = music.track_drag.take() {
-                music.revision += 1;
-                if let Some((anchor, after)) = destination(&state).filter(|_| !drag.cancelled()) {
+                s.music
+                    .playlists_for(s.active_tab == Tab::Cortinas)
+                    .find(|playlist| {
+                        playlist.id == id
+                            && !playlist.tracks.iter().any(|entry| entry.track == track)
+                    })
+                    .map(|_| (id, folder))
+            });
+            if dropping {
+                let Some(state) = s.music.track_drag.take() else {
+                    return;
+                };
+                s.music.revision += 1;
+                if let Some((playlist, _)) = playlist_target {
                     save(
-                        app,
+                        s,
+                        Edit::AddTracks {
+                            playlist,
+                            tracks: &[track],
+                        },
+                    );
+                } else if let (Some(playlist), Some((anchor, after))) = (s.music.active, insertion)
+                {
+                    save(
+                        s,
                         Edit::MoveTracks {
-                            playlist: state.playlist,
+                            playlist,
                             ids: &state.ids,
                             anchor,
                             after,
                         },
                     );
                 }
+            } else if let Some(state) = &mut s.music.track_drag {
+                if (state.target, state.playlist_target) != (insertion, playlist_target) {
+                    state.target = insertion;
+                    state.playlist_target = playlist_target;
+                    s.music.revision += 1;
+                }
             }
-        }
-    }
+        },
+    );
 }
 
 fn sidebar(app: &App) -> El {
@@ -1527,7 +1862,16 @@ fn sidebar(app: &App) -> El {
             MusicDialog::NewPlaylist(None),
             &ADD_ICON,
         ))
-        .child(create_button(app, MusicDialog::NewFolder, &FOLDER_ICON));
+        .child(create_button(app, MusicDialog::NewFolder, &FOLDER_ICON))
+        .child(
+            IconButton::new(&IMPORT_ICON)
+                .variant(IconButtonVariant::Ghost)
+                .label(import_label(lang))
+                .help(import_label(lang))
+                .on_press(|s: &mut App| s.music.import_dialog = Some(ImportDialog::Source))
+                .build(kit)
+                .key("music-import-playlist"),
+        );
     let viewport = music.viewport.bind(
         col()
             .key(PLAYLIST_SCROLL)
@@ -1557,15 +1901,6 @@ fn sidebar(app: &App) -> El {
         )
         .child(root_button)
         .child(kit.scroll_bar(viewport).grow(1.0).min_h(0.0))
-        .child(
-            Button::new(import_label(lang))
-                .variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut App| s.music.import_dialog = Some(ImportDialog::Source))
-                .build(kit)
-                .key("music-import-playlist")
-                .w_full()
-                .justify_start(),
-        )
 }
 
 fn sidebar_button(label: &str, icon: &'static Icon, active: bool) -> Button {
@@ -1592,6 +1927,11 @@ fn playlist_group(app: &App, items: &[&Playlist], folder: Option<i64>) -> El {
     let kit = &app.kit;
     let group = folder.map_or_else(|| "root".to_owned(), |id| id.to_string());
     let target = app.music.drop_target();
+    let track_target = app
+        .music
+        .track_drag
+        .as_ref()
+        .and_then(|drag| drag.playlist_target);
     col().w_full().children(items.iter().map(|playlist| {
         let id = playlist.id;
         let dragging = app
@@ -1630,6 +1970,15 @@ fn playlist_group(app: &App, items: &[&Playlist], folder: Option<i64>) -> El {
                     .on_drag(move |s: &mut App, drag, tx| drag_playlist(s, id, folder, drag, tx)),
             )
             .child(edit_playlist_button(app, id).h(PLAYLIST_ROW_HEIGHT))
+            .children((track_target == Some((id, folder))).then(|| {
+                el().key("music-track-drop-highlight")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .radius(4.0)
+                    .border(2.0, kit.c.bg_icon_button_contrast)
+                    .a11y_hidden()
+            }))
             .children(insertion.map(|(_, after)| {
                 el().absolute(
                     0.0,
@@ -1977,6 +2326,7 @@ pub(crate) fn track_details_button(app: &App, anchor: String, track: i64) -> El 
                 app.music.track_details = Some(TrackDetails {
                     anchor: anchor.clone(),
                     track,
+                    pinned: false,
                     close_at: None,
                 });
                 app.music.revision += 1;
@@ -1999,7 +2349,20 @@ pub(crate) fn track_details_button(app: &App, anchor: String, track: i64) -> El 
         .variant(IconButtonVariant::Ghost)
         .label(label)
         .expanded(open)
-        .on_press(show)
+        .on_press({
+            let anchor = anchor.clone();
+            move |app: &mut App| {
+                if app.music.track_details_for(&anchor).is_some_and(|details| details.pinned) {
+                    app.music.track_details = None;
+                    app.music.revision += 1;
+                } else {
+                    show(app);
+                    if let Some(details) = app.music.track_details_for(&anchor) {
+                        details.pinned = true;
+                    }
+                }
+            }
+        })
         .build(&app.kit)
         .on_hover_change(hover)
         .on_focus_change({
@@ -2023,14 +2386,14 @@ pub(crate) fn track_details_button(app: &App, anchor: String, track: i64) -> El 
 }
 
 fn schedule_track_details_close(app: &mut App, anchor: &str, tx: &mut Tx) {
-    if let Some(details) = app.music.track_details_for(anchor) {
+    if let Some(details) = app.music.track_details_for(anchor).filter(|details| !details.pinned) {
         details.close_at = Some(tx.clock() + TRACK_DETAILS_CLOSE_DELAY.as_secs_f64());
         tx.wake_after(TRACK_DETAILS_CLOSE_DELAY);
     }
 }
 
 fn track_details_overlay(app: &App, layers: &mut Vec<El>) {
-    let (Some(details), Ok((_, settings))) = (&app.music.track_details, &app.catalog) else {
+    let (Some(details), Ok((catalog, settings))) = (&app.music.track_details, &app.catalog) else {
         return;
     };
     let kit = &app.kit;
@@ -2043,6 +2406,30 @@ fn track_details_overlay(app: &App, layers: &mut Vec<El>) {
             .child(text(value).font(kit.ty.body).color(kit.c.text_base).wrap())
     };
     let mut fields = col().w_full().gap(8.0);
+    let local_track = catalog.music_tracks.iter().find(|track| track.id == details.track);
+    if let Some(track) = local_track {
+        let id = track.id;
+        fields = fields
+            .child(field(
+                lang.tr("Audio file", "Fichier audio", "Archivo de audio"),
+                track.file_path.as_deref().map_or_else(
+                    || "—".into(),
+                    |path| path.display().to_string(),
+                ),
+            ))
+            .child(row().child(
+                Button::new(lang.tr(
+                    "Change file…",
+                    "Changer de fichier…",
+                    "Cambiar archivo…",
+                ))
+                .icon(&FOLDER_ICON)
+                .variant(ButtonVariant::Outline)
+                .on_press_tx(move |app, tx| pick_track_file(app, id, tx))
+                .build(kit)
+                .key("track-change-file"),
+            ));
+    }
     let metadata = settings.db.query_row(
         "SELECT bpm, date(added_at), comments, rating, play_count, datetime(last_played_at)
          FROM tracks WHERE id = ?1",
@@ -2108,12 +2495,20 @@ fn track_details_overlay(app: &App, layers: &mut Vec<El>) {
     }
     let surface = col()
         .key(TRACK_DETAILS_PANEL)
-        .role("tooltip")
+        .role(if local_track.is_some() { "dialog" } else { "tooltip" })
         .label(title)
         .w(300.0)
         .min_h(0.0)
         .padding(12.0)
         .gap(8.0)
+        .on_key(|app: &mut App, event, _| {
+            if event.key != rune::Key::Escape {
+                return false;
+            }
+            app.music.track_details = None;
+            app.music.revision += 1;
+            true
+        })
         .on_hover_change({
             let anchor = details.anchor.clone();
             move |app: &mut App, over, tx| {
@@ -2135,6 +2530,61 @@ fn track_details_overlay(app: &App, layers: &mut Vec<El>) {
         Placement::LeftStart,
         4.0,
     ));
+}
+
+fn pick_track_file(app: &mut App, id: i64, tx: &mut Tx) {
+    let Ok((catalog, settings)) = &app.catalog else {
+        return;
+    };
+    let Some(track) = catalog.music_tracks.iter().find(|track| track.id == id) else {
+        return;
+    };
+    let old_path = track.file_path.clone();
+    let lang = settings.language();
+    tx.open_file(
+        track_edit::audio_file_dialog(settings, old_path.as_deref()),
+        move |app: &mut App, result, _| {
+            let path = match result {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(error) => {
+                    app.error = Some((
+                        lang.tr("Could not choose a file", "Impossible de choisir un fichier", "No se pudo elegir un archivo"),
+                        error.to_string(),
+                    ));
+                    return;
+                }
+            };
+            if let Err(error) = change_track_file(app, id, old_path.as_deref(), &path) {
+                app.error = Some((
+                    lang.tr("Could not change the audio file", "Impossible de changer le fichier audio", "No se pudo cambiar el archivo de audio"),
+                    error.to_string(),
+                ));
+            }
+        },
+    );
+}
+
+fn change_track_file(
+    app: &mut App,
+    id: i64,
+    old_path: Option<&Path>,
+    path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let lang = app.language();
+    let Ok((catalog, settings)) = &mut app.catalog else {
+        return Ok(());
+    };
+    let new_path = track_edit::audio_file_path(path, lang)?;
+    let fingerprint = crate::library_repair::fingerprint(path);
+    let transaction = settings.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    track_edit::write_audio_file(&transaction, id, old_path, new_path, fingerprint, lang)?;
+    let tracks = catalog::read_tracks(&transaction, true)?;
+    transaction.commit()?;
+    catalog.music_tracks = tracks;
+    app.audio.broadcast.refresh(settings);
+    app.tracks_imported();
+    Ok(())
 }
 
 pub(crate) fn track_action_button(app: &App, index: usize, row: usize) -> El {
@@ -2226,7 +2676,7 @@ fn track_actions(app: &App, menu: TrackMenu) -> El {
         .language()
         .tr("Track actions", "Actions de la piste", "Acciones del tema");
     let open = app.music.track_menu == Some(menu);
-    IconButton::new(&ADD_ICON)
+    IconButton::new(&TRACK_ACTIONS_ICON)
         .control_size(ControlSize::Large)
         .variant(IconButtonVariant::Ghost)
         .label(label)
@@ -2356,7 +2806,7 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
                 ))
                 .key("music-menu-add-existing")
                 .icon(&PLAYLIST_ICON)
-                .disabled(!can_manage || if app.active_tab.is_music_library() {
+                .disabled(!can_manage || if app.active_tab.is_music_library() || app.music.showing_orphans() {
                     app.music.playlists_for(app.active_tab == Tab::Cortinas).next().is_none()
                 } else {
                     app.music.playlists.items.is_empty()
@@ -2574,7 +3024,7 @@ fn manage_track(app: &mut App, target: TrackMenu, action: TrackManagement) {
 
 fn apply_track_action(app: &mut App, id: i64, action: TrackManagement) {
     match action {
-        TrackManagement::Add => app.music.dialog = Some(MusicDialog::AddTrack(id)),
+        TrackManagement::Add => app.music.open_add_dialog(MusicDialog::AddTrack(id)),
         TrackManagement::CreatePlaylist => {
             app.music.open_creation(MusicDialog::NewPlaylist(Some(id)));
         }
@@ -2885,14 +3335,17 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
             )
             .build(kit, layers);
         }
+        ImportDialog::Tandas { groups, unchecked, .. } => {
+            import_tandas_dialog(app, groups, unchecked, layers);
+        }
         ImportDialog::Source => {
             Dialog::new("music-import-source", import_label(lang))
                 .open(true)
                 .fit()
                 .description(lang.tr(
-                    "Where do you want to import from?",
-                    "D’où voulez-vous importer la playlist ?",
-                    "¿Desde dónde quieres importar la lista?",
+                    "Where are the playlists you want to import?",
+                    "D’où voulez-vous importer les playlists ?",
+                    "¿Desde dónde quieres importar las listas?",
                 ))
                 .close_label(lang.close())
                 .on_close(close)
@@ -2903,9 +3356,9 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
                         .justify_end()
                         .child(
                             ui::action(lang.tr(
-                                "Import a file",
-                                "Importer un fichier",
-                                "Importar un archivo",
+                                "Import files",
+                                "Importer des fichiers",
+                                "Importar archivos",
                             ))
                             .on_press_tx(pick_playlist)
                             .build(kit)
@@ -3053,6 +3506,111 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
     }
 }
 
+fn import_tandas_dialog(
+    app: &App,
+    groups: &[tandas::ImportTandaGroup],
+    unchecked: &HashSet<(usize, usize)>,
+    layers: &mut Vec<El>,
+) {
+    let Ok((catalog, _)) = &app.catalog else {
+        return;
+    };
+    let kit = &app.kit;
+    let lang = app.language();
+    let titles: HashMap<_, _> = catalog
+        .music_tracks
+        .iter()
+        .map(|track| (track.id, track.title.as_str()))
+        .collect();
+    let selected = groups.iter().map(|group| group.tandas.len()).sum::<usize>() - unchecked.len();
+    let action = match lang {
+        Language::English => format!("Create selected ({selected})"),
+        Language::French => format!("Créer la sélection ({selected})"),
+        Language::Spanish => format!("Crear selección ({selected})"),
+    };
+    let viewport = col()
+        .key("music-import-tandas-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(12.0)
+        .gap(16.0)
+        .scroll(ScrollSpec::default())
+        .children(groups.iter().enumerate().map(|(group_index, group)| {
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    text(&group.playlist)
+                        .font(kit.ty.body_medium)
+                        .color(kit.c.text_base)
+                        .wrap_anywhere()
+                        .w_full(),
+                )
+                .children(group.tandas.iter().enumerate().map(|(index, tanda)| {
+                    let key = (group_index, index);
+                    let tracks = tanda
+                        .tracks
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(order, id)| Some(format!("{}. {}", order + 1, titles.get(id)?)))
+                        .collect::<Vec<_>>()
+                        .join("  ·  ");
+                    Checkbox::new(!unchecked.contains(&key))
+                        .label(&tanda.title)
+                        .description(tracks)
+                        .on_toggle(move |s: &mut App| {
+                            if let Some(ImportDialog::Tandas { unchecked, .. }) =
+                                &mut s.music.import_dialog
+                            {
+                                if !unchecked.remove(&key) {
+                                    unchecked.insert(key);
+                                }
+                            }
+                        })
+                        .build(kit)
+                        .key(format!("music-import-tanda-{group_index}-{index}"))
+                        .w_full()
+                }))
+        }));
+    Dialog::new(
+        "music-import-tandas",
+        lang.tr("Detected tandas", "Tandas détectées", "Tandas detectadas"),
+    )
+    .open(true)
+    .width(560.0)
+    .description(lang.tr(
+        "Check the tandas you want to create. Your playlists are already imported.",
+        "Cochez les tandas à créer. Vos playlists sont déjà importées.",
+        "Marca las tandas que quieres crear. Tus listas ya se importaron.",
+    ))
+    .close_label(lang.close())
+    .on_close(close_import_tandas)
+    .child(kit.scroll_bar(viewport).grow(1.0).min_h(0.0))
+    .child(
+        row()
+            .padding(12.0)
+            .gap(8.0)
+            .flex_wrap()
+            .justify_end()
+            .child(
+                ui::action(lang.tr("Skip", "Passer", "Omitir"))
+                    .on_press(close_import_tandas)
+                    .build(kit)
+                    .key("music-import-tandas-skip"),
+            )
+            .child(
+                ui::action(&action)
+                    .variant(ButtonVariant::Submit)
+                    .disabled(selected == 0)
+                    .on_press(save_import_tandas)
+                    .build(kit)
+                    .key("music-import-tandas-confirm"),
+            ),
+    )
+    .build(kit, layers);
+}
+
 fn dialog(app: &App, layers: &mut Vec<El>) {
     let Some(kind) = app.music.dialog else { return };
     let kit = &app.kit;
@@ -3073,50 +3631,73 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
             _ => app.music.selection().map(|result| result.track).collect(),
         };
         let is_cortina = playlist_kind(app, tracks.first().copied());
-        let options = col().w_full().gap(6.0).children(
-            app.music
-                .playlists_for(is_cortina)
-                .filter(|p| !bulk || Some(p.id) != app.music.active)
-                .map(|p| {
-                    let playlist = p.id;
-                    let ids: HashSet<_> = p.tracks.iter().map(|entry| entry.track).collect();
-                    let contains = tracks.iter().all(|track| ids.contains(track));
-                    sidebar_button(
-                        &p.name,
-                        if contains {
-                            kit.glyph.check
-                        } else {
-                            &PLAYLIST_ICON
-                        },
-                        false,
+        let search = playlist_search_label(lang);
+        let words = catalog::search_words(&app.music.add_playlist_query.text);
+        let mut matches = app
+            .music
+            .playlists_for(is_cortina)
+            .filter(|p| !bulk || Some(p.id) != app.music.active)
+            .filter(|p| playlist_name_matches(&p.name, &words))
+            .peekable();
+        let empty = matches.peek().is_none();
+        let options = col()
+            .w_full()
+            .gap(6.0)
+            .children(empty.then(|| {
+                let message = if words.is_empty() {
+                    lang.tr(
+                        "No playlists available.",
+                        "Aucune playlist disponible.",
+                        "No hay listas disponibles.",
                     )
-                    .disabled(contains)
-                    .on_press(move |s: &mut App| {
-                        let tracks: Vec<_> = match kind {
-                            MusicDialog::AddTrack(track) => vec![track],
-                            _ => s.music.selection().map(|result| result.track).collect(),
-                        };
-                        if !tracks.is_empty()
-                            && save(
-                                s,
-                                Edit::AddTracks {
-                                    playlist,
-                                    tracks: &tracks,
-                                },
-                            )
-                        {
-                            if bulk {
-                                s.music.clear_selection();
-                            }
-                            s.music.close_dialog();
+                } else {
+                    lang.tr(
+                        "No matching playlists.",
+                        "Aucune playlist ne correspond à la recherche.",
+                        "No hay listas que coincidan con la búsqueda.",
+                    )
+                };
+                ui::copy(message, kit).key("music-add-no-matches")
+            }))
+            .children(matches.map(|p| {
+                let playlist = p.id;
+                let ids: HashSet<_> = p.tracks.iter().map(|entry| entry.track).collect();
+                let contains = tracks.iter().all(|track| ids.contains(track));
+                sidebar_button(
+                    &p.name,
+                    if contains {
+                        kit.glyph.check
+                    } else {
+                        &PLAYLIST_ICON
+                    },
+                    false,
+                )
+                .disabled(contains)
+                .on_press(move |s: &mut App| {
+                    let tracks: Vec<_> = match kind {
+                        MusicDialog::AddTrack(track) => vec![track],
+                        _ => s.music.selection().map(|result| result.track).collect(),
+                    };
+                    if !tracks.is_empty()
+                        && save(
+                            s,
+                            Edit::AddTracks {
+                                playlist,
+                                tracks: &tracks,
+                            },
+                        )
+                    {
+                        if bulk {
+                            s.music.clear_selection();
                         }
-                    })
-                    .build(kit)
-                    .key(format!("music-add-to-{playlist}"))
-                    .w_full()
-                    .justify_start()
-                }),
-        );
+                        s.music.close_dialog();
+                    }
+                })
+                .build(kit)
+                .key(format!("music-add-to-{playlist}"))
+                .w_full()
+                .justify_start()
+            }));
         let viewport = col()
             .key("music-choose-playlist")
             .w_full()
@@ -3126,6 +3707,21 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
             .scroll(ScrollSpec::default())
             .child(options);
         dialog
+            .child(
+                col().padding(12.0).pb(0.0).child(
+                    TextInput::new(&app.music.add_playlist_query)
+                        .label(search)
+                        .placeholder(search)
+                        .leading_icon(kit.glyph.search)
+                        .width(None)
+                        .on_edit(|s: &mut App| &mut s.music.add_playlist_query)
+                        .on_change(|_: &mut App, tx| {
+                            tx.scroll_to_instant("music-choose-playlist", 0.0, 0.0)
+                        })
+                        .build(kit)
+                        .key("music-add-playlist-search"),
+                ),
+            )
             .child(kit.scroll_bar(viewport).grow(1.0).min_h(0.0))
             .build(kit, layers);
     } else {
@@ -3308,6 +3904,144 @@ mod tests {
     }
 
     #[test]
+    fn replaces_a_missing_file_from_track_details() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("missing.sqlite");
+        let missing = directory.path().join("missing.wav");
+        let replacement = directory.path().join("replacement.wav");
+        std::fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
+        std::fs::write(
+            &replacement,
+            b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0",
+        )
+        .unwrap();
+        catalog::open(&database).unwrap();
+        let db = catalog::connect(&database).unwrap();
+        for (id, path) in [(1, &missing), (2, &replacement)] {
+            db.execute(
+                "UPDATE tracks SET is_user_track = 1, is_local = 1, file_path = ?2 WHERE id = ?1",
+                rusqlite::params![id, path.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&database)))
+            .headless_runtime((900.0, 700.0), Env::default());
+        rt.frame(0.0);
+        let click = |rt: &mut Runtime<App>, key| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+        };
+        click(&mut rt, "music-missing-files-filter");
+        assert_eq!(rt.state.music.results.len(), 1);
+        assert_eq!(rt.state.music.results[0].track, 1);
+        click(&mut rt, "music-track-actions-0-trigger");
+        click(&mut rt, "music-menu-edit-track");
+        click(&mut rt, "music-track-edit-change-file");
+        assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Open);
+        rt.resolve_file_dialog(Some(replacement.clone())).unwrap();
+        rt.frame(0.3);
+        let saved_path = || {
+            db.query_row("SELECT file_path FROM tracks WHERE id = 1", [], |row| row.get::<_, String>(0))
+                .unwrap()
+        };
+        assert_eq!(Path::new(&saved_path()), missing);
+        click(&mut rt, "music-track-save");
+        assert!(rt.state.music.results.is_empty());
+        assert_eq!(Path::new(&saved_path()), replacement);
+
+        // The quick action from the information popover still saves the file directly.
+        click(&mut rt, "music-missing-files-filter");
+        click(&mut rt, "music-library-details-1");
+        click(&mut rt, "track-change-file");
+        assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Open);
+        rt.resolve_file_dialog(Some(replacement.clone())).unwrap();
+        rt.frame(0.3);
+        assert_eq!(Path::new(&saved_path()), replacement);
+    }
+
+    #[test]
+    fn combines_duplicate_and_orphan_filters_in_the_music_library() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("orphans.sqlite");
+        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        catalog::open(&path).unwrap();
+        catalog::connect(&path)
+            .unwrap()
+            .execute_batch(
+                "UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = (id IN (3, 4)),
+                    title = CASE id WHEN 2 THEN 'Á Media Luz' ELSE 'A media luz' END,
+                    artist = CASE id WHEN 5 THEN 'Different artist' ELSE 'Test artist' END
+                 WHERE id BETWEEN 1 AND 5;
+                 INSERT INTO playlists (id, name) VALUES (21, 'Mixed playlist');
+                 INSERT INTO playlist_tracks (playlist_id, position, track_id)
+                 VALUES (21, 1, 1), (21, 2, 3);",
+            )
+            .unwrap();
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((640.0, 640.0), Env::default());
+        rt.frame(0.0);
+        let click = |rt: &mut Runtime<App>, key| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+        };
+        let fixture_ids = |rt: &Runtime<App>| {
+            let mut ids: Vec<_> = rt
+                .state
+                .music
+                .results
+                .iter()
+                .map(|result| result.track)
+                .filter(|id| (1..=5).contains(id))
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        click(&mut rt, "music-orphan-filter");
+        assert_eq!(fixture_ids(&rt), [2, 5]);
+        click(&mut rt, "music-duplicate-filter");
+        assert_eq!(fixture_ids(&rt), [2]);
+        click(&mut rt, "music-orphan-filter");
+        assert_eq!(fixture_ids(&rt), [1, 2]);
+        click(&mut rt, "music-duplicate-filter");
+        assert_eq!(fixture_ids(&rt), [1, 2, 5]);
+        click(&mut rt, "select-playlist");
+        assert!(rt.find("music-orphan-filter").is_none());
+        assert!(rt.find("music-duplicate-filter").is_none());
+
+        click(&mut rt, "t-cortinas");
+        assert_eq!(fixture_ids(&rt), [3, 4]);
+        click(&mut rt, "music-duplicate-filter");
+        assert_eq!(fixture_ids(&rt), [3, 4]);
+        click(&mut rt, "music-orphan-filter");
+        assert_eq!(fixture_ids(&rt), [4]);
+        click(&mut rt, "music-orphan-filter");
+        assert_eq!(fixture_ids(&rt), [3, 4]);
+
+        click(&mut rt, "t-tandas");
+        click(&mut rt, "tandas-orphan-tracks");
+        assert_eq!(fixture_ids(&rt), [2, 5]);
+        assert!(save(
+            &mut rt.state,
+            Edit::AddTracks { playlist: 21, tracks: &[2] },
+        ));
+        rt.frame(0.6);
+        assert_eq!(fixture_ids(&rt), [5]);
+        assert!(save(&mut rt.state, Edit::DeletePlaylist(21)));
+        rt.frame(0.9);
+        assert_eq!(fixture_ids(&rt), [1, 2, 5]);
+        click(&mut rt, "tandas-orphan-tracks");
+        assert!(!rt.state.music.showing_orphans());
+        assert!(rt.find("music-search").is_none());
+    }
+
+    #[test]
     fn sorts_tracks_and_cortinas_by_added_date_without_reordering_the_playlist() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
@@ -3416,12 +4150,12 @@ mod tests {
         let [preview_x, preview_y, _, preview_h] = bounds(&rt, "playlist-preview");
         assert!(count_x + count_w <= preview_x);
         assert!((count_y + count_h / 2.0 - preview_y - preview_h / 2.0).abs() <= 1.0);
-        assert!(rt.find("music-track-drag-lane").is_none());
+        assert!(!rt.state.music.can_reorder_tracks());
         sort(&mut rt, "option2");
         assert_eq!(visible(&rt), [3, 2, 1]);
         sort(&mut rt, "option0");
         assert_eq!(visible(&rt), [1, 2, 3]);
-        assert!(rt.find("music-track-drag-lane").is_some());
+        assert!(rt.state.music.can_reorder_tracks());
         assert_eq!(
             track_positions(rt.state.music.active_playlist().unwrap()),
             [(1, 1), (2, 2), (3, 3)],
@@ -3459,6 +4193,98 @@ mod tests {
     }
 
     #[test]
+    fn drops_tangos_and_cortinas_on_sidebar_playlists() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("music.sqlite");
+        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        catalog::open(&path).unwrap();
+        let db = catalog::connect(&path).unwrap();
+        db.execute_batch(
+            "UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = (id = 2)
+             WHERE id IN (1, 2);
+             INSERT INTO playlists (id, name, is_cortina)
+             VALUES (21, 'Tangos', 0), (22, 'Cortinas', 1), (23, 'Other tangos', 0);",
+        )
+        .unwrap();
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((800.0, 760.0), Env::default());
+        rt.frame(0.0);
+        let click = |rt: &mut Runtime<App>, key: &str| {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+        };
+        let drag_to = |rt: &mut Runtime<App>, source: &str, destination: &str| {
+            let (x, y) = rt.find(source).unwrap();
+            let (to_x, to_y) = rt.find(destination).unwrap();
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_move(to_x, to_y);
+            rt.frame(0.05);
+            (to_x, to_y)
+        };
+        let tracks_in = |playlist| {
+            db.prepare(
+                "SELECT track_id FROM playlist_tracks WHERE playlist_id = ?1 ORDER BY position",
+            )
+            .unwrap()
+            .query_map([playlist], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        };
+
+        for (tab, playlist, track) in [("t-music", 21, 1), ("t-cortinas", 22, 2)] {
+            click(&mut rt, tab);
+            let row = rt
+                .state
+                .music
+                .results
+                .iter()
+                .position(|result| result.track == track)
+                .unwrap();
+            let index = rt.state.music.results[row].index;
+            let source = format!("music-track-{index}-{row}/music-track-grip");
+            let target = format!("music-playlist-root-{playlist}/select-playlist");
+            let (x, y) = drag_to(&mut rt, &source, &target);
+            assert!(rt.find("music-track-drop-highlight").is_some());
+            assert!(tracks_in(playlist).is_empty());
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+            assert_eq!(tracks_in(playlist), [track]);
+            assert!(rt.state.music.active.is_none());
+            assert!(rt.find("music-track-drop-highlight").is_none());
+
+            let (x, y) = drag_to(&mut rt, &source, &target);
+            assert!(rt.find("music-track-drop-highlight").is_none());
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+            assert_eq!(tracks_in(playlist), [track]);
+        }
+
+        click(&mut rt, "t-music");
+        click(&mut rt, "music-playlist-root-21/select-playlist");
+        let target = "music-playlist-root-23/select-playlist";
+        drag_to(&mut rt, "music-track-grip", target);
+        assert!(rt.find("music-track-drop-highlight").is_some());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.3);
+        assert!(tracks_in(23).is_empty());
+        assert!(rt.find("music-track-drop-highlight").is_none());
+        let (x, y) = drag_to(&mut rt, "music-track-grip", target);
+        rt.pointer_up(x, y);
+        rt.frame(0.3);
+        assert_eq!(tracks_in(23), [1]);
+        assert_eq!(tracks_in(21), [1]);
+        assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
+    }
+
+    #[test]
     fn drags_selected_playlist_occurrences_offscreen_and_persists_the_block() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
@@ -3484,7 +4310,6 @@ mod tests {
             rt.frame(0.3);
         };
         click(&mut rt, "t-music");
-        assert!(rt.find("music-track-drag-lane").is_none());
         assert!(rt.find("music-track-reorder-hint").is_none());
         click(&mut rt, "music-playlist-root-21/select-playlist");
         assert!(rt.find("music-track-reorder-hint").is_none());
@@ -3756,7 +4581,15 @@ mod tests {
             .unwrap();
         }
         db.execute_batch(
-            "INSERT INTO playlists (id, name) VALUES (21, 'Source'), (22, 'Destination');
+            "INSERT OR IGNORE INTO track_orchestras (track_id, orchestra_id) VALUES (1, 1);
+             UPDATE tracks SET date = '1941-01-01', musical_type_id = 1, primary_orchestra_id = 1
+             WHERE id = 1;
+             UPDATE tracks SET date = '1944-01-01', musical_type_id = 3, primary_orchestra_id = 2
+             WHERE id = 2;
+             UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = 1,
+                 date = CASE id WHEN 3 THEN '1954' END, musical_type_id = 6, primary_orchestra_id = 2
+             WHERE id IN (3, 4);
+             INSERT INTO playlists (id, name) VALUES (21, 'Source'), (22, 'Destination');
              INSERT INTO playlist_tracks (playlist_id, position, track_id)
              VALUES (21, 1, 2), (21, 2, 1), (21, 3, 2);",
         )
@@ -3792,7 +4625,28 @@ mod tests {
         );
         select_and_run(&mut rt, "music-selection-playlist");
         assert!(rt.find("music-add-to-21").is_none());
+        rt.key(KeyEvent {
+            key: Key::Text("not found".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.3);
+        assert!(rt.find("music-add-to-22").is_none());
+        assert!(rt.find("music-add-no-matches").is_some());
+        rt.key(KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.key(KeyEvent {
+            key: Key::Text("DÉST INATION".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.3);
+        assert!(rt.find("music-add-no-matches").is_none());
         click(&mut rt, "music-add-to-22");
+        assert!(rt.state.music.add_playlist_query.text.is_empty());
         let destination = rt
             .state
             .music
@@ -3821,11 +4675,18 @@ mod tests {
             rt.frame(0.3);
         };
         click(&mut rt, "tanda-name");
+        assert!(rt
+            .elements()
+            .iter()
+            .any(|item| item.text.as_deref() == Some("Milonga — Rodolfo BIAGI — 1941–1944")));
+        rt.key(KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
         type_text(&mut rt, "My tanda");
-        click(&mut rt, "tanda-orchestra-trigger");
-        click(&mut rt, "option0");
-        click(&mut rt, "tanda-type-trigger");
-        click(&mut rt, "option0");
         click(&mut rt, "tanda-tags-trigger");
         click(&mut rt, "option1");
         click(&mut rt, "tanda-tags-trigger");
@@ -3841,7 +4702,7 @@ mod tests {
         let created = db
             .query_row(
                 "SELECT id FROM tandas WHERE title = 'My tanda' AND description = 'My comment'
-             AND primary_orchestra_id IS NOT NULL AND musical_type_id IS NOT NULL AND rating = 3",
+             AND primary_orchestra_id = 2 AND musical_type_id = 3 AND rating = 3",
                 [],
                 |row| row.get::<_, i64>(0),
             )
@@ -3896,6 +4757,19 @@ mod tests {
             .unwrap(),
             1
         );
+
+        click(&mut rt, "t-cortinas");
+        select_and_run(&mut rt, "music-selection-tanda");
+        click(&mut rt, "tanda-create");
+        assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
+        assert!(db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM tandas WHERE title = 'Other — Rodolfo BIAGI — 1954'
+                    AND primary_orchestra_id = 2 AND musical_type_id = 6)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
     }
 
     #[test]
@@ -4052,6 +4926,78 @@ mod tests {
     }
 
     #[test]
+    fn previews_and_creates_only_selected_tandas_after_importing_multiple_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("music.sqlite");
+        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        let fixture = |name: &str, samples: u32| {
+            let size = samples * 2;
+            let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\0\0\0\0".to_vec();
+            wav[4..8].copy_from_slice(&(36 + size).to_le_bytes());
+            wav[40..44].copy_from_slice(&size.to_le_bytes());
+            wav.resize(44 + size as usize, 0);
+            std::fs::write(directory.path().join(name), wav).unwrap();
+        };
+        for i in 1..=10 {
+            fixture(&format!("Track {i}.wav"), 8_000);
+        }
+        fixture("Cortina.wav", 2_000);
+        let set = directory.path().join("Set.m3u");
+        std::fs::write(&set, concat!(
+            "Track 1.wav\nTrack 2.wav\nTrack 3.wav\nCortina.wav\n",
+            "Track 4.wav\nTrack 5.wav\nTrack 6.wav\nTrack 7.wav\nCortina.wav\n",
+            "Track 8.wav\nTrack 9.wav\nTrack 10.wav\n",
+        )).unwrap();
+        let other = directory.path().join("Other.m3u");
+        std::fs::write(&other, "Track 1.wav\nTrack 2.wav\nTrack 3.wav\nCortina.wav\nmissing.wav\n").unwrap();
+
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((800.0, 640.0), Env::default());
+        rt.frame(0.0);
+        let click = |rt: &mut Runtime<App>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+        };
+        click(&mut rt, "t-music");
+        click(&mut rt, "music-import-playlist");
+        click(&mut rt, "music-import-file");
+        rt.resolve_file_dialog_files(Some(vec![set, other])).unwrap();
+        rt.frame(0.3);
+        assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
+        assert_eq!(rt.state.music.playlists.items.len(), 2);
+        let playlist = rt.state.music.playlists.items.iter().find(|item| item.name == "Set").unwrap();
+        let order: Vec<_> = playlist.tracks.iter().map(|entry| entry.track).collect();
+        assert_eq!(order.len(), 12);
+        assert_eq!(order[3], order[8]);
+        let Some(ImportDialog::Tandas { groups, .. }) = &rt.state.music.import_dialog else {
+            panic!("expected detected tandas");
+        };
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].playlist, "Set");
+        assert_eq!(
+            groups[0].tandas.iter().map(|tanda| tanda.tracks.as_slice()).collect::<Vec<_>>(),
+            [&order[..3], &order[4..8], &order[9..]],
+        );
+        assert_eq!(groups[0].tandas[0].title, "Tango — Unknown");
+        assert!(rt.state.music.tandas.is_empty());
+
+        click(&mut rt, "music-import-tanda-0-1");
+        click(&mut rt, "music-import-tandas-confirm");
+        assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
+        assert!(matches!(rt.state.music.import_dialog, Some(ImportDialog::MissingFiles(_))));
+        assert_eq!(rt.state.music.tandas.len(), 2);
+        let (_, settings) = rt.state.catalog.as_ref().unwrap();
+        let saved = settings.db.prepare(
+            "SELECT track_id FROM tanda_tracks ORDER BY tanda_id, position"
+        ).unwrap().query_map([], |row| row.get::<_, i64>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(saved, [&order[..3], &order[9..]].concat());
+    }
+
+    #[test]
     fn imports_and_exports_a_playlist_preserving_file_order_and_repeated_tracks() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
@@ -4085,15 +5031,20 @@ mod tests {
             rt.frame(0.3);
         };
         click(&mut rt, "t-music");
+        let (add_x, add_y) = rt.find("music-new-playlist").unwrap();
+        let (folder_x, folder_y) = rt.find("music-new-folder").unwrap();
+        let (import_x, import_y) = rt.find("music-import-playlist").unwrap();
+        assert!(add_x < folder_x && folder_x < import_x);
+        assert!((add_y - import_y).abs() <= 1.0 && (folder_y - import_y).abs() <= 1.0);
         click(&mut rt, "music-import-playlist");
         click(&mut rt, "music-import-file");
         assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Open);
-        rt.resolve_file_dialog(None).unwrap();
+        rt.resolve_file_dialog_files(None).unwrap();
         rt.frame(0.3);
         assert!(rt.state.music.playlists.items.is_empty());
         click(&mut rt, "music-import-playlist");
         click(&mut rt, "music-import-file");
-        rt.resolve_file_dialog(Some(playlist_path)).unwrap();
+        rt.resolve_file_dialog_files(Some(vec![playlist_path])).unwrap();
         rt.frame(0.3);
         assert!(matches!(
             &rt.state.music.import_dialog,

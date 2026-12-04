@@ -273,12 +273,12 @@ fn draft(entries: &[Entry], lang: Language) -> BroadcastTanda {
 }
 
 pub(super) fn tanda_title(entries: &[Entry], lang: Language) -> (String, i64, i64) {
-    let types = rank(
+    let types = tandas::rank_choices(
         entries
             .iter()
             .map(|entry| (entry.musical_type_id, entry.musical_type.as_str())),
     );
-    let orchestras = rank(
+    let orchestras = tandas::rank_choices(
         entries
             .iter()
             .map(|entry| (entry.orchestra_id, entry.orchestra_name.as_str())),
@@ -303,19 +303,6 @@ pub(super) fn tanda_title(entries: &[Entry], lang: Language) -> (String, i64, i6
         orchestras[0].0,
         types[0].0,
     )
-}
-
-fn rank<'a>(values: impl Iterator<Item = (i64, &'a str)>) -> Vec<(i64, &'a str, usize)> {
-    let mut ranked: Vec<(i64, &str, usize)> = Vec::new();
-    for (id, name) in values {
-        if let Some((_, _, count)) = ranked.iter_mut().find(|(seen, _, _)| *seen == id) {
-            *count += 1;
-        } else {
-            ranked.push((id, name, 1));
-        }
-    }
-    ranked.sort_by_key(|&(_, _, count)| std::cmp::Reverse(count));
-    ranked
 }
 
 fn join_names<'a>(names: impl Iterator<Item = &'a str>, lang: Language) -> String {

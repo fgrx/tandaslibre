@@ -105,6 +105,7 @@ impl Source {
                     let is_cortina =
                         is_cortina(genre.as_deref(), location.as_deref().unwrap_or_default());
                     tracks.push(TrackReference {
+                        position: tracks.len() + skipped,
                         file,
                         tags: TrackTags {
                             title: nonempty_option(row.get(1)?),
