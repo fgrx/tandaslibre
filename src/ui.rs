@@ -493,6 +493,31 @@ impl App {
         self.palette().on_surface(&self.kit, background)
     }
 
+    pub(crate) fn track_color(
+        &self,
+        assigned: Option<crate::track_color::TrackColor>,
+        musical_type: &str,
+        cortina: bool,
+    ) -> Option<Color> {
+        let (_, settings) = self.catalog.as_ref().ok()?;
+        settings.show_track_colors().then(|| match assigned {
+            Some(color) => color.color(),
+            None if cortina => self.broadcast_colors.cortina,
+            None => self
+                .palette()
+                .track_background(Role::for_musical_type(musical_type), self.kit.dark),
+        })
+    }
+
+    fn tab_background(&self) -> Color {
+        self.palette().color(Role::Tabs).unwrap_or(self.kit.c.page)
+    }
+
+    pub(crate) fn main_title_color(&self) -> Color {
+        self.palette()
+            .text_color(Role::MainTitles, self.tab_background(), self.kit.c.text_base)
+    }
+
     pub(crate) fn panel_kit(&self, role: Role) -> Kit {
         let background = self.palette().color(role).unwrap_or(self.kit.c.layer_01);
         let mut kit = self.surface_kit(background);
@@ -620,10 +645,15 @@ impl App {
         let audio_changed = self.audio.poll(db, settings, tx);
         let preview_changed = self.music.sync_preview(self.audio.active_preview());
         let scan_finished = self.audio.poll_library_scan(settings, db);
+        let bpm_scan_changed = self.audio.poll_bpm_scan(settings, db);
         let repair_finished = self.audio.repair.poll(settings, db);
         if scan_finished || repair_finished == Some(true) {
             self.audio.broadcast.refresh(settings);
             self.discovery_files = None;
+            self.music.invalidate();
+        }
+        if bpm_scan_changed == Some(true) {
+            self.results_revision += 1;
             self.music.invalidate();
         }
         let music_changed = self.active_tab.is_music_library()
@@ -649,6 +679,7 @@ impl App {
             || audio_changed
             || preview_changed
             || scan_finished
+            || bpm_scan_changed.is_some()
             || repair_finished.is_some()
             || import_changed
             || track_details_changed
@@ -899,16 +930,16 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 .child(header(app, settings, cx))
                 .child(
                     content
-                        .fill(app.palette().color(Role::Tabs).unwrap_or(kit.c.page))
+                        .fill(app.tab_background())
                         .role("tabpanel")
                         .label(tab_label(app.active_tab, lang)),
                 );
             if let Some(player) = app.audio.preview_player(app, cx, &mut layers) {
                 page = page.child(player);
             }
-            app.audio
-                .dialog(app, settings, cx.layout_size("app-page"), &mut layers);
-            crate::track_audio_ui::view(app, &mut layers);
+            let window_size = cx.layout_size("app-page");
+            app.audio.dialog(app, settings, window_size, &mut layers);
+            crate::track_audio_ui::view(app, window_size, &mut layers);
             if app.credits {
                 credits(&app.panel_kit(Role::Surface), lang, &mut layers);
             }
@@ -961,8 +992,9 @@ fn tab_icon(tab: Tab) -> &'static Icon {
 }
 
 fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
-    let background = app.palette().color(Role::Tabs).unwrap_or(app.kit.c.layer_01);
-    let selected_background = app.palette().color(Role::Tabs).unwrap_or(app.kit.c.page);
+    let palette = app.palette();
+    let background = palette.color(Role::Tabs).unwrap_or(app.kit.c.layer_01);
+    let selected_background = app.tab_background();
     let kit = &app.surface_kit(background);
     let selected_kit = app.surface_kit(selected_background);
     let lang = settings.language();
@@ -998,11 +1030,14 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
     if compact {
         tab_kit.c.border_muted = Color::TRANSPARENT;
     }
-    if let Some(separator) = app.palette().color(Role::Separator) {
+    if let Some(separator) = palette.color(Role::Separator) {
         tab_kit.c.layer_02 = separator;
         tab_kit.c.layer_03 = separator;
     }
     let accent = selected_kit.c.text_accent;
+    let selected_ink =
+        palette.text_color(Role::TabTitles, selected_background, selected_kit.c.text_base);
+    let inactive_ink = palette.text_color(Role::TabTitles, background, kit.c.text_muted);
     let tabs = TabStrip::new(TAB_STRIP, TabOrientation::Horizontal)
         .tabs(settings.tab_order().map(|tab| {
             let label = tab_label(tab, lang);
@@ -1013,11 +1048,7 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
                 Cow::Borrowed(label)
             };
             let active = tab == app.active_tab;
-            let ink = if active {
-                selected_kit.c.text_base
-            } else {
-                kit.c.text_muted
-            };
+            let ink = if active { selected_ink } else { inactive_ink };
             let item = TabItem::new(tab.id(), title.clone()).closable(false);
             let item = if compact {
                 item
@@ -1399,7 +1430,7 @@ fn repertoire(app: &App, db: &Catalog, layers: &mut Vec<El>) -> El {
     let title = row().center_y().gap(8.0).shrink().child(back).child(
         text(title)
             .font(TextStyle::new(30.0, 670.0).tracking(-0.75))
-            .color(kit.c.text_base)
+            .color(app.main_title_color())
             .min_w(0.0)
             .shrink()
             .truncate(),
@@ -1920,10 +1951,22 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
                 .discovery_files
                 .as_ref()
                 .is_some_and(|files| files.contains(&t.id)));
-    let kit = &app.panel_kit(Role::Cards);
     let lang = app.language();
     let playlist_entry = music_row.and_then(|row| app.music.playlist_entry(row));
     let previewing = music && app.music.is_previewing(t, playlist_entry);
+    let cards = app.panel_kit(Role::Cards);
+    let color = if music {
+        app.track_color(t.color, &t.track_type, t.is_cortina)
+    } else {
+        None
+    };
+    let background = match (color, previewing) {
+        (Some(color), true) => color.mix(cards.c.info.bg, 0.22),
+        (Some(color), false) => color,
+        (None, true) => cards.c.info.bg,
+        (None, false) => cards.c.layer_01,
+    };
+    let kit = &color.map_or(cards, |_| app.surface_kit(background));
     let title = if t.title.is_empty() {
         lang.tr("Untitled", "Sans titre", "Sin título")
     } else {
@@ -2062,16 +2105,12 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         .center_y()
         .gap(8.0)
         .px(TRACK_ROW_PADDING)
-        .fill(if previewing {
-            kit.c.info.bg
-        } else {
-            kit.c.layer_01
-        })
+        .fill(background)
         .children(
             (music_row.is_some() && app.active_tab.is_music_library())
                 .then(|| music_ui::track_grip(kit)),
         )
-        .children(music_row.map(|row| music_ui::selection_checkbox(app, row, title)))
+        .children(music_row.map(|row| music_ui::selection_checkbox(app, kit, row, title)))
         .child(
             col()
                 .grow(1.0)
@@ -2139,7 +2178,7 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
                 .key(PlaybackMode::Preview.output_key())
         }))
         .children(local.then(broadcast))
-        .children(music_row.map(|row| music_ui::track_action_button(app, index, row)))
+        .children(music_row.map(|row| music_ui::track_action_button(app, kit, index, row)))
         .children(
             (!music && !local)
                 .then(|| settings.listening_links(t))
@@ -2951,9 +2990,32 @@ mod tests {
         assert!(search.c.text_base.luminance() > search.c.bg_base.luminance());
         assert_ne!(rt.state.field_kit(&rt.state.kit, Role::Form).c.bg_base, search.c.bg_base);
         click(&mut rt, "appearance-back");
+        click(&mut rt, "appearance-main-titles");
+        enter_hex(&mut rt, "#214478");
+        click(&mut rt, "appearance-back");
+        click(&mut rt, "appearance-tab-titles");
+        enter_hex(&mut rt, "#6a2343");
+        click(&mut rt, "appearance-back");
+        click(&mut rt, "appearance-track-vals");
+        enter_hex(&mut rt, "#216348");
+        assert_eq!(
+            rt.state
+                .palette()
+                .track_background(Role::ValsTrack, rt.state.kit.dark),
+            hex("#216348").unwrap()
+        );
+        click(&mut rt, "appearance-back");
+        assert!(rt.find("appearance-cortina").is_none());
+        click(&mut rt, "appearance-track-other");
+        enter_hex(&mut rt, "#497eb2");
+        assert_eq!(rt.state.broadcast_colors.cortina, hex("#497eb2").unwrap());
+        click(&mut rt, "appearance-back");
         click(&mut rt, "dark-mode");
         assert!(rt.state.kit.dark);
         assert!(rt.state.palette().color(Role::Search).is_none());
+        assert!(rt.state.palette().color(Role::MainTitles).is_none());
+        assert!(rt.state.palette().color(Role::TabTitles).is_none());
+        assert!(rt.state.palette().color(Role::ValsTrack).is_none());
         let dark_page = rt.state.kit.c.page;
         let dark_accent = rt.state.kit.c.bg_accent;
         click(&mut rt, "appearance-primary");
@@ -2982,9 +3044,31 @@ mod tests {
         assert!(!rt.state.kit.dark);
         assert_eq!(rt.state.kit.c.page, hex("#e9edf2").unwrap());
         assert_eq!(rt.state.palette().color(Role::Search), hex("#131820"));
+        assert_eq!(rt.state.palette().color(Role::MainTitles), hex("#214478"));
+        assert_eq!(rt.state.palette().color(Role::TabTitles), hex("#6a2343"));
+        assert_eq!(rt.state.palette().color(Role::ValsTrack), hex("#216348"));
+        assert_eq!(rt.state.broadcast_colors.cortina, hex("#497eb2").unwrap());
+        let elements = rt.elements();
+        for (title, color) in [
+            ("All tracks", "#214478"),
+            ("Tangos", "#6a2343"),
+            ("Cortinas", "#6a2343"),
+        ] {
+            assert!(
+                elements.iter().any(|element| {
+                    element.text.as_deref() == Some(title)
+                        && element
+                            .text_color
+                            .is_some_and(|ink| rune_kit::Hsv::from_color(ink).hex() == color)
+                }),
+                "missing colored title: {title}",
+            );
+        }
         click(&mut rt, "appearance-reset");
         assert_eq!(rt.state.kit.c.page, light_page);
         assert!(rt.state.palette().color(Role::Search).is_none());
+        assert!(rt.state.palette().color(Role::MainTitles).is_none());
+        assert!(rt.state.palette().color(Role::TabTitles).is_none());
         drop(rt);
 
         let rt = start();
@@ -3007,7 +3091,9 @@ mod tests {
                  UPDATE tracks SET title = 'Tempo example', bpm = 123.5, added_at = '2024-06-03 15:00:00',
                      comments = 'First note' || char(10) || 'Second note' WHERE id IN (1, 2, 3);
                  UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = (id = 2)
-                     WHERE id IN (1, 2);
+                      WHERE id IN (1, 2);
+                 UPDATE tracks SET display_color = 'turquoise' WHERE id = 1;
+                 UPDATE tracks SET display_color = 'raspberry' WHERE id = 2;
                  UPDATE tracks SET rating = 4 WHERE id = 1;
                  INSERT INTO tandas (id, title, musical_type_id)
                  SELECT 40, 'Example tanda', musical_type_id FROM tracks WHERE id = 1;
@@ -3017,8 +3103,9 @@ mod tests {
                  COMMIT;",
             )
             .unwrap();
+        let app_path = path.clone();
         let mut rt = rune::App::new(spec())
-            .init(move || App::new(catalog::open(&path)))
+            .init(move || App::new(catalog::open(&app_path)))
             .headless_runtime((1080.0, 740.0), Env::default());
         rt.frame(0.0);
         let click = |rt: &mut rune::Runtime<App>, key: &str| {
@@ -3029,9 +3116,33 @@ mod tests {
             rt.frame(0.3);
         };
         let broadcast_id = rt.state.audio.broadcast.entries[0].id;
+        let row_uses_color = |rt: &rune::Runtime<App>, tab, color| {
+            let broadcast_row = format!("broadcast-track-{broadcast_id}");
+            rt.elements().iter().any(|element| {
+                !element.exiting
+                    && element.rect[2] > 200.0
+                    && element.fill == color
+                    && element.path.split('/').any(|part| {
+                        if tab == Tab::Broadcast {
+                            part == broadcast_row
+                        } else {
+                            part.starts_with("music-track-") && part.ends_with("-0")
+                        }
+                    })
+            })
+        };
+        let colored_tabs = [
+            (Tab::Music, "turquoise"),
+            (Tab::Cortinas, "raspberry"),
+            (Tab::Broadcast, "turquoise"),
+        ];
 
         for tab in Tab::ALL {
             click(&mut rt, &format!("t-{}", tab.id()));
+            if let Some((_, id)) = colored_tabs.iter().find(|(target, _)| *target == tab) {
+                let color = crate::track_color::TrackColor::from_id(Some(id)).unwrap();
+                assert!(row_uses_color(&rt, tab, color.color()), "{tab:?}");
+            }
             if tab == Tab::Database {
                 click(&mut rt, "search");
                 rt.key(KeyEvent {
@@ -3109,6 +3220,21 @@ mod tests {
             rt.frame(0.3);
             assert!(rt.find("track-details-panel").is_none());
         }
+
+        click(&mut rt, "settings");
+        click(&mut rt, "t-appearance");
+        click(&mut rt, "appearance-show-track-colors");
+        click(&mut rt, "audio-settings-dialog/header/close");
+        let neutral = rt.state.panel_kit(Role::Cards).c.layer_01;
+        for (tab, _) in colored_tabs {
+            click(&mut rt, &format!("t-{}", tab.id()));
+            assert!(row_uses_color(&rt, tab, neutral), "{tab:?}");
+        }
+        let (catalog, settings) = catalog::open(&path).unwrap();
+        assert!(!settings.show_track_colors());
+        assert!(catalog.music_tracks.iter().any(|track| {
+            track.id == 1 && track.color.is_some_and(|color| color.id == "turquoise")
+        }));
     }
 
     #[test]
@@ -3120,6 +3246,7 @@ mod tests {
             is_cortina: false,
             file_path: None,
             rating: None,
+            color: None,
             title: "Sueño & café".into(),
             artist: None,
             primary: "Juan D’ARIENZO".into(),

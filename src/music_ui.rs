@@ -6,7 +6,9 @@ use crate::{
     library,
     mixxx,
     playlist_import,
-    playlists::{self, Destination, Edit, ImportedPlaylists, Playlist, PlaylistTrack, Playlists},
+    playlists::{
+        self, Destination, Edit, Folder, ImportedPlaylists, Playlist, PlaylistTrack, Playlists,
+    },
     tandas::{self, Tanda, TandaFilters, TandaForm},
     track_edit::{self, TrackForm},
     ui::{self, App, Filters, TrackFilters, HEADPHONES_ICON, SPOTIFY_ICON, YOUTUBE_ICON},
@@ -17,7 +19,7 @@ use rune::{
 };
 use rune_kit::{
     popover, ButtonVariant, Checkbox, ControlSize, Dialog, Divider,
-    IconButtonVariant, Menu, MenuItem, Placement, SelectAppearance, TextArea, TextInput,
+    IconButtonVariant, Kit, Menu, MenuItem, Placement, SelectAppearance, TextArea, TextInput,
 };
 use crate::appearance::{Button, IconButton, Role};
 use std::{
@@ -134,6 +136,7 @@ pub(crate) struct MusicUi {
     track_drag: Option<TrackDrag>,
     track_viewport: ui::DragViewport,
     collapsed: HashSet<i64>,
+    folder_create_menu: Option<i64>,
     active: Option<i64>,
     show_orphans: bool,
     show_duplicates: bool,
@@ -221,10 +224,13 @@ enum Deletion {
 
 #[derive(Clone, Copy)]
 enum MusicDialog {
-    NewPlaylist(Option<i64>),
+    NewPlaylist {
+        track: Option<i64>,
+        folder: Option<i64>,
+    },
     SaveBroadcast,
     EditPlaylist(i64),
-    NewFolder,
+    NewFolder(Option<i64>),
     EditFolder(i64),
     AddTrack(i64),
     AddSelection,
@@ -304,6 +310,7 @@ impl MusicUi {
 
     pub fn close_dialog(&mut self) {
         self.dialog = None;
+        self.folder_create_menu = None;
         self.add_playlist_query.clear();
         self.import_dialog = None;
         self.confirmation = None;
@@ -368,6 +375,7 @@ impl MusicUi {
     }
 
     fn open_creation(&mut self, dialog: MusicDialog) {
+        self.folder_create_menu = None;
         self.name.clear();
         self.description.clear();
         self.dialog = Some(dialog);
@@ -601,8 +609,26 @@ fn save(app: &mut App, edit: Edit<'_>) -> bool {
             if let Edit::DeleteFolder(id) = edit {
                 app.music.collapsed.remove(&id);
             }
-            if let Some(id) = created {
+            let parent = match edit {
+                Edit::CreateFolder { parent, .. } => parent,
+                Edit::CreatePlaylist { folder, .. } => folder,
+                _ => None,
+            };
+            if parent.is_some() || created.is_some() {
                 app.music.playlist_query.clear();
+            }
+            let mut ancestor = parent;
+            while let Some(id) = ancestor {
+                app.music.collapsed.remove(&id);
+                ancestor = app
+                    .music
+                    .playlists
+                    .folders
+                    .iter()
+                    .find(|folder| folder.id == id)
+                    .and_then(|folder| folder.parent);
+            }
+            if let Some(id) = created {
                 app.music.query.clear();
                 app.music.select(Some(id));
             }
@@ -971,7 +997,7 @@ fn add_track_label(lang: Language) -> &'static str {
     )
 }
 
-pub(crate) fn selection_checkbox(app: &App, row: usize, title: &str) -> El {
+pub(crate) fn selection_checkbox(app: &App, kit: &Kit, row: usize, title: &str) -> El {
     let key = app.music.results[row].key();
     let label = app.language().tr(
         "Select track",
@@ -986,7 +1012,7 @@ pub(crate) fn selection_checkbox(app: &App, row: usize, title: &str) -> El {
             app.music.selection_menu = false;
             app.music.revision += 1;
         })
-        .build(&app.kit)
+        .build(kit)
         .label(format!("{label} : {title}"))
         .key(format!("music-select-track-{row}"))
 }
@@ -1287,6 +1313,7 @@ fn confirm_selection_deletion(app: &mut App) {
 pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
     let kit = &app.kit;
     let lang = app.language();
+    folder_create_menu(app, layers);
     let playlist = app.music.active_playlist();
     let show_orphans = app.music.show_orphans;
     let show_duplicates = app.music.show_duplicates;
@@ -1325,7 +1352,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                             .child(
                                 text(title)
                                     .font(TextStyle::new(24.0, 670.0))
-                                    .color(kit.c.text_base)
+                                    .color(app.main_title_color())
                                     .grow(1.0)
                                     .min_w(0.0)
                                     .shrink()
@@ -1763,66 +1790,30 @@ fn sidebar(app: &App) -> El {
             .w_full()
             .justify_start(),
     );
-    let mut entries = col().w_full().gap(3.0).pr(5.0);
     let root: Vec<_> = music
         .playlists_for(cortinas)
         .filter(|p| p.folders.is_empty() && matches(&p.name))
         .collect();
-    entries = entries.child(playlist_group(app, &root, None));
-    let mut found = !root.is_empty();
-    for folder in music
-        .playlists
-        .folders
-        .iter()
-        .filter(|folder| folder.is_cortina == cortinas)
-    {
-        let id = folder.id;
-        let folder_matches = matches(&folder.name);
-        let children: Vec<_> = music
-            .playlists_for(cortinas)
-            .filter(|p| p.folders.contains(&id) && (folder_matches || matches(&p.name)))
-            .collect();
-        if !folder_matches && children.is_empty() {
-            continue;
+    let mut folders = HashMap::<_, Vec<_>>::new();
+    for folder in &music.playlists.folders {
+        if folder.is_cortina == cortinas {
+            folders.entry(folder.parent).or_default().push(folder);
         }
-        found = true;
-        let expanded = !music.collapsed.contains(&id) || !words.is_empty();
-        let mut group = col()
-            .w_full()
-            .gap(3.0)
-            .key(format!("music-folder-{id}"))
-            .child(
-                row()
-                    .w_full()
-                    .h(PLAYLIST_ROW_HEIGHT)
-                    .center_y()
-                    .gap(2.0)
-                    .child(group_drop_zone(
-                        app,
-                        Some(id),
-                        sidebar_button(&folder.name, &FOLDER_ICON, false)
-                            .expanded(expanded)
-                            .on_press(move |s: &mut App| {
-                                if !s.music.collapsed.remove(&id) {
-                                    s.music.collapsed.insert(id);
-                                }
-                            })
-                            .build(kit)
-                            .key(format!("music-drop-folder-{id}"))
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .shrink()
-                            .justify_start()
-                            .h(PLAYLIST_ROW_HEIGHT),
-                    ))
-                    .child(edit_folder_button(app, id).h(PLAYLIST_ROW_HEIGHT)),
-            );
-        if expanded {
-            group = group.child(playlist_group(app, &children, Some(id)).pl(12.0));
-        }
-        entries = entries.child(group);
     }
-    if !found && !words.is_empty() {
+    let mut playlists = HashMap::<_, Vec<_>>::new();
+    for playlist in music.playlists_for(cortinas) {
+        for &folder in &playlist.folders {
+            playlists.entry(folder).or_default().push(playlist);
+        }
+    }
+    let groups: Vec<_> = folders
+        .get(&None)
+        .into_iter()
+        .flatten()
+        .filter_map(|folder| folder_group(app, folder, &folders, &playlists, Some(&words), 0))
+        .collect();
+    let mut entries = col().w_full().gap(3.0).pr(5.0);
+    if root.is_empty() && groups.is_empty() && !words.is_empty() {
         entries = entries.child(ui::copy(
             lang.tr(
                 "No matching playlists.",
@@ -1832,6 +1823,7 @@ fn sidebar(app: &App) -> El {
             kit,
         ));
     }
+    entries = entries.children(groups).child(playlist_group(app, &root, None));
     let toolbar = row()
         .center_y()
         .gap(4.0)
@@ -1843,10 +1835,17 @@ fn sidebar(app: &App) -> El {
         .child(spacer())
         .child(create_button(
             app,
-            MusicDialog::NewPlaylist(None),
+            MusicDialog::NewPlaylist {
+                track: None,
+                folder: None,
+            },
             &ADD_ICON,
         ))
-        .child(create_button(app, MusicDialog::NewFolder, &FOLDER_ICON))
+        .child(create_button(
+            app,
+            MusicDialog::NewFolder(None),
+            &FOLDER_ICON,
+        ))
         .child(
             IconButton::new(&IMPORT_ICON)
                 .variant(IconButtonVariant::Ghost)
@@ -1885,6 +1884,87 @@ fn sidebar(app: &App) -> El {
         )
         .child(root_button)
         .child(kit.scroll_bar(viewport).grow(1.0).min_h(0.0))
+}
+
+fn folder_group(
+    app: &App,
+    folder: &Folder,
+    folders: &HashMap<Option<i64>, Vec<&Folder>>,
+    playlists: &HashMap<i64, Vec<&Playlist>>,
+    filter: Option<&[String]>, // None when an ancestor already matches the search.
+    depth: usize,
+) -> Option<El> {
+    let id = folder.id;
+    let searching = filter.is_none_or(|words| !words.is_empty());
+    let matches = filter.is_none_or(|words| playlist_name_matches(&folder.name, words));
+    let expanded = searching || !app.music.collapsed.contains(&id);
+    let contents = if expanded {
+        let visible_playlists: Vec<_> = playlists
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|playlist| {
+                matches || filter.is_some_and(|words| playlist_name_matches(&playlist.name, words))
+            })
+            .collect();
+        let child_filter = if searching && matches { None } else { filter };
+        let subfolders: Vec<_> = folders
+            .get(&Some(id))
+            .into_iter()
+            .flatten()
+            .filter_map(|child| {
+                folder_group(app, child, folders, playlists, child_filter, depth + 1)
+            })
+            .collect();
+        if !matches && visible_playlists.is_empty() && subfolders.is_empty() {
+            return None;
+        }
+        Some(
+            col()
+                .w_full()
+                .pl(if depth < 5 { 12.0 } else { 0.0 })
+                .gap(3.0)
+                .children(subfolders)
+                .child(playlist_group(app, &visible_playlists, Some(id))),
+        )
+    } else {
+        None
+    };
+    Some(
+        col()
+            .w_full()
+            .gap(3.0)
+            .key(format!("music-folder-{id}"))
+            .child(
+                row()
+                    .w_full()
+                    .h(PLAYLIST_ROW_HEIGHT)
+                    .center_y()
+                    .gap(2.0)
+                    .child(group_drop_zone(
+                        app,
+                        Some(id),
+                        sidebar_button(&folder.name, &FOLDER_ICON, false)
+                            .expanded(expanded)
+                            .on_press(move |s: &mut App| {
+                                if !s.music.collapsed.remove(&id) {
+                                    s.music.collapsed.insert(id);
+                                }
+                            })
+                            .build(&app.panel_kit(Role::Sidebars))
+                            .key(format!("music-drop-folder-{id}"))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .shrink()
+                            .justify_start()
+                            .h(PLAYLIST_ROW_HEIGHT),
+                    ))
+                    .child(folder_create_button(app, id).h(PLAYLIST_ROW_HEIGHT))
+                    .child(edit_folder_button(app, id).h(PLAYLIST_ROW_HEIGHT)),
+            )
+            .children(contents),
+    )
 }
 
 fn sidebar_button(label: &str, icon: &'static Icon, active: bool) -> Button {
@@ -2094,9 +2174,61 @@ fn edit_folder_button(app: &App, id: i64) -> El {
         .key("edit-folder")
 }
 
+fn folder_create_label(lang: Language) -> &'static str {
+    lang.tr(
+        "Create in this folder",
+        "Créer dans ce dossier",
+        "Crear en esta carpeta",
+    )
+}
+
+fn folder_create_button(app: &App, folder: i64) -> El {
+    let label = folder_create_label(app.language());
+    let open = app.music.folder_create_menu == Some(folder);
+    IconButton::new(&ADD_ICON)
+        .variant(IconButtonVariant::Ghost)
+        .label(label)
+        .help(label)
+        .on_press(move |s: &mut App| s.music.folder_create_menu = (!open).then_some(folder))
+        .build(&app.panel_kit(Role::Sidebars))
+        .key(format!("music-folder-create-{folder}-trigger"))
+        .has_popup(HasPopup::Menu)
+        .expanded(open)
+}
+
+fn folder_create_menu(app: &App, layers: &mut Vec<El>) {
+    let Some(folder) = app.music.folder_create_menu else {
+        return;
+    };
+    let lang = app.language();
+    let subfolder = MusicDialog::NewFolder(Some(folder));
+    let playlist = MusicDialog::NewPlaylist {
+        track: None,
+        folder: Some(folder),
+    };
+    Menu::new(format!("music-folder-create-{folder}"))
+        .label(folder_create_label(lang))
+        .open(true)
+        .placement(Placement::BottomEnd)
+        .on_close(|s: &mut App| s.music.folder_create_menu = None)
+        .item(
+            MenuItem::new(playlist_dialog_label(lang, subfolder))
+                .key("music-folder-new-subfolder")
+                .icon(&FOLDER_ICON)
+                .on_select(move |s: &mut App| s.music.open_creation(subfolder)),
+        )
+        .item(
+            MenuItem::new(playlist_dialog_label(lang, playlist))
+                .key("music-folder-new-playlist")
+                .icon(&PLAYLIST_ICON)
+                .on_select(move |s: &mut App| s.music.open_creation(playlist)),
+        )
+        .build(&app.menu_kit(), layers);
+}
+
 fn playlist_dialog_label(lang: Language, dialog: MusicDialog) -> &'static str {
     match dialog {
-        MusicDialog::NewPlaylist(_) => lang.tr("New playlist", "Nouvelle playlist", "Nueva lista"),
+        MusicDialog::NewPlaylist { .. } => lang.tr("New playlist", "Nouvelle playlist", "Nueva lista"),
         MusicDialog::SaveBroadcast => lang.tr(
             "Save Broadcast as a playlist",
             "Enregistrer la diffusion comme playlist",
@@ -2105,11 +2237,14 @@ fn playlist_dialog_label(lang: Language, dialog: MusicDialog) -> &'static str {
         MusicDialog::EditPlaylist(_) => {
             lang.tr("Edit playlist", "Modifier la playlist", "Editar lista")
         }
-        MusicDialog::NewFolder => lang.tr(
+        MusicDialog::NewFolder(None) => lang.tr(
             "New playlist folder",
             "Nouveau dossier de playlists",
             "Nueva carpeta de listas",
         ),
+        MusicDialog::NewFolder(Some(_)) => {
+            lang.tr("New subfolder", "Nouveau sous-dossier", "Nueva subcarpeta")
+        }
         MusicDialog::EditFolder(_) => {
             lang.tr("Rename folder", "Renommer le dossier", "Renombrar carpeta")
         }
@@ -2119,10 +2254,9 @@ fn playlist_dialog_label(lang: Language, dialog: MusicDialog) -> &'static str {
 
 fn create_button(app: &App, dialog: MusicDialog, icon: &'static Icon) -> El {
     let label = playlist_dialog_label(app.language(), dialog);
-    let key = if matches!(dialog, MusicDialog::NewFolder) {
-        "music-new-folder"
-    } else {
-        "music-new-playlist"
+    let key = match dialog {
+        MusicDialog::NewFolder(None) => "music-new-folder",
+        _ => "music-new-playlist",
     };
     IconButton::new(icon)
         .variant(IconButtonVariant::Ghost)
@@ -2584,8 +2718,8 @@ fn change_track_file(
     Ok(())
 }
 
-pub(crate) fn track_action_button(app: &App, index: usize, row: usize) -> El {
-    track_actions(app, TrackMenu::Music { index, row })
+pub(crate) fn track_action_button(app: &App, kit: &Kit, index: usize, row: usize) -> El {
+    track_actions(app, kit, TrackMenu::Music { index, row })
 }
 
 pub(crate) fn catalog_track_context(content: El, index: usize) -> El {
@@ -2638,11 +2772,11 @@ pub(crate) fn listening_button(app: &App, service: ListeningService, url: url::U
 }
 
 pub(crate) fn broadcast_actions(app: &App, id: i64) -> El {
-    track_actions(app, TrackMenu::Broadcast(id))
+    track_actions(app, &app.kit, TrackMenu::Broadcast(id))
 }
 
 pub(crate) fn preview_actions(app: &App) -> El {
-    track_actions(app, TrackMenu::Preview)
+    track_actions(app, &app.kit, TrackMenu::Preview)
 }
 
 pub(crate) fn save_broadcast_button(app: &App) -> El {
@@ -2668,7 +2802,7 @@ pub(crate) fn export_broadcast_button(app: &App) -> El {
         .key("broadcast-export-playlist")
 }
 
-fn track_actions(app: &App, menu: TrackMenu) -> El {
+fn track_actions(app: &App, kit: &Kit, menu: TrackMenu) -> El {
     let label = app
         .language()
         .tr("Track actions", "Actions de la piste", "Acciones del tema");
@@ -2684,7 +2818,7 @@ fn track_actions(app: &App, menu: TrackMenu) -> El {
             }
             s.music.track_menu = (!open).then_some(menu);
         })
-        .build(&app.kit)
+        .build(kit)
         .key(format!("{}-trigger", menu.key()))
         .has_popup(HasPopup::Menu)
         .expanded(open)
@@ -3023,7 +3157,10 @@ fn apply_track_action(app: &mut App, id: i64, action: TrackManagement) {
     match action {
         TrackManagement::Add => app.music.open_add_dialog(MusicDialog::AddTrack(id)),
         TrackManagement::CreatePlaylist => {
-            app.music.open_creation(MusicDialog::NewPlaylist(Some(id)));
+            app.music.open_creation(MusicDialog::NewPlaylist {
+                track: Some(id),
+                folder: None,
+            });
         }
         TrackManagement::Edit => track_edit::open(app, id),
         TrackManagement::Reveal | TrackManagement::Delete => {
@@ -3189,9 +3326,9 @@ fn confirmation_dialog(app: &App, layers: &mut Vec<El>) {
         Deletion::Folder(id) => (
             lang.tr("Delete folder?", "Supprimer le dossier ?", "¿Eliminar la carpeta?"),
             lang.tr(
-                "Playlists without another folder will return to the top level of this tab.",
-                "Les playlists sans autre dossier reviendront à la racine de cet onglet.",
-                "Las listas sin otra carpeta volverán al nivel principal de esta pestaña.",
+                "Subfolders and playlists that are only in this folder will move up one level.",
+                "Les sous-dossiers et les playlists rangées uniquement ici remonteront d’un niveau.",
+                "Las subcarpetas y las listas guardadas solo aquí subirán un nivel.",
             ),
             app.music.playlists.folders.iter().find(|folder| folder.id == *id)
                 .map(|folder| folder.name.clone()).unwrap_or_default(),
@@ -3752,19 +3889,21 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
                     }
                     return;
                 }
-                MusicDialog::NewFolder => Edit::CreateFolder {
+                MusicDialog::NewFolder(parent) => Edit::CreateFolder {
                     name: &name,
                     is_cortina: s.active_tab == Tab::Cortinas,
+                    parent,
                 },
                 MusicDialog::EditFolder(folder) => Edit::RenameFolder {
                     folder,
                     name: &name,
                 },
-                MusicDialog::NewPlaylist(track) => Edit::CreatePlaylist {
+                MusicDialog::NewPlaylist { track, folder } => Edit::CreatePlaylist {
                     name: &name,
                     description,
                     track,
                     is_cortina: playlist_kind(s, track),
+                    folder,
                 },
                 MusicDialog::EditPlaylist(playlist) => Edit::UpdatePlaylist {
                     playlist,
@@ -3825,7 +3964,7 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
                             .key("music-edit-name"),
                     )
                     .children(
-                        (!matches!(kind, MusicDialog::NewFolder | MusicDialog::EditFolder(_)))
+                        (!matches!(kind, MusicDialog::NewFolder(_) | MusicDialog::EditFolder(_)))
                             .then(|| {
                                 TextArea::new(&app.music.description)
                                     .label(description)
@@ -5308,6 +5447,7 @@ mod tests {
         let folder = rt.state.music.playlists.folders[0].id;
         let drop_folder = format!("music-drop-folder-{folder}");
         let other_playlist = "music-playlist-root-10/select-playlist";
+        assert!(rt.find(&drop_folder).unwrap().1 < rt.find(&root_source).unwrap().1);
         click(&mut rt, &drop_folder);
         drag(&mut rt, &root_source, &drop_folder, 0.0);
         let grouped_playlist = format!("music-playlist-{folder}-{new_playlist}/select-playlist");
@@ -5368,6 +5508,8 @@ mod tests {
         click(&mut rt, "music-track-orchestra-new");
         type_text(&mut rt, "Orchestre personnel");
         click(&mut rt, "music-track-orchestra-add");
+        click(&mut rt, "music-track-color-trigger");
+        click(&mut rt, "music-track-color-content/body/raspberry");
         click(&mut rt, "music-track-save");
         let (catalog, _) = rt.state.catalog.as_ref().unwrap();
         let edited = catalog.music_tracks.iter().find(|t| t.id == 1).unwrap();
@@ -5434,14 +5576,15 @@ mod tests {
         assert_eq!(edited.genre.as_deref(), Some("Soul"));
         assert!(edited.singers.len() >= 2);
         assert!(edited.singers.iter().any(|name| name == "Voix personnelle"));
-        let (comments, tags): (String, i64) = settings.db.query_row(
-            "SELECT comments, (SELECT count(*) FROM track_tags WHERE track_id = 1)
+        let (comments, tags, color): (String, i64, String) = settings.db.query_row(
+            "SELECT comments, (SELECT count(*) FROM track_tags WHERE track_id = 1), display_color
              FROM tracks WHERE id = 1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).unwrap();
         assert_eq!(comments, "À jouer en fin de soirée");
         assert_eq!(tags, 2);
+        assert_eq!(color, "raspberry");
         assert_eq!(edited.date, "1945-02");
         assert_eq!(edited.primary, crate::library::UNKNOWN_ORCHESTRA);
         assert_eq!(edited.credit(), "Artiste privé");
@@ -5501,12 +5644,10 @@ mod tests {
             .find(|folder| folder.is_cortina)
             .unwrap()
             .id;
-        drag(
-            &mut rt,
-            &format!("music-playlist-root-{id}/select-playlist"),
-            &format!("music-drop-folder-{cortina_folder}"),
-            0.0,
-        );
+        let cortina_root = format!("music-drop-folder-{cortina_folder}");
+        let root_cortina = format!("music-playlist-root-{id}/select-playlist");
+        assert!(rt.find(&cortina_root).unwrap().1 < rt.find(&root_cortina).unwrap().1);
+        drag(&mut rt, &root_cortina, &cortina_root, 0.0);
         let edit_cortina_folder = format!("music-folder-{cortina_folder}/edit-folder");
         click(&mut rt, &edit_cortina_folder);
         assert_eq!(rt.state.music.name.text, "Archives");
@@ -5518,8 +5659,66 @@ mod tests {
         let grouped_cortina = format!("music-playlist-{cortina_folder}-{id}/select-playlist");
         assert!(rt.find(&grouped_cortina).is_some());
 
+        let create_subfolder = |rt: &mut Runtime<App>, parent, name| {
+            click(rt, &format!("music-folder-create-{parent}-trigger"));
+            click(rt, "music-folder-new-subfolder");
+            click(rt, "music-edit-name");
+            type_text(rt, name);
+            click(rt, "music-edit-create");
+            let folder = rt
+                .state
+                .music
+                .playlists
+                .folders
+                .iter()
+                .find(|folder| folder.name == name)
+                .unwrap();
+            assert!(folder.is_cortina);
+            assert_eq!(folder.parent, Some(parent));
+            folder.id
+        };
+        click(&mut rt, &cortina_root);
+        let evening = create_subfolder(&mut rt, cortina_folder, "Soirée");
+        let evening_drop = format!("music-drop-folder-{evening}");
+        assert!(rt.find(&evening_drop).unwrap().1 < rt.find(&grouped_cortina).unwrap().1);
+        let end = create_subfolder(&mut rt, evening, "Dernière heure");
+        let end_drop = format!("music-drop-folder-{end}");
+        drag(&mut rt, &grouped_cortina, &end_drop, 0.0);
+        let nested_cortina = format!("music-playlist-{end}-{id}/select-playlist");
+        click(&mut rt, &end_drop);
+        assert!(rt.find(&nested_cortina).is_none());
+        click(&mut rt, &format!("music-folder-create-{end}-trigger"));
+        click(&mut rt, "music-folder-new-playlist");
+        click(&mut rt, "music-edit-name");
+        type_text(&mut rt, "Dernière danse");
+        click(&mut rt, "music-edit-create");
+        let new_cortina = rt.state.music.active_playlist().unwrap();
+        assert!(new_cortina.is_cortina);
+        assert_eq!(new_cortina.folders, [end]);
+        let new_cortina = new_cortina.id;
+        assert!(rt.find(&format!("music-playlist-{end}-{new_cortina}/select-playlist")).is_some());
+
+        click(&mut rt, &cortina_root);
+        assert!(rt.find(&end_drop).is_none());
+        click(&mut rt, "music-playlist-search");
+        type_text(&mut rt, "fin de bal");
+        assert!(rt.find(&nested_cortina).is_some());
+        click(&mut rt, &format!("music-folder-{evening}/edit-folder"));
+        click(&mut rt, "music-delete-folder");
+        click(&mut rt, "music-delete-confirm");
+        assert!(rt.find(&nested_cortina).is_some());
+        click(&mut rt, "music-playlist-search");
+        select_all(&mut rt);
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        });
+        rt.frame(0.3);
+        assert!(rt.find(&nested_cortina).is_none());
+
         click(&mut rt, "t-music");
         assert!(rt.find(&edit_cortina_folder).is_none());
+        assert!(rt.find(&end_drop).is_none());
         let edit_folder = format!("music-folder-{folder}/edit-folder");
         click(&mut rt, &edit_folder);
         assert_eq!(rt.state.music.name.text, "Archives");
@@ -5531,10 +5730,14 @@ mod tests {
         click(&mut rt, "music-delete-confirm");
         assert!(rt.find(&root_source).is_some());
         let playlists = settings.playlists().unwrap();
-        assert_eq!(playlists.folders.len(), 1);
+        assert_eq!(playlists.folders.len(), 2);
         assert_eq!(playlists.folders[0].id, cortina_folder);
         assert_eq!(playlists.folders[0].name, "Archives du bal");
-        for (playlist_id, folders) in [(new_playlist, &[][..]), (id, &[cortina_folder][..])] {
+        assert_eq!(playlists.folders[1].id, end);
+        assert_eq!(playlists.folders[1].parent, Some(cortina_folder));
+        let created_in_folder = playlists.items.iter().find(|p| p.id == new_cortina).unwrap();
+        assert_eq!(created_in_folder.folders, [end]);
+        for (playlist_id, folders) in [(new_playlist, &[][..]), (id, &[end][..])] {
             let playlist = playlists
                 .items
                 .iter()
@@ -5546,7 +5749,8 @@ mod tests {
         click(&mut rt, other_playlist);
         assert_eq!(result_ids(&rt), [2, 1]);
         click(&mut rt, "t-cortinas");
-        assert!(rt.find(&grouped_cortina).is_some());
+        click(&mut rt, &cortina_root);
+        assert!(rt.find(&nested_cortina).is_some());
     }
 
     #[test]

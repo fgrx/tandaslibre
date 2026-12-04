@@ -1,4 +1,4 @@
-use crate::{audio, i18n::Language};
+use crate::{audio, catalog, i18n::Language, library::UNKNOWN_ORCHESTRA};
 use encoding_rs::{Encoding, WINDOWS_1252};
 use roxmltree::{Document, Node};
 use std::{
@@ -44,12 +44,15 @@ pub(crate) struct PastSet {
 pub(crate) struct PastTrack {
     pub title: String,
     pub artist: Option<String>,
+    pub orchestra_id: Option<i64>,
+    pub unsplit_title: Option<String>,
 }
 
 #[derive(Default)]
 struct Reference {
     file: Option<String>,
     label: Option<String>,
+    display: Option<String>,
     title: Option<String>,
     artist: Option<String>,
 }
@@ -60,6 +63,7 @@ impl Reference {
         Self {
             file: local_entry(directory, value),
             label: reference_stem(value),
+            display: label.and_then(nonempty).map(str::to_owned),
             title: title.map(str::to_owned),
             artist: artist.map(str::to_owned),
         }
@@ -174,30 +178,93 @@ pub(crate) fn detect_tandas(
     tandas
 }
 
-pub(crate) fn read_past_set(path: &Path, lang: Language) -> Result<PastSet, Box<dyn Error>> {
+#[derive(Default)]
+pub(crate) struct PastOrchestras {
+    names: HashMap<String, Option<i64>>,
+    surnames: HashMap<String, Option<i64>>,
+}
+
+impl PastOrchestras {
+    pub fn new<'a>(names: impl IntoIterator<Item = (i64, &'a str)>) -> Self {
+        let mut orchestras = Self::default();
+        for (id, name) in names {
+            let key = catalog::key(name);
+            if key.is_empty() || name.trim().eq_ignore_ascii_case(UNKNOWN_ORCHESTRA) {
+                continue;
+            }
+            Self::add(&mut orchestras.names, key, id);
+            if let Some((first, rest)) = name.trim().split_once(char::is_whitespace) {
+                let surname = catalog::key(rest);
+                if surname.chars().count() >= 4 {
+                    Self::add(&mut orchestras.surnames, surname.clone(), id);
+                    Self::add(
+                        &mut orchestras.names,
+                        format!("{surname}{}", catalog::key(first)),
+                        id,
+                    );
+                }
+            }
+        }
+        orchestras
+    }
+
+    fn add(index: &mut HashMap<String, Option<i64>>, key: String, id: i64) {
+        let entry = index.entry(key).or_insert(Some(id));
+        if *entry != Some(id) {
+            *entry = None;
+        }
+    }
+
+    fn lookup(&self, credit: &str) -> Option<i64> {
+        let key = catalog::key(credit);
+        if let Some(id) = self.names.get(&key) {
+            return *id;
+        }
+        let words: Vec<_> = credit
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '_'))
+            .map(catalog::key)
+            .filter(|word| !word.is_empty())
+            .skip_while(|word| matches!(word.as_str(), "orquesta" | "tipica"))
+            .take_while(|word| !matches!(word.as_str(), "con" | "canta" | "avec" | "feat" | "ft"))
+            .collect();
+        let key = words.concat();
+        if let Some(id) = self.names.get(&key).or_else(|| self.surnames.get(&key)) {
+            return *id;
+        }
+        // A catalog entry may itself use the short form of the orchestra's name.
+        let surname = words.get(1..)?.concat();
+        self.names.get(&surname).copied().flatten()
+    }
+
+    fn split<'a>(&self, label: &'a str) -> Option<(&'a str, &'a str, i64)> {
+        let parts = label
+            .match_indices(['-', '–', '—', '−', '_'])
+            .filter_map(|(offset, separator)| {
+                let (left, right) = label.split_at(offset);
+                Some((nonempty(left)?, nonempty(&right[separator.len()..])?))
+            });
+        let prefix = parts
+            .clone()
+            .find_map(|(left, right)| self.lookup(left).map(|id| (left, right, id)));
+        let suffix = parts
+            .rev()
+            .find_map(|(left, right)| self.lookup(right).map(|id| (right, left, id)));
+        match (prefix, suffix) {
+            (Some(found), None) | (None, Some(found)) => Some(found),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn read_past_set(
+    path: &Path,
+    lang: Language,
+    orchestras: &PastOrchestras,
+) -> Result<PastSet, Box<dyn Error>> {
     let Parsed { name, entries } = parse(path, lang)?;
     let tracks: Vec<_> = entries
         .into_iter()
-        .filter_map(|entry| {
-            let (file_artist, file_title) = display_parts(entry.label.as_deref());
-            let (tag_title, tag_artist) = match (&entry.title, &entry.artist, &entry.file) {
-                (Some(_), Some(_), _) | (_, _, None) => (None, None),
-                (_, _, Some(file)) if Path::new(file).is_absolute() && Path::new(file).is_file() => {
-                    audio::title_and_artist(Path::new(file))
-                }
-                _ => (None, None),
-            };
-            Some(PastTrack {
-                title: entry
-                    .title
-                    .or(tag_title)
-                    .or_else(|| file_title.map(str::to_owned))?,
-                artist: entry
-                    .artist
-                    .or(tag_artist)
-                    .or_else(|| file_artist.map(str::to_owned)),
-            })
-        })
+        .filter_map(|entry| past_track(entry, orchestras))
         .collect();
     if tracks.is_empty() {
         return Err(lang
@@ -209,6 +276,87 @@ pub(crate) fn read_past_set(path: &Path, lang: Language) -> Result<PastSet, Box<
             .into());
     }
     Ok(PastSet { name, tracks })
+}
+
+fn past_track(entry: Reference, orchestras: &PastOrchestras) -> Option<PastTrack> {
+    // XSPF gives us separate fields. M3U and PLS display labels need to be parsed as a whole.
+    let (title, artist) = if entry.display.is_none() {
+        (entry.title.as_deref(), entry.artist.as_deref())
+    } else {
+        (None, None)
+    };
+    let recognized = |credit: &str| orchestras.lookup(credit).map(|id| (credit.to_owned(), id));
+    let split_display = entry.display.as_deref().and_then(|label| orchestras.split(label));
+    let playlist_title = title.or(split_display.map(|(_, title, _)| title));
+    let playlist_orchestra = artist
+        .and_then(recognized)
+        .or_else(|| split_display.map(|(credit, _, id)| (credit.to_owned(), id)));
+    let tags = entry
+        .file
+        .as_deref()
+        .map(Path::new)
+        .filter(|path| {
+            (playlist_title.is_none() || playlist_orchestra.is_none())
+                && path.is_absolute()
+                && path.is_file()
+        })
+        .map(audio::track_tags)
+        .unwrap_or_default();
+    let filename = entry.label.as_deref();
+    let split_file = filename.and_then(|label| orchestras.split(without_track_number(label)));
+    let orchestra = playlist_orchestra
+        .or_else(|| tags.album_artist.as_deref().and_then(recognized))
+        .or_else(|| tags.artist.as_deref().and_then(recognized))
+        .or_else(|| split_file.map(|(credit, _, id)| (credit.to_owned(), id)));
+
+    let combined = entry.display.as_deref().or(filename);
+    let (fallback_artist, fallback_title) = past_display_parts(combined);
+    let extracted = playlist_title
+        .or(tags.title.as_deref())
+        .or_else(|| {
+            // A plain title in a display label is more useful than a bare file name.
+            entry.display.as_deref().filter(|_| fallback_artist.is_none())
+        })
+        .or(split_file.map(|(_, title, _)| title));
+    let title = extracted.or(fallback_title)?;
+    let unsplit_title = combined
+        .filter(|_| extracted.is_none() && fallback_artist.is_some())
+        .map(str::to_owned);
+    let orchestra_id = orchestra.as_ref().map(|(_, id)| *id);
+    Some(PastTrack {
+        title: title.to_owned(),
+        artist: orchestra.map(|(credit, _)| credit).or_else(|| {
+            artist
+                .or(tags.artist.as_deref())
+                .or(fallback_artist)
+                .map(str::to_owned)
+        }),
+        orchestra_id,
+        unsplit_title,
+    })
+}
+
+fn past_display_parts(label: Option<&str>) -> (Option<&str>, Option<&str>) {
+    let parts = label.and_then(|label| {
+        [" - ", " – ", " — ", " − "]
+            .into_iter()
+            .filter_map(|separator| label.split_once(separator))
+            .min_by_key(|(prefix, _)| prefix.len())
+    });
+    match parts {
+        Some((credit, title)) => (nonempty(credit), nonempty(title)),
+        None => (None, label),
+    }
+}
+
+fn without_track_number(filename: &str) -> &str {
+    let digits = filename.bytes().take_while(u8::is_ascii_digit).count();
+    let separators = ['.', '-', '_', '–', '—'];
+    let rest = filename[digits..].trim_start();
+    if (1..=3).contains(&digits) && rest.starts_with(separators) {
+        return nonempty(rest.trim_start_matches(separators)).unwrap_or(filename);
+    }
+    filename
 }
 
 fn parse(path: &Path, lang: Language) -> Result<Parsed, Box<dyn Error>> {
@@ -354,6 +502,7 @@ fn parse(path: &Path, lang: Language) -> Result<Parsed, Box<dyn Error>> {
                     playlist.entries.push(Reference {
                         file,
                         label,
+                        display: None,
                         title: tag("title"),
                         artist: tag("creator"),
                     });
@@ -493,6 +642,44 @@ fn local_file(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn past_sets_extract_either_label_order_without_the_audio_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("milonga.m3u8");
+        fs::write(
+            &path,
+            "#EXTM3U\n\
+             #EXTINF:20,Orquesta Típica Juan D’Arienzo con Alberto Echagüe — La_cumparsita [1937]\nmissing.mp3\n\
+             #EXTINF:20,La cumparsita (1951) – D'Arienzo\nmissing2.mp3\n\
+             C:\\Tangos\\03 - Rodolfo-Biagi - Café del barrio.mp3\n\
+             9 de julio.mp3\n\
+             #EXTINF:20,Orquesta desconocida - El vals\nmissing3.mp3\n\
+             #EXTINF:20,de Angelis - Tema ambiguo\nmissing4.mp3\n",
+        )
+        .unwrap();
+        let orchestras = PastOrchestras::new([
+            (7, "Juan D'ARIENZO"),
+            (2, "Rodolfo Biagi"),
+            (10, "Alfredo de Angelis"),
+            (11, "Otro de Angelis"),
+        ]);
+        let set = read_past_set(&path, Language::English, &orchestras).unwrap();
+        assert_eq!(
+            set.tracks
+                .iter()
+                .map(|track| (track.title.as_str(), track.orchestra_id))
+                .collect::<Vec<_>>(),
+            [
+                ("La_cumparsita [1937]", Some(7)),
+                ("La cumparsita (1951)", Some(7)),
+                ("Café del barrio", Some(2)),
+                ("9 de julio", None),
+                ("El vals", None),
+                ("Tema ambiguo", None),
+            ]
+        );
+    }
 
     #[test]
     fn detects_multiple_cortinas_without_proposing_short_or_incomplete_groups() {

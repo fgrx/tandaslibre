@@ -4,6 +4,8 @@ use rune::{
 };
 use rune_kit::{Hsv, Kit, PaletteFocus, PaletteSeed};
 
+use crate::track_color::TrackColor;
+
 mod buttons;
 pub(crate) use buttons::{Button, IconButton};
 
@@ -22,18 +24,25 @@ pub(crate) enum Role {
     Separator,
     Alert,
     Duplicate,
-    Cortina,
     Played,
     PreviousSet,
+    MainTitles,
+    TabTitles,
+    TangoTrack,
+    ValsTrack,
+    MilongaTrack,
+    OtherTrack,
 }
 
 impl Role {
-    pub const INTERFACE: [Self; 5] = [
+    pub const INTERFACE: [Self; 7] = [
         Self::Primary,
         Self::Secondary,
         Self::Background,
         Self::Surface,
         Self::Text,
+        Self::MainTitles,
+        Self::TabTitles,
     ];
     pub const SURFACES: [Self; 6] = [
         Self::Search,
@@ -43,13 +52,35 @@ impl Role {
         Self::Sidebars,
         Self::Separator,
     ];
-    pub const STATUS: [Self; 5] = [
-        Self::Alert,
-        Self::Duplicate,
-        Self::Cortina,
-        Self::Played,
-        Self::PreviousSet,
+    pub const STATUS: [Self; 4] = [Self::Alert, Self::Duplicate, Self::Played, Self::PreviousSet];
+    pub const TRACK_TYPES: [Self; 4] = [
+        Self::TangoTrack,
+        Self::ValsTrack,
+        Self::MilongaTrack,
+        Self::OtherTrack,
     ];
+
+    pub fn for_musical_type(name: &str) -> Self {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("Tango") {
+            Self::TangoTrack
+        } else if name.eq_ignore_ascii_case("Vals") {
+            Self::ValsTrack
+        } else if name.eq_ignore_ascii_case("Milonga") {
+            Self::MilongaTrack
+        } else {
+            Self::OtherTrack
+        }
+    }
+
+    fn default_track_color(self, dark: bool) -> Color {
+        match self {
+            Self::TangoTrack => TrackColor::YELLOW.color(),
+            Self::ValsTrack => TrackColor::FOREST.color(),
+            Self::MilongaTrack => TrackColor::BORDEAUX.color(),
+            _ => hex(if dark { "#233c59" } else { "#dceaff" }).unwrap(),
+        }
+    }
 
     pub const fn id(self) -> &'static str {
         match self {
@@ -66,27 +97,40 @@ impl Role {
             Self::Separator => "separator",
             Self::Alert => "alert",
             Self::Duplicate => "duplicate",
-            Self::Cortina => "cortina",
             Self::Played => "played",
             Self::PreviousSet => "previous-set",
+            Self::MainTitles => "main-titles",
+            Self::TabTitles => "tab-titles",
+            Self::TangoTrack => "track-tango",
+            Self::ValsTrack => "track-vals",
+            Self::MilongaTrack => "track-milonga",
+            Self::OtherTrack => "track-other",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Palette(
-    [Option<[u8; 3]>; Role::INTERFACE.len() + Role::SURFACES.len() + Role::STATUS.len()],
+    [Option<[u8; 3]>; Role::INTERFACE.len() + Role::SURFACES.len() + Role::STATUS.len()
+        + Role::TRACK_TYPES.len()],
 );
 
 impl Palette {
     pub fn read(value: &str) -> Self {
         let mut palette = Self::default();
+        let mut legacy_cortina = None;
         for (id, code) in value.split(',').filter_map(|entry| entry.split_once('=')) {
-            if let Some(role) = Self::roles().find(|role| role.id() == id) {
-                if let Some(hsv) = Hsv::from_hex(code) {
+            if let Some(hsv) = Hsv::from_hex(code) {
+                if id == "cortina" {
+                    legacy_cortina = Some(hsv.to_srgb8());
+                } else if let Some(role) = Self::roles().find(|role| role.id() == id) {
                     palette.set(role, hsv.to_srgb8());
                 }
             }
+        }
+        // The shared setting takes over the color previously used for cortinas.
+        if let Some(rgb) = legacy_cortina {
+            palette.set(Role::OtherTrack, rgb);
         }
         palette
     }
@@ -102,7 +146,11 @@ impl Palette {
     }
 
     fn roles() -> impl Iterator<Item = Role> {
-        Role::INTERFACE.into_iter().chain(Role::SURFACES).chain(Role::STATUS)
+        Role::INTERFACE
+            .into_iter()
+            .chain(Role::SURFACES)
+            .chain(Role::STATUS)
+            .chain(Role::TRACK_TYPES)
     }
 
     pub fn set(&mut self, role: Role, rgb: [u8; 3]) {
@@ -116,15 +164,25 @@ impl Palette {
         })
     }
 
+    pub fn text_color(self, role: Role, background: Color, fallback: Color) -> Color {
+        self.color(role)
+            .map_or(fallback, |color| readable_tint(color, background))
+    }
+
+    pub fn track_background(self, role: Role, dark: bool) -> Color {
+        self.color(role)
+            .unwrap_or_else(|| role.default_track_color(dark))
+    }
+
     pub fn build(self, dark: bool) -> (Kit, BroadcastColors) {
-        let [bg, fg, accent, surface, cortina, cortina_border, played, previous_set] = if dark {
+        let [bg, fg, accent, surface, cortina_border, played, previous_set] = if dark {
             [
-                "#21191c", "#f6e9e4", "#eea0b3", "#302328", "#233c59", "#79adf3", "#302e30",
+                "#21191c", "#f6e9e4", "#eea0b3", "#302328", "#79adf3", "#302e30",
                 "#ffb170",
             ]
         } else {
             [
-                "#f7f1e9", "#302323", "#782b42", "#fffaf4", "#dceaff", "#3c73c5", "#eae7e5",
+                "#f7f1e9", "#302323", "#782b42", "#fffaf4", "#3c73c5", "#eae7e5",
                 "#934000",
             ]
         }
@@ -175,10 +233,10 @@ impl Palette {
             kit.c.danger.bg = kit.c.layer_01.mix(alert, 0.12);
             kit.c.danger.border = kit.c.layer_01.mix(alert, 0.35);
         }
-        let custom_cortina = self.color(Role::Cortina);
+        let custom_cortina = self.color(Role::OtherTrack);
         let broadcast = BroadcastColors {
             duplicate,
-            cortina: custom_cortina.unwrap_or(cortina),
+            cortina: self.track_background(Role::OtherTrack, dark),
             cortina_border: custom_cortina.map_or(cortina_border, |color| {
                 color.mix(readable_ink(seed.fg, color), 0.35)
             }),
@@ -309,6 +367,33 @@ mod tests {
         let (kit, _) = palette.build(false);
         assert_eq!(kit.c.layer_01, hex("#202327").unwrap());
         assert_eq!(kit.c.bg_icon_button_contrast, hex("#fedcba").unwrap());
+    }
+
+    #[test]
+    fn musical_type_defaults_and_legacy_cortina_color() {
+        let defaults = Palette::default();
+        let legacy = Palette::read("cortina=#497eb2,track-other=#7850aa");
+        let saved = Palette::read("track-other=#7850aa");
+        for (dark, cortina_hex) in [(false, "#dceaff"), (true, "#233c59")] {
+            let cortina = hex(cortina_hex).unwrap();
+            assert_eq!(defaults.track_background(Role::OtherTrack, dark), cortina);
+            assert_eq!(defaults.build(dark).1.cortina, cortina);
+            assert_eq!(
+                defaults.track_background(Role::TangoTrack, dark),
+                TrackColor::YELLOW.color()
+            );
+            assert_eq!(
+                defaults.track_background(Role::MilongaTrack, dark),
+                TrackColor::BORDEAUX.color()
+            );
+            assert_eq!(saved.build(dark).1.cortina, hex("#7850aa").unwrap());
+            assert_eq!(
+                legacy.track_background(Role::OtherTrack, dark),
+                hex("#497eb2").unwrap()
+            );
+            assert_eq!(legacy.build(dark).1.cortina, hex("#497eb2").unwrap());
+        }
+        assert_eq!(legacy.encode(), "track-other=#497eb2");
     }
 
     #[test]

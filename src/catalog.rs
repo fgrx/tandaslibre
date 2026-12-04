@@ -1,4 +1,5 @@
 use crate::i18n::Language;
+use crate::track_color::TrackColor;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::{
     collections::{HashMap, HashSet},
@@ -24,6 +25,7 @@ pub struct Track {
     pub is_cortina: bool,
     pub file_path: Option<PathBuf>,
     pub rating: Option<u8>,
+    pub(crate) color: Option<TrackColor>,
     pub title: String,
     pub artist: Option<String>,
     pub date: String,
@@ -46,6 +48,13 @@ pub struct Track {
 pub(crate) struct TrackAudio {
     pub(crate) gains: [i8; 3],
     pub(crate) speed: u8,
+}
+
+#[derive(Default)]
+pub(crate) struct TrackPlayback {
+    pub(crate) audio: TrackAudio,
+    pub(crate) start_ms: u32,
+    pub(crate) end_ms: Option<u32>,
 }
 
 impl Default for TrackAudio {
@@ -268,6 +277,7 @@ pub struct Settings {
     listening_services: [bool; ListeningService::ALL.len()],
     custom_listening_url: Option<url::Url>,
     dark_mode: bool,
+    show_track_colors: bool,
     palettes: [crate::appearance::Palette; 2],
     tab_order: [Tab; Tab::ALL.len()],
 }
@@ -338,20 +348,41 @@ impl Settings {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn track_audio(&self, id: i64) -> rusqlite::Result<TrackAudio> {
+        self.track_playback(id).map(|playback| playback.audio)
+    }
+
+    pub(crate) fn track_playback(&self, id: i64) -> rusqlite::Result<TrackPlayback> {
         self.db.query_row(
-            "SELECT eq_bass, eq_mid, eq_treble, playback_speed FROM tracks WHERE id = ?1",
+            "SELECT eq_bass, eq_mid, eq_treble, playback_speed, playback_start_ms, playback_end_ms
+             FROM tracks WHERE id = ?1",
             [id],
-            |row| TrackAudio::read(row, 0),
+            |row| {
+                Ok(TrackPlayback {
+                    audio: TrackAudio::read(row, 0)?,
+                    start_ms: row.get(4)?,
+                    end_ms: row.get(5)?,
+                })
+            },
         )
     }
 
-    pub(crate) fn set_track_audio(&self, id: i64, audio: TrackAudio) -> rusqlite::Result<()> {
+    pub(crate) fn set_track_audio(
+        &self,
+        id: i64,
+        audio: TrackAudio,
+        times: Option<(u32, Option<u32>)>,
+    ) -> rusqlite::Result<()> {
         let [bass, mid, treble] = audio.gains;
+        let (start, end) = times.unwrap_or_default();
         let tx = self.db.unchecked_transaction()?;
         let updated = tx.execute(
-            "UPDATE tracks SET eq_bass = ?2, eq_mid = ?3, eq_treble = ?4, playback_speed = ?5 WHERE id = ?1",
-            params![id, bass, mid, treble, audio.speed],
+            "UPDATE tracks SET eq_bass = ?2, eq_mid = ?3, eq_treble = ?4, playback_speed = ?5,
+                playback_start_ms = CASE WHEN ?6 THEN ?7 ELSE playback_start_ms END,
+                playback_end_ms = CASE WHEN ?6 THEN ?8 ELSE playback_end_ms END
+             WHERE id = ?1",
+            params![id, bass, mid, treble, audio.speed, times.is_some(), start, end],
         )?;
         if updated == 0 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -415,6 +446,20 @@ impl Settings {
         catalog.music_tracks = read_tracks(&self.db, true)?;
         for track in &mut catalog.tracks {
             track.is_local = local_ids.contains(&track.id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn refresh_bpms(&self, catalog: &mut Catalog) -> rusqlite::Result<()> {
+        let bpms: HashMap<i64, Option<f64>> = self
+            .db
+            .prepare("SELECT id, bpm FROM tracks WHERE file_path IS NOT NULL")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for track in catalog.tracks.iter_mut().chain(&mut catalog.music_tracks) {
+            if let Some(bpm) = bpms.get(&track.id) {
+                track.bpm = *bpm;
+            }
         }
         Ok(())
     }
@@ -498,6 +543,16 @@ impl Settings {
     pub fn set_dark_mode(&mut self, enabled: bool) -> rusqlite::Result<()> {
         self.write("dark_mode", if enabled { "true" } else { "false" })?;
         self.dark_mode = enabled;
+        Ok(())
+    }
+
+    pub(crate) fn show_track_colors(&self) -> bool {
+        self.show_track_colors
+    }
+
+    pub(crate) fn set_show_track_colors(&mut self, enabled: bool) -> rusqlite::Result<()> {
+        self.write("show_track_colors", if enabled { "true" } else { "false" })?;
+        self.show_track_colors = enabled;
         Ok(())
     }
 
@@ -734,6 +789,7 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
         .as_deref()
         .and_then(parse_custom_listening_url);
     let dark_mode = read_setting("dark_mode")?.as_deref() == Some("true");
+    let show_track_colors = read_setting("show_track_colors")?.as_deref() != Some("false");
     let read_palette = |dark| -> rusqlite::Result<_> {
         Ok(read_setting(crate::appearance::settings_key(dark))?
             .as_deref()
@@ -765,10 +821,19 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
             listening_services,
             custom_listening_url,
             dark_mode,
+            show_track_colors,
             palettes,
             tab_order,
         },
     ))
+}
+
+fn has_display_color(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'display_color')",
+        [],
+        |row| row.get(0),
+    )
 }
 
 fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
@@ -796,6 +861,9 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     }
     if !has_local_storage_flag {
         transaction.execute_batch(include_str!("track_local_storage.sql"))?;
+    }
+    if !has_display_color(&transaction)? {
+        transaction.execute("ALTER TABLE tracks ADD COLUMN display_color TEXT", [])?;
     }
     let (has_cortina, has_artist): (bool, bool) = transaction.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'is_cortina'),
@@ -887,6 +955,18 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     if !has_folder_cortina {
         crate::playlists::migrate_folder_types(&transaction)?;
     }
+    let has_folder_parent: bool = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlist_folders') WHERE name = 'parent_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_folder_parent {
+        transaction.execute_batch(
+            "ALTER TABLE playlist_folders ADD COLUMN parent_id INTEGER
+                 REFERENCES playlist_folders(id) ON DELETE SET NULL;
+             CREATE INDEX playlist_folders_by_parent ON playlist_folders(parent_id);",
+        )?;
+    }
     let has_broadcast_details = transaction.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlist_tracks') WHERE name = 'broadcast_path')",
         [],
@@ -955,6 +1035,28 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
         |row| row.get::<_, bool>(0),
     )? {
         transaction.execute_batch(include_str!("track_speed_limit.sql"))?;
+    }
+    let has_playback_start = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'playback_start_ms')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_playback_start {
+        transaction.execute_batch(
+            "ALTER TABLE tracks ADD COLUMN playback_start_ms INTEGER NOT NULL DEFAULT 0
+                 CHECK (playback_start_ms BETWEEN 0 AND 4294967295);",
+        )?;
+    }
+    let has_playback_end = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'playback_end_ms')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_playback_end {
+        transaction.execute_batch(
+            "ALTER TABLE tracks ADD COLUMN playback_end_ms INTEGER
+                 CHECK (playback_end_ms BETWEEN 1 AND 4294967295 AND playback_end_ms > playback_start_ms);",
+        )?;
     }
     crate::reference_data::migrate(&transaction)?;
     crate::library_repair::migrate(&transaction)?;
@@ -1034,14 +1136,15 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
         let (track, orchestra) = row?;
         links.entry(track).or_default().push(orchestra);
     }
-    let mut q = db.prepare("SELECT t.id,t.title,t.date,ty.name,o.name,t.is_local,
+    let display_color = if has_display_color(db)? { "t.display_color" } else { "NULL" };
+    let mut q = db.prepare(&format!("SELECT t.id,t.title,t.date,ty.name,o.name,t.is_local,
             CASE WHEN ?1 THEN t.file_path END, t.rating, t.is_cortina, t.artist, t.genre,
              t.bpm, t.comments, datetime(t.added_at), t.eq_bass, t.eq_mid, t.eq_treble, t.playback_speed,
-             o.id
+              o.id, {display_color}
          FROM tracks t
         JOIN musical_types ty ON ty.id=t.musical_type_id JOIN orchestras o ON o.id=t.primary_orchestra_id
         WHERE t.is_user_track = ?1 AND (NOT ?1 OR t.is_local = 1)
-        ORDER BY t.date IS NULL,t.date,t.title COLLATE NOCASE,t.id")?;
+         ORDER BY t.date IS NULL,t.date,t.title COLLATE NOCASE,t.id"))?;
     let mut tracks = Vec::new();
     let mut rows = q.query([user_tracks])?;
     while let Some(row) = rows.next()? {
@@ -1073,6 +1176,7 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
                 .filter(|path| !path.trim().is_empty())
                 .map(PathBuf::from),
             rating: row.get(7)?,
+            color: TrackColor::from_id(row.get::<_, Option<String>>(19)?.as_deref()),
             title,
             artist,
             date,

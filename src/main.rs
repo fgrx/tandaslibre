@@ -21,6 +21,7 @@ mod reference_data;
 mod reference_ui;
 mod tandas;
 mod track_audio_ui;
+mod track_color;
 mod track_edit;
 mod track_import;
 mod ui;

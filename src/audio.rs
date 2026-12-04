@@ -125,11 +125,6 @@ pub(crate) fn is_audio(path: &Path) -> bool {
         })
 }
 
-pub(crate) fn title_and_artist(path: &Path) -> (Option<String>, Option<String>) {
-    let tags = track_tags(path);
-    (tags.title, tags.artist)
-}
-
 #[derive(Default)]
 pub(crate) struct TrackTags {
     pub title: Option<String>,
@@ -138,6 +133,7 @@ pub(crate) struct TrackTags {
     pub genre: Option<String>,
     pub comment: Option<String>,
     pub date: Option<String>,
+    pub bpm: Option<f64>,
 }
 
 pub(crate) fn track_tags(path: &Path) -> TrackTags {
@@ -175,6 +171,19 @@ pub(crate) fn track_tags(path: &Path) -> TrackTags {
                     Some(StandardTagKey::Genre) => &mut tags.genre,
                     Some(StandardTagKey::Comment) => &mut tags.comment,
                     Some(StandardTagKey::Date) => &mut tags.date,
+                    Some(StandardTagKey::Bpm) => {
+                        if tags.bpm.is_none() {
+                            tags.bpm = tag
+                                .value
+                                .to_string()
+                                .trim()
+                                .replace(',', ".")
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|value| value.is_finite() && *value > 0.0);
+                        }
+                        continue;
+                    }
                     _ => continue,
                 };
                 let value = tag.value.to_string();
@@ -308,13 +317,56 @@ pub(crate) fn track_duration(path: &Path) -> Option<Duration> {
         .filter(|duration| !duration.is_zero())
 }
 
+pub(crate) fn validate_playback_times(
+    start_ms: u32,
+    end_ms: Option<u32>,
+    duration: Option<Duration>,
+    lang: Language,
+) -> Result<(), &'static str> {
+    let start = Duration::from_millis(u64::from(start_ms));
+    if start_ms != 0 && duration.is_some_and(|duration| start >= duration) {
+        return Err(lang.tr(
+            "The start time must be before the end of the audio file.",
+            "Le début de lecture doit être avant la fin du fichier audio.",
+            "El inicio de reproducción debe ser anterior al final del archivo de audio.",
+        ));
+    }
+    if let Some(end_ms) = end_ms {
+        if end_ms <= start_ms {
+            return Err(lang.tr(
+                "The end time must be after the start time.",
+                "La fin de lecture doit être après le début de lecture.",
+                "El final de reproducción debe ser posterior al inicio.",
+            ));
+        }
+        let end = Duration::from_millis(u64::from(end_ms));
+        if duration.is_some_and(|duration| end > duration) {
+            return Err(lang.tr(
+                "The end time cannot exceed the length of the audio file.",
+                "La fin de lecture ne peut pas dépasser la durée du fichier audio.",
+                "El final de reproducción no puede superar la duración del archivo de audio.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn analyze_track(
     path: &Path,
     trim_silence: bool,
+    range: Option<Range<Duration>>,
     cancelled: &AtomicBool,
 ) -> Option<TrackAnalysis> {
-    let decoder = Decoder::try_from(File::open(path).ok()?).ok()?;
-    waveform_peaks(decoder, trim_silence, cancelled)
+    let decoder = decoder_at(path, Duration::ZERO, range.as_ref()).ok()?;
+    if let Some(range) = range {
+        waveform_peaks(
+            decoder.take_duration(range.end - range.start),
+            false,
+            cancelled,
+        )
+    } else {
+        waveform_peaks(decoder, trim_silence, cancelled)
+    }
 }
 
 fn waveform_peaks(
@@ -412,18 +464,55 @@ pub(crate) fn estimate_bpm(path: &Path) -> Option<f64> {
     let frames_per_window = (decoder.sample_rate().get() / 100).max(1);
     let windows_per_second = f64::from(decoder.sample_rate().get()) / f64::from(frames_per_window);
     let samples_per_window = frames_per_window as usize * usize::from(decoder.channels().get());
-    let mut energy = Vec::new();
-    let mut samples = decoder.into_iter().take(samples_per_window * 6_000);
-    loop {
+    let mut samples = decoder.into_iter();
+    let windows = std::iter::from_fn(|| {
         let mut sum = 0.0;
         for _ in 0..samples_per_window {
-            let Some(sample) = samples.next() else {
-                return tempo(&energy, windows_per_second);
-            };
+            let sample = samples.next()?;
             sum += f64::from(sample).powi(2);
         }
-        energy.push((1.0 + 100.0 * (sum / samples_per_window as f64).sqrt()).ln());
+        Some((1.0 + 100.0 * (sum / samples_per_window as f64).sqrt()).ln())
+    });
+    tempo_across_passages(windows, windows_per_second)
+}
+
+fn tempo_across_passages(
+    windows: impl Iterator<Item = f64>,
+    windows_per_second: f64,
+) -> Option<f64> {
+    const INITIAL_WINDOWS: usize = 6_000; // About one minute.
+    const PASSAGE_WINDOWS: usize = 2_000; // About twenty seconds.
+    const MAX_SPREAD_BPM: f64 = 3.0;
+
+    let mut windows = windows.fuse();
+    let mut energy: Vec<_> = windows.by_ref().take(INITIAL_WINDOWS).collect();
+    if let Some(bpm) = tempo(&energy, windows_per_second) {
+        return Some(bpm);
     }
+
+    // Try independent passages from the first two minutes when the opening is inconclusive.
+    energy.extend(windows.take(INITIAL_WINDOWS));
+    let mut estimates: Vec<_> = energy
+        .chunks(PASSAGE_WINDOWS)
+        .filter_map(|passage| tempo(passage, windows_per_second))
+        .collect();
+    estimates.sort_by(f64::total_cmp);
+    let agreeing = (0..estimates.len())
+        .map(|start| {
+            let candidates = &estimates[start..];
+            let count = candidates
+                .iter()
+                .take_while(|&&bpm| bpm - candidates[0] <= MAX_SPREAD_BPM)
+                .count();
+            &candidates[..count]
+        })
+        .max_by_key(|passage| passage.len())?;
+    // Reject isolated estimates and equally plausible alternatives (including half/double tempo).
+    if agreeing.len() < 2 || agreeing.len() <= estimates.len() / 2 {
+        return None;
+    }
+    let bpm = agreeing.iter().sum::<f64>() / agreeing.len() as f64;
+    Some((bpm * 10.0).round() / 10.0)
 }
 
 fn tempo(energy: &[f64], windows_per_second: f64) -> Option<f64> {
@@ -542,8 +631,9 @@ pub struct Playing {
     pub player: Player,
     pub duration: Option<Duration>,
     pub(crate) speed: u8,
+    pub(crate) initial_position: Duration,
     start: Duration,
-    range: Option<Range<Duration>>,
+    pub(crate) range: Option<Range<Duration>>,
 }
 
 impl Playing {
@@ -685,20 +775,24 @@ impl Playback {
         settings: &Settings,
         mode: PlaybackMode,
         range: Option<Range<Duration>>,
-        audio: crate::catalog::TrackAudio,
+        playback: crate::catalog::TrackPlayback,
     ) -> Result<(), Box<dyn Error>> {
-        let speed = audio.speed;
+        let speed = playback.audio.speed;
         let component = match mode {
             PlaybackMode::Preview => "audio.preview",
             PlaybackMode::Broadcast => "audio.broadcast",
         };
-        let decoder = decoder_at(&path, Duration::ZERO, range.as_ref()).inspect_err(|error| {
-            diagnostics::failure(component, "Could not open or decode audio file", error.as_ref());
-        })?;
-        let trimmed_duration = range.as_ref().map(|range| range.end - range.start);
-        let duration = trimmed_duration.or_else(|| decoder.total_duration());
-        let host = cpal::default_host();
         let lang = settings.language();
+        let PlaybackSource {
+            decoder,
+            duration,
+            range,
+            start,
+        } = PlaybackSource::open(&path, playback.start_ms, playback.end_ms, range, lang)
+            .inspect_err(|error| {
+                diagnostics::failure(component, "Could not prepare audio file", error.as_ref());
+            })?;
+        let host = cpal::default_host();
         let (device, id) = match settings.audio_output(mode) {
             Some(selected) => {
                 let output = selected.parse::<DeviceId>().ok().and_then(|id| {
@@ -738,13 +832,13 @@ impl Playback {
             }
         };
         self.equalizer = Some(Equalizer::for_playback(
-            audio.gains,
+            playback.audio.gains,
             matches!(mode, PlaybackMode::Broadcast).then(|| settings.broadcast_eq()),
         ));
         let player = queued_player(
             output.sink.mixer(),
             decoder,
-            trimmed_duration,
+            range.as_ref().map(|range| (range.end - range.start) - start),
             self.equalizer.as_ref(),
             speed,
         );
@@ -756,7 +850,8 @@ impl Playback {
                 player,
                 duration,
                 speed,
-                start: Duration::ZERO,
+                initial_position: start,
+                start,
                 range,
             })
             .player
@@ -765,18 +860,68 @@ impl Playback {
     }
 }
 
+struct PlaybackSource {
+    decoder: Decoder<io::BufReader<File>>,
+    duration: Option<Duration>,
+    range: Option<Range<Duration>>,
+    start: Duration,
+}
+
+impl PlaybackSource {
+    fn open(
+        path: &Path,
+        start_ms: u32,
+        end_ms: Option<u32>,
+        range: Option<Range<Duration>>,
+        lang: crate::i18n::Language,
+    ) -> Result<Self, Box<dyn Error>> {
+        let decoder = Decoder::try_from(File::open(path)?)?;
+        let file_duration = decoder.total_duration();
+        validate_playback_times(start_ms, end_ms, file_duration, lang)?;
+        let cue = Duration::from_millis(u64::from(start_ms));
+        // Honor an explicit cue even if silence trimming would remove it.
+        let range = range.filter(|range| cue.is_zero() || range.contains(&cue));
+        let range = if let Some(end_ms) = end_ms {
+            let end = Duration::from_millis(u64::from(end_ms));
+            let offset = range
+                .filter(|range| range.start < end)
+                .map_or(Duration::ZERO, |range| range.start);
+            Some(offset..end)
+        } else {
+            range
+        };
+        let offset = range.as_ref().map_or(Duration::ZERO, |range| range.start);
+        let start = cue.saturating_sub(offset);
+        let trimmed_duration = range.as_ref().map(|range| range.end - range.start);
+        Ok(Self {
+            decoder: seek_decoder(decoder, path, offset + start)?,
+            duration: trimmed_duration.or(file_duration),
+            range,
+            start,
+        })
+    }
+}
+
 fn decoder_at(
     path: &Path,
     position: Duration,
     range: Option<&Range<Duration>>,
 ) -> Result<Decoder<io::BufReader<File>>, Box<dyn Error>> {
-    let mut decoder = Decoder::try_from(File::open(path)?)?;
+    let decoder = Decoder::try_from(File::open(path)?)?;
     let offset = range.map_or(position, |range| range.start + position);
+    seek_decoder(decoder, path, offset)
+}
+
+fn seek_decoder(
+    mut decoder: Decoder<io::BufReader<File>>,
+    path: &Path,
+    offset: Duration,
+) -> Result<Decoder<io::BufReader<File>>, Box<dyn Error>> {
     if !offset.is_zero() && decoder.try_seek(offset).is_err() {
         // Some formats can be decoded sequentially but do not support seeking.
         decoder = Decoder::try_from(File::open(path)?)?;
         let frames = (offset.as_secs_f64() * f64::from(decoder.sample_rate().get())).round();
-        let samples = frames as usize * usize::from(decoder.channels().get());
+        let samples = (frames as usize).saturating_mul(usize::from(decoder.channels().get()));
         if let Some(last) = samples.checked_sub(1) {
             decoder.nth(last);
         }
@@ -855,6 +1000,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bpm_falls_back_to_agreeing_passages_after_an_inconclusive_opening() {
+        let opening = vec![0.0; 6_000];
+        let late_clicks = (0..4_000).map(|window| if window % 50 == 10 { 1.0 } else { 0.0 });
+
+        assert_eq!(tempo(&opening, 100.0), None);
+        assert_eq!(
+            tempo_across_passages(opening.into_iter().chain(late_clicks), 100.0),
+            Some(120.0)
+        );
+    }
+
+    #[test]
+    fn bpm_fallback_requires_confirming_evidence() {
+        let opening = vec![0.0; 6_000];
+        let clicks =
+            |period| (0..2_000).map(move |window| if window % period == 10 { 1.0 } else { 0.0 });
+        assert_eq!(
+            tempo_across_passages(opening.iter().copied().chain(clicks(50)), 100.0),
+            None
+        );
+        assert_eq!(
+            tempo_across_passages(
+                opening.into_iter().chain(clicks(50)).chain(clicks(80)),
+                100.0
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn waveform_preserves_peaks_and_order_when_compacting_stereo_audio() {
         use rodio::buffer::SamplesBuffer;
 
@@ -887,6 +1062,7 @@ mod tests {
                 player,
                 duration: Some(duration),
                 speed,
+                initial_position: Duration::ZERO,
                 start: Duration::ZERO,
                 range: None,
             };
@@ -937,10 +1113,10 @@ mod tests {
         file.write_all(&[0; 8000]).unwrap();
 
         let cancelled = AtomicBool::new(false);
-        let full = analyze_track(file.path(), false, &cancelled).unwrap();
+        let full = analyze_track(file.path(), false, None, &cancelled).unwrap();
         assert!(full.range.is_none());
         assert_eq!(full.peaks[10], 0.0);
-        let trimmed = analyze_track(file.path(), true, &cancelled).unwrap();
+        let trimmed = analyze_track(file.path(), true, None, &cancelled).unwrap();
         let range = trimmed.range.unwrap();
         assert_eq!(
             range,
@@ -957,6 +1133,7 @@ mod tests {
             player: Player::connect_new(&mixer),
             duration: Some(range.end - range.start),
             speed: NORMAL_SPEED,
+            initial_position: Duration::ZERO,
             start: Duration::ZERO,
             range: Some(range),
         };
@@ -1009,6 +1186,7 @@ mod tests {
             player,
             duration: Some(Duration::from_secs(2)),
             speed: NORMAL_SPEED,
+            initial_position: Duration::ZERO,
             start: Duration::ZERO,
             range: None,
         });
@@ -1057,6 +1235,7 @@ mod tests {
                 player,
                 duration: None,
                 speed: NORMAL_SPEED,
+                initial_position: Duration::ZERO,
                 start: Duration::ZERO,
                 range: None,
             },
@@ -1171,6 +1350,7 @@ mod tests {
                 player,
                 duration: None,
                 speed: NORMAL_SPEED,
+                initial_position: Duration::ZERO,
                 start: Duration::ZERO,
                 range: None,
             },
@@ -1217,7 +1397,7 @@ mod tests {
         let (_, settings) = catalog::open(&db_path).unwrap();
         let audio_path = directory.path().join("preview.wav");
         settings
-            .set_track_audio(1, catalog::TrackAudio { speed: 104, ..Default::default() })
+            .set_track_audio(1, catalog::TrackAudio { speed: 104, ..Default::default() }, None)
             .unwrap();
         let app_path = db_path.clone();
         let mut runtime = rune::App::new(ui::spec())
@@ -1245,6 +1425,7 @@ mod tests {
                     player,
                     duration: None,
                     speed,
+                    initial_position: Duration::ZERO,
                     start: Duration::ZERO,
                     range: None,
                 },
@@ -1334,6 +1515,7 @@ mod tests {
                         player,
                         duration: Some(Duration::from_secs(180)),
                         speed: NORMAL_SPEED,
+                        initial_position: Duration::ZERO,
                         start: Duration::ZERO,
                         range: None,
                     },
@@ -1427,6 +1609,7 @@ mod tests {
             player: broadcast_player,
             duration: None,
             speed: NORMAL_SPEED,
+            initial_position: Duration::ZERO,
             start: Duration::ZERO,
             range: None,
         });
@@ -1463,6 +1646,7 @@ mod tests {
                 player: preview_player,
                 duration: None,
                 speed: NORMAL_SPEED,
+                initial_position: Duration::ZERO,
                 start: Duration::ZERO,
                 range: None,
             },
@@ -1507,6 +1691,7 @@ mod tests {
             player,
             duration: None,
             speed: NORMAL_SPEED,
+            initial_position: Duration::ZERO,
             start: Duration::ZERO,
             range: None,
         });
@@ -1552,6 +1737,7 @@ mod tests {
             player,
             duration: None,
             speed: NORMAL_SPEED,
+            initial_position: Duration::ZERO,
             start: Duration::ZERO,
             range: None,
         });
@@ -1600,7 +1786,8 @@ mod tests {
             player,
             duration: None,
             speed: NORMAL_SPEED,
-            start: Duration::from_secs(30),
+            initial_position: Duration::from_secs(10),
+            start: Duration::from_secs(40),
             range: None,
         });
         queue.transport = Transport::Playing {
@@ -1620,13 +1807,13 @@ mod tests {
         ));
 
         queue.toggle_auto_cortina(&settings);
-        queue.playback.playing.as_mut().unwrap().start = Duration::from_secs(29);
+        queue.playback.playing.as_mut().unwrap().start = Duration::from_secs(39);
         queue.poll(&settings, now, &mut tx);
         assert!(matches!(
             queue.transport,
             Transport::Playing { fade: None, .. }
         ));
-        queue.playback.playing.as_mut().unwrap().start = Duration::from_secs(30);
+        queue.playback.playing.as_mut().unwrap().start = Duration::from_secs(40);
         queue.poll(&settings, now, &mut tx);
         queue.poll(&settings, now + Duration::from_millis(1500), &mut tx);
         assert_eq!(
@@ -1634,7 +1821,7 @@ mod tests {
             0.2
         );
 
-        queue.playback.playing.as_mut().unwrap().start = Duration::from_secs(29);
+        queue.playback.playing.as_mut().unwrap().start = Duration::from_secs(39);
         queue.poll(&settings, now + Duration::from_secs(2), &mut tx);
         assert!(matches!(
             queue.transport,
@@ -1645,7 +1832,7 @@ mod tests {
             0.4
         );
 
-        queue.playback.playing.as_mut().unwrap().start = Duration::from_secs(30);
+        queue.playback.playing.as_mut().unwrap().start = Duration::from_secs(40);
         queue.poll(&settings, now + Duration::from_secs(3), &mut tx);
         queue.poll(&settings, now + Duration::from_secs(6), &mut tx);
         assert!(queue.entries[0].played);
@@ -1666,6 +1853,39 @@ mod tests {
         file.write_all(&[0; 16_000]).unwrap();
         file.write_all(&[0, 64].repeat(8000)).unwrap();
         let second_half = Duration::from_millis(1500);
+        let mut source =
+            PlaybackSource::open(file.path(), 1500, None, None, Language::English).unwrap();
+        assert_eq!(source.start, second_half);
+        assert_eq!(source.duration, Some(Duration::from_secs(2)));
+        assert!(source.decoder.next().unwrap() > 0.49);
+
+        let range = Duration::from_secs(1)..Duration::from_secs(2);
+        let mut source =
+            PlaybackSource::open(file.path(), 1500, None, Some(range.clone()), Language::English)
+                .unwrap();
+        assert_eq!(source.start, Duration::from_millis(500));
+        assert_eq!(source.duration, Some(Duration::from_secs(1)));
+        assert!(source.decoder.next().unwrap() > 0.49);
+
+        let source =
+            PlaybackSource::open(file.path(), 500, None, Some(range), Language::English).unwrap();
+        assert_eq!(source.start, Duration::from_millis(500));
+        assert!(source.range.is_none());
+        assert!(PlaybackSource::open(file.path(), 2000, None, None, Language::English).is_err());
+
+        let end = Duration::from_millis(1750);
+        let source =
+            PlaybackSource::open(file.path(), 1500, Some(1750), None, Language::English).unwrap();
+        assert_eq!(source.range, Some(Duration::ZERO..end));
+        assert_eq!(source.start, second_half);
+        assert_eq!(source.duration, Some(end));
+        assert!(
+            PlaybackSource::open(file.path(), 1500, Some(1500), None, Language::English).is_err()
+        );
+        assert!(
+            PlaybackSource::open(file.path(), 1500, Some(2001), None, Language::English).is_err()
+        );
+
         let (mixer, mut samples) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(8000));
         let mut playing = Playing {
             title: "Seek test".into(),
@@ -1673,6 +1893,7 @@ mod tests {
             player: Player::connect_new(&mixer),
             duration: Some(Duration::from_secs(2)),
             speed: NORMAL_SPEED,
+            initial_position: Duration::ZERO,
             start: Duration::ZERO,
             range: None,
         };

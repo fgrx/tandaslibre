@@ -3,8 +3,9 @@ use crate::{
     catalog::{PlaybackMode, Settings},
     diagnostics,
     i18n::Language,
-    playlist_import::{self, PastSet},
+    playlist_import::{self, PastOrchestras, PastSet},
     playlists,
+    track_color::TrackColor,
     ui::DragViewport,
 };
 use rune::{Tx, Waker};
@@ -43,6 +44,7 @@ pub(crate) struct Entry {
     pub orchestra_name: String,
     pub musical_type_id: i64,
     pub musical_type: String,
+    pub color: Option<TrackColor>,
     pub artist: Option<String>,
     pub rating: Option<u8>,
     pub path: Option<PathBuf>,
@@ -171,7 +173,13 @@ impl History {
         self.loading.is_some()
     }
 
-    pub fn load(&mut self, paths: Vec<PathBuf>, lang: Language, waker: Option<Waker>) {
+    pub fn load(
+        &mut self,
+        paths: Vec<PathBuf>,
+        lang: Language,
+        orchestras: PastOrchestras,
+        waker: Option<Waker>,
+    ) {
         if paths.is_empty() || self.is_loading() {
             return;
         }
@@ -185,7 +193,7 @@ impl History {
                     errors: Vec::new(),
                 };
                 for path in paths {
-                    match playlist_import::read_past_set(&path, lang) {
+                    match playlist_import::read_past_set(&path, lang, &orchestras) {
                         Ok(set) => result.sets.push((path, set)),
                         Err(error) => result.errors.push(format!("{} : {error}", path.display())),
                     }
@@ -271,7 +279,12 @@ struct WaveformJob {
 }
 
 impl Waveform {
-    fn start(path: &Path, trim_silence: bool, waker: Option<Waker>) -> Self {
+    fn start(
+        path: &Path,
+        trim_silence: bool,
+        range: Option<Range<Duration>>,
+        waker: Option<Waker>,
+    ) -> Self {
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
         let worker_path = path.to_owned();
@@ -279,7 +292,8 @@ impl Waveform {
         let worker = thread::Builder::new()
             .name("broadcast-waveform".into())
             .spawn(move || {
-                let result = audio::analyze_track(&worker_path, trim_silence, &worker_cancelled);
+                let result =
+                    audio::analyze_track(&worker_path, trim_silence, range, &worker_cancelled);
                 if !worker_cancelled.load(Ordering::Relaxed) && sender.send(result).is_ok() {
                     if let Some(wake) = waker {
                         wake();
@@ -373,7 +387,7 @@ impl Broadcast {
             }
             let waveform = self
                 .waveform
-                .get_or_insert_with(|| Waveform::start(path, true, waker.cloned()));
+                .get_or_insert_with(|| Waveform::start(path, true, None, waker.cloned()));
             waveform.poll();
             if waveform.analysis.is_some() {
                 // The worker wakes the app on completion; also allow polling without a waker.
@@ -402,7 +416,8 @@ impl Broadcast {
             .as_ref()
             .map(|waveform| waveform.path.as_path());
         if previous_path != next_path {
-            self.next_waveform = next_path.map(|path| Waveform::start(path, true, waker.cloned()));
+            self.next_waveform =
+                next_path.map(|path| Waveform::start(path, true, None, waker.cloned()));
         }
 
         let Some(playing) = &self.playback.playing else {
@@ -413,7 +428,12 @@ impl Broadcast {
             .as_ref()
             .is_none_or(|waveform| waveform.path != playing.path)
         {
-            self.waveform = Some(Waveform::start(&playing.path, false, waker.cloned()));
+            self.waveform = Some(Waveform::start(
+                &playing.path,
+                false,
+                playing.range.clone(),
+                waker.cloned(),
+            ));
             return true;
         }
         self.waveform.as_mut().is_some_and(Waveform::poll)
@@ -912,7 +932,8 @@ impl Broadcast {
                 };
                 let position = playing.position();
                 let auto_due = self.auto_cortina
-                    && position >= Duration::from_secs(u64::from(self.seconds[2]))
+                    && position.saturating_sub(playing.initial_position)
+                        >= Duration::from_secs(u64::from(self.seconds[2]))
                     && self
                         .entries
                         .iter()
@@ -1059,11 +1080,18 @@ impl Broadcast {
         self.error = None;
         let result = match path {
             Some(path) => settings
-                .track_audio(track)
+                .track_playback(track)
                 .map_err(Into::into)
-                .and_then(|mut audio| {
-                    audio.speed = entry.speed;
-                    self.playback.play(label.clone(), path, settings, mode, range, audio)
+                .and_then(|mut playback| {
+                    playback.audio.speed = entry.speed;
+                    self.playback.play(
+                        label.clone(),
+                        path,
+                        settings,
+                        mode,
+                        range.clone(),
+                        playback,
+                    )
                 }),
             None => {
                 diagnostics::error("audio.broadcast", "Queue entry has no audio file");
@@ -1084,7 +1112,12 @@ impl Broadcast {
                 if self.pending_removal == Some(Removal::Track(id)) {
                     self.pending_removal = None;
                 }
-                self.elapsed = 0;
+                if let Some(playing) = &self.playback.playing {
+                    if playing.range != range {
+                        self.waveform = None;
+                    }
+                    self.elapsed = playing.initial_position.as_secs();
+                }
                 self.scrub_position = None;
                 if let Err(error) = settings.db.execute(
                     "UPDATE tracks SET play_count = play_count + 1, last_played_at = CURRENT_TIMESTAMP
@@ -1139,7 +1172,7 @@ pub(crate) fn read_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
                  pt.broadcast_played, t.artist,
                  CASE WHEN pt.has_broadcast_speed_override THEN pt.broadcast_speed ELSE t.playback_speed END,
                  t.rating, (t.eq_bass != 0 OR t.eq_mid != 0 OR t.eq_treble != 0 OR t.playback_speed != 100),
-                  o.id, o.name, ty.id, ty.name, pt.broadcast_tanda_start
+                   o.id, o.name, ty.id, ty.name, pt.broadcast_tanda_start, t.display_color
          FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id
          JOIN tracks t ON t.id = pt.track_id JOIN orchestras o ON o.id = t.primary_orchestra_id
          JOIN musical_types ty ON ty.id = t.musical_type_id
@@ -1155,6 +1188,7 @@ pub(crate) fn read_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
             orchestra_name: row.get(12)?,
             musical_type_id: row.get(13)?,
             musical_type: row.get(14)?,
+            color: TrackColor::from_id(row.get::<_, Option<String>>(16)?.as_deref()),
             path: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
              cortina: row.get(5)?,
              tanda_start: row.get(15)?,

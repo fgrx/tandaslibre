@@ -33,6 +33,7 @@ pub(crate) struct Folder {
     pub id: i64,
     pub name: String,
     pub is_cortina: bool,
+    pub parent: Option<i64>,
 }
 
 #[derive(Default)]
@@ -55,6 +56,7 @@ pub(crate) enum Edit<'a> {
         description: Option<&'a str>,
         track: Option<i64>,
         is_cortina: bool,
+        folder: Option<i64>,
     },
     UpdatePlaylist {
         playlist: i64,
@@ -64,6 +66,7 @@ pub(crate) enum Edit<'a> {
     CreateFolder {
         name: &'a str,
         is_cortina: bool,
+        parent: Option<i64>,
     },
     RenameFolder {
         folder: i64,
@@ -191,13 +194,15 @@ impl Playlists {
             .collect::<rusqlite::Result<_>>()?;
         let folders = db
             .prepare(
-                "SELECT id, name, is_cortina FROM playlist_folders ORDER BY name COLLATE NOCASE, id",
+                "SELECT id, name, is_cortina, parent_id FROM playlist_folders
+                 ORDER BY name COLLATE NOCASE, id",
             )?
             .query_map([], |row| {
                 Ok(Folder {
                     id: row.get(0)?,
                     name: row.get(1)?,
                     is_cortina: row.get(2)?,
+                    parent: row.get(3)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -497,9 +502,11 @@ pub(crate) fn save_broadcast_track(
     let id = db.query_row(
         "INSERT INTO tracks (title, date, musical_type_id, rating, primary_orchestra_id,
                              bpm, file_path, is_local, is_user_track, artist, is_cortina,
-                             genre, comments)
+                               genre, comments, display_color, playback_start_ms, playback_end_ms)
          SELECT title, date, musical_type_id, rating, primary_orchestra_id,
-                bpm, ?2, 1, 1, artist, is_cortina, genre, comments FROM tracks WHERE id = ?1
+                   bpm, ?2, 1, 1, artist, is_cortina, genre, comments, display_color,
+                   playback_start_ms, playback_end_ms
+          FROM tracks WHERE id = ?1
          RETURNING id",
         params![entry.track, file],
         |row| row.get::<_, i64>(0),
@@ -634,8 +641,15 @@ impl Settings {
                 description,
                 track,
                 is_cortina,
+                folder,
             } => {
                 let playlist = create_playlist(&tx, name, description, is_cortina)?;
+                if let Some(folder) = folder {
+                    tx.execute(
+                        "INSERT INTO playlist_folder_playlists (folder_id, playlist_id) VALUES (?1, ?2)",
+                        params![folder, playlist],
+                    )?;
+                }
                 if let Some(track) = track {
                     if add_track(&tx, playlist, track)? == 0 {
                         return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -656,11 +670,21 @@ impl Settings {
                 )?;
                 None
             }
-            Edit::CreateFolder { name, is_cortina } => {
-                tx.execute(
-                    "INSERT INTO playlist_folders (name, is_cortina) VALUES (?1, ?2)",
-                    params![name, is_cortina],
+            Edit::CreateFolder {
+                name,
+                is_cortina,
+                parent,
+            } => {
+                let inserted = tx.execute(
+                    "INSERT INTO playlist_folders (name, is_cortina, parent_id)
+                     SELECT ?1, ?2, ?3 WHERE ?3 IS NULL OR EXISTS (
+                         SELECT 1 FROM playlist_folders WHERE id = ?3 AND is_cortina = ?2
+                     )",
+                    params![name, is_cortina, parent],
                 )?;
+                if inserted == 0 {
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                }
                 None
             }
             Edit::RenameFolder { folder, name } => {
@@ -671,6 +695,23 @@ impl Settings {
                 None
             }
             Edit::DeleteFolder(folder) => {
+                tx.execute(
+                    "UPDATE playlist_folders
+                     SET parent_id = (SELECT parent_id FROM playlist_folders WHERE id = ?1)
+                     WHERE parent_id = ?1",
+                    [folder],
+                )?;
+                // Playlists already filed elsewhere keep those memberships.
+                tx.execute(
+                    "INSERT INTO playlist_folder_playlists (folder_id, playlist_id)
+                     SELECT f.parent_id, member.playlist_id
+                     FROM playlist_folders f JOIN playlist_folder_playlists member ON member.folder_id = f.id
+                     WHERE f.id = ?1 AND f.parent_id IS NOT NULL AND NOT EXISTS (
+                         SELECT 1 FROM playlist_folder_playlists other
+                         WHERE other.playlist_id = member.playlist_id AND other.folder_id != f.id
+                     )",
+                    [folder],
+                )?;
                 tx.execute("DELETE FROM playlist_folders WHERE id = ?1", [folder])?;
                 None
             }
@@ -1045,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn importing_into_cortinas_preserves_existing_types_and_sets_new_tracks_to_other() {
+    fn importing_into_cortinas_sets_existing_and_new_tracks_to_other() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("music.sqlite");
         fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
@@ -1097,10 +1138,10 @@ mod tests {
         assert_eq!(playlist.tracks.len(), 3);
         assert_eq!(playlist.tracks[0].track, 1);
         assert_eq!(playlist.tracks[1].track, 2);
-        for (entry, track_type) in playlist.tracks.iter().zip(["Tango", "Milonga", "Other"]) {
+        for entry in &playlist.tracks {
             let track = result.tracks.iter().find(|track| track.id == entry.track).unwrap();
             assert!(track.is_cortina);
-            assert_eq!(track.track_type, track_type);
+            assert_eq!(track.track_type, library::OTHER_TYPE);
         }
 
         let issues = crate::library_repair::check(&database).unwrap();

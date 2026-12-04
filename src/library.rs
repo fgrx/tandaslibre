@@ -16,11 +16,13 @@ pub(crate) const OTHER_TYPE: &str = "Other";
 pub(crate) const TANGO_TYPE: &str = "Tango";
 
 pub(crate) fn mark_imported_cortina(db: &Connection, id: i64) -> rusqlite::Result<()> {
+    let other = named_id(db, "musical_types", OTHER_TYPE)?;
     db.prepare_cached(
-        "UPDATE tracks SET is_local = 1, is_cortina = 1
-         WHERE id = ?1 AND is_user_track = 1 AND (is_local = 0 OR is_cortina = 0)",
+        "UPDATE tracks SET is_local = 1, is_cortina = 1, musical_type_id = ?2
+         WHERE id = ?1 AND is_user_track = 1
+           AND (is_local = 0 OR is_cortina = 0 OR musical_type_id IS NOT ?2)",
     )?
-    .execute([id])?;
+    .execute(params![id, other])?;
     Ok(())
 }
 
@@ -114,6 +116,72 @@ pub fn scan(
             report.marked_local += tx
                 .prepare_cached("UPDATE tracks SET is_local = 1 WHERE id = ?1 AND is_local = 0")?
                 .execute([id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(report)
+}
+
+#[derive(Default)]
+pub(crate) struct BpmScanReport {
+    pub tagged: usize,
+    pub estimated: usize,
+    pub skipped: usize,
+}
+
+#[derive(Clone, Copy)]
+enum FileBpm {
+    Tagged(f64),
+    Estimated(f64),
+}
+
+pub(crate) fn scan_bpms(
+    database: &Path,
+    mut progress: impl FnMut(usize, usize),
+) -> rusqlite::Result<BpmScanReport> {
+    let mut db = catalog::connect(database)?;
+    let tracks = named_ids(
+        &db,
+        "SELECT id, file_path FROM tracks
+         WHERE file_path IS NOT NULL AND trim(file_path) != '' ORDER BY id",
+        [],
+    )?;
+    let total = tracks.len();
+    progress(0, total);
+    let mut by_path = HashMap::new();
+    for (index, (_, path)) in tracks.iter().enumerate() {
+        by_path.entry(path.as_str()).or_insert_with(|| {
+            let path = Path::new(path);
+            if !path.is_file() {
+                return None;
+            }
+            audio::track_tags(path)
+                .bpm
+                .map(FileBpm::Tagged)
+                .or_else(|| audio::estimate_bpm(path).map(FileBpm::Estimated))
+        });
+        progress(index + 1, total);
+    }
+
+    // Decode without a write lock, then save only for tracks still linked to the scanned file.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut report = BpmScanReport::default();
+    {
+        let mut update = tx.prepare("UPDATE tracks SET bpm = ?3 WHERE id = ?1 AND file_path = ?2")?;
+        for (id, path) in &tracks {
+            let (bpm, count) = match by_path[path.as_str()] {
+                Some(FileBpm::Tagged(bpm)) => (bpm, &mut report.tagged),
+                Some(FileBpm::Estimated(bpm)) => (bpm, &mut report.estimated),
+                None => {
+                    report.skipped += 1;
+                    continue;
+                }
+            };
+            if update.execute(params![id, path, bpm])? == 1 {
+                *count += 1;
+            } else {
+                report.skipped += 1;
+            }
         }
     }
     tx.commit()?;
@@ -649,6 +717,80 @@ mod tests {
     use super::*;
     use std::{fs, io::Write};
 
+    fn write_click_track(mut wave: impl Write) {
+        // Ten seconds of 8 kHz mono PCM with a click every half-second.
+        wave.write_all(b"RIFF").unwrap();
+        wave.write_all(&160_036_u32.to_le_bytes()).unwrap();
+        wave.write_all(b"WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data")
+            .unwrap();
+        wave.write_all(&160_000_u32.to_le_bytes()).unwrap();
+        let mut beat = [0; 8000];
+        for sample in beat[..160].chunks_exact_mut(2) {
+            sample.copy_from_slice(&16_000_i16.to_le_bytes());
+        }
+        wave.write_all(&beat.repeat(20)).unwrap();
+    }
+
+    #[test]
+    fn bpm_scan_prefers_tags_and_preserves_values_when_no_bpm_can_be_found() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("catalog.sqlite");
+        let db = Connection::open(&database).unwrap();
+        db.execute_batch("CREATE TABLE tracks (id INTEGER PRIMARY KEY, file_path TEXT, bpm REAL)")
+            .unwrap();
+        let tagged = temp.path().join("tagged.wav");
+        let invalid_tag = temp.path().join("invalid-tag.wav");
+        for (path, value) in [(&tagged, b"93.5"), (&invalid_tag, b"oops")] {
+            let mut file = fs::File::create(path).unwrap();
+            file.write_all(b"ID3\x03\0\0\0\0\0\x0fTBPM\0\0\0\x05\0\0\0").unwrap();
+            file.write_all(value).unwrap();
+            write_click_track(file);
+        }
+        let untagged = temp.path().join("untagged.wav");
+        write_click_track(fs::File::create(&untagged).unwrap());
+        let unreadable = temp.path().join("unreadable.wav");
+        fs::write(&unreadable, b"not audio").unwrap();
+        let missing = temp.path().join("missing.wav");
+        for (id, path, bpm) in [
+            (1, Some(&tagged), Some(88.0)),
+            (2, Some(&invalid_tag), None),
+            (3, Some(&untagged), Some(91.0)),
+            (4, Some(&missing), Some(92.0)),
+            (5, Some(&unreadable), Some(94.0)),
+            (6, None, Some(99.0)),
+            (7, Some(&tagged), Some(77.0)),
+        ] {
+            db.execute(
+                "INSERT INTO tracks VALUES (?1, ?2, ?3)",
+                params![id, path.and_then(|path| path.to_str()), bpm],
+            )
+            .unwrap();
+        }
+
+        let mut steps = Vec::new();
+        let report = scan_bpms(&database, |done, total| {
+            steps.push((done, total));
+            if done == total {
+                db.execute("UPDATE tracks SET file_path = NULL WHERE id = 7", [])
+                    .unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!((report.tagged, report.estimated, report.skipped), (1, 2, 3));
+        assert_eq!(steps, (0..=6).map(|done| (done, 6)).collect::<Vec<_>>());
+        let bpms: Vec<f64> = db
+            .prepare("SELECT bpm FROM tracks ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(bpms[0], 93.5);
+        assert!((bpms[1] - 120.0).abs() < 1.0);
+        assert!((bpms[2] - 120.0).abs() < 1.0);
+        assert_eq!(bpms[3..], [92.0, 94.0, 99.0, 77.0]);
+    }
+
     #[test]
     fn imports_a_library_and_only_marks_unambiguous_catalog_recordings() {
         let temp = tempfile::tempdir().unwrap();
@@ -674,19 +816,7 @@ mod tests {
         ] {
             fs::write(path, []).unwrap();
         }
-        // Ten seconds of 8 kHz mono PCM with a click every half-second.
-        let mut wave = fs::File::create(album.join("01 - La Cumparsita (1943).wav")).unwrap();
-        wave.write_all(b"RIFF").unwrap();
-        wave.write_all(&160_036_u32.to_le_bytes()).unwrap();
-        wave.write_all(b"WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data")
-            .unwrap();
-        wave.write_all(&160_000_u32.to_le_bytes()).unwrap();
-        let mut beat = [0; 8000];
-        for sample in beat[..160].chunks_exact_mut(2) {
-            sample.copy_from_slice(&16_000_i16.to_le_bytes());
-        }
-        wave.write_all(&beat.repeat(20)).unwrap();
-        drop(wave);
+        write_click_track(fs::File::create(album.join("01 - La Cumparsita (1943).wav")).unwrap());
 
         let report = scan(&database, &music, Language::English).unwrap();
         assert_eq!(

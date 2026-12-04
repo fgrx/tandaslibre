@@ -3,11 +3,12 @@ use crate::{
     i18n::Language,
     library::{named_id, UNKNOWN_ORCHESTRA},
     library_repair::{self, Fingerprint},
+    track_color::{self, TrackColor},
     ui::{self, App},
 };
 use rune::{col, row, text, El, FileDialogOptions, ScrollSpec, TextEdit, Tx};
 use crate::appearance::{Button, Role};
-use rune_kit::{ButtonVariant, Dialog, SelectAppearance, Switch, TextArea, TextInput};
+use rune_kit::{ButtonVariant, Dialog, Divider, SelectAppearance, Switch, TextArea, TextInput};
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::path::{Path, PathBuf};
 
@@ -151,6 +152,8 @@ pub(crate) struct TrackForm {
     bpm: TextEdit,
     original_bpm: Option<f64>,
     rating: Option<u8>,
+    color: Option<TrackColor>,
+    original_color: Option<TrackColor>,
     error: Option<String>,
 }
 
@@ -158,7 +161,7 @@ impl TrackForm {
     fn read(db: &Connection, id: i64) -> rusqlite::Result<Self> {
         let (mut form, orchestra_id) = db.query_row(
             "SELECT t.title, t.date, ty.name, o.id, t.bpm, t.rating, t.artist, t.is_cortina,
-                    t.genre, t.comments, t.file_path
+                    t.genre, t.comments, t.file_path, t.display_color
              FROM tracks t JOIN musical_types ty ON ty.id = t.musical_type_id
              LEFT JOIN orchestras o ON o.id = t.primary_orchestra_id
                 AND trim(o.name) != ?2 COLLATE NOCASE
@@ -169,6 +172,9 @@ impl TrackForm {
                 let date: Option<String> = row.get(1)?;
                 let bpm: Option<f64> = row.get(4)?;
                 let is_cortina = row.get(7)?;
+                let color = TrackColor::from_id(
+                    row.get::<_, Option<String>>(11)?.as_deref(),
+                );
                 let form = Self {
                     id,
                     file_path: row.get::<_, Option<String>>(10)?
@@ -192,6 +198,8 @@ impl TrackForm {
                     bpm: TextEdit::new(&bpm.map(ui::format_bpm).unwrap_or_default()),
                     original_bpm: bpm,
                     rating: row.get(5)?,
+                    color,
+                    original_color: color,
                     error: None,
                 };
                 Ok((form, row.get::<_, Option<i64>>(3)?))
@@ -272,7 +280,8 @@ impl TrackForm {
         if db.execute(
             "UPDATE tracks SET title = ?2, date = ?3, musical_type_id = ?4,
                 primary_orchestra_id = ?5, bpm = ?6, rating = ?7, artist = ?8, is_cortina = ?9,
-                genre = ?10, comments = ?11
+                 genre = ?10, comments = ?11,
+                  display_color = CASE WHEN ?12 THEN ?13 ELSE display_color END
              WHERE id = ?1 AND is_user_track = 1 AND is_local = 1",
             params![
                 id,
@@ -286,6 +295,8 @@ impl TrackForm {
                 self.is_cortina,
                 optional(&self.genre),
                 optional(&self.comments),
+                self.color != self.original_color,
+                self.color.map(|color| color.id),
             ],
         )? == 0
         {
@@ -735,11 +746,10 @@ fn save(app: &mut App) {
         return;
     };
     let result = (|| {
-        // Keep the stored precision when the rounded field is unchanged.
-        let bpm = if optional(&form.bpm) == form.original_bpm.map(ui::format_bpm).as_deref() {
-            form.original_bpm
+        let edited_bpm = if optional(&form.bpm) != form.original_bpm.map(ui::format_bpm).as_deref() {
+            Some(parse_bpm(&form.bpm, lang)?)
         } else {
-            parse_bpm(&form.bpm, lang)?
+            None
         };
         let replacement = form.replacement.as_deref().map(|path| {
             audio_file_path(path, lang).map(|name| (name, library_repair::fingerprint(path)))
@@ -747,12 +757,28 @@ fn save(app: &mut App) {
         let tx = settings
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // An unchanged field preserves the current value, including any background BPM update.
+        let bpm = match edited_bpm {
+            Some(bpm) => bpm,
+            None => tx.query_row("SELECT bpm FROM tracks WHERE id = ?1", [form.id], |row| {
+                row.get(0)
+            })?,
+        };
         if !form.is_cortina {
             check_can_unmark_cortina(&tx, form.id, lang)?;
         }
         validate_date(&tx, optional(&form.date), lang)?;
         let file_changed = replacement.is_some();
         if let Some((path, fingerprint)) = replacement {
+            let (start, end): (u32, Option<u32>) = tx.query_row(
+                "SELECT playback_start_ms, playback_end_ms FROM tracks WHERE id = ?1",
+                [form.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if start != 0 || end.is_some() {
+                let duration = crate::audio::track_duration(Path::new(path));
+                crate::audio::validate_playback_times(start, end, duration, lang)?;
+            }
             write_audio_file(&tx, form.id, form.file_path.as_deref(), path, fingerprint, lang)?;
         }
         form.finish_type_draft();
@@ -880,25 +906,65 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
     };
     let comments = lang.tr("Comments", "Commentaires", "Comentarios");
     let file_label = lang.tr("Audio file", "Fichier audio", "Archivo de audio");
-    let path = form.replacement.as_ref().or(form.file_path.as_ref());
-    let file_path = path.map_or_else(
-        || lang.tr("No file attached", "Aucun fichier associé", "Ningún archivo asociado").into(),
-        |path| path.display().to_string(),
-    );
+    let path = form.replacement.as_deref().or(form.file_path.as_deref());
+    let file_name =
+        path.map(|path| path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
+    let folder = path
+        .and_then(Path::parent)
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let mut file_details = col()
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(file_name.as_deref().unwrap_or_else(|| {
+                lang.tr("No file attached", "Aucun fichier associé", "Ningún archivo asociado")
+            }))
+            .font(kit.ty.ui)
+            .color(if path.is_some() {
+                kit.c.text_base
+            } else {
+                kit.c.text_muted
+            })
+            .truncate(),
+        )
+        .children(folder.map(|folder| {
+            text(folder.display().to_string())
+                .font(kit.ty.ui)
+                .color(kit.c.text_muted)
+                .truncate()
+        }));
+    if let Some(path) = path {
+        file_details = file_details.help(path.display().to_string());
+    }
     let fields = col()
         .w_full()
         .padding(FIELDS_PADDING)
-        .gap(10.0)
+        .gap(12.0)
+        .child(field(
+            "music-track-title",
+            lang.tr("Title", "Titre", "Título"),
+            "",
+            &form.title,
+            |s: &mut App| &mut s.music.track_form.as_mut().unwrap().title,
+        ))
         .child(
             row()
-                .gap(10.0)
+                .gap(16.0)
                 .items_center()
-                .child(field(
-                    "music-track-title",
-                    lang.tr("Title", "Titre", "Título"),
-                    "",
-                    &form.title,
-                    |s: &mut App| &mut s.music.track_form.as_mut().unwrap().title,
+                .child(track_color::picker(
+                    app,
+                    kit,
+                    "music-track-color",
+                    Some(form.color),
+                    |app, color| {
+                        if let Some(form) = &mut app.music.track_form {
+                            form.color = color;
+                        }
+                    },
+                    None,
+                    &mut select_layers,
                 ))
                 .child(
                     Switch::new(form.is_cortina)
@@ -920,29 +986,31 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
                         .key("music-track-cortina"),
                 ),
         )
+        .child(app.divider(kit, Divider::horizontal()))
         .child(
-            row()
-                .center_y()
-                .gap(10.0)
+            col()
+                .gap(4.0)
+                .child(text(file_label).font(kit.ty.ui_medium).color(kit.c.text_base))
                 .child(
-                    col().grow(1.0).min_w(0.0).gap(4.0)
-                        .child(text(file_label).font(kit.ty.ui_medium).color(kit.c.text_base))
+                    row()
+                        .items_center()
+                        .gap(12.0)
+                        .child(file_details)
                         .child(
-                            text(file_path)
-                                .font(kit.ty.body)
-                                .color(kit.c.text_muted)
-                                .wrap_anywhere(),
+                            Button::new(lang.tr(
+                                "Change file…",
+                                "Changer de fichier…",
+                                "Cambiar archivo…",
+                            ))
+                            .icon(&crate::audio_ui::FOLDER_ICON)
+                            .variant(ButtonVariant::Outline)
+                            .on_press_tx(pick_audio_file)
+                            .build(kit)
+                            .key("music-track-edit-change-file"),
                         ),
-                )
-                .child(
-                    Button::new(lang.tr("Change file…", "Changer de fichier…", "Cambiar archivo…"))
-                        .icon(&crate::audio_ui::FOLDER_ICON)
-                        .variant(ButtonVariant::Outline)
-                        .on_press_tx(pick_audio_file)
-                        .build(kit)
-                        .key("music-track-edit-change-file"),
                 ),
         )
+        .child(app.divider(kit, Divider::horizontal()))
         .child(
             row()
                 .gap(10.0)

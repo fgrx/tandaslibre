@@ -6,7 +6,7 @@ use crate::{
     tandas,
     ui::{self, App},
 };
-use rune::{col, el, icon, row, text, Cursor, El, Icon, Live, ScrollSpec};
+use rune::{col, el, icon, row, text, Cursor, El, Icon, Live, ScrollSpec, TextStyle};
 use crate::appearance::{IconButton, Role};
 use rune_kit::{ControlSize, Dialog, IconButtonVariant};
 
@@ -108,13 +108,13 @@ fn card(
     } else {
         "Cortina".to_owned()
     };
-    let background = if cortina {
-        app.broadcast_colors.cortina
-    } else {
-        app.palette().color(Role::Cards).unwrap_or(app.kit.c.layer_01)
-    };
+    let cortina_color = cortina
+        .then(|| app.track_color(None, &entries[0].musical_type, true))
+        .flatten();
+    let background = cortina_color
+        .unwrap_or_else(|| app.palette().color(Role::Cards).unwrap_or(app.kit.c.layer_01));
     let kit = &app.surface_kit(background);
-    let border = if cortina {
+    let border = if cortina_color.is_some() {
         app.broadcast_colors.cortina_border
     } else {
         kit.c.text_accent
@@ -167,7 +167,11 @@ fn card(
                 .min_w(0.0)
                 .child(
                     text(&title)
-                        .font(kit.ty.body_medium)
+                        .font(if tanda {
+                            TextStyle::new(18.0, 670.0)
+                        } else {
+                            kit.ty.body_medium
+                        })
                         .color(kit.c.text_base)
                         .wrap(),
                 )
@@ -195,19 +199,31 @@ fn card(
                 .build(kit)
                 .key("broadcast-save-tanda")
         }))
-        .children(tanda.then(|| {
-            let label = lang.tr("Remove tanda…", "Retirer la tanda…", "Quitar la tanda…");
+        .child({
+            let (label, removal, key) = if cortina {
+                (
+                    lang.tr("Remove cortina…", "Retirer la cortina…", "Quitar la cortina…"),
+                    Removal::Track(first),
+                    "broadcast-remove-cortina",
+                )
+            } else {
+                (
+                    lang.tr("Remove tanda…", "Retirer la tanda…", "Quitar la tanda…"),
+                    Removal::Tanda(first),
+                    "broadcast-remove-tanda",
+                )
+            };
             IconButton::new(&TRASH_ICON)
                 .variant(IconButtonVariant::Ghost)
                 .label(label)
                 .help(label)
                 .disabled(playing.is_some())
                 .on_press(move |app: &mut App| {
-                    app.audio.broadcast.pending_removal = Some(Removal::Tanda(first));
+                    app.audio.broadcast.pending_removal = Some(removal);
                 })
                 .build(kit)
-                .key("broadcast-remove-tanda")
-        }))
+                .key(key)
+        })
         .children(tanda.then(|| {
             let label = if collapsed {
                 lang.tr("Expand tanda", "Déplier la tanda", "Expandir la tanda")

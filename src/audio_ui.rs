@@ -32,6 +32,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod bpm;
+
 const PLAYERS: &str = "audio-players";
 const PLAYER_INSET: f32 = 10.0;
 const PREVIEW_ARTWORK_SIZE: f32 = 44.0;
@@ -78,6 +80,7 @@ pub struct AudioUi {
     pub(crate) waker: Option<Waker>,
     dialog: Option<AudioDialog>,
     scan: Option<LibraryScan>,
+    bpm_scan: bpm::Scan,
     pub(crate) repair: Repair,
     preview: Playback,
     preview_track: Option<PreviewTrack>,
@@ -142,6 +145,7 @@ enum AudioDialog {
         outputs: Result<Vec<OutputDevice>, rodio::cpal::DevicesError>,
         references: reference_ui::Panel,
         confirm_reset: bool,
+        confirm_bpm_scan: bool,
     },
     Searching(Search),
     Choose {
@@ -210,6 +214,7 @@ impl AudioUi {
                 outputs: audio::output_devices(),
                 references: reference_ui::Panel::default(),
                 confirm_reset: false,
+                confirm_bpm_scan: false,
             });
         }
         if let (Some(section), Some(panel)) = (section, self.reference_panel_mut()) {
@@ -417,6 +422,10 @@ impl AudioUi {
         });
         self.scan = Some(LibraryScan::Finished(result));
         true
+    }
+
+    pub(crate) fn poll_bpm_scan(&mut self, settings: &Settings, catalog: &mut Catalog) -> Option<bool> {
+        self.bpm_scan.poll(settings, catalog)
     }
 
     fn poll_search(&mut self, settings: &Settings) -> bool {
@@ -709,10 +718,17 @@ impl AudioUi {
     ) -> bool {
         let lang = settings.language();
         let result = settings
-            .track_audio(track.id)
+            .track_playback(track.id)
             .map_err(Into::into)
-            .and_then(|audio| {
-                self.preview.play(title.clone(), path, settings, PlaybackMode::Preview, None, audio)
+            .and_then(|playback| {
+                self.preview.play(
+                    title.clone(),
+                    path,
+                    settings,
+                    PlaybackMode::Preview,
+                    None,
+                    playback,
+                )
             });
         if let Err(error) = result {
             self.notice(
@@ -850,6 +866,7 @@ impl AudioUi {
                                 .disabled(
                                     scanning
                                         || self.repair.busy()
+                                        || self.bpm_scan.running()
                                         || settings.music_directory().is_none(),
                                 )
                                 .on_press(scan_library)
@@ -931,6 +948,8 @@ impl AudioUi {
                         .build(kit)
                         .key("reset-application"),
                     ))
+                    .child(app.divider(kit, Divider::horizontal()))
+                    .child(self.bpm_scan.view(lang, kit, can_reset))
                     .child(app.divider(kit, Divider::horizontal()))
                     .child(self.repair.view(app, settings, can_reset));
                 settings_window(app, kit, references, body.into(), error.as_deref(), window_size)
@@ -1117,6 +1136,15 @@ impl AudioUi {
             .on_close(close_dialog)
             .build(kit, layers);
         layers.extend(select_layers);
+        if matches!(
+            self.dialog,
+            Some(AudioDialog::Settings {
+                confirm_bpm_scan: true,
+                ..
+            })
+        ) {
+            bpm::confirmation(app, kit, lang, layers);
+        }
     }
 
     pub fn preview_player(&self, app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> Option<El> {
@@ -1420,6 +1448,7 @@ impl AudioUi {
 
     pub(crate) fn can_reset(&self, app: &App) -> bool {
         !matches!(self.scan, Some(LibraryScan::Running(_)))
+            && !self.bpm_scan.running()
             && !self.repair.busy()
             && app.track_import.is_none()
     }
@@ -1676,6 +1705,7 @@ fn reset_application(app: &mut App) {
     match settings.reset_personal_data() {
         Ok(updated) => {
             app.audio.scan = None;
+            app.audio.bpm_scan = bpm::Scan::default();
             app.audio.repair = Repair::default();
             app.audio.clear_preview();
             app.audio.broadcast.reset_queue();
@@ -2029,7 +2059,10 @@ fn language_picker(app: &App, kit: &Kit, lang: Language, layers: &mut Vec<El>) -
 }
 
 fn scan_library(app: &mut App) {
-    if matches!(app.audio.scan, Some(LibraryScan::Running(_))) || app.audio.repair.busy() {
+    if matches!(app.audio.scan, Some(LibraryScan::Running(_)))
+        || app.audio.repair.busy()
+        || app.audio.bpm_scan.running()
+    {
         return;
     }
     let Ok((_, settings)) = &app.catalog else {

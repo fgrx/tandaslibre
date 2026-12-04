@@ -6,6 +6,7 @@ use crate::{
     i18n::Language,
     music_ui::{self, EDIT_ICON},
     playlist_import, playlists,
+    track_color::{self, TrackColor},
     track_edit::{self, Names},
     ui::{self, App},
 };
@@ -161,6 +162,7 @@ struct TandaEdit {
     viewport: ui::DragViewport,
     drag: Option<TrackDrag>,
     confirm_delete: bool,
+    track_color: Option<Option<TrackColor>>,
 }
 
 pub(crate) struct TrackDrag {
@@ -299,6 +301,7 @@ impl TandaForm {
                 viewport: ui::DragViewport::default(),
                 drag: None,
                 confirm_delete: false,
+                track_color: None,
             }),
         })
     }
@@ -729,7 +732,7 @@ fn reorder_tanda(app: &mut App, id: i64, from: usize, to: usize) -> bool {
 
 fn save_edit(app: &mut App, delete: bool) {
     let lang = app.language();
-    let (Some(form), Ok((_, settings))) = (&app.music.tanda_form, &mut app.catalog) else {
+    let (Some(form), Ok((catalog, settings))) = (&app.music.tanda_form, &mut app.catalog) else {
         return;
     };
     let Some(editing) = &form.editing else {
@@ -738,6 +741,18 @@ fn save_edit(app: &mut App, delete: bool) {
     let result = update(settings, form, &editing.original, delete);
     match result {
         Ok(true) => {
+            if let Some(color) = editing.track_color.filter(|_| !delete) {
+                let ids: HashSet<_> = form.tracks.iter().copied().collect();
+                for track in catalog
+                    .music_tracks
+                    .iter_mut()
+                    .filter(|track| ids.contains(&track.id))
+                {
+                    track.color = color;
+                }
+                app.music.revision += 1;
+                app.audio.broadcast.refresh(settings);
+            }
             close(app);
             load(app);
         }
@@ -789,6 +804,13 @@ fn update(
             ],
         )?;
         replace_tracks(&tx, id, &form.tracks, &original.tracks)?;
+        if let Some(color) = form.editing.as_ref().and_then(|edit| edit.track_color) {
+            tx.execute(
+                "UPDATE tracks SET display_color = ?2
+                 WHERE id IN (SELECT track_id FROM tanda_tracks WHERE tanda_id = ?1)",
+                params![id, color.map(|color| color.id)],
+            )?;
+        }
         form.tags
             .write(&tx, id, "tags", "tanda_tags", "tanda_id", "tag_id")?;
     }
@@ -964,7 +986,36 @@ pub(crate) fn dialog(app: &App, form: &TandaForm, layers: &mut Vec<El>) {
                         form.rating = rating;
                     }
                 })),
-        );
+        )
+        .children(form.editing.as_ref().filter(|_| !deleting).map(|edit| {
+            track_color::picker(
+                app,
+                kit,
+                "tanda-track-color",
+                edit.track_color,
+                |app, color| {
+                    if let Some(edit) = app
+                        .music
+                        .tanda_form
+                        .as_mut()
+                        .and_then(|form| form.editing.as_mut())
+                    {
+                        edit.track_color = Some(color);
+                    }
+                },
+                Some(|app| {
+                    if let Some(edit) = app
+                        .music
+                        .tanda_form
+                        .as_mut()
+                        .and_then(|form| form.editing.as_mut())
+                    {
+                        edit.track_color = None;
+                    }
+                }),
+                &mut popups,
+            )
+        }));
     let details = col()
         .w_full()
         .shrink()
@@ -1920,7 +1971,7 @@ fn card<'a>(
     let id = tanda.id;
     let title = tanda.title.as_deref().unwrap_or_else(|| untitled(lang));
     let title_text = text(title)
-        .font(TextStyle::new(20.0, 670.0))
+        .font(TextStyle::new(16.0, 670.0))
         .color(kit.c.text_base)
         .wrap()
         .min_w(0.0);
@@ -2645,6 +2696,45 @@ mod tests {
         click(&mut runtime, "tanda-41/broadcast");
         click(&mut runtime, "tanda-41/broadcast");
         assert_eq!(queued(&runtime), [1, 3, 1, 3]);
+        click(&mut runtime, "tanda-41/edit");
+        click(&mut runtime, "tanda-track-color-trigger");
+        click(&mut runtime, "tanda-track-color-content/body/turquoise");
+        click(&mut runtime, "tanda-edit-dialog/header/close");
+        assert!(runtime
+            .state
+            .audio
+            .broadcast
+            .entries
+            .iter()
+            .all(|entry| entry.color.is_none()));
+        click(&mut runtime, "tanda-41/edit");
+        click(&mut runtime, "tanda-track-color-trigger");
+        click(&mut runtime, "tanda-track-color-content/body/turquoise");
+        click(&mut runtime, "tanda-save");
+        assert!(runtime
+            .state
+            .audio
+            .broadcast
+            .entries
+            .iter()
+            .all(|entry| entry.color.is_some_and(|color| color.id == "turquoise")));
+        click(&mut runtime, "t-broadcast");
+        assert!(runtime.elements().iter().any(|element| {
+            element.path.contains("/broadcast-track-")
+                && element.fill == TrackColor::from_id(Some("turquoise")).unwrap().color()
+        }));
+        click(&mut runtime, "t-tandas");
+        click(&mut runtime, "tanda-41/edit");
+        click(&mut runtime, "tanda-track-color-trigger");
+        click(&mut runtime, "tanda-track-color-content/body/default");
+        click(&mut runtime, "tanda-save");
+        assert!(runtime
+            .state
+            .audio
+            .broadcast
+            .entries
+            .iter()
+            .all(|entry| entry.color.is_none()));
         let groups: Vec<_> = crate::broadcast::graph_tandas(&runtime.state.audio.broadcast.entries)
             .map(|group| group.iter().map(|entry| entry.track).collect::<Vec<_>>())
             .collect();

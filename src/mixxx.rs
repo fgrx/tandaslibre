@@ -114,6 +114,7 @@ impl Source {
                             genre,
                             comment: nonempty_option(row.get(11)?),
                             date: row.get(5)?,
+                            bpm: None,
                         },
                         mixxx: Some(MixxxMetadata {
                             bpm: bpm.filter(|bpm| bpm.is_finite() && *bpm > 0.0),

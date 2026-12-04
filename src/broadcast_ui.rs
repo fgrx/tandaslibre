@@ -5,7 +5,7 @@ use crate::{
     broadcast::{graph_tandas, Edit, Entry, QueueDrag, Removal, Transport, MAX_SECONDS},
     catalog::{self, PlaybackMode},
     music_ui,
-    playlist_import::{self, PastTrack},
+    playlist_import::{self, PastOrchestras, PastTrack},
     track_audio_ui::{modified_label, track_button},
     ui::{self, App, BROADCAST_TAB_ICON, HEADPHONES_ICON},
 };
@@ -48,7 +48,12 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     let mut past_titles = Vec::new();
     for (_, set) in &queue.history.sets {
         for track in &set.tracks {
-            past_titles.push((TitleKey::new(&track.title), set.name.as_str(), track));
+            past_titles.push((
+                TitleKey::new(&track.title),
+                track.unsplit_title.as_deref().map(TitleKey::new),
+                set.name.as_str(),
+                track,
+            ));
         }
     }
     let keys: Vec<_> = queue
@@ -65,14 +70,22 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         removal_dialog(app, removal, layers);
     }
     let render_track = |entry: &Entry, key: &TitleKey| {
-        let mut matches: Vec<(&str, &PastTrack)> = Vec::new();
-        for (candidate, name, track) in &past_titles {
-            if key.similar(candidate)
-                && !matches.iter().any(|(set, seen)| {
-                    set == name && seen.title == track.title && seen.artist == track.artist
+        let mut matches: Vec<PastMatch<'_>> = Vec::new();
+        for (candidate, unsplit, name, track) in &past_titles {
+            if (key.similar(candidate) || unsplit.as_ref().is_some_and(|other| key.similar(other)))
+                && !matches.iter().any(|seen| {
+                    seen.set == *name
+                        && seen.track.title == track.title
+                        && seen.track.artist == track.artist
+                        && seen.track.orchestra_id == track.orchestra_id
                 })
             {
-                matches.push((name, track));
+                matches.push(PastMatch {
+                    set: name,
+                    track,
+                    same_title_and_orchestra: track.orchestra_id == Some(entry.orchestra_id)
+                        && key.same_title(candidate),
+                });
             }
         }
         track_row(
@@ -383,10 +396,21 @@ fn pick_history(app: &mut App, tx: &mut Tx) {
         ),
         |app: &mut App, result, _| match result {
             Ok(Some(paths)) => {
+                let orchestras = PastOrchestras::new(
+                    app.catalog
+                        .as_ref()
+                        .ok()
+                        .into_iter()
+                        .flat_map(|(catalog, _)| &catalog.orchestras)
+                        .map(|orchestra| (orchestra.id, orchestra.name.as_str()))
+                        .chain(app.audio.broadcast.entries.iter().map(|entry| {
+                            (entry.orchestra_id, entry.orchestra_name.as_str())
+                        })),
+                );
                 app.audio
                     .broadcast
                     .history
-                    .load(paths, app.language(), app.audio.waker.clone())
+                    .load(paths, app.language(), orchestras, app.audio.waker.clone())
             }
             Ok(None) => {}
             Err(error) => app.audio.broadcast.history.errors = vec![error.to_string()],
@@ -796,15 +820,21 @@ fn seconds_field(app: &App, index: usize, label: &str, key: &'static str) -> El 
 struct TitleKey {
     full: String,
     base: String,
+    undated: String,
 }
 
 impl TitleKey {
     fn new(title: &str) -> Self {
         let base = title.split(['(', '[']).next().unwrap_or(title);
+        let base = base
+            .split(['–', '—', '−'])
+            .next()
+            .unwrap_or(base);
         let base = base.split(" - ").next().unwrap_or(base);
         Self {
             full: catalog::key(title),
             base: catalog::key(base),
+            undated: catalog::key(without_year(title)),
         }
     }
 
@@ -812,10 +842,37 @@ impl TitleKey {
         if self.full.is_empty() || other.full.is_empty() {
             return false;
         }
-        self.full == other.full
+        self.same_title(other)
             || (self.base.len() >= 3 && self.base == other.base)
             || catalog::one_edit_apart(&self.base, &other.base)
     }
+
+    fn same_title(&self, other: &Self) -> bool {
+        !self.full.is_empty()
+            && (self.full == other.full
+                || (!self.undated.is_empty() && self.undated == other.undated))
+    }
+}
+
+fn without_year(title: &str) -> &str {
+    let end = title.trim_end().trim_end_matches([')', ']']).trim_end();
+    let Some((prefix, year)) = end.split_at_checked(end.len().saturating_sub(4)) else {
+        return title;
+    };
+    let separators = [' ', '\t', '-', '–', '—', '_', '(', '['];
+    if prefix.ends_with(separators)
+        && year.parse::<u16>().is_ok_and(|year| (1900..=2099).contains(&year))
+    {
+        prefix.trim_end_matches(separators)
+    } else {
+        title
+    }
+}
+
+struct PastMatch<'a> {
+    set: &'a str,
+    track: &'a PastTrack,
+    same_title_and_orchestra: bool,
 }
 
 struct TrackDrop {
@@ -915,20 +972,25 @@ fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut
     );
 }
 
-fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrack)]) -> El {
+fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[PastMatch<'_>]) -> El {
     let queue = &app.audio.broadcast;
     let lang = app.language();
     let id = entry.id;
     let current = queue.current() == Some(id);
     let cortina = entry.cortina;
     let colors = app.broadcast_colors;
-    let background = if entry.cortina {
-        colors.cortina
-    } else if entry.played && !current {
+    let track_color = app.track_color(entry.color, &entry.musical_type, cortina);
+    let played = entry.played && !current;
+    let background = if played {
         colors.played
     } else {
-        app.palette().color(Role::Cards).unwrap_or(app.kit.c.layer_01)
+        track_color.unwrap_or_else(|| {
+            app.palette().color(Role::Cards).unwrap_or(app.kit.c.layer_01)
+        })
     };
+    let played_border = track_color
+        .filter(|_| played)
+        .map(|color| readable_tint(color, background));
     let kit = &app.surface_kit(background);
     let previous_set_ink = readable_tint(colors.previous_set, background);
     let duplicate_ink = readable_tint(colors.duplicate, background);
@@ -939,25 +1001,33 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrac
         previous_set_ink
     } else if duplicate {
         duplicate_ink
-    } else if entry.played && !current {
+    } else if played {
         kit.c.text_muted
     } else {
         kit.c.text_base
     };
-    let past_warning = (!past.is_empty()).then(|| {
-        lang.tr(
-            "Similar title in a previous set",
-            "Titre similaire dans un set précédent",
-            "Título parecido en un set anterior",
-        )
-    });
+    let repeated_orchestra = past.iter().any(|item| item.same_title_and_orchestra);
+    let past_warning = if repeated_orchestra {
+        Some(lang.tr(
+            "Same title and orchestra in a previous set",
+            "Même titre et même orchestre dans un set précédent",
+            "Mismo título y orquesta en un set anterior",
+        ))
+    } else {
+        (!past.is_empty()).then(|| {
+            lang.tr(
+                "Similar title in a previous set",
+                "Titre similaire dans un set précédent",
+                "Título parecido en un set anterior",
+            )
+        })
+    };
     let detail = [
         missing.then(|| ui::missing_file_label(lang)),
         past_warning,
         Some(entry.credit()).filter(|credit| !credit.is_empty()),
-        entry
-            .played
-            .then(|| lang.tr("Played", "Joué", "Reproducido")),
+        current.then(|| lang.tr("On air", "En cours de diffusion", "En reproducción")),
+        played.then(|| lang.tr("Played", "Joué", "Reproducido")),
         duplicate.then(|| lang.tr("Duplicate title", "Titre en double", "Título duplicado")),
         entry.cortina.then_some("Cortina"),
     ]
@@ -966,7 +1036,12 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrac
     .collect::<Vec<_>>()
     .join(" · ");
     let mut detail_help = detail.clone();
-    for (set, track) in past {
+    for item in past
+        .iter()
+        .filter(|item| item.same_title_and_orchestra)
+        .chain(past.iter().filter(|item| !item.same_title_and_orchestra))
+    {
+        let PastMatch { set, track, .. } = item;
         let artist = track.artist.as_deref().unwrap_or_else(|| {
             lang.tr("Unknown artist", "Artiste inconnu", "Artista desconocido")
         });
@@ -1026,7 +1101,7 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrac
                 )
                 .child(
                     text(detail)
-                        .font(kit.ty.ui)
+                        .font(if repeated_orchestra { kit.ty.ui_medium } else { kit.ty.ui })
                         .color(if missing {
                             kit.c.danger.fg
                         } else if past_warning.is_some() {
@@ -1077,6 +1152,10 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[(&str, &PastTrac
                 .py(if current { 10.0 } else { 5.0 })
                 .gap(8.0)
                 .fill(background)
+                .border(
+                    if played_border.is_some() { 1.0 } else { 0.0 },
+                    played_border.unwrap_or(background),
+                )
                 .opacity(if moving { 0.55 } else { 1.0 })
                 .child(
                     Checkbox::new(!current && queue.selected.contains(&id))
@@ -1528,6 +1607,13 @@ mod tests {
             .collect();
         assert_eq!(groups, [vec![ids[9], ids[8]], ids[2..6].to_vec()]);
 
+        let opening_cortina = format!("broadcast-card-{}", ids[0]);
+        click(&mut rt, &format!("{opening_cortina}/broadcast-remove-cortina"));
+        assert!(rt.state.audio.broadcast.pending_removal == Some(Removal::Track(ids[0])));
+        click(&mut rt, "broadcast-remove-confirm");
+        assert!(rt.find(&opening_cortina).is_none());
+        assert!(rt.find(&cortina).is_some());
+
         rt.state.audio.broadcast.transport = Transport::PausedGap(Duration::from_secs(2));
         click(&mut rt, "broadcast-clear");
         click(&mut rt, "broadcast-remove-confirm");
@@ -1664,6 +1750,28 @@ mod tests {
         let (a, b) = (queue.entries[0].id, queue.entries[1].id);
         let row_a = format!("broadcast-track-{a}");
         assert!(queue.entries.iter().all(|entry| entry.speed == 100));
+        let track_background = runtime.state.palette().track_background(
+            Role::for_musical_type(&queue.entries[0].musical_type),
+            runtime.state.kit.dark,
+        );
+        let played_background = runtime.state.broadcast_colors.played;
+        let row_uses_color = |runtime: &Runtime<App>, background, border| {
+            runtime.elements().iter().any(|element| {
+                element.path.contains(&format!("/{row_a}/"))
+                    && element.fill == background
+                    && element.border_color == border
+            })
+        };
+        assert!(row_uses_color(&runtime, track_background, None));
+        runtime.update(|app, _| app.audio.broadcast.entries[0].played = true);
+        runtime.frame(0.3);
+        assert!(row_uses_color(
+            &runtime,
+            played_background,
+            Some(readable_tint(track_background, played_background)),
+        ));
+        runtime.update(|app, _| app.audio.broadcast.entries[0].played = false);
+        runtime.frame(0.3);
         db.execute(
             "UPDATE playlist_tracks SET broadcast_speed = 109, has_broadcast_speed_override = 1 WHERE rowid = ?1",
             [a],
@@ -1697,6 +1805,12 @@ mod tests {
         for _ in 0..8 {
             runtime.frame(0.15);
         }
+        assert!(runtime.state.audio.broadcast.entries[0].cortina);
+        assert!(row_uses_color(
+            &runtime,
+            runtime.state.broadcast_colors.cortina,
+            None
+        ));
         let other_row = runtime.find(&format!("broadcast-track-{b}")).unwrap();
         let (x, y) = runtime.find(&info).unwrap();
         runtime.pointer_move(x, y);
@@ -1875,7 +1989,7 @@ mod tests {
         let pls = directory.path().join("Domingo.pls");
         fs::write(
             &pls,
-            "[playlist]\nFile1=not-current.mp3\nTitle1=Otro Artista - Otro tema\n",
+            "[playlist]\nFile1=not-current.mp3\nTitle1=Cafe du bal [1951] – Biagi con Jorge Ortiz\n",
         )
         .unwrap();
         let (sender, wake) = mpsc::channel();
@@ -1904,6 +2018,14 @@ mod tests {
                 "{row_a}/broadcast-drag-track/broadcast-past-matches"
             ))
             .is_some());
+        assert_eq!(loaded[0].1.tracks[0].orchestra_id, None);
+        assert_eq!(loaded[1].1.tracks[0].orchestra_id, Some(2));
+        assert!(runtime.elements().iter().any(|element| {
+            element.path.contains(&format!("/{row_a}/"))
+                && element.text.as_deref().is_some_and(|text| {
+                    text.starts_with("Same title and orchestra in a previous set")
+                })
+        }));
 
         let (x, y) = runtime.find("broadcast-list").unwrap();
         runtime.wheel(x, y, -280.0);

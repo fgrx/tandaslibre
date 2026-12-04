@@ -121,6 +121,22 @@ impl Panel {
                         .build(kit)
                         .key("dark-mode"),
                 )
+                .child(
+                    Switch::new(settings.show_track_colors())
+                        .label(lang.tr(
+                            "Show track colors",
+                            "Afficher les couleurs des morceaux",
+                            "Mostrar los colores de los temas",
+                        ))
+                        .standard()
+                        .on_toggle_tx(|app: &mut App, tx| {
+                            save(app, tx, |settings| {
+                                settings.set_show_track_colors(!settings.show_track_colors())
+                            });
+                        })
+                        .build(kit)
+                        .key("appearance-show-track-colors"),
+                )
                 .child(app.divider(kit, Divider::horizontal()))
                 .child(
                     col()
@@ -161,6 +177,16 @@ impl Panel {
                             kit,
                             lang.tr("Status colors", "Couleurs d’état", "Colores de estado"),
                             &Role::STATUS,
+                        ))
+                        .child(group(
+                            app,
+                            kit,
+                            lang.tr(
+                                "Colors by musical type",
+                                "Couleurs par type musical",
+                                "Colores por tipo musical",
+                            ),
+                            &Role::TRACK_TYPES,
                         )),
                 );
         }
@@ -334,15 +360,17 @@ fn effective_color(app: &App, role: Role) -> Color {
         Role::Secondary => c.bg_button_neutral,
         Role::Background => c.page,
         Role::Surface => c.layer_01,
-        Role::Text => c.text_base,
+        Role::Text | Role::MainTitles | Role::TabTitles => c.text_base,
         Role::Search | Role::Tabs | Role::Cards | Role::Sidebars => c.layer_01,
         Role::Form => c.bg_base,
         Role::Separator => c.border_base,
         Role::Alert => c.danger.fg,
         Role::Duplicate => broadcast.duplicate,
-        Role::Cortina => broadcast.cortina,
         Role::Played => broadcast.played,
         Role::PreviousSet => broadcast.previous_set,
+        Role::TangoTrack | Role::ValsTrack | Role::MilongaTrack | Role::OtherTrack => {
+            app.palette().track_background(role, app.kit.dark)
+        }
     }
 }
 
@@ -353,6 +381,8 @@ fn label(role: Role, lang: Language) -> &'static str {
         Role::Background => lang.tr("Background", "Fond", "Fondo"),
         Role::Surface => lang.tr("Panels", "Panneaux", "Paneles"),
         Role::Text => lang.tr("Text", "Texte", "Texto"),
+        Role::MainTitles => lang.tr("Main headings", "Titres principaux", "Títulos principales"),
+        Role::TabTitles => lang.tr("Tab titles", "Titres des onglets", "Títulos de las pestañas"),
         Role::Search => lang.tr("Search fields", "Champs de recherche", "Campos de búsqueda"),
         Role::Form => lang.tr("Form fields", "Champs de formulaire", "Campos de formulario"),
         Role::Tabs => lang.tr("Tab background", "Fond des onglets", "Fondo de las pestañas"),
@@ -361,9 +391,12 @@ fn label(role: Role, lang: Language) -> &'static str {
         Role::Separator => lang.tr("Separators", "Séparateurs", "Separadores"),
         Role::Alert => lang.tr("Alerts", "Alertes", "Alertas"),
         Role::Duplicate => lang.tr("Duplicates", "Doublons", "Duplicados"),
-        Role::Cortina => lang.tr("Cortinas", "Cortinas", "Cortinas"),
         Role::Played => lang.tr("Played tracks", "Morceaux joués", "Temas reproducidos"),
         Role::PreviousSet => lang.tr("Previous sets", "Sets précédents", "Sets anteriores"),
+        Role::TangoTrack => "Tango",
+        Role::ValsTrack => lang.tr("Vals", "Valse", "Vals"),
+        Role::MilongaTrack => "Milonga",
+        Role::OtherTrack => lang.tr("Other / Cortinas", "Autres / Cortinas", "Otros / Cortinas"),
     }
 }
 
@@ -393,6 +426,16 @@ fn description(role: Role, lang: Language) -> &'static str {
             "Preferred text color. It adapts automatically to stay readable on each background.",
             "Couleur de texte préférée. Elle s’adapte automatiquement pour rester lisible sur chaque fond.",
             "Color de texto preferido. Se adapta automáticamente para seguir siendo legible sobre cada fondo.",
+        ),
+        Role::MainTitles => lang.tr(
+            "Headings such as All tracks, All cortinas, and playlist names.",
+            "Titres comme « Tous les morceaux », « Toutes les cortinas » et les noms de playlists.",
+            "Títulos como « Todos los temas », « Todas las cortinas » y los nombres de las listas.",
+        ),
+        Role::TabTitles => lang.tr(
+            "Names in the main tab bar.",
+            "Noms dans la barre d’onglets principale.",
+            "Nombres en la barra principal de pestañas.",
         ),
         Role::Search => lang.tr(
             "Background of search fields.",
@@ -430,11 +473,6 @@ fn description(role: Role, lang: Language) -> &'static str {
             "Texte signalant un doublon dans la file de diffusion.",
             "Texto que indica un duplicado en la cola de difusión.",
         ),
-        Role::Cortina => lang.tr(
-            "Background of cortinas in the broadcast queue.",
-            "Fond des cortinas dans la file de diffusion.",
-            "Fondo de las cortinas en la cola de difusión.",
-        ),
         Role::Played => lang.tr(
             "Background of tracks already played in the broadcast queue.",
             "Fond des morceaux déjà joués dans la file de diffusion.",
@@ -444,6 +482,16 @@ fn description(role: Role, lang: Language) -> &'static str {
             "Text indicating a match with a previous set.",
             "Texte signalant une correspondance avec un set précédent.",
             "Texto que indica una coincidencia con un set anterior.",
+        ),
+        Role::OtherTrack => lang.tr(
+            "Default background for Other tracks and cortinas, including cortina cards in the broadcast graph.",
+            "Fond par défaut des morceaux de type Autres et des cortinas, y compris les cartes de cortina dans la vue graphique de Diffusion.",
+            "Fondo predeterminado de los temas de tipo Otros y de las cortinas, incluidas las tarjetas de cortina en la vista gráfica de Difusión.",
+        ),
+        Role::TangoTrack | Role::ValsTrack | Role::MilongaTrack => lang.tr(
+            "Background for tracks of this type without an assigned color.",
+            "Fond des morceaux de ce type sans couleur attribuée.",
+            "Fondo de los temas de este tipo sin color asignado.",
         ),
     }
 }
