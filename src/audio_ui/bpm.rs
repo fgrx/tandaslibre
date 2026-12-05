@@ -7,26 +7,43 @@ use crate::{
     ui::App,
 };
 use rune::{col, row, text, Tx};
+use rune_kit::{Toast, ToastRegion};
 use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy)]
+pub(super) enum Operation {
+    Scan,
+    Reset,
+}
+
+pub(super) enum Report {
+    Scanned(BpmScanReport),
+    Reset,
+}
+
 #[derive(Default)]
 pub(super) enum Scan {
     #[default]
     Idle,
     Running {
+        operation: Operation,
         receiver: Receiver<Update>,
         progress: Option<(usize, usize)>,
     },
-    Finished(Result<BpmScanReport, String>),
+    Finished {
+        operation: Operation,
+        result: Result<Report, String>,
+        show_toast: bool,
+    },
 }
 
 pub(super) enum Update {
     Progress(usize, usize),
-    Finished(Result<BpmScanReport, String>),
+    Finished(Result<Report, String>),
 }
 
 impl Scan {
@@ -36,7 +53,12 @@ impl Scan {
 
     // Some(true) indicates the catalog was refreshed. Other updates only redraw the settings.
     pub(super) fn poll(&mut self, settings: &Settings, catalog: &mut Catalog) -> Option<bool> {
-        let Self::Running { receiver, progress } = self else {
+        let Self::Running {
+            operation,
+            receiver,
+            progress,
+        } = self
+        else {
             return None;
         };
         let mut changed = false;
@@ -52,9 +74,9 @@ impl Scan {
                     break Err(settings
                         .language()
                         .tr(
-                            "The scan was interrupted.",
-                            "L’analyse a été interrompue.",
-                            "El análisis se interrumpió.",
+                            "The operation was interrupted.",
+                            "L’opération a été interrompue.",
+                            "La operación se interrumpió.",
                         )
                         .into());
                 }
@@ -68,8 +90,33 @@ impl Scan {
             Ok(report)
         });
         let refreshed = result.is_ok();
-        *self = Self::Finished(result);
+        *self = Self::Finished {
+            operation: *operation,
+            result,
+            show_toast: true,
+        };
         Some(refreshed)
+    }
+
+    pub(super) fn toast(&self, lang: Language, kit: &Kit) -> Option<El> {
+        let Self::Finished {
+            operation,
+            result,
+            show_toast: true,
+        } = self
+        else {
+            return None;
+        };
+        let (title, detail) = completion_message(*operation, result, lang);
+        let toast = Toast::new("bpm-scan-completion", title)
+            .description(detail)
+            .on_close(|app: &mut App| {
+                if let Self::Finished { show_toast, .. } = &mut app.audio.bpm_scan {
+                    *show_toast = false;
+                }
+            })
+            .build(kit);
+        Some(ToastRegion::new().toast(toast).build(kit))
     }
 
     pub(super) fn view(&self, lang: Language, kit: &Kit, available: bool) -> El {
@@ -84,18 +131,45 @@ impl Scan {
                 ),
                 kit,
             ))
-            .child(row().child(
-                action(lang.tr("Update BPM…", "Mettre à jour les BPM…", "Actualizar BPM…"))
-                    .disabled(!available)
-                    .on_press(|app: &mut App| set_confirmation(app, true))
-                    .build(kit)
-                    .key("scan-bpm"),
-            ));
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(
+                        action(lang.tr("Update BPM", "Mettre à jour les BPM", "Actualizar BPM"))
+                            .disabled(!available)
+                            .on_press(|app: &mut App| set_confirmation(app, Some(Operation::Scan)))
+                            .build(kit)
+                            .key("scan-bpm"),
+                    )
+                    .child(
+                        action(lang.tr(
+                            "Reset BPM",
+                            "Réinitialiser les BPM",
+                            "Restablecer los BPM",
+                        ))
+                        .variant(ButtonVariant::Outline)
+                        .disabled(!available)
+                        .on_press(|app: &mut App| set_confirmation(app, Some(Operation::Reset)))
+                        .build(kit)
+                        .key("reset-bpm"),
+                    ),
+            );
 
         match self {
             Self::Idle => {}
-            Self::Running { progress, .. } => {
-                let message = if let Some((done, total)) = progress {
+            Self::Running {
+                operation,
+                progress,
+                ..
+            } => {
+                let message = if matches!(operation, Operation::Reset) {
+                    lang.tr(
+                        "Resetting BPM…",
+                        "Réinitialisation des BPM…",
+                        "Restableciendo los BPM…",
+                    )
+                    .into()
+                } else if let Some((done, total)) = progress {
                     match lang {
                         Language::English => format!("Analyzing tracks: {done} / {total}"),
                         Language::French => format!("Analyse des morceaux : {done} / {total}"),
@@ -118,108 +192,178 @@ impl Scan {
                         .key("bpm-scan-status"),
                 );
             }
-            Self::Finished(Ok(BpmScanReport {
-                tagged,
-                estimated,
-                skipped,
-            })) => {
-                let message = if *tagged == 0 && *estimated == 0 && *skipped == 0 {
-                    lang.tr(
-                        "No tracks have a linked audio file.",
-                        "Aucun morceau n’a de fichier audio associé.",
-                        "Ningún tema tiene un archivo de audio vinculado.",
-                    )
-                    .into()
-                } else {
-                    match lang {
-                        Language::English => format!(
-                            "Scan complete. BPM from tags: {tagged} · Estimated: {estimated} · Skipped: {skipped}"
-                        ),
-                        Language::French => format!(
-                            "Analyse terminée. BPM lus dans les tags : {tagged} · Estimés : {estimated} · Non traités : {skipped}"
-                        ),
-                        Language::Spanish => format!(
-                            "Análisis terminado. BPM leídos de las etiquetas: {tagged} · Estimados: {estimated} · Omitidos: {skipped}"
-                        ),
-                    }
-                };
-                section = section.child(copy(message, kit).key("bpm-scan-status"));
-            }
-            Self::Finished(Err(error)) => {
-                let message = lang.tr(
-                    "Could not update BPM",
-                    "Impossible de mettre à jour les BPM",
-                    "No se pudieron actualizar los BPM",
-                );
-                section = section.child(
-                    copy(format!("{message}: {error}"), kit)
-                        .color(kit.c.danger.fg)
-                        .key("bpm-scan-status"),
-                );
+            Self::Finished {
+                operation, result, ..
+            } => {
+                let (title, detail) = completion_message(*operation, result, lang);
+                let mut status = copy(format!("{title} — {detail}"), kit).key("bpm-scan-status");
+                if result.is_err() {
+                    status = status.color(kit.c.danger.fg);
+                }
+                section = section.child(status);
             }
         }
         section.into()
     }
 }
 
-fn set_confirmation(app: &mut App, open: bool) {
-    if let Some(AudioDialog::Settings {
-        confirm_bpm_scan, ..
-    }) = &mut app.audio.dialog
-    {
-        *confirm_bpm_scan = open;
+fn completion_message(
+    operation: Operation,
+    result: &Result<Report, String>,
+    lang: Language,
+) -> (&'static str, String) {
+    let report = match result {
+        Ok(Report::Scanned(report)) => report,
+        Ok(Report::Reset) => {
+            return (
+                lang.tr("BPM reset", "BPM réinitialisés", "BPM restablecidos"),
+                lang.tr(
+                    "All saved BPM values were cleared.",
+                    "Tous les BPM enregistrés ont été effacés.",
+                    "Se borraron todos los valores de BPM guardados.",
+                )
+                .into(),
+            );
+        }
+        Err(error) => {
+            return (
+                match operation {
+                    Operation::Scan => lang.tr(
+                        "Could not update BPM",
+                        "Impossible de mettre à jour les BPM",
+                        "No se pudieron actualizar los BPM",
+                    ),
+                    Operation::Reset => lang.tr(
+                        "Could not reset BPM",
+                        "Impossible de réinitialiser les BPM",
+                        "No se pudieron restablecer los BPM",
+                    ),
+                },
+                error.clone(),
+            );
+        }
+    };
+    let BpmScanReport {
+        tagged,
+        estimated,
+        skipped,
+    } = report;
+    let detail = if *tagged == 0 && *estimated == 0 && *skipped == 0 {
+        lang.tr(
+            "No tracks have a linked audio file.",
+            "Aucun morceau n’a de fichier audio associé.",
+            "Ningún tema tiene un archivo de audio vinculado.",
+        )
+        .into()
+    } else {
+        match lang {
+            Language::English => format!(
+                "BPM from tags: {tagged} · Estimated: {estimated} · Skipped: {skipped}"
+            ),
+            Language::French => format!(
+                "BPM lus dans les tags : {tagged} · Estimés : {estimated} · Non traités : {skipped}"
+            ),
+            Language::Spanish => format!(
+                "BPM leídos de las etiquetas: {tagged} · Estimados: {estimated} · Omitidos: {skipped}"
+            ),
+        }
+    };
+    (
+        lang.tr(
+            "BPM analysis complete",
+            "Analyse des BPM terminée",
+            "Análisis de BPM terminado",
+        ),
+        detail,
+    )
+}
+
+fn set_confirmation(app: &mut App, operation: Option<Operation>) {
+    if let Some(AudioDialog::Settings { confirm_bpm, .. }) = &mut app.audio.dialog {
+        *confirm_bpm = operation;
         app.open_select = None;
     }
 }
 
-pub(super) fn confirmation(app: &App, kit: &Kit, lang: Language, layers: &mut Vec<El>) {
-    let cancel = |app: &mut App| set_confirmation(app, false);
-    Dialog::new(
-        "bpm-scan-confirmation",
-        lang.tr("Update BPM?", "Mettre à jour les BPM ?", "¿Actualizar los BPM?"),
-    )
-    .width(540.0)
-    .fit()
-    .open(true)
-    .close_label(lang.close())
-    .on_close(cancel)
-    .child(
-        col()
-            .padding(16.0)
-            .gap(12.0)
-            .child(copy(
-                lang.tr(
-                    "Any BPM found will replace the saved value, including manually entered values. Tracks whose tempo cannot be determined keep their current BPM. Audio files are left untouched.",
-                    "Chaque BPM trouvé remplacera la valeur enregistrée, y compris si elle a été saisie à la main. Si le tempo ne peut pas être déterminé, le BPM actuel sera conservé. Les fichiers audio ne seront pas modifiés.",
-                    "Cada valor de BPM encontrado sustituirá al guardado, incluso si se introdujo a mano. Si no se puede determinar el tempo, se conservará el valor actual. Los archivos de audio no se modificarán.",
-                ),
-                kit,
-            ))
-            .child(
-                row()
-                    .gap(8.0)
-                    .justify_end()
-                    .child(
-                        action(lang.cancel())
-                            .variant(ButtonVariant::Outline)
-                            .on_press(cancel)
-                            .build(kit)
-                            .key("cancel-bpm-scan"),
-                    )
-                    .child(
-                        action(lang.tr("Update BPM", "Mettre à jour les BPM", "Actualizar BPM"))
-                            .disabled(!app.audio.can_reset(app))
-                            .on_press_tx(start)
-                            .build(kit)
-                            .key("confirm-bpm-scan"),
-                    ),
+pub(super) fn confirmation(
+    operation: Operation,
+    app: &App,
+    kit: &Kit,
+    lang: Language,
+    layers: &mut Vec<El>,
+) {
+    let cancel = |app: &mut App| set_confirmation(app, None);
+    let (id, title, description, label, variant, cancel_key, confirm_key) = match operation {
+        Operation::Scan => (
+            "bpm-scan-confirmation",
+            lang.tr("Update BPM?", "Mettre à jour les BPM ?", "¿Actualizar los BPM?"),
+            lang.tr(
+                "Any BPM found will replace the saved value, including manually entered values. Tracks whose tempo cannot be determined keep their current BPM. Audio files are left untouched.",
+                "Chaque BPM trouvé remplacera la valeur enregistrée, y compris si elle a été saisie à la main. Si le tempo ne peut pas être déterminé, le BPM actuel sera conservé. Les fichiers audio ne seront pas modifiés.",
+                "Cada valor de BPM encontrado sustituirá al guardado, incluso si se introdujo a mano. Si no se puede determinar el tempo, se conservará el valor actual. Los archivos de audio no se modificarán.",
             ),
-    )
-    .build(kit, layers);
+            lang.tr("Update BPM", "Mettre à jour les BPM", "Actualizar BPM"),
+            ButtonVariant::Neutral,
+            "cancel-bpm-scan",
+            "confirm-bpm-scan",
+        ),
+        Operation::Reset => (
+            "bpm-reset-confirmation",
+            lang.tr("Reset BPM?", "Réinitialiser les BPM ?", "¿Restablecer los BPM?"),
+            lang.tr(
+                "This will clear all saved BPM values, including manually entered values. Audio files are left untouched.",
+                "Tous les BPM enregistrés seront effacés, y compris les valeurs saisies à la main. Les fichiers audio ne seront pas modifiés.",
+                "Se borrarán todos los valores de BPM guardados, incluidos los introducidos a mano. Los archivos de audio no se modificarán.",
+            ),
+            lang.tr("Reset BPM", "Réinitialiser les BPM", "Restablecer los BPM"),
+            ButtonVariant::Danger,
+            "cancel-bpm-reset",
+            "confirm-bpm-reset",
+        ),
+    };
+    let scan_note = lang.tr(
+        "You can close Settings while the analysis runs. A notification will appear when it finishes.",
+        "Vous pouvez fermer les réglages pendant l’analyse. Une notification s’affichera à la fin.",
+        "Puedes cerrar los ajustes durante el análisis. Recibirás una notificación cuando termine.",
+    );
+    Dialog::new(id, title)
+        .width(540.0)
+        .fit()
+        .open(true)
+        .close_label(lang.close())
+        .on_close(cancel)
+        .child(
+            col()
+                .padding(16.0)
+                .gap(12.0)
+                .child(copy(description, kit))
+                .children(matches!(operation, Operation::Scan).then(|| copy(scan_note, kit)))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .justify_end()
+                        .child(
+                            action(lang.cancel())
+                                .variant(ButtonVariant::Outline)
+                                .on_press(cancel)
+                                .build(kit)
+                                .key(cancel_key),
+                        )
+                        .child(
+                            action(label)
+                                .variant(variant)
+                                .disabled(!app.audio.can_reset(app))
+                                .on_press_tx(move |app, tx| start(operation, app, tx))
+                                .build(kit)
+                                .key(confirm_key),
+                        ),
+                ),
+        )
+        .build(kit, layers);
 }
 
-fn start(app: &mut App, tx: &mut Tx) {
-    set_confirmation(app, false);
+fn start(operation: Operation, app: &mut App, tx: &mut Tx) {
+    set_confirmation(app, None);
     if !app.audio.can_reset(app) {
         return;
     }
@@ -230,7 +374,7 @@ fn start(app: &mut App, tx: &mut Tx) {
     let wake = app.audio.waker.clone();
     let (sender, receiver) = mpsc::channel();
     let worker = thread::Builder::new()
-        .name("library-bpm-scan".into())
+        .name("library-bpm".into())
         .spawn(move || {
             let publish = |update| {
                 let _ = sender.send(update);
@@ -238,28 +382,41 @@ fn start(app: &mut App, tx: &mut Tx) {
                     wake();
                 }
             };
-            let mut last_update = Instant::now();
-            let result = library::scan_bpms(&database, |done, total| {
-                if done == 0 || done == total || last_update.elapsed() >= Duration::from_millis(100)
-                {
-                    publish(Update::Progress(done, total));
-                    last_update = Instant::now();
+            let result = match operation {
+                Operation::Scan => {
+                    let mut last_update = Instant::now();
+                    library::scan_bpms(&database, |done, total| {
+                        if done == 0
+                            || done == total
+                            || last_update.elapsed() >= Duration::from_millis(100)
+                        {
+                            publish(Update::Progress(done, total));
+                            last_update = Instant::now();
+                        }
+                    })
+                    .map(Report::Scanned)
                 }
-            })
+                Operation::Reset => library::reset_bpms(&database).map(|()| Report::Reset),
+            }
             .map_err(|error| {
-                diagnostics::failure("library", "BPM scan failed", &error);
+                diagnostics::failure("library", "BPM operation failed", &error);
                 error.to_string()
             });
             publish(Update::Finished(result));
         });
     app.audio.bpm_scan = match worker {
         Ok(_) => Scan::Running {
+            operation,
             receiver,
             progress: None,
         },
         Err(error) => {
-            diagnostics::failure("library", "Could not start BPM scan worker", &error);
-            Scan::Finished(Err(error.to_string()))
+            diagnostics::failure("library", "Could not start BPM worker", &error);
+            Scan::Finished {
+                operation,
+                result: Err(error.to_string()),
+                show_toast: true,
+            }
         }
     };
     tx.scroll_into_view("bpm-scan-status");
@@ -271,6 +428,16 @@ mod tests {
     use crate::{catalog, ui};
     use rune::Env;
 
+    fn click(rt: &mut rune::Runtime<App>, key: &str) {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("Missing control: {key}"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.3);
+    }
+
     #[test]
     fn management_bpm_scan_requires_confirmation_and_runs_without_a_library_folder() {
         let directory = tempfile::tempdir().unwrap();
@@ -280,15 +447,6 @@ mod tests {
             .init(move || App::new(catalog::open(&database)))
             .headless_runtime((640.0, 480.0), Env::default());
         rt.frame(0.0);
-        let click = |rt: &mut rune::Runtime<App>, key| {
-            let (x, y) = rt
-                .find(key)
-                .unwrap_or_else(|| panic!("Missing control: {key}"));
-            rt.pointer_move(x, y);
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            rt.frame(0.3);
-        };
         click(&mut rt, "settings");
         click(&mut rt, "t-management");
         rt.update(|_, tx| tx.scroll_into_view("scan-bpm"));
@@ -300,6 +458,10 @@ mod tests {
         assert!(matches!(rt.state.audio.bpm_scan, Scan::Idle));
         click(&mut rt, "scan-bpm");
         click(&mut rt, "confirm-bpm-scan");
+        click(&mut rt, "audio-settings-dialog/header/close");
+        assert!(rt.state.audio.dialog.is_none());
+        click(&mut rt, "t-music");
+        assert!(rt.state.active_tab.is_music_library());
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while rt.state.audio.bpm_scan.running() && Instant::now() < deadline {
@@ -308,11 +470,15 @@ mod tests {
         }
         assert!(matches!(
             rt.state.audio.bpm_scan,
-            Scan::Finished(Ok(BpmScanReport {
-                tagged: 0,
-                estimated: 0,
-                skipped: 0
-            }))
+            Scan::Finished {
+                result: Ok(Report::Scanned(BpmScanReport {
+                    tagged: 0,
+                    estimated: 0,
+                    skipped: 0
+                })),
+                show_toast: true,
+                ..
+            }
         ));
         rt.frame(0.3);
         assert!(rt.elements().iter().any(|item| {
@@ -320,5 +486,83 @@ mod tests {
                 && item.visible[3] > 0.0
                 && item.text.as_deref() == Some("No tracks have a linked audio file.")
         }));
+        click(&mut rt, "toast-region/bpm-scan-completion/top/close");
+        assert!(matches!(
+            rt.state.audio.bpm_scan,
+            Scan::Finished {
+                show_toast: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn management_bpm_reset_clears_linked_and_unlinked_tracks_only_after_confirmation() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("catalog.sqlite");
+        let audio = directory.path().join("recording.mp3");
+        std::fs::write(&database, catalog::SHIPPED_DATABASE).unwrap();
+        std::fs::write(&audio, b"recording").unwrap();
+        let db = catalog::connect(&database).unwrap();
+        db.execute(
+            "UPDATE tracks SET bpm = 120, file_path = ?1 WHERE id = 6649",
+            [audio.to_str().unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE tracks SET bpm = 95, file_path = NULL WHERE id = (
+                 SELECT min(id) FROM tracks WHERE id != 6649
+             )",
+            [],
+        )
+        .unwrap();
+        let saved_bpms = || {
+            db.query_row(
+                "SELECT count(*) FROM tracks WHERE bpm IS NOT NULL",
+                [],
+                |row| row.get::<_, usize>(0),
+            )
+            .unwrap()
+        };
+        let original_count = saved_bpms();
+        assert!(original_count >= 2);
+
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || {
+                let (catalog, mut settings) = catalog::open(&database).unwrap();
+                settings.set_language(Language::French).unwrap();
+                App::new(Ok((catalog, settings)))
+            })
+            .headless_runtime((640.0, 480.0), Env::default());
+        rt.frame(0.0);
+        click(&mut rt, "settings");
+        click(&mut rt, "t-management");
+        rt.update(|_, tx| tx.scroll_into_view("reset-bpm"));
+        rt.frame(0.3);
+        click(&mut rt, "reset-bpm");
+        assert!(matches!(rt.state.audio.bpm_scan, Scan::Idle));
+        assert_eq!(saved_bpms(), original_count);
+        click(&mut rt, "cancel-bpm-reset");
+        assert!(matches!(rt.state.audio.bpm_scan, Scan::Idle));
+        assert_eq!(saved_bpms(), original_count);
+
+        click(&mut rt, "reset-bpm");
+        click(&mut rt, "confirm-bpm-reset");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rt.state.audio.bpm_scan.running() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+            rt.frame(0.01);
+        }
+        assert!(matches!(
+            rt.state.audio.bpm_scan,
+            Scan::Finished {
+                result: Ok(Report::Reset),
+                ..
+            }
+        ));
+        assert_eq!(saved_bpms(), 0);
+        let (catalog, _) = rt.state.catalog.as_ref().unwrap();
+        assert!(catalog.tracks.iter().all(|track| track.bpm.is_none()));
+        assert_eq!(std::fs::read(audio).unwrap(), b"recording");
     }
 }

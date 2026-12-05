@@ -1,12 +1,13 @@
 use super::{
-    names_field, optional, parse_bpm, read_names, same_name, update_orchestra_link, validate_date,
-    Names, DIALOG_WIDTH, FIELDS_HEIGHT, FIELDS_PADDING, WIDE_MENU_WIDTH,
+    names_field, optional, parse_bpm, read_names, same_name, settings_tabs, update_orchestra_link,
+    validate_date, Names, SettingsTab, DIALOG_WIDTH, FIELDS_HEIGHT, FIELDS_PADDING, WIDE_MENU_WIDTH,
 };
 use crate::{
-    catalog::{self, Tab, Track},
+    catalog::{self, Settings, Tab, Track, TrackAudio},
     i18n::Language,
     library::{named_id, UNKNOWN_ORCHESTRA},
     music_ui::rating_stars,
+    track_audio_ui,
     ui::{self, App},
 };
 use rune::{col, row, El, ScrollSpec, TextEdit};
@@ -59,6 +60,10 @@ pub(crate) struct BulkForm {
     tags: Names,
     replace_tags: bool,
     comments: TextEdit,
+    tab: SettingsTab,
+    apply_equalizer: bool,
+    apply_speed: bool,
+    audio: TrackAudio,
     error: Option<String>,
 }
 
@@ -91,16 +96,22 @@ impl BulkForm {
             tags: Names::new(db, "tags", Vec::new())?,
             replace_tags: false,
             comments: TextEdit::default(),
+            tab: SettingsTab::default(),
+            apply_equalizer: false,
+            apply_speed: false,
+            audio: TrackAudio::default(),
             error: None,
         })
     }
 
     fn has_changes(&self) -> bool {
-        self.enabled.iter().any(|field| match field {
-            Field::Singers => self.replace_singers || has_names(&self.singers),
-            Field::Tags => self.replace_tags || has_names(&self.tags),
-            _ => true,
-        })
+        self.apply_equalizer
+            || self.apply_speed
+            || self.enabled.iter().any(|field| match field {
+                Field::Singers => self.replace_singers || has_names(&self.singers),
+                Field::Tags => self.replace_tags || has_names(&self.tags),
+                _ => true,
+            })
     }
 
     fn save(&self, db: &mut Connection, lang: Language) -> Result<Vec<Track>, Box<dyn Error>> {
@@ -224,6 +235,17 @@ impl BulkForm {
                         }
                     }
                 }
+                if self.apply_equalizer || self.apply_speed {
+                    Settings::write_track_audio(
+                        &tx,
+                        id,
+                        self.apply_equalizer.then_some(self.audio.gains),
+                        self.apply_speed.then_some(self.audio.speed),
+                        None,
+                        None,
+                        self.apply_speed,
+                    )?;
+                }
             }
         }
         let tracks = catalog::read_tracks(&tx, true)?;
@@ -242,9 +264,9 @@ fn has_names(names: &Names) -> bool {
 
 pub(crate) fn label(lang: Language) -> &'static str {
     lang.tr(
-        "Edit selected tracks…",
-        "Modifier les morceaux…",
-        "Editar los temas seleccionados…",
+        "Edit selected tracks",
+        "Modifier les morceaux",
+        "Editar los temas seleccionados",
     )
 }
 
@@ -276,12 +298,32 @@ fn save(app: &mut App) {
     match form.save(&mut settings.db, lang) {
         Ok(tracks) => {
             catalog.music_tracks = tracks;
-            app.audio.broadcast.refresh(settings);
-            app.open_select = None;
-            app.music.close_dialog();
+            if form.apply_equalizer || form.apply_speed {
+                let gains = form.apply_equalizer.then_some(form.audio.gains);
+                let speed = form.apply_speed.then_some(form.audio.speed);
+                for track in catalog.tracks.iter_mut().filter(|track| form.ids.contains(&track.id)) {
+                    if let Some(gains) = gains {
+                        track.audio.gains = gains;
+                    }
+                    if let Some(speed) = speed {
+                        track.audio.speed = speed;
+                    }
+                }
+                for &id in &form.ids {
+                    app.audio.apply_preview_track_audio(id, gains, None, speed, lang);
+                }
+                app.audio.broadcast.sync_track_audio(settings, &form.ids, gains, None, form.apply_speed);
+            } else {
+                app.audio.broadcast.refresh(settings);
+            }
+            close(app);
             app.music.invalidate();
         }
-        Err(error) => form.error = Some(error.to_string()),
+        Err(error) => {
+            form.tab = SettingsTab::Information;
+            form.error = Some(error.to_string());
+            app.open_select = None;
+        }
     }
 }
 
@@ -289,8 +331,13 @@ fn form_mut(app: &mut App) -> &mut BulkForm {
     app.music.bulk_track_form.as_mut().unwrap()
 }
 
+fn close(app: &mut App) {
+    app.open_select = None;
+    app.music.bulk_track_form = None;
+}
+
 pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
     let lang = app.language();
     let fields = [
         (
@@ -324,8 +371,10 @@ pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
         ),
     ];
     let mut select_layers = Vec::new();
-    let fields = col().w_full().padding(FIELDS_PADDING).gap(8.0).children(
-        fields
+    let (scroll_key, fields) = if form.tab == SettingsTab::Playback {
+        ("music-bulk-playback-scroll", playback_fields(app, form))
+    } else {
+        let fields = fields
             .into_iter()
             .filter(|(field, _, _)| *field != Field::Orchestra || !form.cortinas)
             .map(|(field, key, label)| {
@@ -351,39 +400,50 @@ pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
                             .pl(28.0)
                             .child(editor(app, form, field, label, &mut select_layers))
                     }))
-            }),
-    );
+            });
+        (
+            "music-bulk-form-scroll",
+            col().w_full().padding(FIELDS_PADDING).gap(8.0).children(fields),
+        )
+    };
     let count = form.ids.len();
     let summary = if count == 1 {
         lang.tr("track to edit", "morceau à modifier", "tema para editar")
     } else {
         lang.tr("tracks to edit", "morceaux à modifier", "temas para editar")
     };
-    let instruction = lang.tr(
-        "Only checked fields will change. A blank value clears an optional field.",
-        "Seuls les champs cochés seront modifiés. Laissez un champ facultatif vide pour l’effacer.",
-        "Solo se modificarán los campos marcados. Deja vacío un campo opcional para borrarlo.",
-    );
+    let instruction = match form.tab {
+        SettingsTab::Information => lang.tr(
+            "Only checked fields will change. A blank value clears an optional field.",
+            "Seuls les champs cochés seront modifiés. Laissez un champ facultatif vide pour l’effacer.",
+            "Solo se modificarán los campos marcados. Deja vacío un campo opcional para borrarlo.",
+        ),
+        SettingsTab::Playback => lang.tr(
+            "Checked settings apply to all selected tracks.",
+            "Les réglages cochés s’appliquent à toutes les pistes sélectionnées.",
+            "Los ajustes marcados se aplican a todos los temas seleccionados.",
+        ),
+    };
     Dialog::new("music-bulk-edit", label(lang))
         .open(true)
         .width(DIALOG_WIDTH)
         .fit()
         .close_label(lang.close())
-        .on_close(|app: &mut App| {
-            app.open_select = None;
-            app.music.close_dialog();
-        })
+        .on_close(close)
         .child(
             col()
                 .padding(FIELDS_PADDING)
                 .gap(4.0)
                 .child(ui::copy(&format!("{count} {summary}"), kit).key("bulk-track-count"))
-                .child(ui::copy(instruction, kit)),
+                .child(ui::copy(instruction, kit).wrap()),
         )
+        .child(settings_tabs(app, form.tab, |app, tab| form_mut(app).tab = tab))
         .child(
             kit.scroll_bar(
                 col()
-                    .key("music-bulk-form-scroll")
+                    .key(scroll_key)
+                    .role("tabpanel")
+                    .label(form.tab.label(lang))
                     .w_full()
                     .h(FIELDS_HEIGHT)
                     .shrink()
@@ -398,24 +458,71 @@ pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
             col()
                 .padding(12.0)
                 .gap(8.0)
-                .children(form.error.as_ref().map(|error| ui::copy(error, kit)))
+                .children(form.error.as_ref().map(|error| ui::copy(error, kit).wrap()))
                 .child(
-                    row().justify_end().child(
-                        ui::action(lang.tr("Save", "Enregistrer", "Guardar"))
-                            .variant(ButtonVariant::Submit)
-                            .disabled(!form.has_changes())
-                            .on_press(save)
-                            .build(kit)
-                            .key("music-bulk-save"),
-                    ),
+                    row()
+                        .justify_end()
+                        .gap(8.0)
+                        .child(ui::action(lang.cancel()).on_press(close).build(kit).key("music-bulk-cancel"))
+                        .child(
+                            ui::action(lang.tr("Save", "Enregistrer", "Guardar"))
+                                .variant(ButtonVariant::Submit)
+                                .disabled(!form.has_changes())
+                                .on_press(save)
+                                .build(kit)
+                                .key("music-bulk-save"),
+                        ),
                 ),
         )
         .build(kit, layers);
     layers.extend(select_layers);
 }
 
+fn playback_fields(app: &App, form: &BulkForm) -> El {
+    let kit = &app.dialog_kit();
+    let lang = app.language();
+    col()
+        .w_full()
+        .padding(FIELDS_PADDING)
+        .gap(8.0)
+        .child(
+            Checkbox::new(form.apply_equalizer)
+                .label(lang.tr("Equalizer", "Égaliseur", "Ecualizador"))
+                .on_toggle(|app: &mut App| form_mut(app).apply_equalizer ^= true)
+                .build(kit)
+                .key("bulk-enable-equalizer"),
+        )
+        .children(form.apply_equalizer.then(|| {
+            col().pl(28.0).child(track_audio_ui::equalizer_sliders(
+                app,
+                ["bulk-eq-bass", "bulk-eq-mid", "bulk-eq-treble"],
+                form.audio.gains,
+                118.0,
+                |app, band, gain, _| form_mut(app).audio.gains[band] = gain,
+            ))
+        }))
+        .child(
+            Checkbox::new(form.apply_speed)
+                .label(lang.tr("Speed", "Vitesse", "Velocidad"))
+                .on_toggle(|app: &mut App| form_mut(app).apply_speed ^= true)
+                .build(kit)
+                .key("bulk-enable-speed"),
+        )
+        .children(form.apply_speed.then(|| {
+            col().pl(28.0).gap(4.0)
+                .child(track_audio_ui::speed_slider(app, form.audio.speed, None, |app, speed| {
+                    form_mut(app).audio.speed = speed;
+                }))
+                .child(ui::copy(lang.tr(
+                    "This also replaces speeds set for these tracks in the Broadcast queue.",
+                    "Ce réglage remplace aussi les vitesses définies pour ces pistes dans la file de diffusion.",
+                    "Este ajuste también sustituye las velocidades de estos temas en la cola de difusión.",
+                ), kit).wrap())
+        }))
+}
+
 fn editor(app: &App, form: &BulkForm, field: Field, label: &str, layers: &mut Vec<El>) -> El {
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
     let field_kit = app.field_kit(kit, Role::Form);
     let lang = app.language();
     let input = |key, value: &TextEdit, hint, edit: fn(&mut App) -> &mut TextEdit| {
@@ -498,6 +605,7 @@ fn name_choice(
     edit: fn(&mut BulkForm) -> &mut NameChoice,
     layers: &mut Vec<El>,
 ) -> El {
+    let kit = &app.dialog_kit();
     let offset = 1 + usize::from(empty.is_some());
     let options = [create.to_owned()]
         .into_iter()
@@ -538,14 +646,14 @@ fn name_choice(
             .appearance(SelectAppearance::Field)
             .fill()
             .menu_width(WIDE_MENU_WIDTH - 28.0)
-            .build(&app.kit, layers),
+            .build(kit, layers),
         )
         .children(choice.draft.as_ref().map(|draft| {
             TextInput::new(draft)
                 .label(create)
                 .width(None)
                 .on_edit(move |app: &mut App| edit(form_mut(app)).draft.as_mut().unwrap())
-                .build(&app.field_kit(&app.kit, Role::Form))
+                .build(&app.field_kit(kit, Role::Form))
                 .key(format!("{key}-new"))
         }))
         .into()
@@ -553,6 +661,7 @@ fn name_choice(
 
 fn names_editor(app: &App, form: &BulkForm, field: Field, layers: &mut Vec<El>) -> El {
     let lang = app.language();
+    let kit = &app.dialog_kit();
     let (key, names, replace, label, create) = if field == Field::Singers {
         (
             "bulk-singers",
@@ -622,11 +731,11 @@ fn names_editor(app: &App, form: &BulkForm, field: Field, layers: &mut Vec<El>) 
                         form.replace_tags = !form.replace_tags;
                     }
                 })
-                .build(&app.kit)
+                .build(kit)
                 .key(format!("{key}-replace")),
         )
-        .child(ui::copy(hint, &app.kit))
-        .child(names_field(app, key, label, create, names, edit, layers))
+        .child(ui::copy(hint, kit).wrap())
+        .child(names_field(app, kit, key, label, create, names, edit, layers))
         .into()
 }
 

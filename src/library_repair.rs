@@ -21,8 +21,8 @@ pub(crate) struct Issue {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Fingerprint {
-    size: i64,
-    hash: [u8; 32],
+    pub(crate) size: i64,
+    pub(crate) hash: [u8; 32],
 }
 
 pub(crate) fn migrate(db: &Connection) -> rusqlite::Result<()> {

@@ -189,7 +189,7 @@ impl Panel {
     }
 
     pub fn view(&self, app: &App, settings: &Settings, layers: &mut Vec<El>) -> El {
-        let kit = &app.panel_kit(Role::Surface);
+        let kit = &app.dialog_kit();
         let mut body = col().padding(16.0).gap(10.0).w_full();
         if let Some(error) = &self.error {
             body = body.child(copy(error, kit).color(kit.c.danger.fg));
@@ -227,7 +227,7 @@ impl Panel {
 
 fn list(app: &App, entries: Vec<Entry>) -> El {
     let lang = app.language();
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
     let mut body = col().gap(10.0).child(
         row().child(
             action(lang.tr("Add", "Ajouter", "Añadir"))
@@ -335,7 +335,7 @@ fn cancel_edit(app: &mut App) {
 
 fn name_editor(app: &App, renaming: bool, input: &TextEdit) -> El {
     let lang = app.language();
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
     let title = if renaming {
         lang.tr("Rename entry", "Renommer l’entrée", "Cambiar el nombre")
     } else {
@@ -395,7 +395,7 @@ fn delete_editor(
     layers: &mut Vec<El>,
 ) -> El {
     let lang = app.language();
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
     let title = match lang {
         Language::English => format!("Delete “{}”?", entry.name),
         Language::French => format!("Supprimer « {} » ?", entry.name),

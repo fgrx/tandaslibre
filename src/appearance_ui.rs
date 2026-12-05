@@ -199,7 +199,7 @@ impl Panel {
 
 pub(crate) fn reset_button(app: &App, kit: &Kit) -> El {
     let disabled = app.catalog.as_ref().map_or(true, |(_, settings)| {
-        settings.palette() == Palette::default()
+        settings.palette_overrides() == Palette::default()
     });
     action(app.language().tr(
         "Reset this palette",
@@ -299,7 +299,7 @@ fn save_color(app: &mut App, hsv: Hsv, tx: &mut Tx) {
     let previous = app.palette().color(role).map(|color| Hsv::from_color(color).to_srgb8());
     if previous != Some(rgb)
         && !save(app, tx, |settings| {
-            let mut palette = settings.palette();
+            let mut palette = settings.palette_overrides();
             palette.set(role, rgb);
             settings.set_palette(palette)
         })
@@ -418,9 +418,9 @@ fn description(role: Role, lang: Language) -> &'static str {
             "Fondo principal de la aplicación.",
         ),
         Role::Surface => lang.tr(
-            "Dialog and panel background. Cards and side menus use it by default.",
-            "Fond des fenêtres de dialogue et des panneaux. Les cartes et menus latéraux l’utilisent par défaut.",
-            "Fondo de los diálogos y paneles. Las tarjetas y los menús laterales lo usan por defecto.",
+            "Panel background. Cards and side menus use it by default.",
+            "Fond des panneaux. Les cartes et menus latéraux l’utilisent par défaut.",
+            "Fondo de los paneles. Las tarjetas y los menús laterales lo usan por defecto.",
         ),
         Role::Text => lang.tr(
             "Preferred text color. It adapts automatically to stay readable on each background.",
@@ -448,9 +448,9 @@ fn description(role: Role, lang: Language) -> &'static str {
             "Fondo de las entradas, áreas de texto y selectores de formulario.",
         ),
         Role::Tabs => lang.tr(
-            "Shared background of the tab bar and tab content.",
-            "Fond commun à la barre et au contenu des onglets.",
-            "Fondo compartido por la barra y el contenido de las pestañas.",
+            "Shared background of the tab bar, tab content and dialogs.",
+            "Fond commun à la barre d’onglets, à leur contenu et aux fenêtres de dialogue.",
+            "Fondo compartido por la barra de pestañas, su contenido y los diálogos.",
         ),
         Role::Cards => lang.tr("Background of cards.", "Fond des cartes.", "Fondo de las tarjetas."),
         Role::Sidebars => lang.tr(

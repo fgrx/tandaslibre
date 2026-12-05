@@ -85,8 +85,8 @@ impl Field {
 
     fn create_label(self, lang: Language) -> &'static str {
         match self {
-            Self::Orchestra => lang.tr("New orchestra…", "Nouvel orchestre…", "Nueva orquesta…"),
-            Self::Singer => lang.tr("New singer…", "Nouveau chanteur…", "Nuevo cantante…"),
+            Self::Orchestra => lang.tr("New orchestra", "Nouvel orchestre", "Nueva orquesta"),
+            Self::Singer => lang.tr("New singer", "Nouveau chanteur", "Nuevo cantante"),
             Self::Type => unreachable!(),
         }
     }
@@ -113,6 +113,12 @@ impl TrackRow {
     fn can_import(&self, destination: Destination) -> bool {
         self.existing
             .is_none_or(|track| destination.accepts_existing(track))
+    }
+
+    fn singers(&self) -> impl Iterator<Item = usize> + '_ {
+        self.credits[Field::Singer as usize]
+            .into_iter()
+            .chain(self.additional_singers.iter().copied())
     }
 }
 
@@ -242,7 +248,7 @@ fn start(app: &mut App, request: Request) {
     let Ok((_, settings)) = &app.catalog else {
         return;
     };
-    if app.track_import.is_some() {
+    if app.track_import.is_some() || app.audio.organization_open() {
         return;
     }
     app.open_select = None;
@@ -642,6 +648,38 @@ impl Review {
         })
     }
 
+    fn copy_subfolder(&self, track: &TrackRow) -> PathBuf {
+        let name = |field| {
+            self.credit(track, field)
+                .map(|index| self.choices[field as usize][index].name.as_str())
+        };
+        let (orchestra, track_type) = if self.destination.is_cortina() {
+            (library::UNKNOWN_ORCHESTRA, library::OTHER_TYPE)
+        } else {
+            (
+                name(Field::Orchestra).unwrap_or(library::UNKNOWN_ORCHESTRA),
+                name(Field::Type).unwrap_or(library::TANGO_TYPE),
+            )
+        };
+        let singers = if track.instrumental {
+            "Instrumental".to_owned()
+        } else {
+            let mut names: Vec<_> = track
+                .singers()
+                .map(|index| self.choices[Field::Singer as usize][index].name.as_str())
+                .collect();
+            names.sort_unstable();
+            names.join(" & ")
+        };
+        [
+            folder_component(orchestra, library::UNKNOWN_ORCHESTRA),
+            folder_component(track_type, library::TANGO_TYPE),
+            folder_component(&singers, "Chanteur inconnu"),
+        ]
+        .into_iter()
+        .collect()
+    }
+
     fn assign(&mut self, field: Field, value: Option<usize>) {
         for row in self.rows.iter_mut().flatten().filter(|row| {
             row.selected && row.existing.is_none() && !(field == Field::Singer && row.instrumental)
@@ -744,11 +782,12 @@ impl Review {
                 )
                 .into());
             }
-            let path = if let Some(folder) = copy_to
+            let path = if let Some(base) = copy_to
                 .as_ref()
                 .filter(|_| !row.path.starts_with(&self.directory))
             {
-                copies.push(copy_track(&row.path, folder, &existing).map_err(|error| {
+                let subfolder = self.copy_subfolder(row);
+                let copy = copy_track(&row.path, base, &subfolder, &existing).map_err(|error| {
                     format!(
                         "{} {} → {}: {error}",
                         lang.tr(
@@ -757,9 +796,10 @@ impl Review {
                             "No se pudo copiar"
                         ),
                         row.path.display(),
-                        folder.display(),
+                        base.join(&subfolder).display(),
                     )
-                })?);
+                })?;
+                copies.push(copy);
                 &**copies.last().unwrap()
             } else {
                 row.path.as_path()
@@ -778,7 +818,7 @@ impl Review {
                 added.push(id);
                 continue;
             }
-            let [_, orchestra, singer] = row.credits;
+            let orchestra = row.credits[Field::Orchestra as usize];
             let track_type = if is_cortina {
                 None
             } else {
@@ -790,10 +830,7 @@ impl Review {
                 self.choice_id(&tx, Field::Orchestra, orchestra)?
             };
             let mut singers = Vec::new();
-            for index in singer
-                .into_iter()
-                .chain(row.additional_singers.iter().copied())
-            {
+            for index in row.singers() {
                 singers.extend(self.choice_id(&tx, Field::Singer, Some(index))?);
             }
             let id = writer.insert(
@@ -828,14 +865,65 @@ impl Review {
     }
 }
 
+fn folder_component(name: &str, fallback: &str) -> String {
+    let name = name.trim().replace(
+        |c: char| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        },
+        "_",
+    );
+    let name = name.trim_end_matches(['.', ' ']);
+    if name.is_empty() {
+        return fallback.to_owned();
+    }
+    // Windows reserves device names even when they have an extension.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+    {
+        return format!("_{name}");
+    }
+    name.to_owned()
+}
+
 fn copy_track(
     source: &Path,
-    folder: &Path,
+    base: &Path,
+    subfolder: &Path,
     existing: &HashMap<PathBuf, ExistingTrack>,
 ) -> io::Result<tempfile::TempPath> {
+    let mut folder = base.to_owned();
+    for component in subfolder {
+        folder.push(component);
+        match fs::create_dir(&folder) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(&folder)?.is_dir() {
+                    return Err(io::Error::other(format!(
+                        "{} is not a regular directory",
+                        folder.display()
+                    )));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
     let mut temporary = tempfile::Builder::new()
         .prefix(".tangodb-import-")
-        .tempfile_in(folder)?;
+        .tempfile_in(&folder)?;
     io::copy(&mut fs::File::open(source)?, temporary.as_file_mut())?;
     let name = source.file_name().and_then(|name| name.to_str()).unwrap();
     let stem = source.file_stem().and_then(|stem| stem.to_str()).unwrap();
@@ -980,7 +1068,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
     let Some(state) = &app.track_import else {
         return;
     };
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
     let lang = app.language();
     let dialog = Dialog::new(
         "track-import",
@@ -1060,9 +1148,9 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
                         )
                         .child(
                             ui::action(lang.tr(
-                                "Copy into the library…",
-                                "Copier dans la bibliothèque…",
-                                "Copiar a la biblioteca…",
+                                "Copy into the library",
+                                "Copier dans la bibliothèque",
+                                "Copiar a la biblioteca",
                             ))
                             .variant(ButtonVariant::Submit)
                             .on_press_tx(pick_copy_folder)
@@ -1100,7 +1188,7 @@ fn unassigned(lang: Language) -> &'static str {
 
 fn metadata_select(app: &App, review: &Review, field: Field, layers: &mut Vec<El>) -> El {
     let lang = app.language();
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
     let label = field.label(lang);
     let options = &review.choices[field as usize];
     let can_create = field != Field::Type;
@@ -1155,7 +1243,7 @@ fn metadata_select(app: &App, review: &Review, field: Field, layers: &mut Vec<El
 }
 
 fn destination_controls(app: &App, review: &Review, layers: &mut Vec<El>) -> El {
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
     let lang = app.language();
     let label = lang.tr("Destination", "Destination", "Destino");
     let destination = ui::select(
@@ -1217,9 +1305,9 @@ fn destination_controls(app: &App, review: &Review, layers: &mut Vec<El>) -> El 
                 )
             } else {
                 lang.tr(
-                    "Choose a playlist…",
-                    "Choisir une playlist…",
-                    "Elegir una lista…",
+                    "Choose a playlist",
+                    "Choisir une playlist",
+                    "Elegir una lista",
                 )
             };
             let picker = ui::select(
@@ -1248,7 +1336,7 @@ fn destination_controls(app: &App, review: &Review, layers: &mut Vec<El>) -> El 
 
 fn review_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El>) {
     let lang = app.language();
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
     let editable = review
         .rows
         .iter()
@@ -1280,9 +1368,9 @@ fn review_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El>)
                 )
                 .child(
                     ui::action(lang.tr(
-                        "Change folder…",
-                        "Changer de dossier…",
-                        "Cambiar de carpeta…",
+                        "Change folder",
+                        "Changer de dossier",
+                        "Cambiar de carpeta",
                     ))
                     .on_press_tx(pick_copy_folder)
                     .build(kit)
@@ -1402,7 +1490,7 @@ fn review_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El>)
 }
 
 fn track_row(app: &App, review: &Review, index: usize, track: &TrackRow) -> El {
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
     let lang = app.language();
     let title_label = lang.tr("Title", "Titre", "Título");
     let path = track.path.to_string_lossy();
@@ -1436,10 +1524,8 @@ fn track_row(app: &App, review: &Review, index: usize, track: &TrackRow) -> El {
                 let name = match field {
                     Field::Type if cortinas_only => library::OTHER_TYPE.to_owned(),
                     Field::Singer if track.instrumental => "Instrumental".into(),
-                    Field::Singer if !track.additional_singers.is_empty() => review
-                        .credit(track, *field)
-                        .into_iter()
-                        .chain(track.additional_singers.iter().copied())
+                    Field::Singer if !track.additional_singers.is_empty() => track
+                        .singers()
                         .map(|choice| review.choices[*field as usize][choice].name.as_str())
                         .collect::<Vec<_>>()
                         .join(", "),
@@ -1499,7 +1585,7 @@ fn track_row(app: &App, review: &Review, index: usize, track: &TrackRow) -> El {
 }
 
 fn new_name_dialog(app: &App, draft: &NewName, layers: &mut Vec<El>) {
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
     let lang = app.language();
     let label = lang.tr("Name", "Nom", "Nombre");
     let cancel = |app: &mut App| review_mut(app).new_name = None;
@@ -1618,8 +1704,9 @@ mod tests {
         let first = dir.path().join("External.mp3");
         let second = dir.path().join("Second.flac");
         let removed = dir.path().join("Removed.mp3");
-        let collision = destination.join("External.mp3");
-        let copied = destination.join("External (2).mp3");
+        let track_folder = destination.join("Unknown/Tango/Chanteur inconnu");
+        let collision = track_folder.join("External.mp3");
+        let copied = track_folder.join("External (2).mp3");
         for (path, bytes) in [
             (&inside, "inside"),
             (&first, "source"),
@@ -1679,7 +1766,7 @@ mod tests {
         assert_eq!(review.copy_to, Some(library.canonicalize().unwrap()));
 
         click(&mut rt, "track-import-change-folder");
-        fs::create_dir(&destination).unwrap();
+        fs::create_dir_all(&track_folder).unwrap();
         fs::write(&collision, "untouched").unwrap();
         rt.resolve_file_dialog(Some(destination.clone())).unwrap();
         wait_for(&mut rt, "track-import-confirm");
@@ -1708,11 +1795,11 @@ mod tests {
         assert_eq!(fs::read_to_string(&collision).unwrap(), "untouched");
         assert_eq!(fs::read_to_string(&copied).unwrap(), "source");
         assert!(!library.join("External.mp3").exists());
-        assert!(!destination.join("Inside.mp3").exists());
-        assert!(!destination.join("Removed.mp3").exists());
+        assert!(!track_folder.join("Inside.mp3").exists());
+        assert!(!track_folder.join("Removed.mp3").exists());
         let tracks = &rt.state.catalog.as_ref().unwrap().0.music_tracks;
         assert_eq!(tracks.len(), 3);
-        for path in [inside, copied, destination.join("Second.flac")] {
+        for path in [inside, copied, track_folder.join("Second.flac")] {
             assert!(tracks
                 .iter()
                 .any(|track| track.file_path == Some(path.canonicalize().unwrap())));
@@ -1845,8 +1932,10 @@ mod tests {
         for path in &paths {
             fs::write(path, []).unwrap();
         }
-        let files = discover(temp.path(), &paths, false).unwrap();
-        let mut review = Review::load(&settings.db, files, None).unwrap();
+        let library = temp.path().join("Music");
+        fs::create_dir(&library).unwrap();
+        let files = discover(&library, &paths, false).unwrap();
+        let mut review = Review::load(&settings.db, files, Some(library.clone())).unwrap();
         let instrumental = review.rows[1].as_mut().unwrap();
         assert!(instrumental.instrumental);
         instrumental.selected = true;
@@ -1855,18 +1944,37 @@ mod tests {
             .position(|choice| choice.name == "Francisco Fiorentino")
             .unwrap();
         review.assign(Field::Singer, Some(singer));
+        review.rows[2].as_mut().unwrap().selected = true;
+        review.rows[1].as_mut().unwrap().selected = false;
+        let orchestra = &mut review.choices[Field::Orchestra as usize];
+        let custom = orchestra.len();
+        orchestra.push(Choice {
+            id: None,
+            name: "Orchestre / invité".into(),
+        });
+        review.assign(Field::Orchestra, Some(custom));
         let Saved {
             catalog,
             added,
             skipped,
         } = review.save(&mut settings.db, Language::French).unwrap();
         assert_eq!((added, skipped), (4, 0));
-        let tracks = paths.map(|path| {
-            let canonical = path.canonicalize().unwrap();
+        let library = library.canonicalize().unwrap();
+        let folders = [
+            "Juan D'ARIENZO/Vals/Francisco Fiorentino",
+            "Rodolfo BIAGI/Milonga/Instrumental",
+            "Orchestre _ invité/Tango/Chanteur inconnu",
+            "Ricardo TANTURI/Vals/Osvaldo Ribo & Roberto Videla",
+        ];
+        let tracks = std::array::from_fn::<_, 4, _>(|index| {
+            let copied = library
+                .join(folders[index])
+                .join(paths[index].file_name().unwrap());
+            assert!(copied.is_file(), "Missing copy at {}", copied.display());
             catalog
                 .music_tracks
                 .iter()
-                .find(|track| track.file_path.as_deref() == Some(canonical.as_path()))
+                .find(|track| track.file_path.as_ref() == Some(&copied))
                 .unwrap()
         });
         assert_eq!(tracks[0].primary, "Juan D'ARIENZO");
@@ -1875,6 +1983,7 @@ mod tests {
         assert_eq!(tracks[1].primary, "Rodolfo BIAGI");
         assert!(tracks[1].singers.is_empty());
         assert_eq!(tracks[1].track_type, "Milonga");
+        assert_eq!(tracks[2].primary, "Orchestre / invité");
         assert_eq!(tracks[2].track_type, "Tango");
         assert_eq!(tracks[3].primary, "Ricardo TANTURI");
         assert_eq!(tracks[3].track_type, "Vals");

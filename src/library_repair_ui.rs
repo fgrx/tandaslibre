@@ -7,7 +7,6 @@ use crate::{
     ui::{action, copy, App},
 };
 use rune::{col, row, text, El, FileDialogOptions, Tx, Waker};
-use crate::appearance::Role;
 use rune_kit::{ButtonVariant, ControlSize, Divider, Spinner};
 use std::{
     path::{Path, PathBuf},
@@ -212,7 +211,7 @@ impl Repair {
     }
 
     pub(crate) fn view(&self, app: &App, settings: &Settings, can_run: bool) -> El {
-        let kit = &app.panel_kit(Role::Surface);
+        let kit = &app.dialog_kit();
         let lang = settings.language();
         let mut body = col().w_full().gap(8.0)
             .child(text(lang.tr("Missing files", "Fichiers manquants", "Archivos faltantes"))
@@ -288,7 +287,7 @@ impl Report {
     }
 
     fn view(&self, app: &App, settings: &Settings, can_run: bool) -> El {
-        let kit = &app.panel_kit(Role::Surface);
+        let kit = &app.dialog_kit();
         let lang = settings.language();
         let mut body = col().gap(8.0).w_full();
         if let Some((repaired, skipped)) = self.applied {
@@ -371,9 +370,9 @@ impl Report {
                     )
                     .child(
                         action(lang.tr(
-                            "Search another folder…",
-                            "Rechercher dans un autre dossier…",
-                            "Buscar en otra carpeta…",
+                            "Search another folder",
+                            "Rechercher dans un autre dossier",
+                            "Buscar en otra carpeta",
                         ))
                         .variant(ButtonVariant::Outline)
                         .disabled(!can_run)
@@ -465,7 +464,7 @@ impl Report {
     }
 
     fn item_view(&self, app: &App, item: &Item, index: usize, can_run: bool) -> El {
-        let kit = &app.panel_kit(Role::Surface);
+        let kit = &app.dialog_kit();
         let lang = app.language();
         let issue = &item.issue;
         let status = if issue.unavailable {
@@ -540,9 +539,9 @@ impl Report {
         let old_path = issue.path.clone();
         let mut controls = row().gap(8.0).flex_wrap().child(
             small_button(lang.tr(
-                "Choose replacement file…",
-                "Choisir le fichier de remplacement…",
-                "Elegir el archivo de reemplazo…",
+                "Choose replacement file",
+                "Choisir le fichier de remplacement",
+                "Elegir el archivo de reemplazo",
             ))
             .disabled(!can_run)
             .on_press_tx(move |app: &mut App, tx| pick_replacement(app, tx, old_path.clone()))
@@ -550,9 +549,9 @@ impl Report {
         );
         if item.needs_choice || (self.searched && !item.candidates.is_empty()) {
             let label = lang.tr(
-                "View suggestions…",
-                "Voir les suggestions…",
-                "Ver sugerencias…",
+                "View suggestions",
+                "Voir les suggestions",
+                "Ver sugerencias",
             );
             controls = controls.child(
                 small_button(label)

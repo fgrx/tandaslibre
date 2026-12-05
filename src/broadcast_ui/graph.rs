@@ -4,11 +4,12 @@ use crate::{
     i18n::Language,
     music_ui::TRASH_ICON,
     tandas,
+    track_color,
     ui::{self, App},
 };
 use rune::{col, el, icon, row, text, Cursor, El, Icon, Live, ScrollSpec, TextStyle};
-use crate::appearance::{IconButton, Role};
-use rune_kit::{ControlSize, Dialog, IconButtonVariant};
+use crate::appearance::{Button, IconButton, Role};
+use rune_kit::{ButtonVariant, Dialog, IconButtonVariant, Kit};
 
 const CONNECTOR: Icon = Icon::svg(
     "broadcast-graph-connector",
@@ -111,7 +112,14 @@ fn card(
     let cortina_color = cortina
         .then(|| app.track_color(None, &entries[0].musical_type, true))
         .flatten();
-    let background = cortina_color
+    let card_color = if cortina {
+        cortina_color
+    } else {
+        track_color::most_common(entries.iter().filter_map(|entry| {
+            app.track_color(entry.color, &entry.musical_type, false)
+        }))
+    };
+    let background = card_color
         .unwrap_or_else(|| app.palette().color(Role::Cards).unwrap_or(app.kit.c.layer_01));
     let kit = &app.surface_kit(background);
     let border = if cortina_color.is_some() {
@@ -182,7 +190,7 @@ fn card(
                 })),
         )
         .children(tanda.then(|| {
-            let label = lang.tr("Save tanda…", "Enregistrer la tanda…", "Guardar la tanda…");
+            let label = lang.tr("Save tanda", "Enregistrer la tanda", "Guardar la tanda");
             IconButton::new(&SAVE_TANDA)
                 .variant(IconButtonVariant::Ghost)
                 .label(label)
@@ -202,13 +210,13 @@ fn card(
         .child({
             let (label, removal, key) = if cortina {
                 (
-                    lang.tr("Remove cortina…", "Retirer la cortina…", "Quitar la cortina…"),
+                    lang.tr("Remove cortina", "Retirer la cortina", "Quitar la cortina"),
                     Removal::Track(first),
                     "broadcast-remove-cortina",
                 )
             } else {
                 (
-                    lang.tr("Remove tanda…", "Retirer la tanda…", "Quitar la tanda…"),
+                    lang.tr("Remove tanda", "Retirer la tanda", "Quitar la tanda"),
                     Removal::Tanda(first),
                     "broadcast-remove-tanda",
                 )
@@ -334,20 +342,20 @@ fn join_names<'a>(names: impl Iterator<Item = &'a str>, lang: Language) -> Strin
     }
 }
 
-pub(super) fn save_controls(app: &App) -> El {
+pub(super) fn save_controls(app: &App, kit: &Kit) -> El {
     let queue = &app.audio.broadcast;
-    let kit = &app.panel_kit(Role::Sidebars);
     let lang = app.language();
     col()
         .w_full()
         .gap(4.0)
         .child(
-            ui::action(lang.tr(
-                "Save all tandas…",
-                "Enregistrer toutes les tandas…",
-                "Guardar todas las tandas…",
+            Button::new(lang.tr(
+                "Save all tandas",
+                "Enregistrer les tandas",
+                "Guardar las tandas",
             ))
-            .control_size(ControlSize::Regular)
+            .icon(&SAVE_TANDA)
+            .variant(ButtonVariant::Outline)
             .disabled(graph_tandas(&queue.entries).next().is_none())
             .on_press(|app: &mut App| {
                 let lang = app.language();
@@ -370,7 +378,7 @@ pub(super) fn save_controls(app: &App) -> El {
 }
 
 pub(super) fn save_dialog(app: &App, layers: &mut Vec<El>) {
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
     let lang = app.language();
     let close = |app: &mut App| app.audio.broadcast.pending_tandas.clear();
     let drafts = &app.audio.broadcast.pending_tandas;

@@ -1,0 +1,394 @@
+use realfft::RealFftPlanner;
+use rodio::{Decoder, Source};
+use std::{fs::File, path::Path};
+
+const MIN_SECONDS: f64 = 8.0;
+const MAX_SECONDS: f64 = 240.0;
+const TARGET_RATE: f64 = 11_025.0;
+const FRAME: usize = 1024;
+const HOP: usize = 128;
+const BANDS: usize = 40;
+const MIN_BPM: f64 = 50.0;
+const MAX_BPM: f64 = 240.0;
+// Long enough to compare eight beats at the slowest tempo used for refinement.
+const MAX_LAG_SECONDS: f64 = 6.0;
+// The strongest pulse is found with a loose preference for the style's range.
+const PULSE_SPREAD: f64 = 0.8;
+
+/// The musical style sets the expected tempo range, which decides between
+/// half, double and triple tempo readings of the same pulse.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Style {
+    Tango,
+    Vals,
+    Milonga,
+    Other,
+}
+
+impl Style {
+    pub(crate) fn from_type_name(name: &str, is_cortina: bool) -> Self {
+        if is_cortina {
+            return Self::Other;
+        }
+        match name.trim().to_lowercase().as_str() {
+            "tango" => Self::Tango,
+            "vals" => Self::Vals,
+            "milonga" => Self::Milonga,
+            _ => Self::Other,
+        }
+    }
+
+    // Log-normal prior: (center BPM, spread in octaves).
+    fn prior(self) -> (f64, f64) {
+        match self {
+            Self::Tango => (125.0, 0.3),
+            Self::Vals => (195.0, 0.25),
+            Self::Milonga => (110.0, 0.3),
+            Self::Other => (120.0, 0.5),
+        }
+    }
+
+    fn multiples(self) -> &'static [f64] {
+        match self {
+            // A waltz pulse may be heard once per bar or every second beat.
+            Self::Vals => &[1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0, 1.5, 2.0, 3.0],
+            _ => &[0.25, 0.5, 1.0, 2.0, 4.0],
+        }
+    }
+
+    fn weight(self, bpm: f64, spread: f64) -> f64 {
+        (-0.5 * ((bpm / self.prior().0).log2() / spread).powi(2)).exp()
+    }
+}
+
+/// Periodicity of the note onsets in a recording, independent of its style.
+pub(crate) struct Tempo {
+    frames_per_second: f64,
+    correlation: Vec<f64>,
+}
+
+impl Tempo {
+    pub(crate) fn bpm(&self, style: Style) -> f64 {
+        const STEP: f64 = 0.1;
+        let steps = ((MAX_BPM - MIN_BPM) / STEP).round() as usize;
+        let scores: Vec<_> = (0..=steps)
+            .map(|i| {
+                let bpm = MIN_BPM + i as f64 * STEP;
+                (bpm, self.score(bpm, 4).max(0.0))
+            })
+            .collect();
+        // Compare only peaks, so the prior cannot favor a slope between two tempos.
+        let radius = 10;
+        let peaks: Vec<_> = (0..scores.len())
+            .filter(|&i| {
+                let range = i.saturating_sub(radius)..(i + radius + 1).min(scores.len());
+                scores[i].1 > 0.0 && scores[range].iter().all(|other| other.1 <= scores[i].1)
+            })
+            .map(|i| scores[i])
+            .collect();
+        let pick = |candidates: &mut dyn Iterator<Item = (f64, f64)>, spread| {
+            candidates
+                .map(|(bpm, score)| (bpm, score * style.weight(bpm, spread)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(bpm, _)| bpm)
+        };
+        let Some(pulse) = pick(&mut peaks.iter().copied(), PULSE_SPREAD) else {
+            return style.prior().0;
+        };
+        // Then choose how to count that pulse, considering only related tempos.
+        let best = pick(
+            &mut style.multiples().iter().filter_map(|multiple| {
+                let target = pulse * multiple;
+                peaks
+                    .iter()
+                    .copied()
+                    .filter(|(bpm, _)| (bpm / target - 1.0).abs() <= 0.03)
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+            }),
+            style.prior().1,
+        )
+        .unwrap_or(pulse);
+
+        // Later beats pin down the period more precisely than the first one.
+        let mut refined = (best, f64::MIN);
+        let mut bpm = best * 0.985;
+        while bpm <= best * 1.015 {
+            let score = self.score(bpm, 8);
+            if score > refined.1 {
+                refined = (bpm, score);
+            }
+            bpm += 0.01;
+        }
+        (refined.0 * 10.0).round() / 10.0
+    }
+
+    fn score(&self, bpm: f64, beats: usize) -> f64 {
+        let period = 60.0 * self.frames_per_second / bpm;
+        let values: Vec<_> = (1..=beats)
+            .map_while(|beat| self.correlation_at(period * beat as f64))
+            .collect();
+        values.iter().sum::<f64>() / values.len().max(1) as f64
+    }
+
+    fn correlation_at(&self, lag: f64) -> Option<f64> {
+        let index = lag.floor() as usize;
+        let next = self.correlation.get(index + 1)?;
+        let fraction = lag - index as f64;
+        Some(self.correlation[index] * (1.0 - fraction) + next * fraction)
+    }
+}
+
+pub(crate) fn analyze(path: &Path) -> Option<Tempo> {
+    let decoder = Decoder::try_from(File::open(path).ok()?).ok()?;
+    let channels = usize::from(decoder.channels().get());
+    let source_rate = f64::from(decoder.sample_rate().get());
+    let factor = ((source_rate / TARGET_RATE).round() as usize).max(1);
+    let rate = source_rate / factor as f64;
+    let limit = (MAX_SECONDS * rate) as usize;
+    let per_sample = channels * factor;
+    let mut samples = decoder.into_iter();
+    let mut mono = Vec::with_capacity(limit);
+    'decode: while mono.len() < limit {
+        let mut sum = 0.0;
+        for _ in 0..per_sample {
+            let Some(sample) = samples.next() else {
+                break 'decode;
+            };
+            sum += sample;
+        }
+        mono.push(sum / per_sample as f32);
+    }
+    from_samples(&mono, rate)
+}
+
+fn from_samples(samples: &[f32], rate: f64) -> Option<Tempo> {
+    let frames_per_second = rate / HOP as f64;
+    let onsets = onset_strength(samples, rate)?;
+    if (onsets.len() as f64) < MIN_SECONDS * frames_per_second {
+        return None;
+    }
+    let max_lag = ((MAX_LAG_SECONDS * frames_per_second) as usize).min(onsets.len() / 2);
+    let correlation: Vec<_> = (0..=max_lag)
+        .map(|lag| {
+            onsets[lag..]
+                .iter()
+                .zip(&onsets)
+                .map(|(a, b)| a * b)
+                .sum::<f64>()
+                / (onsets.len() - lag) as f64
+        })
+        .collect();
+    let power = correlation[0];
+    if !power.is_finite() || power <= 1e-12 {
+        return None;
+    }
+    Some(Tempo {
+        frames_per_second,
+        correlation: correlation.into_iter().map(|value| value / power).collect(),
+    })
+}
+
+// Spectral flux on log-spaced bands, so bass, piano and bandoneon attacks count
+// even when hiss or sustained notes dominate the overall loudness.
+fn onset_strength(samples: &[f32], rate: f64) -> Option<Vec<f64>> {
+    if samples.len() < FRAME {
+        return None;
+    }
+    let mut edges: Vec<usize> = (0..=BANDS)
+        .map(|band| {
+            let low: f64 = 30.0;
+            let high = 5_000.0_f64.min(rate * 0.45);
+            let frequency = low * (high / low).powf(band as f64 / BANDS as f64);
+            (frequency * FRAME as f64 / rate).round() as usize
+        })
+        .collect();
+    edges.dedup();
+
+    let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FRAME);
+    let window: Vec<f32> = (0..FRAME)
+        .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / FRAME as f32).cos())
+        .collect();
+    let mut input = fft.make_input_vec();
+    let mut spectrum = fft.make_output_vec();
+    let bands = edges.len() - 1;
+    let frames = (samples.len() - FRAME) / HOP + 1;
+    let mut levels = Vec::with_capacity(frames * bands);
+    for frame in 0..frames {
+        let start = frame * HOP;
+        for ((input, sample), weight) in input
+            .iter_mut()
+            .zip(&samples[start..start + FRAME])
+            .zip(&window)
+        {
+            *input = sample * weight;
+        }
+        fft.process(&mut input, &mut spectrum).ok()?;
+        levels.extend(edges.windows(2).map(|edge| {
+            let energy: f32 = spectrum[edge[0]..edge[1]]
+                .iter()
+                .map(|c| c.norm_sqr())
+                .sum();
+            10.0 * (energy + 1e-10).log10()
+        }));
+    }
+    // Ignore changes far below the loudest passage, such as noise in silent gaps.
+    let floor = levels.iter().copied().fold(f32::MIN, f32::max) - 80.0;
+    for level in &mut levels {
+        *level = level.max(floor);
+    }
+    let flux: Vec<f64> = std::iter::once(0.0)
+        .chain(
+            levels
+                .chunks(bands)
+                .collect::<Vec<_>>()
+                .windows(2)
+                .map(|pair| {
+                    pair[1]
+                        .iter()
+                        .zip(pair[0])
+                        .map(|(now, before)| f64::from((now - before).max(0.0)))
+                        .sum::<f64>()
+                        / bands as f64
+                }),
+        )
+        .collect();
+
+    // Remove slow loudness changes, keeping only the peaks above the local average.
+    let radius = (rate / HOP as f64 / 2.0) as usize;
+    let mut sums = vec![0.0; flux.len() + 1];
+    for (i, value) in flux.iter().enumerate() {
+        sums[i + 1] = sums[i] + value;
+    }
+    Some(
+        (0..flux.len())
+            .map(|i| {
+                let range = i.saturating_sub(radius)..(i + radius + 1).min(flux.len());
+                let mean = (sums[range.end] - sums[range.start]) / range.len() as f64;
+                (flux[i] - mean).max(0.0)
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clicks(bpm: f64, accent_every: usize, seconds: f64) -> Vec<f32> {
+        let rate = TARGET_RATE;
+        let mut samples = vec![0.0; (seconds * rate) as usize];
+        let period = 60.0 * rate / bpm;
+        let mut beat = 0;
+        while (beat as f64 * period) as usize + 200 < samples.len() {
+            let start = (beat as f64 * period) as usize;
+            let gain = if beat % accent_every == 0 { 1.0 } else { 0.5 };
+            for i in 0..200 {
+                let decay = (-(i as f32) / 40.0).exp();
+                samples[start + i] += gain * decay * (i as f32 * 0.7).sin();
+            }
+            beat += 1;
+        }
+        samples
+    }
+
+    #[test]
+    fn tempo_follows_the_style_range_for_the_same_pulse() {
+        let tango = from_samples(&clicks(124.0, 2, 60.0), TARGET_RATE).unwrap();
+        assert!((tango.bpm(Style::Tango) - 124.0).abs() < 0.6);
+
+        let vals = from_samples(&clicks(192.0, 3, 60.0), TARGET_RATE).unwrap();
+        assert!((vals.bpm(Style::Vals) - 192.0).abs() < 0.6);
+
+        let milonga = from_samples(&clicks(108.0, 2, 60.0), TARGET_RATE).unwrap();
+        assert!((milonga.bpm(Style::Milonga) - 108.0).abs() < 0.6);
+    }
+
+    #[test]
+    fn silence_has_no_tempo() {
+        assert!(from_samples(&vec![0.0; 60 * TARGET_RATE as usize], TARGET_RATE).is_none());
+    }
+
+    // Compares estimates with reference values from a tab-separated file of
+    // `path<TAB>bpm<TAB>type` lines:
+    // BPM_REFERENCE=file cargo test --release tempo_matches -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn tempo_matches_reference_values() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        };
+        let Ok(reference) = std::env::var("BPM_REFERENCE") else {
+            return;
+        };
+        let rows: Vec<(String, f64, Style)> = std::fs::read_to_string(reference)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split('\t');
+                let path = fields.next()?.to_owned();
+                let bpm = fields.next()?.parse().ok()?;
+                let style = Style::from_type_name(fields.next()?, false);
+                Some((path, bpm, style))
+            })
+            .collect();
+        let next = AtomicUsize::new(0);
+        let results = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+                scope.spawn(|| loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((path, reference, style)) = rows.get(index) else {
+                        break;
+                    };
+                    let bpm = analyze(Path::new(path)).map(|tempo| tempo.bpm(*style));
+                    results
+                        .lock()
+                        .unwrap()
+                        .push((*reference, *style, bpm, path));
+                });
+            }
+        });
+        let results = results.into_inner().unwrap();
+        let close = |a: f64, b: f64| (a / b - 1.0).abs() <= 0.04;
+        let related =
+            |a: f64, b: f64, ratios: &[f64]| ratios.iter().any(|ratio| close(a, b * ratio));
+        for style in [
+            None,
+            Some(Style::Tango),
+            Some(Style::Vals),
+            Some(Style::Milonga),
+        ] {
+            let rows: Vec<_> = results
+                .iter()
+                .filter(|row| style.is_none_or(|style| row.1 == style))
+                .collect();
+            let found: Vec<_> = rows
+                .iter()
+                .filter_map(|row| Some((row.0, row.2?)))
+                .collect();
+            let count = |ratios: &[f64]| {
+                let count = found
+                    .iter()
+                    .filter(|(r, b)| related(*b, *r, ratios))
+                    .count();
+                100.0 * count as f64 / rows.len().max(1) as f64
+            };
+            eprintln!(
+                "{style:?} ({} tracks): found {:.0}% · same as reference {:.0}% · ×1/×2/×½/×3 {:.0}% · related {:.0}%",
+                rows.len(),
+                100.0 * found.len() as f64 / rows.len().max(1) as f64,
+                count(&[1.0]),
+                count(&[1.0, 2.0, 0.5, 3.0]),
+                count(&[1.0, 2.0, 0.5, 3.0, 1.0 / 3.0, 1.5, 2.0 / 3.0]),
+            );
+        }
+        if std::env::var_os("BPM_REFERENCE_DETAILS").is_some() {
+            for (reference, style, bpm, path) in &results {
+                if bpm.is_none_or(|bpm| !close(bpm, *reference)) {
+                    eprintln!("{reference:>6.1} {bpm:>12?} {style:?} {path}");
+                }
+            }
+        }
+    }
+}

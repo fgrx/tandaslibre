@@ -11,6 +11,7 @@ mod equalizer;
 mod fullscreen_macos;
 mod i18n;
 mod library;
+mod library_organize;
 mod library_repair;
 mod library_repair_ui;
 mod mixxx;

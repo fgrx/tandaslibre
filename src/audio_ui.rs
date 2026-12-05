@@ -1,5 +1,5 @@
 use crate::{
-    appearance::{IconButton, Role},
+    appearance::{contrasting_tint, IconButton, Role},
     appearance_ui,
     audio::{self, OutputDevice, Playback},
     broadcast::Broadcast,
@@ -32,7 +32,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod backup;
 mod bpm;
+mod organize;
 
 const PLAYERS: &str = "audio-players";
 const PLAYER_INSET: f32 = 10.0;
@@ -80,7 +82,9 @@ pub struct AudioUi {
     pub(crate) waker: Option<Waker>,
     dialog: Option<AudioDialog>,
     scan: Option<LibraryScan>,
+    backup: backup::Backup,
     bpm_scan: bpm::Scan,
+    organize: organize::Organize,
     pub(crate) repair: Repair,
     preview: Playback,
     preview_track: Option<PreviewTrack>,
@@ -89,7 +93,6 @@ pub struct AudioUi {
     status: Option<PlayerStatus>,
     scrub_position: Option<Duration>,
     preview_volume_open: bool,
-    pub(crate) track_settings: Option<crate::track_audio_ui::Editor>,
     pub(crate) broadcast: Broadcast,
 }
 
@@ -145,7 +148,7 @@ enum AudioDialog {
         outputs: Result<Vec<OutputDevice>, rodio::cpal::DevicesError>,
         references: reference_ui::Panel,
         confirm_reset: bool,
-        confirm_bpm_scan: bool,
+        confirm_bpm: Option<bpm::Operation>,
     },
     Searching(Search),
     Choose {
@@ -214,7 +217,7 @@ impl AudioUi {
                 outputs: audio::output_devices(),
                 references: reference_ui::Panel::default(),
                 confirm_reset: false,
-                confirm_bpm_scan: false,
+                confirm_bpm: None,
             });
         }
         if let (Some(section), Some(panel)) = (section, self.reference_panel_mut()) {
@@ -268,6 +271,16 @@ impl AudioUi {
         if let Some(path) = &track.file_path {
             self.use_file(action, label, path, settings);
             return;
+        }
+        if let Ok(versions) = library::music_versions(settings, db, track.id) {
+            let files: Vec<_> = versions
+                .into_iter()
+                .filter_map(|id| db.find_track(id)?.file_path.clone())
+                .collect();
+            if !files.is_empty() {
+                self.use_files(action, label, files, settings);
+                return;
+            }
         }
         let Some(directory) = settings.music_directory().map(PathBuf::from) else {
             self.settings(Some(SettingsSection::Management));
@@ -336,6 +349,7 @@ impl AudioUi {
                 .is_none_or(|playing| playing.player.empty() && !self.preview.output_failed())
             && self.advance_preview(catalog, settings);
         let search_changed = self.poll_search(settings);
+        let backup_changed = self.backup.poll(settings.language());
         let broadcast_changed = self.broadcast.poll(settings, Instant::now(), tx);
         let waveform_changed = self
             .broadcast
@@ -351,6 +365,7 @@ impl AudioUi {
         self.status = status;
         advanced
             || search_changed
+            || backup_changed
             || status_changed
             || broadcast_changed
             || waveform_changed
@@ -428,6 +443,10 @@ impl AudioUi {
         self.bpm_scan.poll(settings, catalog)
     }
 
+    pub(crate) fn bpm_scan_toast(&self, lang: Language, kit: &Kit) -> Option<El> {
+        self.bpm_scan.toast(lang, kit)
+    }
+
     fn poll_search(&mut self, settings: &Settings) -> bool {
         let lang = settings.language();
         let Some(AudioDialog::Searching(search)) = &self.dialog else {
@@ -464,14 +483,7 @@ impl AudioUi {
                     }
                 },
             ),
-            Ok(files) if files.len() == 1 => self.use_file(action, title, &files[0], settings),
-            Ok(files) => {
-                self.dialog = Some(AudioDialog::Choose {
-                    action,
-                    title,
-                    files,
-                })
-            }
+            Ok(files) => self.use_files(action, title, files, settings),
             Err(error) => self.notice(
                 lang.tr(
                     "Could not scan the library",
@@ -516,6 +528,24 @@ impl AudioUi {
             }
             FileAction::Queue(track) => self.queue_broadcast(settings, track, path),
             FileAction::Reveal => self.reveal(path, settings.language()),
+        }
+    }
+
+    fn use_files(
+        &mut self,
+        action: FileAction,
+        title: String,
+        files: Vec<PathBuf>,
+        settings: &Settings,
+    ) {
+        if let [path] = files.as_slice() {
+            self.use_file(action, title, path, settings);
+        } else {
+            self.dialog = Some(AudioDialog::Choose {
+                action,
+                title,
+                files,
+            });
         }
     }
 
@@ -778,7 +808,11 @@ impl AudioUi {
         window_size: Option<[f32; 2]>,
         layers: &mut Vec<El>,
     ) {
-        let kit = &app.panel_kit(Role::Surface);
+        let kit = &app.dialog_kit();
+        if self.organize.open() {
+            self.organize.dialog(app, kit, window_size, layers);
+            return;
+        }
         let lang = settings.language();
         let can_reset = self.can_reset(app);
         let mut select_layers = Vec::new();
@@ -849,9 +883,9 @@ impl AudioUi {
                             .flex_wrap()
                             .child(
                                 action(lang.tr(
-                                    "Choose a folder…",
-                                    "Choisir un dossier…",
-                                    "Elegir una carpeta…",
+                                    "Choose a folder",
+                                    "Choisir un dossier",
+                                    "Elegir una carpeta",
                                 ))
                                 .disabled(scanning || self.repair.busy())
                                 .on_press_tx(pick_folder)
@@ -860,7 +894,7 @@ impl AudioUi {
                             .child(
                                 action(lang.tr(
                                     "Scan library",
-                                    "Analyser la bibliothèque",
+                                    "Scanner la bibliothèque",
                                     "Escanear biblioteca",
                                 ))
                                 .disabled(
@@ -883,7 +917,7 @@ impl AudioUi {
                                 .child(copy(
                                     lang.tr(
                                         "Scanning the music library…",
-                                        "Analyse de la bibliothèque musicale…",
+                                        "Scan de la bibliothèque musicale…",
                                         "Escaneando la biblioteca musical…",
                                     ),
                                     kit,
@@ -902,7 +936,7 @@ impl AudioUi {
                                 "Scan complete. Tracks added: {added} · Already imported: {existing} · Catalogue tracks marked local: {marked_local} · Entries skipped: {skipped}"
                             ),
                             Language::French => format!(
-                                "Analyse terminée. Pistes ajoutées : {added} · Déjà importées : {existing} · Pistes du catalogue marquées comme locales : {marked_local} · Entrées ignorées : {skipped}"
+                                "Scan terminé. Pistes ajoutées : {added} · Déjà importées : {existing} · Pistes du catalogue marquées comme locales : {marked_local} · Entrées ignorées : {skipped}"
                             ),
                             Language::Spanish => format!(
                                 "Escaneo completado. Temas añadidos: {added} · Ya importados: {existing} · Temas del catálogo marcados como locales: {marked_local} · Entradas omitidas: {skipped}"
@@ -913,7 +947,7 @@ impl AudioUi {
                     Some(LibraryScan::Finished(Err(error))) => {
                         let message = lang.tr(
                             "Could not scan the library",
-                            "Impossible d’analyser la bibliothèque",
+                            "Impossible de scanner la bibliothèque",
                             "No se pudo escanear la biblioteca",
                         );
                         body = body
@@ -922,6 +956,8 @@ impl AudioUi {
                     None => {}
                 }
                 body = body
+                    .child(app.divider(kit, Divider::horizontal()))
+                    .child(self.backup.view(lang, kit, settings.music_directory().is_some()))
                     .child(app.divider(kit, Divider::horizontal()))
                     .child(
                         text(lang.tr("Reset", "Réinitialisation", "Restablecimiento"))
@@ -938,9 +974,9 @@ impl AudioUi {
                     ))
                     .child(row().child(
                         action(lang.tr(
-                            "Reset application…",
-                            "Réinitialiser l’application…",
-                            "Restablecer la aplicación…",
+                            "Reset application",
+                            "Réinitialiser l’application",
+                            "Restablecer la aplicación",
                         ))
                         .variant(ButtonVariant::Danger)
                         .disabled(!can_reset)
@@ -951,7 +987,13 @@ impl AudioUi {
                     .child(app.divider(kit, Divider::horizontal()))
                     .child(self.bpm_scan.view(lang, kit, can_reset))
                     .child(app.divider(kit, Divider::horizontal()))
-                    .child(self.repair.view(app, settings, can_reset));
+                    .child(self.repair.view(app, settings, can_reset))
+                    .child(app.divider(kit, Divider::horizontal()))
+                    .child(self.organize.section(
+                        lang,
+                        kit,
+                        settings.music_directory().is_some() && self.can_organize(app),
+                    ));
                 settings_window(app, kit, references, body.into(), error.as_deref(), window_size)
             }
             Some(AudioDialog::Settings {
@@ -1136,14 +1178,12 @@ impl AudioUi {
             .on_close(close_dialog)
             .build(kit, layers);
         layers.extend(select_layers);
-        if matches!(
-            self.dialog,
-            Some(AudioDialog::Settings {
-                confirm_bpm_scan: true,
-                ..
-            })
-        ) {
-            bpm::confirmation(app, kit, lang, layers);
+        if let Some(AudioDialog::Settings {
+            confirm_bpm: Some(operation),
+            ..
+        }) = self.dialog
+        {
+            bpm::confirmation(operation, app, kit, lang, layers);
         }
     }
 
@@ -1306,7 +1346,7 @@ impl AudioUi {
                 )
                 .child(text(&clock).font(kit.ty.ui).color(kit.c.text_muted))
                 .child(preview_volume_button(app, layers))
-                .children(self.preview_track.map(|track| {
+                .children(self.preview_track.and_then(|track| {
                     crate::track_audio_ui::track_button(
                         app, track.id, "preview-track-equalizer", ControlSize::Large,
                     )
@@ -1314,7 +1354,7 @@ impl AudioUi {
                 .children(self.preview_skip_button(app, true))
                 .children(self.preview_transport(app, ControlSize::Large))
                 .children(self.preview_skip_button(app, false))
-                .child(music_ui::preview_actions(app))
+                .child(music_ui::preview_actions(app, kit))
                 .child(
                     IconButton::new(&BROADCAST_TAB_ICON)
                         .control_size(ControlSize::Large)
@@ -1434,12 +1474,18 @@ impl AudioUi {
     pub(crate) fn apply_preview_track_audio(
         &mut self,
         id: i64,
-        gains: [i8; 3],
+        gains: Option<[i8; 3]>,
+        gain_db: Option<i8>,
         speed: Option<u8>,
         lang: Language,
     ) {
         if self.preview_track.is_some_and(|track| track.id == id) {
-            self.preview.set_track_equalizer(gains);
+            if let Some(gains) = gains {
+                self.preview.set_track_equalizer(gains);
+            }
+            if let Some(gain_db) = gain_db {
+                self.preview.set_track_gain(gain_db);
+            }
             if let Some(speed) = speed {
                 self.set_preview_speed(lang, speed);
             }
@@ -1450,7 +1496,24 @@ impl AudioUi {
         !matches!(self.scan, Some(LibraryScan::Running(_)))
             && !self.bpm_scan.running()
             && !self.repair.busy()
+            && !self.organize.open()
             && app.track_import.is_none()
+    }
+
+    fn can_organize(&self, app: &App) -> bool {
+        self.can_reset(app) && !self.backup.busy()
+    }
+
+    pub(crate) fn organization_open(&self) -> bool {
+        self.organize.open()
+    }
+
+    pub(crate) fn poll_organization(&mut self, settings: &Settings, catalog: &mut Catalog) -> Option<bool> {
+        let result = self.organize.poll(settings, catalog);
+        if result == Some(true) {
+            self.repair = Repair::default();
+        }
+        result
     }
 
     fn clear_preview(&mut self) {
@@ -1497,12 +1560,12 @@ pub(crate) fn candidate_preview_button(app: &App, path: &Path, index: usize) -> 
 
 pub(crate) fn candidate_preview_error(app: &App, path: &Path) -> Option<El> {
     let (failed_path, error) = app.audio.candidate_preview_error.as_ref()?;
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
     (failed_path == path).then(|| copy(error, kit).color(kit.c.danger.fg).wrap_anywhere())
 }
 
 fn broadcast_equalizer(app: &App, settings: &Settings) -> El {
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
     let lang = app.language();
     let gains = settings.broadcast_eq();
     col()
@@ -1520,6 +1583,7 @@ fn broadcast_equalizer(app: &App, settings: &Settings) -> El {
             app,
             ["broadcast-bass", "broadcast-mid", "broadcast-treble"],
             gains,
+            118.0,
             |app, band, gain, done| {
                 if let Ok((_, settings)) = &app.catalog {
                     let mut gains = settings.broadcast_eq();
@@ -1549,12 +1613,26 @@ fn update_broadcast_equalizer(app: &mut App, gains: [i8; 3], done: bool) {
     }
 }
 
+pub(crate) fn broadcast_slider_kit(mut kit: Kit) -> Kit {
+    let c = &mut kit.c;
+    let surface = c.layer_01;
+    c.layer_03 = contrasting_tint(surface.mix(c.text_base, 0.30), surface, 3.0);
+    c.bg_accent = c.text_accent;
+    c.knob = c.text_base;
+    c.border_base = surface;
+    kit
+}
+
 pub(crate) fn volume_control(app: &App, mode: PlaybackMode) -> El {
     let lang = app.language();
-    let kit = &app.panel_kit(Role::Surface);
-    let key = match mode {
-        PlaybackMode::Preview => "preview-volume",
-        PlaybackMode::Broadcast => "broadcast-volume",
+    let kit = app.panel_kit(Role::Surface);
+    let (key, size, kit) = match mode {
+        PlaybackMode::Preview => ("preview-volume", ControlSize::Mini, kit),
+        PlaybackMode::Broadcast => (
+            "broadcast-volume",
+            ControlSize::Small,
+            broadcast_slider_kit(kit),
+        ),
     };
     let percent = app.catalog.as_ref().map_or_else(
         |_| mode.default_volume(),
@@ -1574,7 +1652,7 @@ pub(crate) fn volume_control(app: &App, mode: PlaybackMode) -> El {
                 .range(0.0..=100.0)
                 .step(1.0)
                 .width(118.0)
-                .control_size(ControlSize::Mini)
+                .control_size(size)
                 .label(volume_label(mode, lang))
                 .hide_label()
                 .value_text(&value)
@@ -1597,7 +1675,7 @@ pub(crate) fn volume_control(app: &App, mode: PlaybackMode) -> El {
                         app.audio.report_audio_setting_error(lang, error);
                     }
                 })
-                .build(kit),
+                .build(&kit),
         )
         .child(
             text(value)
@@ -1623,7 +1701,7 @@ fn set_reset_confirmation(app: &mut App, open: bool) {
 
 fn reset_confirmation(app: &App, error: Option<&str>, layers: &mut Vec<El>) {
     let lang = app.language();
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
     let mut body = col()
         .padding(16.0)
         .gap(12.0)
@@ -1913,7 +1991,7 @@ fn settings_window(
     let lang = app.language();
     let viewport = col()
         .key(references.scroll_key())
-        .h(viewport_height)
+        .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(body);
@@ -1921,7 +1999,13 @@ fn settings_window(
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .child(kit.scroll_bar(viewport).min_h(0.0).shrink());
+        .child(kit.scroll_bar(viewport).grow(1.0).min_h(0.0).shrink());
+    let navigation = col()
+        .key("settings-navigation-scroll")
+        .w(166.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(references.navigation(lang, kit));
     let mut dialog = Dialog::new("audio-settings", lang.settings())
         .width(width)
         .fit()
@@ -1929,7 +2013,9 @@ fn settings_window(
             row()
                 .w_full()
                 .h(viewport_height)
-                .child(references.navigation(lang, kit))
+                .shrink()
+                .min_h(0.0)
+                .child(kit.scroll_bar(navigation))
                 .child(app.divider(kit, Divider::vertical()))
                 .child(pane),
         );
@@ -1957,6 +2043,7 @@ fn settings_window(
 
 pub(crate) fn close_dialog(app: &mut App) {
     app.audio.stop_candidate_preview();
+    app.audio.backup.close_choices();
     app.audio.dialog = None;
     app.open_select = None;
     crate::track_import::settings_closed(app);
@@ -1971,9 +2058,9 @@ fn close_button(label: &str, kit: &Kit) -> El {
 
 pub(crate) fn export_log_button(lang: Language, kit: &Kit) -> El {
     action(lang.tr(
-        "Export log…",
-        "Exporter le journal…",
-        "Exportar el registro…",
+        "Export log",
+        "Exporter le journal",
+        "Exportar el registro",
     ))
     .variant(ButtonVariant::Outline)
     .on_press_tx(export_log)

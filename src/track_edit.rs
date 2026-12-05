@@ -3,12 +3,17 @@ use crate::{
     i18n::Language,
     library::{named_id, UNKNOWN_ORCHESTRA},
     library_repair::{self, Fingerprint},
+    music_ui::INFO_ICON,
+    track_audio_ui::{self, PlaybackForm},
     track_color::{self, TrackColor},
     ui::{self, App},
 };
 use rune::{col, row, text, El, FileDialogOptions, ScrollSpec, TextEdit, Tx};
-use crate::appearance::{Button, Role};
-use rune_kit::{ButtonVariant, Dialog, Divider, SelectAppearance, Switch, TextArea, TextInput};
+use crate::appearance::{contrasting_tint, Button, Role};
+use rune_kit::{
+    ButtonVariant, Dialog, Divider, Kit, ScrollBar, ScrollBarStyle, SelectAppearance, Switch,
+    TextArea, TextInput,
+};
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::path::{Path, PathBuf};
 
@@ -22,6 +27,67 @@ const DIALOG_WIDTH: f32 = 760.0;
 const FIELDS_HEIGHT: f32 = 500.0;
 const FIELDS_PADDING: f32 = 12.0;
 const WIDE_MENU_WIDTH: f32 = DIALOG_WIDTH - 2.0 * FIELDS_PADDING;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SettingsTab {
+    #[default]
+    Information,
+    Playback,
+}
+
+impl SettingsTab {
+    fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Information => lang.tr("Information", "Informations", "Información"),
+            Self::Playback => lang.tr("Playback", "Lecture", "Reproducción"),
+        }
+    }
+}
+
+fn settings_tabs(
+    app: &App,
+    active: SettingsTab,
+    select: impl Fn(&mut App, SettingsTab) + Copy + 'static,
+) -> El {
+    let lang = app.language();
+    let mut kit = app.dialog_kit();
+    kit.c.border_muted = kit.c.border_base;
+    kit.c.bg_button_neutral = contrasting_tint(kit.c.bg_button_neutral, kit.c.layer_01, 3.0);
+    row()
+        .key("track-settings-tabs")
+        .role("tablist")
+        .label(settings_label(lang))
+        .focus_group()
+        .px(FIELDS_PADDING)
+        .gap(8.0)
+        .children([
+            (SettingsTab::Information, "track-tab-information"),
+            (SettingsTab::Playback, "track-tab-playback"),
+        ]
+        .into_iter()
+        .map(|(tab, key)| {
+            let selected = active == tab;
+            let icon = match tab {
+                SettingsTab::Information => &INFO_ICON,
+                SettingsTab::Playback => &track_audio_ui::EQUALIZER_ICON,
+            };
+            Button::new(tab.label(lang))
+                .icon(icon)
+                .variant(if selected {
+                    ButtonVariant::Neutral
+                } else {
+                    ButtonVariant::Outline
+                })
+                .on_press(move |app: &mut App| {
+                    app.open_select = None;
+                    select(app, tab);
+                })
+                .build(&kit)
+                .key(key)
+                .role("tab")
+                .focus_selected(selected)
+        }))
+}
 
 #[derive(Default)]
 pub(crate) struct Names {
@@ -154,11 +220,28 @@ pub(crate) struct TrackForm {
     rating: Option<u8>,
     color: Option<TrackColor>,
     original_color: Option<TrackColor>,
+    original: Option<TrackInformation>,
+    tab: SettingsTab,
+    pub(crate) playback: PlaybackForm,
     error: Option<String>,
 }
 
+#[derive(PartialEq)]
+struct TrackInformation {
+    text: [String; 6],
+    track_type: String,
+    orchestra: Option<usize>,
+    singers: Vec<String>,
+    tags: Vec<String>,
+    is_cortina: bool,
+    rating: Option<u8>,
+    color: Option<TrackColor>,
+}
+
 impl TrackForm {
-    fn read(db: &Connection, id: i64) -> rusqlite::Result<Self> {
+    fn read(settings: &Settings, id: i64) -> rusqlite::Result<Self> {
+        let db = &settings.db;
+        let playback = PlaybackForm::read(settings, id)?;
         let (mut form, orchestra_id) = db.query_row(
             "SELECT t.title, t.date, ty.name, o.id, t.bpm, t.rating, t.artist, t.is_cortina,
                     t.genre, t.comments, t.file_path, t.display_color
@@ -200,6 +283,9 @@ impl TrackForm {
                     rating: row.get(5)?,
                     color,
                     original_color: color,
+                    original: None,
+                    tab: SettingsTab::default(),
+                    playback,
                     error: None,
                 };
                 Ok((form, row.get::<_, Option<i64>>(3)?))
@@ -223,7 +309,29 @@ impl TrackForm {
         form.types = read_names(db, "musical_types")?;
         form.singers = Names::read(db, id, "singers", "track_singers", "singer_id")?;
         form.tags = Names::read(db, id, "tags", "track_tags", "tag_id")?;
+        form.original = Some(form.information());
         Ok(form)
+    }
+
+    fn information(&self) -> TrackInformation {
+        TrackInformation {
+            text: [&self.title, &self.artist, &self.date, &self.genre, &self.comments, &self.bpm]
+                .map(|edit| edit.text.clone()),
+            track_type: self.track_type.clone(),
+            orchestra: self.orchestra,
+            singers: self.singers.selected.clone(),
+            tags: self.tags.selected.clone(),
+            is_cortina: self.is_cortina,
+            rating: self.rating,
+            color: self.color,
+        }
+    }
+
+    fn information_changed(&self) -> bool {
+        self.original.as_ref() != Some(&self.information())
+            || self.replacement.is_some()
+            || [&self.type_draft, &self.orchestra_draft, &self.singers.draft, &self.tags.draft]
+                .into_iter().any(|draft| draft.as_ref().and_then(optional).is_some())
     }
 
     fn finish_type_draft(&mut self) {
@@ -332,6 +440,7 @@ fn update_orchestra_link(
 
 pub(crate) fn tags_field(
     app: &App,
+    kit: &Kit,
     key: &'static str,
     names: &Names,
     edit: fn(&mut App) -> Option<&mut Names>,
@@ -340,6 +449,7 @@ pub(crate) fn tags_field(
     let lang = app.language();
     names_field(
         app,
+        kit,
         key,
         lang.tr("Tags", "Tags", "Etiquetas"),
         lang.tr(
@@ -355,6 +465,7 @@ pub(crate) fn tags_field(
 
 fn names_field(
     app: &App,
+    kit: &Kit,
     key: &'static str,
     label: &str,
     new_choice: &str,
@@ -362,7 +473,6 @@ fn names_field(
     edit: fn(&mut App) -> Option<&mut Names>,
     layers: &mut Vec<El>,
 ) -> El {
-    let kit = &app.kit;
     let lang = app.language();
     let choices = names.choices();
     let choose = lang.tr(
@@ -381,7 +491,7 @@ fn names_field(
             row()
                 .gap(8.0)
                 .items_center()
-                .child(ui::copy(name, kit).grow(1.0).min_w(0.0))
+                .child(ui::copy(name, kit).wrap().grow(1.0).min_w(0.0))
                 .child(
                     Button::new(remove)
                         .variant(ButtonVariant::Outline)
@@ -417,6 +527,7 @@ fn names_field(
             };
             name_draft(
                 app,
+                kit,
                 key,
                 new_choice,
                 draft,
@@ -446,6 +557,7 @@ fn names_field(
             } else {
                 name_choice(
                     app,
+                    kit,
                     key,
                     new_choice,
                     select,
@@ -463,6 +575,7 @@ fn names_field(
 
 fn name_choice(
     app: &App,
+    kit: &Kit,
     key: &str,
     label: &str,
     select: El,
@@ -481,20 +594,21 @@ fn name_choice(
                     s.open_select = None;
                     start(s);
                 })
-                .build(&app.kit)
+                .build(kit)
                 .key(format!("{key}-create")),
         )
 }
 
 fn name_draft(
     app: &App,
+    kit: &Kit,
     key: &str,
     label: &str,
     draft: &TextEdit,
     edit: impl Fn(&mut App) -> Option<&mut TextEdit> + 'static,
     finish: impl Fn(&mut App) + Clone + 'static,
 ) -> El {
-    let input = name_input(app, key, label, draft, edit, finish.clone());
+    let input = name_input(app, kit, key, label, draft, edit, finish.clone());
     row()
         .center_y()
         .gap(8.0)
@@ -503,13 +617,14 @@ fn name_draft(
             ui::action(app.language().tr("Add", "Ajouter", "Añadir"))
                 .disabled(optional(draft).is_none())
                 .on_press(finish)
-                .build(&app.kit)
+                .build(kit)
                 .key(format!("{key}-add")),
         )
 }
 
 fn name_input(
     app: &App,
+    kit: &Kit,
     key: &str,
     label: &str,
     draft: &TextEdit,
@@ -525,7 +640,7 @@ fn name_input(
         .width(None)
         .on_edit(move |s: &mut App| edit(s).unwrap())
         .on_submit(move |s: &mut App, _| finish(s))
-        .build(&app.field_kit(&app.kit, Role::Form))
+        .build(&app.field_kit(kit, Role::Form))
         .key(format!("{key}-new"))
 }
 
@@ -546,16 +661,25 @@ pub(crate) fn label(lang: Language) -> &'static str {
     )
 }
 
+pub(crate) fn settings_label(lang: Language) -> &'static str {
+    lang.tr("Track settings", "Réglages de la piste", "Ajustes de la pista")
+}
+
+fn close(app: &mut App) {
+    app.open_select = None;
+    app.music.track_form = None;
+}
+
 pub(crate) fn open(app: &mut App, id: i64) {
     let Ok((_, settings)) = &app.catalog else {
         return;
     };
-    match TrackForm::read(&settings.db, id) {
+    match TrackForm::read(settings, id) {
         Ok(form) => {
             app.open_select = None;
             app.music.track_form = Some(form);
         }
-        Err(error) => app.error = Some((label(app.language()), error.to_string())),
+        Err(error) => app.error = Some((settings_label(app.language()), error.to_string())),
     }
 }
 
@@ -745,69 +869,174 @@ fn save(app: &mut App) {
     else {
         return;
     };
+    let mut error_tab = SettingsTab::Information;
     let result = (|| {
-        let edited_bpm = if optional(&form.bpm) != form.original_bpm.map(ui::format_bpm).as_deref() {
-            Some(parse_bpm(&form.bpm, lang)?)
-        } else {
-            None
-        };
         let replacement = form.replacement.as_deref().map(|path| {
             audio_file_path(path, lang).map(|name| (name, library_repair::fingerprint(path)))
         }).transpose()?;
         let tx = settings
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // An unchanged field preserves the current value, including any background BPM update.
-        let bpm = match edited_bpm {
-            Some(bpm) => bpm,
-            None => tx.query_row("SELECT bpm FROM tracks WHERE id = ?1", [form.id], |row| {
-                row.get(0)
-            })?,
-        };
-        if !form.is_cortina {
-            check_can_unmark_cortina(&tx, form.id, lang)?;
-        }
-        validate_date(&tx, optional(&form.date), lang)?;
         let file_changed = replacement.is_some();
+        error_tab = SettingsTab::Playback;
+        let times = form.playback.edited_times(lang)?;
+        if times.is_some() || file_changed {
+            let (start, end) = match times {
+                Some(times) => times,
+                None => {
+                    let current = Settings::read_track_playback(&tx, form.id)?;
+                    (current.start_ms, current.end_ms)
+                }
+            };
+            let duration = if start != 0 || end.is_some() {
+                replacement.as_ref().map(|(path, _)| Path::new(path))
+                    .or(form.file_path.as_deref())
+                    .and_then(crate::audio::track_duration)
+            } else {
+                None
+            };
+            crate::audio::validate_playback_times(start, end, duration, lang)?;
+        }
+        error_tab = SettingsTab::Information;
+        let information_changed = form.information_changed();
         if let Some((path, fingerprint)) = replacement {
-            let (start, end): (u32, Option<u32>) = tx.query_row(
-                "SELECT playback_start_ms, playback_end_ms FROM tracks WHERE id = ?1",
-                [form.id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            if start != 0 || end.is_some() {
-                let duration = crate::audio::track_duration(Path::new(path));
-                crate::audio::validate_playback_times(start, end, duration, lang)?;
-            }
             write_audio_file(&tx, form.id, form.file_path.as_deref(), path, fingerprint, lang)?;
         }
-        form.finish_type_draft();
-        if !form.is_cortina {
-            form.finish_orchestra_draft();
+        if information_changed {
+            // An unchanged BPM preserves any background BPM update.
+            let bpm = if optional(&form.bpm) != form.original_bpm.map(ui::format_bpm).as_deref() {
+                parse_bpm(&form.bpm, lang)?
+            } else {
+                tx.query_row("SELECT bpm FROM tracks WHERE id = ?1", [form.id], |row| row.get(0))?
+            };
+            if !form.is_cortina {
+                check_can_unmark_cortina(&tx, form.id, lang)?;
+            }
+            validate_date(&tx, optional(&form.date), lang)?;
+            form.finish_type_draft();
+            if !form.is_cortina {
+                form.finish_orchestra_draft();
+            }
+            form.write(&tx, bpm)?;
         }
-        form.write(&tx, bpm)?;
+        let audio_saved = form.playback.has_changes()
+            || (!information_changed
+                && form.tab == SettingsTab::Playback
+                && form.playback.has_speed_override());
+        let audio = form.playback.audio();
+        if audio_saved {
+            error_tab = SettingsTab::Playback;
+            Settings::write_track_audio(
+                &tx,
+                form.id,
+                Some(audio.gains),
+                Some(audio.speed),
+                form.playback.changed_gain(),
+                times,
+                true,
+            )?;
+        }
         let tracks = catalog::read_tracks(&tx, true)?;
         tx.commit()?;
-        Ok::<_, Box<dyn std::error::Error>>((tracks, file_changed))
+        Ok::<_, Box<dyn std::error::Error>>((tracks, file_changed, audio_saved))
     })();
     match result {
-        Ok((tracks, file_changed)) => {
+        Ok((tracks, file_changed, audio_saved)) => {
             catalog.music_tracks = tracks;
-            app.audio.broadcast.refresh(settings);
-            app.open_select = None;
-            app.music.close_dialog();
+            if audio_saved {
+                let id = form.id;
+                let gain_db = form.playback.changed_gain();
+                let gains = Some(form.playback.audio().gains);
+                if let Some(saved) = catalog.music_tracks.iter().find(|track| track.id == id) {
+                    for track in catalog.tracks.iter_mut().filter(|track| track.id == id) {
+                        track.audio = saved.audio;
+                    }
+                }
+                app.audio.apply_preview_track_audio(id, gains, gain_db, form.playback.changed_speed(), lang);
+                app.audio.broadcast.sync_track_audio(settings, &[id], gains, gain_db, true);
+            } else {
+                app.audio.broadcast.refresh(settings);
+            }
+            close(app);
             if file_changed {
                 app.tracks_imported();
             } else {
                 app.music.invalidate();
             }
         }
-        Err(error) => form.error = Some(error.to_string()),
+        Err(error) => {
+            form.tab = error_tab;
+            form.error = Some(error.to_string());
+            app.open_select = None;
+        }
     }
 }
 
 pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
+    let lang = app.language();
+    let mut select_layers = Vec::new();
+    let (scroll_key, fields) = match form.tab {
+        SettingsTab::Information => ("music-track-form-scroll", information_fields(app, form, &mut select_layers)),
+        SettingsTab::Playback => {
+            let bpm = if optional(&form.bpm) == form.original_bpm.map(ui::format_bpm).as_deref() {
+                form.original_bpm
+            } else {
+                parse_bpm(&form.bpm, lang).ok().flatten()
+            };
+            ("music-track-playback-scroll", track_audio_ui::track_fields(app, &form.playback, optional(&form.title), bpm))
+        }
+    };
+    let viewport = col()
+        .key(scroll_key)
+        .role("tabpanel")
+        .label(form.tab.label(lang))
+        .w_full()
+        .h(FIELDS_HEIGHT)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(fields);
+    Dialog::new("music-track-edit", settings_label(lang))
+        .open(true)
+        .width(DIALOG_WIDTH)
+        .fit()
+        .close_label(lang.close())
+        .on_close(close)
+        .child(settings_tabs(app, form.tab, |app, tab| {
+            if let Some(form) = &mut app.music.track_form {
+                form.tab = tab;
+            }
+        }))
+        .child(
+            viewport
+                .scroll_bar_styled(ScrollBarStyle::from_kit(kit).always_visible())
+                .shrink()
+                .min_h(0.0),
+        )
+        .child(
+            col()
+                .padding(FIELDS_PADDING)
+                .gap(8.0)
+                .children(form.error.as_ref().map(|error| ui::copy(error, kit).wrap()))
+                .child(
+                    row().justify_end().gap(8.0)
+                        .child(ui::action(lang.cancel()).on_press(close).build(kit).key("music-track-cancel"))
+                        .child(
+                            ui::action(lang.tr("Save", "Enregistrer", "Guardar"))
+                                .variant(ButtonVariant::Submit)
+                                .on_press(save)
+                                .build(kit)
+                                .key("music-track-save"),
+                        ),
+                ),
+        )
+        .build(kit, layers);
+    layers.extend(select_layers);
+}
+
+fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) -> El {
+    let kit = &app.dialog_kit();
     let field_kit = app.field_kit(kit, Role::Form);
     let lang = app.language();
     let orchestra_label = lang.tr(
@@ -821,7 +1050,6 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
         "Créer un nouvel orchestre",
         "Crear una nueva orquesta",
     );
-    let mut select_layers = Vec::new();
     let orchestra = (!form.is_cortina).then(|| {
         let options = [create_orchestra.into(), no_orchestra.into()]
             .into_iter()
@@ -848,7 +1076,7 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
         .appearance(SelectAppearance::Field)
         .fill()
         .menu_width(WIDE_MENU_WIDTH)
-        .build(kit, &mut select_layers)
+        .build(kit, select_layers)
     });
     let type_label = lang.tr("Type", "Type", "Tipo");
     let create_type = lang.tr(
@@ -882,7 +1110,7 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
     )
     .appearance(SelectAppearance::Field)
     .width(152.0)
-    .build(kit, &mut select_layers);
+    .build(kit, select_layers);
     let cortina_label = lang.tr(
         "Mark as a cortina",
         "Marquer comme cortina",
@@ -938,7 +1166,7 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
     if let Some(path) = path {
         file_details = file_details.help(path.display().to_string());
     }
-    let fields = col()
+    col()
         .w_full()
         .padding(FIELDS_PADDING)
         .gap(12.0)
@@ -951,6 +1179,7 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
         ))
         .child(
             row()
+                .flex_wrap()
                 .gap(16.0)
                 .items_center()
                 .child(track_color::picker(
@@ -963,8 +1192,7 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
                             form.color = color;
                         }
                     },
-                    None,
-                    &mut select_layers,
+                    select_layers,
                 ))
                 .child(
                     Switch::new(form.is_cortina)
@@ -998,9 +1226,9 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
                         .child(file_details)
                         .child(
                             Button::new(lang.tr(
-                                "Change file…",
-                                "Changer de fichier…",
-                                "Cambiar archivo…",
+                                "Change file",
+                                "Changer de fichier",
+                                "Cambiar archivo",
                             ))
                             .icon(&crate::audio_ui::FOLDER_ICON)
                             .variant(ButtonVariant::Outline)
@@ -1039,8 +1267,9 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
                         )
                         .child(track_type)
                         .children(form.type_draft.as_ref().map(|draft| {
-                            name_input(
-                                app,
+                             name_input(
+                                 app,
+                                 kit,
                                 TYPE_SELECT,
                                 create_type,
                                 draft,
@@ -1064,6 +1293,7 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
                 )
                 .child(name_choice(
                     app,
+                    kit,
                     ORCHESTRA_SELECT,
                     create_orchestra,
                     orchestra,
@@ -1077,6 +1307,7 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
                 .children(form.orchestra_draft.as_ref().map(|draft| {
                     name_draft(
                         app,
+                        kit,
                         ORCHESTRA_SELECT,
                         create_orchestra,
                         draft,
@@ -1126,6 +1357,7 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
         )
         .child(names_field(
             app,
+            kit,
             SINGER_SELECT,
             lang.tr(
                 "Traditional singers",
@@ -1139,14 +1371,15 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
             ),
             &form.singers,
             |s| Some(&mut s.music.track_form.as_mut()?.singers),
-            &mut select_layers,
+            select_layers,
         ))
         .child(tags_field(
             app,
+            kit,
             TAG_SELECT,
             &form.tags,
             |s| Some(&mut s.music.track_form.as_mut()?.tags),
-            &mut select_layers,
+            select_layers,
         ))
         .child(
             col()
@@ -1161,40 +1394,5 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
                         .build(&field_kit)
                         .key("music-track-comments"),
                 ),
-        );
-    let viewport = col()
-        .key("music-track-form-scroll")
-        .w_full()
-        .h(FIELDS_HEIGHT)
-        .shrink()
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .child(fields);
-    Dialog::new("music-track-edit", label(lang))
-        .open(true)
-        .width(DIALOG_WIDTH)
-        .fit()
-        .close_label(lang.close())
-        .on_close(|s: &mut App| {
-            s.open_select = None;
-            s.music.close_dialog();
-        })
-        .child(kit.scroll_bar(viewport).shrink().min_h(0.0))
-        .child(
-            col()
-                .padding(12.0)
-                .gap(8.0)
-                .children(form.error.as_ref().map(|error| ui::copy(error, kit)))
-                .child(
-                    row().justify_end().child(
-                        ui::action(lang.tr("Save", "Enregistrer", "Guardar"))
-                            .variant(ButtonVariant::Submit)
-                            .on_press(save)
-                            .build(kit)
-                            .key("music-track-save"),
-                    ),
-                ),
         )
-        .build(kit, layers);
-    layers.extend(select_layers);
 }

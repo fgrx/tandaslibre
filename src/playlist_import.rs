@@ -59,13 +59,25 @@ struct Reference {
 
 impl Reference {
     fn local(directory: &Path, value: &str, label: Option<&str>) -> Self {
-        let (artist, title) = display_parts(label);
         Self {
             file: local_entry(directory, value),
             label: reference_stem(value),
             display: label.and_then(nonempty).map(str::to_owned),
-            title: title.map(str::to_owned),
-            artist: artist.map(str::to_owned),
+            ..Self::default()
+        }
+    }
+
+    fn read_virtual_dj_metadata(&mut self, metadata: &str) {
+        // VirtualDJ writes a fragment with one element per field.
+        let xml = format!("<track>{metadata}</track>");
+        if let Ok(document) = Document::parse(&xml) {
+            let root = document.root_element();
+            let tag = |name| {
+                let node = child(root, name)?;
+                nonempty(node.text()?).map(str::to_owned)
+            };
+            self.title = tag("title");
+            self.artist = tag("artist");
         }
     }
 }
@@ -83,12 +95,13 @@ pub(crate) fn read(path: &Path, lang: Language) -> Result<Import, Box<dyn Error>
         .enumerate()
         .filter_map(|(position, entry)| {
             let file = entry.file?;
+            let (artist, title) = display_parts(entry.display.as_deref());
             Some(TrackReference {
                 position,
                 file,
                 tags: audio::TrackTags {
-                    title: entry.title,
-                    artist: entry.artist,
+                    title: entry.title.or_else(|| title.map(str::to_owned)),
+                    artist: entry.artist.or_else(|| artist.map(str::to_owned)),
                     ..Default::default()
                 },
                 mixxx: None,
@@ -279,14 +292,10 @@ pub(crate) fn read_past_set(
 }
 
 fn past_track(entry: Reference, orchestras: &PastOrchestras) -> Option<PastTrack> {
-    // XSPF gives us separate fields. M3U and PLS display labels need to be parsed as a whole.
-    let (title, artist) = if entry.display.is_none() {
-        (entry.title.as_deref(), entry.artist.as_deref())
-    } else {
-        (None, None)
-    };
+    let (title, artist) = (entry.title.as_deref(), entry.artist.as_deref());
     let recognized = |credit: &str| orchestras.lookup(credit).map(|id| (credit.to_owned(), id));
-    let split_display = entry.display.as_deref().and_then(|label| orchestras.split(label));
+    let display = entry.display.as_deref().map(without_track_number);
+    let split_display = display.and_then(|label| orchestras.split(label));
     let playlist_title = title.or(split_display.map(|(_, title, _)| title));
     let playlist_orchestra = artist
         .and_then(recognized)
@@ -302,20 +311,20 @@ fn past_track(entry: Reference, orchestras: &PastOrchestras) -> Option<PastTrack
         })
         .map(audio::track_tags)
         .unwrap_or_default();
-    let filename = entry.label.as_deref();
-    let split_file = filename.and_then(|label| orchestras.split(without_track_number(label)));
+    let filename = entry.label.as_deref().map(without_track_number);
+    let split_file = filename.and_then(|label| orchestras.split(label));
     let orchestra = playlist_orchestra
         .or_else(|| tags.album_artist.as_deref().and_then(recognized))
         .or_else(|| tags.artist.as_deref().and_then(recognized))
         .or_else(|| split_file.map(|(credit, _, id)| (credit.to_owned(), id)));
 
-    let combined = entry.display.as_deref().or(filename);
+    let combined = display.or(filename);
     let (fallback_artist, fallback_title) = past_display_parts(combined);
     let extracted = playlist_title
         .or(tags.title.as_deref())
         .or_else(|| {
             // A plain title in a display label is more useful than a bare file name.
-            entry.display.as_deref().filter(|_| fallback_artist.is_none())
+            display.filter(|_| fallback_artist.is_none())
         })
         .or(split_file.map(|(_, title, _)| title));
     let title = extracted.or(fallback_title)?;
@@ -344,19 +353,21 @@ fn past_display_parts(label: Option<&str>) -> (Option<&str>, Option<&str>) {
             .min_by_key(|(prefix, _)| prefix.len())
     });
     match parts {
+        Some((_, suffix)) if catalog::key(suffix) == "instrumental" => (None, label),
         Some((credit, title)) => (nonempty(credit), nonempty(title)),
         None => (None, label),
     }
 }
 
-fn without_track_number(filename: &str) -> &str {
-    let digits = filename.bytes().take_while(u8::is_ascii_digit).count();
-    let separators = ['.', '-', '_', '–', '—'];
-    let rest = filename[digits..].trim_start();
+pub(crate) fn without_track_number(title: &str) -> &str {
+    let title = title.trim_start();
+    let digits = title.bytes().take_while(u8::is_ascii_digit).count();
+    let separators = ['.', '-', '_', '–', '—', '−'];
+    let rest = title[digits..].trim_start();
     if (1..=3).contains(&digits) && rest.starts_with(separators) {
-        return nonempty(rest.trim_start_matches(separators)).unwrap_or(filename);
+        return nonempty(rest.trim_start_matches(separators)).unwrap_or(title);
     }
-    filename
+    title
 }
 
 fn parse(path: &Path, lang: Language) -> Result<Parsed, Box<dyn Error>> {
@@ -412,6 +423,7 @@ fn parse(path: &Path, lang: Language) -> Result<Parsed, Box<dyn Error>> {
     match extension.as_str() {
         "m3u" | "m3u8" => {
             let mut label = None;
+            let mut virtual_dj_metadata = None;
             for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
                 if line.starts_with("#EXT-X-") {
                     return Err(lang
@@ -424,12 +436,16 @@ fn parse(path: &Path, lang: Language) -> Result<Parsed, Box<dyn Error>> {
                 }
                 if let Some(info) = line.strip_prefix("#EXTINF:") {
                     label = info.split_once(',').map(|(_, title)| title);
+                } else if let Some(info) = line.strip_prefix("#EXTVDJ:") {
+                    virtual_dj_metadata = Some(info);
                 } else if let Some(title) = line.strip_prefix("#PLAYLIST:") {
                     set_title(&mut playlist, Some(title));
                 } else if !line.starts_with('#') {
-                    playlist
-                        .entries
-                        .push(Reference::local(directory, line, label.take()));
+                    let mut entry = Reference::local(directory, line, label.take());
+                    if let Some(metadata) = virtual_dj_metadata.take() {
+                        entry.read_virtual_dj_metadata(metadata);
+                    }
+                    playlist.entries.push(entry);
                 }
             }
         }

@@ -29,9 +29,13 @@ use walkdir::WalkDir;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod output_volume;
+mod tempo;
+
+pub(crate) use tempo::{analyze as analyze_tempo, Style as TempoStyle, Tempo};
 
 pub(crate) const NORMAL_SPEED: u8 = 100;
 pub(crate) const MIN_SPEED: u8 = 80;
+pub(crate) const MAX_TRACK_GAIN_DB: i8 = 12;
 pub(crate) const MAX_SPEED: u8 = 130;
 
 pub(crate) fn local_file_available(path: &Path) -> bool {
@@ -459,123 +463,6 @@ fn audible_windows(windows: &[f32], window: usize, samples_per_second: usize) ->
     start..end
 }
 
-pub(crate) fn estimate_bpm(path: &Path) -> Option<f64> {
-    let decoder = Decoder::try_from(File::open(path).ok()?).ok()?;
-    let frames_per_window = (decoder.sample_rate().get() / 100).max(1);
-    let windows_per_second = f64::from(decoder.sample_rate().get()) / f64::from(frames_per_window);
-    let samples_per_window = frames_per_window as usize * usize::from(decoder.channels().get());
-    let mut samples = decoder.into_iter();
-    let windows = std::iter::from_fn(|| {
-        let mut sum = 0.0;
-        for _ in 0..samples_per_window {
-            let sample = samples.next()?;
-            sum += f64::from(sample).powi(2);
-        }
-        Some((1.0 + 100.0 * (sum / samples_per_window as f64).sqrt()).ln())
-    });
-    tempo_across_passages(windows, windows_per_second)
-}
-
-fn tempo_across_passages(
-    windows: impl Iterator<Item = f64>,
-    windows_per_second: f64,
-) -> Option<f64> {
-    const INITIAL_WINDOWS: usize = 6_000; // About one minute.
-    const PASSAGE_WINDOWS: usize = 2_000; // About twenty seconds.
-    const MAX_SPREAD_BPM: f64 = 3.0;
-
-    let mut windows = windows.fuse();
-    let mut energy: Vec<_> = windows.by_ref().take(INITIAL_WINDOWS).collect();
-    if let Some(bpm) = tempo(&energy, windows_per_second) {
-        return Some(bpm);
-    }
-
-    // Try independent passages from the first two minutes when the opening is inconclusive.
-    energy.extend(windows.take(INITIAL_WINDOWS));
-    let mut estimates: Vec<_> = energy
-        .chunks(PASSAGE_WINDOWS)
-        .filter_map(|passage| tempo(passage, windows_per_second))
-        .collect();
-    estimates.sort_by(f64::total_cmp);
-    let agreeing = (0..estimates.len())
-        .map(|start| {
-            let candidates = &estimates[start..];
-            let count = candidates
-                .iter()
-                .take_while(|&&bpm| bpm - candidates[0] <= MAX_SPREAD_BPM)
-                .count();
-            &candidates[..count]
-        })
-        .max_by_key(|passage| passage.len())?;
-    // Reject isolated estimates and equally plausible alternatives (including half/double tempo).
-    if agreeing.len() < 2 || agreeing.len() <= estimates.len() / 2 {
-        return None;
-    }
-    let bpm = agreeing.iter().sum::<f64>() / agreeing.len() as f64;
-    Some((bpm * 10.0).round() / 10.0)
-}
-
-fn tempo(energy: &[f64], windows_per_second: f64) -> Option<f64> {
-    if energy.len() < (windows_per_second * 8.0) as usize {
-        return None;
-    }
-    // Correlate increases in loudness rather than the waveform or sustained notes.
-    let mut onsets: Vec<_> = energy
-        .windows(2)
-        .map(|pair| (pair[1] - pair[0]).max(0.0))
-        .collect();
-    let mean = onsets.iter().sum::<f64>() / onsets.len() as f64;
-    for onset in &mut onsets {
-        *onset -= mean;
-    }
-    let power = onsets.iter().map(|onset| onset.powi(2)).sum::<f64>();
-    if !power.is_finite() || power < 1e-6 {
-        return None;
-    }
-    let min_lag = (windows_per_second * 60.0 / 200.0).ceil() as usize;
-    let max_lag = (windows_per_second * 60.0 / 50.0).floor() as usize;
-    let correlations: Vec<_> = (0..=max_lag * 2)
-        .map(|lag| {
-            onsets[lag..]
-                .iter()
-                .zip(&onsets)
-                .map(|(a, b)| a * b)
-                .sum::<f64>()
-                / power
-        })
-        .collect();
-    let mut best = (0, 0.0);
-    for lag in min_lag..=max_lag {
-        let peak = correlations[lag];
-        if peak < 0.20 || peak < correlations[lag - 1] || peak < correlations[lag + 1] {
-            continue;
-        }
-        // Favor periods that also recur at their second beat, breaking ties in favor of
-        // the shorter period.
-        let score = peak + 0.5 * correlations[2 * lag];
-        if score > best.1 {
-            best = (lag, score);
-        }
-    }
-    let lag = best.0;
-    if lag == 0 {
-        return None;
-    }
-    let (left, peak, right) = (
-        correlations[lag - 1],
-        correlations[lag],
-        correlations[lag + 1],
-    );
-    let curvature = left - 2.0 * peak + right;
-    let offset = if curvature < 0.0 {
-        0.5 * (left - right) / curvature
-    } else {
-        0.0
-    };
-    let bpm = (60.0 * windows_per_second / (lag as f64 + offset)).clamp(50.0, 200.0);
-    Some((bpm * 10.0).round() / 10.0)
-}
-
 pub struct OutputDevice {
     pub id: String,
     pub name: String,
@@ -696,6 +583,8 @@ pub struct Playback {
     pub playing: Option<Playing>,
     output: Option<Output>,
     equalizer: Option<Equalizer>,
+    output_volume: f32,
+    track_gain_db: i8,
 }
 
 impl Playback {
@@ -721,10 +610,24 @@ impl Playback {
         Ok(())
     }
 
-    pub(crate) fn set_volume(&self, gain: f32) {
+    pub(crate) fn set_volume(&mut self, volume: f32) {
+        self.output_volume = volume;
+        self.apply_volume();
+    }
+
+    pub(crate) fn set_track_gain(&mut self, gain_db: i8) {
+        self.track_gain_db = gain_db;
+        self.apply_volume();
+    }
+
+    fn apply_volume(&self) {
         if let Some(playing) = &self.playing {
-            playing.player.set_volume(gain);
+            playing.player.set_volume(self.effective_volume());
         }
+    }
+
+    fn effective_volume(&self) -> f32 {
+        self.output_volume * 10.0_f32.powf(f32::from(self.track_gain_db) / 20.0)
     }
 
     pub(crate) fn set_track_equalizer(&self, gains: [i8; 3]) {
@@ -842,7 +745,9 @@ impl Playback {
             self.equalizer.as_ref(),
             speed,
         );
-        player.set_volume(f32::from(settings.audio_volume(mode)) / 100.0);
+        self.output_volume = f32::from(settings.audio_volume(mode)) / 100.0;
+        self.track_gain_db = playback.audio.gain_db;
+        player.set_volume(self.effective_volume());
         self.playing
             .insert(Playing {
                 title,
@@ -998,36 +903,6 @@ pub fn reveal(path: &Path, lang: Language) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bpm_falls_back_to_agreeing_passages_after_an_inconclusive_opening() {
-        let opening = vec![0.0; 6_000];
-        let late_clicks = (0..4_000).map(|window| if window % 50 == 10 { 1.0 } else { 0.0 });
-
-        assert_eq!(tempo(&opening, 100.0), None);
-        assert_eq!(
-            tempo_across_passages(opening.into_iter().chain(late_clicks), 100.0),
-            Some(120.0)
-        );
-    }
-
-    #[test]
-    fn bpm_fallback_requires_confirming_evidence() {
-        let opening = vec![0.0; 6_000];
-        let clicks =
-            |period| (0..2_000).map(move |window| if window % period == 10 { 1.0 } else { 0.0 });
-        assert_eq!(
-            tempo_across_passages(opening.iter().copied().chain(clicks(50)), 100.0),
-            None
-        );
-        assert_eq!(
-            tempo_across_passages(
-                opening.into_iter().chain(clicks(50)).chain(clicks(80)),
-                100.0
-            ),
-            None
-        );
-    }
 
     #[test]
     fn waveform_preserves_peaks_and_order_when_compacting_stereo_audio() {
@@ -1319,7 +1194,10 @@ mod tests {
             "UPDATE tracks SET title = 'Test preview', is_local = 1 WHERE id IN (1, 2, 3);
              UPDATE tracks SET is_user_track = 1, file_path = '/music/first.wav' WHERE id = 2;
              UPDATE tracks SET is_user_track = 1, file_path = '/music/second.wav' WHERE id = 3;
-             INSERT INTO playlists (id, name) VALUES (10, 'Preview playlist');",
+             INSERT INTO playlists (id, name) VALUES
+                 (10, 'Preview playlist'), (11, 'Same version'), (12, 'Other version');
+             INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES
+                 (11, 3, 1), (12, 2, 1);",
         )
         .unwrap();
 
@@ -1336,8 +1214,22 @@ mod tests {
             runtime.frame(0.3);
         };
         click(&mut runtime, "t-music");
+        let weight = |runtime: &rune::Runtime<ui::App>, name| {
+            runtime
+                .elements()
+                .into_iter()
+                .find(|element| {
+                    element.path.contains("/select-playlist/")
+                        && element.text.as_deref() == Some(name)
+                })
+                .and_then(|element| element.text_style)
+                .unwrap()
+                .weight
+        };
+        let normal_weight = weight(&runtime, "Same version");
 
         let (player, _source) = Player::new();
+        player.append(rodio::source::SineWave::new(440.0));
         runtime.state.audio.set_preview_for_test(
             PreviewTrack {
                 id: 1,
@@ -1356,6 +1248,9 @@ mod tests {
             },
         );
         runtime.frame(0.3);
+        assert_eq!(weight(&runtime, "Same version"), 700.0);
+        assert_eq!(weight(&runtime, "Other version"), normal_weight);
+        assert_eq!(weight(&runtime, "Preview playlist"), normal_weight);
 
         click(&mut runtime, "preview-track-actions-trigger");
         for key in [
@@ -1379,11 +1274,17 @@ mod tests {
             .unwrap();
         assert_eq!(playlist.tracks.len(), 1);
         assert_eq!(playlist.tracks[0].track, 3);
+        assert_eq!(weight(&runtime, "Preview playlist"), 700.0);
 
         click(&mut runtime, "t-broadcast");
         click(&mut runtime, "preview-track-actions-trigger");
         assert!(runtime.find("music-menu-reveal").is_some());
         assert!(runtime.find("music-menu-delete-track").is_none());
+        click(&mut runtime, "preview-track-actions-trigger");
+        click(&mut runtime, "t-music");
+        click(&mut runtime, "close-player");
+        assert_eq!(weight(&runtime, "Same version"), normal_weight);
+        assert_eq!(weight(&runtime, "Preview playlist"), normal_weight);
     }
 
     #[test]
@@ -1395,6 +1296,9 @@ mod tests {
         let db_path = directory.path().join("preview.sqlite");
         fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
         let (_, settings) = catalog::open(&db_path).unwrap();
+        settings.db.execute(
+            "UPDATE tracks SET is_user_track = 1, is_local = 1 WHERE id = 1", [],
+        ).unwrap();
         let audio_path = directory.path().join("preview.wav");
         settings
             .set_track_audio(1, catalog::TrackAudio { speed: 104, ..Default::default() }, None)
@@ -1446,7 +1350,9 @@ mod tests {
             .iter()
             .all(|entry| entry.track == 1 && entry.path.as_deref() == Some(audio_path.as_path())));
         click(&mut runtime, "preview-track-equalizer");
+        click(&mut runtime, "track-tab-playback");
         click(&mut runtime, "track-audio-reset");
+        click(&mut runtime, "music-track-save");
         let entries = broadcast::read_entries(&settings.db).unwrap();
         assert!(entries.iter().map(|entry| entry.speed).eq([100, 100]));
     }
@@ -1491,7 +1397,9 @@ mod tests {
         };
         click(&mut runtime, "t-music");
         click(&mut runtime, "music-playlist-root-21/select-playlist");
-        runtime.update(|app, _| app.music.query.text = "Second in playlist".into());
+        runtime.update(|app, _| {
+            app.music.search_mut(app.active_tab).query.text = "Second in playlist".into();
+        });
         runtime.frame(0.3);
         assert!(runtime.find("music-playlist-track-41").is_none());
         click(&mut runtime, "playlist-preview");
@@ -1820,6 +1728,8 @@ mod tests {
             queue.playback.playing.as_ref().unwrap().player.volume(),
             0.2
         );
+        queue.sync_track_audio(&settings, &[1], None, Some(6), false);
+        assert!((queue.playback.playing.as_ref().unwrap().player.volume() - 0.399).abs() < 0.001);
 
         queue.playback.playing.as_mut().unwrap().start = Duration::from_secs(39);
         queue.poll(&settings, now + Duration::from_secs(2), &mut tx);
@@ -1827,10 +1737,7 @@ mod tests {
             queue.transport,
             Transport::Playing { fade: None, .. }
         ));
-        assert_eq!(
-            queue.playback.playing.as_ref().unwrap().player.volume(),
-            0.4
-        );
+        assert!((queue.playback.playing.as_ref().unwrap().player.volume() - 0.798).abs() < 0.001);
 
         queue.playback.playing.as_mut().unwrap().start = Duration::from_secs(40);
         queue.poll(&settings, now + Duration::from_secs(3), &mut tx);

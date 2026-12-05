@@ -1,6 +1,6 @@
 use rune::{
     color::{hex, srgb_decode},
-    Color,
+    Color, Shadow,
 };
 use rune_kit::{Hsv, Kit, PaletteFocus, PaletteSeed};
 
@@ -116,6 +116,39 @@ pub(crate) struct Palette(
 );
 
 impl Palette {
+    pub fn with_defaults(mut self, dark: bool) -> Self {
+        if !dark {
+            for role in Self::roles() {
+                self.0[role as usize].get_or_insert_with(|| {
+                    let rgb: u32 = match role {
+                        Role::Primary => 0xed299d,
+                        Role::Secondary => 0x2e2772,
+                        Role::Background => 0xf69fff,
+                        Role::Surface
+                        | Role::Text
+                        | Role::MainTitles
+                        | Role::TabTitles
+                        | Role::Sidebars
+                        | Role::Separator => 0x2f2567,
+                        Role::Search | Role::Form => 0xffffff,
+                        Role::Tabs => 0xeeeef8,
+                        Role::Cards => 0xfaf3fe,
+                        Role::Alert | Role::Duplicate => 0xa83634,
+                        Role::Played => 0xeae7e5,
+                        Role::PreviousSet => 0x934000,
+                        Role::TangoTrack => 0xf0d04e,
+                        Role::ValsTrack => 0x286349,
+                        Role::MilongaTrack => 0x782b42,
+                        Role::OtherTrack => 0xdceaff,
+                    };
+                    let [_, r, g, b] = rgb.to_be_bytes();
+                    [r, g, b]
+                });
+            }
+        }
+        self
+    }
+
     pub fn read(value: &str) -> Self {
         let mut palette = Self::default();
         let mut legacy_cortina = None;
@@ -291,6 +324,21 @@ impl Palette {
         c.pressed = feedback.alpha(0.10);
         kit
     }
+
+    pub fn on_field(self, panel: &Kit, background: Color) -> Kit {
+        let surface = panel.c.layer_01;
+        let mut kit = self.on_surface(panel, background);
+        kit.c.bg_base = background;
+        if contrast(background, surface) < 3.0 {
+            // Rune paints the input elevation at rest and uses its own focus and error rings.
+            kit.elevation = kit.elevation.with_input(vec![Shadow {
+                spread: 1.0,
+                color: contrasting_tint(surface, surface, 3.0),
+                ..Shadow::default()
+            }]);
+        }
+        kit
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -310,7 +358,7 @@ pub(crate) fn settings_key(dark: bool) -> &'static str {
     }
 }
 
-fn contrast(ink: Color, surface: Color) -> f32 {
+pub(crate) fn contrast(ink: Color, surface: Color) -> f32 {
     let (a, b) = (ink.luminance(), surface.luminance());
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
@@ -326,7 +374,11 @@ pub(crate) fn readable_ink(preferred: Color, surface: Color) -> Color {
 }
 
 pub(crate) fn readable_tint(color: Color, surface: Color) -> Color {
-    if contrast(color, surface) >= 4.5 {
+    contrasting_tint(color, surface, 4.5)
+}
+
+pub(crate) fn contrasting_tint(color: Color, surface: Color, minimum: f32) -> Color {
+    if contrast(color, surface) >= minimum {
         return color;
     }
     let ink = readable_ink(color, surface);
@@ -334,7 +386,7 @@ pub(crate) fn readable_tint(color: Color, surface: Color) -> Color {
     let (mut low, mut high) = (0.0, 1.0);
     for _ in 0..8 {
         let mix = (low + high) / 2.0;
-        if contrast(color.mix(ink, mix), surface) >= 4.5 {
+        if contrast(color.mix(ink, mix), surface) >= minimum {
             high = mix;
         } else {
             low = mix;
@@ -411,5 +463,17 @@ mod tests {
             }
         }
         assert!(contrast(kit.c.submit_fg, kit.c.bg_icon_button_contrast) >= 4.5);
+    }
+
+    #[test]
+    fn fields_have_a_visible_edge_when_they_match_the_panel() {
+        let palette = Palette::read("tabs=#eeeef8,form=#ffffff");
+        let (mut panel, _) = palette.build(false);
+        panel.c.layer_01 = palette.color(Role::Tabs).unwrap();
+        let field = palette.on_field(&panel, palette.color(Role::Form).unwrap());
+        let edge = &field.elevation.input()[0];
+        assert!(edge.spread >= 1.0);
+        assert!(contrast(edge.color, panel.c.layer_01) >= 3.0);
+        assert!(contrast(field.c.text_faint, field.c.bg_base) >= 4.5);
     }
 }

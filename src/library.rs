@@ -1,5 +1,5 @@
 use crate::{
-    audio::{self, CreditName, Name, TrackTags},
+    audio::{self, CreditName, Name, Tempo, TempoStyle, TrackTags},
     catalog::{self, Catalog, Settings},
     i18n::Language,
 };
@@ -8,6 +8,11 @@ use std::{
     collections::{HashMap, HashSet},
     error::Error,
     path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
 };
 use walkdir::WalkDir;
 
@@ -70,7 +75,7 @@ pub fn scan(
         };
         files.push((
             path.to_owned(),
-            audio::estimate_bpm(entry.path()),
+            audio::analyze_tempo(entry.path()),
             audio::track_tags(entry.path()),
             crate::library_repair::fingerprint(entry.path()),
         ));
@@ -92,7 +97,7 @@ pub fn scan(
     .map(|(id, path)| (path, id))
     .collect();
 
-    for (file, bpm, tags, fingerprint) in files {
+    for (file, tempo, tags, fingerprint) in files {
         let path = Path::new(&file);
         // A track can be deleted after discovery, while the scan waits for the database lock.
         if !path.is_file() {
@@ -101,6 +106,7 @@ pub fn scan(
         }
         let (stem, classification, recording) =
             credits.identify(path, Some(&directory), &[&tags], false);
+        let bpm = tempo.map(|tempo| tempo.bpm(credits.tempo_style(&classification)));
         crate::library_repair::save_fingerprint(&tx, &file, fingerprint)?;
         if let Some(id) = existing_files.get(&file) {
             tx.prepare_cached(
@@ -129,10 +135,25 @@ pub(crate) struct BpmScanReport {
     pub skipped: usize,
 }
 
-#[derive(Clone, Copy)]
 enum FileBpm {
     Tagged(f64),
-    Estimated(f64),
+    Estimated(Tempo),
+}
+
+fn file_bpm(path: &Path) -> Option<FileBpm> {
+    if !path.is_file() {
+        return None;
+    }
+    audio::track_tags(path)
+        .bpm
+        .map(FileBpm::Tagged)
+        .or_else(|| audio::analyze_tempo(path).map(FileBpm::Estimated))
+}
+
+pub(crate) fn reset_bpms(database: &Path) -> rusqlite::Result<()> {
+    let db = catalog::connect(database)?;
+    db.execute("UPDATE tracks SET bpm = NULL WHERE bpm IS NOT NULL", [])?;
+    Ok(())
 }
 
 pub(crate) fn scan_bpms(
@@ -140,47 +161,92 @@ pub(crate) fn scan_bpms(
     mut progress: impl FnMut(usize, usize),
 ) -> rusqlite::Result<BpmScanReport> {
     let mut db = catalog::connect(database)?;
-    let tracks = named_ids(
-        &db,
-        "SELECT id, file_path FROM tracks
-         WHERE file_path IS NOT NULL AND trim(file_path) != '' ORDER BY id",
-        [],
-    )?;
+    let tracks = db
+        .prepare(
+            "SELECT t.id, t.file_path, mt.name, t.is_cortina, t.bpm
+             FROM tracks t LEFT JOIN musical_types mt ON mt.id = t.musical_type_id
+             WHERE t.file_path IS NOT NULL AND trim(t.file_path) != '' ORDER BY t.id",
+        )?
+        .query_map([], |row| {
+            let style = TempoStyle::from_type_name(
+                &row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                row.get(3)?,
+            );
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                style,
+                row.get::<_, Option<f64>>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let total = tracks.len();
     progress(0, total);
-    let mut by_path = HashMap::new();
-    for (index, (_, path)) in tracks.iter().enumerate() {
-        by_path.entry(path.as_str()).or_insert_with(|| {
-            let path = Path::new(path);
-            if !path.is_file() {
-                return None;
-            }
-            audio::track_tags(path)
-                .bpm
-                .map(FileBpm::Tagged)
-                .or_else(|| audio::estimate_bpm(path).map(FileBpm::Estimated))
-        });
-        progress(index + 1, total);
+    let mut uses = HashMap::<&str, usize>::new();
+    for (_, path, _, _) in &tracks {
+        *uses.entry(path.as_str()).or_default() += 1;
     }
+    let paths: Vec<&str> = uses.keys().copied().collect();
 
-    // Decode without a write lock, then save only for tracks still linked to the scanned file.
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Decoding dominates the scan, so analyze several files at once.
+    let workers = thread::available_parallelism()
+        .map_or(1, |count| count.get().saturating_sub(1))
+        .clamp(1, paths.len().max(1));
+    let next = AtomicUsize::new(0);
+    let mut by_path = HashMap::new();
+    thread::scope(|scope| {
+        let (sender, receiver) = mpsc::channel();
+        for _ in 0..workers {
+            let (sender, next, paths) = (sender.clone(), &next, &paths);
+            scope.spawn(move || {
+                while let Some(&path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if sender.send((path, file_bpm(Path::new(path)))).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+        let mut done = 0;
+        for (path, bpm) in receiver {
+            done += uses[path];
+            by_path.insert(path, bpm);
+            progress(done, total);
+        }
+    });
+
     let mut report = BpmScanReport::default();
-    {
-        let mut update = tx.prepare("UPDATE tracks SET bpm = ?3 WHERE id = ?1 AND file_path = ?2")?;
-        for (id, path) in &tracks {
-            let (bpm, count) = match by_path[path.as_str()] {
-                Some(FileBpm::Tagged(bpm)) => (bpm, &mut report.tagged),
-                Some(FileBpm::Estimated(bpm)) => (bpm, &mut report.estimated),
+    let updates: Vec<_> = tracks
+        .iter()
+        .filter_map(|(id, path, style, original_bpm)| {
+            let (bpm, tagged) = match &by_path[path.as_str()] {
+                Some(FileBpm::Tagged(bpm)) => (*bpm, true),
+                Some(FileBpm::Estimated(tempo)) => (tempo.bpm(*style), false),
                 None => {
                     report.skipped += 1;
-                    continue;
+                    return None;
                 }
             };
-            if update.execute(params![id, path, bpm])? == 1 {
-                *count += 1;
-            } else {
+            Some((id, path, original_bpm, bpm, tagged))
+        })
+        .collect();
+    if updates.is_empty() {
+        return Ok(report);
+    }
+
+    // Keep tempo calculations outside the write transaction and preserve edits made during the scan.
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut update = tx.prepare(
+            "UPDATE tracks SET bpm = ?3 WHERE id = ?1 AND file_path = ?2 AND bpm IS ?4",
+        )?;
+        for (id, path, original_bpm, bpm, tagged) in updates {
+            if update.execute(params![id, path, bpm, original_bpm])? == 0 {
                 report.skipped += 1;
+            } else if tagged {
+                report.tagged += 1;
+            } else {
+                report.estimated += 1;
             }
         }
     }
@@ -209,17 +275,23 @@ pub(crate) fn matching_music_versions<'a>(
     let directory = settings
         .music_directory()
         .and_then(|path| path.canonicalize().ok());
-    // Older scans only stored the local flag on the catalog row. Match the
-    // registered paths using the same rules rather than guessing from titles.
     Ok(db
         .music_tracks
         .iter()
+        .filter(|track| !track.is_cortina)
         .filter_map(move |track| {
             let path = track.file_path.as_deref()?;
-            let (_, _, matched) = credits.identify(path, directory.as_deref(), &[], false);
-            matched
-                .filter(|_| path.is_file())
-                .map(|recording| (recording, track.id, path))
+            let (stem, mut hints) = credits.classify(path, directory.as_deref(), &[], false);
+            // The library may know the exact recording date even after a file is renamed
+            // or moved. Use the saved credits before guessing from its path.
+            if !track.primary.eq_ignore_ascii_case(UNKNOWN_ORCHESTRA) {
+                hints.orchestra = Some(track.primary_orchestra_id);
+            }
+            hints.date = date_hint(&track.date).map(str::to_owned);
+            let recording = credits
+                .recordings
+                .find(stem, std::iter::once(track.title.as_str()), &hints)?;
+            audio::local_file_available(path).then_some((recording.id, track.id, path))
         }))
 }
 
@@ -271,6 +343,18 @@ impl FileCredits {
         })
     }
 
+    // Unclassified tracks are saved as tangos unless they are cortinas.
+    fn tempo_style(&self, classification: &TrackClassification) -> TempoStyle {
+        match classification.track_type {
+            _ if classification.is_cortina => TempoStyle::Other,
+            None => TempoStyle::Tango,
+            Some(id) if Some(id) == self.tango => TempoStyle::Tango,
+            Some(id) if Some(id) == self.vals => TempoStyle::Vals,
+            Some(id) if Some(id) == self.milonga => TempoStyle::Milonga,
+            Some(_) => TempoStyle::Other,
+        }
+    }
+
     fn dance_type(&self, text: &str) -> Option<i64> {
         let name = Name::new(text);
         let vals = ["vals", "valse", "valses"]
@@ -293,6 +377,33 @@ impl FileCredits {
         tags: &[&TrackTags],
         force_cortina: bool,
     ) -> (&'a str, TrackClassification, Option<i64>) {
+        let (stem, mut classification) = self.classify(path, directory, tags, force_cortina);
+        if force_cortina {
+            classification.track_type = None;
+            return (stem, classification, None);
+        }
+        let titles = tags.iter().filter_map(|tags| tags.title.as_deref());
+        let recording = self.recordings.find(stem, titles, &classification);
+        if let Some(recording) = recording {
+            classification.orchestra = Some(recording.orchestra);
+            classification.singers.clone_from(&recording.singers);
+            classification.track_type = Some(recording.track_type);
+            if recording.date.is_some() {
+                classification.date.clone_from(&recording.date);
+            }
+        } else {
+            classification.track_type = classification.track_type.or(self.tango);
+        }
+        (stem, classification, recording.map(|r| r.id))
+    }
+
+    fn classify<'a>(
+        &self,
+        path: &'a Path,
+        directory: Option<&Path>,
+        tags: &[&TrackTags],
+        force_cortina: bool,
+    ) -> (&'a str, TrackClassification) {
         let stem = if path.is_absolute() {
             path.file_stem().and_then(|stem| stem.to_str())
         } else {
@@ -352,7 +463,7 @@ impl FileCredits {
             match_credit(&self.singers, stem, false)
                 .or_else(|| singers().find_map(|text| match_credit(&self.singers, text, false)))
         };
-        let mut classification = TrackClassification {
+        let classification = TrackClassification {
             orchestra,
             singers: singer.into_iter().collect(),
             track_type,
@@ -360,22 +471,7 @@ impl FileCredits {
             is_cortina: force_cortina || is_cortina,
             instrumental,
         };
-        if force_cortina {
-            classification.track_type = None;
-            return (stem, classification, None);
-        }
-        let recording = self.recordings.find(stem, titles(), &classification);
-        if let Some(recording) = recording {
-            classification.orchestra = Some(recording.orchestra);
-            classification.singers.clone_from(&recording.singers);
-            classification.track_type = Some(recording.track_type);
-            if recording.date.is_some() {
-                classification.date.clone_from(&recording.date);
-            }
-        } else {
-            classification.track_type = classification.track_type.or(self.tango);
-        }
-        (stem, classification, recording.map(|r| r.id))
+        (stem, classification)
     }
 }
 
@@ -736,8 +832,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let database = temp.path().join("catalog.sqlite");
         let db = Connection::open(&database).unwrap();
-        db.execute_batch("CREATE TABLE tracks (id INTEGER PRIMARY KEY, file_path TEXT, bpm REAL)")
-            .unwrap();
+        db.execute_batch(
+            "CREATE TABLE musical_types (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE tracks (id INTEGER PRIMARY KEY, file_path TEXT, bpm REAL,
+                                  musical_type_id INTEGER, is_cortina INTEGER NOT NULL DEFAULT 0);",
+        )
+        .unwrap();
         let tagged = temp.path().join("tagged.wav");
         let invalid_tag = temp.path().join("invalid-tag.wav");
         for (path, value) in [(&tagged, b"93.5"), (&invalid_tag, b"oops")] {
@@ -759,9 +859,10 @@ mod tests {
             (5, Some(&unreadable), Some(94.0)),
             (6, None, Some(99.0)),
             (7, Some(&tagged), Some(77.0)),
+            (8, Some(&tagged), Some(80.0)),
         ] {
             db.execute(
-                "INSERT INTO tracks VALUES (?1, ?2, ?3)",
+                "INSERT INTO tracks (id, file_path, bpm) VALUES (?1, ?2, ?3)",
                 params![id, path.and_then(|path| path.to_str()), bpm],
             )
             .unwrap();
@@ -771,13 +872,18 @@ mod tests {
         let report = scan_bpms(&database, |done, total| {
             steps.push((done, total));
             if done == total {
-                db.execute("UPDATE tracks SET file_path = NULL WHERE id = 7", [])
-                    .unwrap();
+                db.execute_batch(
+                    "UPDATE tracks SET file_path = NULL WHERE id = 7;
+                     UPDATE tracks SET bpm = 81 WHERE id = 8;",
+                )
+                .unwrap();
             }
         })
         .unwrap();
-        assert_eq!((report.tagged, report.estimated, report.skipped), (1, 2, 3));
-        assert_eq!(steps, (0..=6).map(|done| (done, 6)).collect::<Vec<_>>());
+        assert_eq!((report.tagged, report.estimated, report.skipped), (1, 2, 4));
+        // Files are analyzed in parallel, and a shared file completes all its tracks at once.
+        assert_eq!((steps[0], *steps.last().unwrap()), ((0, 7), (7, 7)));
+        assert!(steps.windows(2).all(|pair| pair[0].0 < pair[1].0 && pair[1].1 == 7));
         let bpms: Vec<f64> = db
             .prepare("SELECT bpm FROM tracks ORDER BY id")
             .unwrap()
@@ -788,7 +894,59 @@ mod tests {
         assert_eq!(bpms[0], 93.5);
         assert!((bpms[1] - 120.0).abs() < 1.0);
         assert!((bpms[2] - 120.0).abs() < 1.0);
-        assert_eq!(bpms[3..], [92.0, 94.0, 99.0, 77.0]);
+        assert_eq!(bpms[3..], [92.0, 94.0, 99.0, 77.0, 81.0]);
+    }
+
+    #[test]
+    fn discovery_uses_the_library_recording_date_to_match_numbered_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("catalog.sqlite");
+        fs::write(&database, catalog::SHIPPED_DATABASE).unwrap();
+        catalog::open(&database).unwrap();
+        let mut db = catalog::connect(&database).unwrap();
+        let tx = db.transaction().unwrap();
+        let (orchestra, track_type): (i64, i64) = tx
+            .query_row(
+                "SELECT primary_orchestra_id, musical_type_id FROM tracks WHERE id = 2037",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let mut writer = TrackWriter::default();
+        let mut insert = |name, date: Option<&str>, exists| {
+            let path = temp.path().join(name);
+            if exists {
+                fs::write(&path, []).unwrap();
+            }
+            writer
+                .insert(
+                    &tx,
+                    path.to_str().unwrap(),
+                    path.file_stem().unwrap().to_str().unwrap(),
+                    TrackClassification {
+                        orchestra: Some(orchestra),
+                        singers: Vec::new(),
+                        track_type: Some(track_type),
+                        date: date.map(str::to_owned),
+                        is_cortina: false,
+                        instrumental: true,
+                    },
+                    None,
+                )
+                .unwrap()
+        };
+        let available = insert("02 - Mala Junta.mp3", Some("1943-08-27"), true);
+        insert("03 Mala Junta.mp3", None, true);
+        insert("04 Mala Junta.mp3", Some("1952-11-29"), false);
+        insert("05 Mala Junta.mp3", Some("2012"), true);
+        tx.commit().unwrap();
+
+        let (catalog, settings) = catalog::open(&database).unwrap();
+        let matches: Vec<_> = matching_music_versions(&settings, &catalog)
+            .unwrap()
+            .map(|(recording, track, _)| (recording, track))
+            .collect();
+        assert_eq!(matches, [(2037, available)]);
     }
 
     #[test]

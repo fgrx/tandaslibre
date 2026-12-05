@@ -1,5 +1,5 @@
 use crate::{appearance::Button, i18n::Language, ui::App};
-use rune::{col, color::hex, el, row, text, Color, El, HasPopup};
+use rune::{col, color::hex, el, icon, row, text, Color, El, HasPopup};
 use rune_kit::{ButtonVariant, ControlSize, Kit, Placement, Popover};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,39 +81,37 @@ impl TrackColor {
     }
 }
 
+pub(crate) fn most_common(colors: impl Iterator<Item = Color>) -> Option<Color> {
+    let mut counts = Vec::<(Color, usize)>::new();
+    for color in colors {
+        if let Some((_, count)) = counts.iter_mut().find(|(seen, _)| *seen == color) {
+            *count += 1;
+        } else {
+            counts.push((color, 1));
+        }
+    }
+    // max_by_key takes the last match; reverse to favor the first track in a tie.
+    counts
+        .into_iter()
+        .rev()
+        .max_by_key(|&(_, count)| count)
+        .map(|(color, _)| color)
+}
+
 pub(crate) fn picker(
     app: &App,
     kit: &Kit,
     key: &'static str,
     selected: Option<Option<TrackColor>>,
     choose: fn(&mut App, Option<TrackColor>),
-    unchanged: Option<fn(&mut App)>,
     layers: &mut Vec<El>,
 ) -> El {
     let lang = app.language();
-    let open = app.open_select == Some(key);
-    let default = lang.tr("Default", "Par défaut", "Por defecto");
-    let keep = lang.tr("No change", "Sans changement", "Sin cambios");
-    let all_tracks = unchanged.is_some();
-    let label = if all_tracks {
-        lang.tr("Track colors", "Couleur des morceaux", "Color de los temas")
-    } else {
-        lang.tr("Color", "Couleur", "Color")
-    };
-    let title = if all_tracks {
-        lang.tr(
-            "Apply to all tracks",
-            "Appliquer à tous les morceaux",
-            "Aplicar a todos los temas",
-        )
-    } else {
-        label
-    };
+    let label = lang.tr("Color", "Couleur", "Color");
     let color = selected.flatten();
-    let value = selected.map(|color| color.map_or(default, |color| color.label(lang)));
-    let accessible_label =
-        value.map_or_else(|| label.to_owned(), |value| format!("{label} : {value}"));
-    let trigger = Button::new(accessible_label)
+    let value = color.map_or_else(|| default_label(lang), |color| color.label(lang));
+    let open = app.open_select == Some(key);
+    let trigger = Button::new(format!("{label} : {value}"))
         .control_size(ControlSize::Small)
         .variant(ButtonVariant::Outline)
         .label_with(move |font, ink| {
@@ -122,16 +120,98 @@ pub(crate) fn picker(
                 .gap(6.0)
                 .child(text(label).font(font).color(ink))
                 .children(color.map(|color| swatch(color, ink)))
-                .children(
-                    (selected == Some(None) && all_tracks)
-                        .then(|| text(default).font(font).color(ink)),
-                )
         })
         .on_press(move |app: &mut App| {
             app.open_select = (app.open_select != Some(key)).then_some(key);
         })
         .build(kit)
         .has_popup(HasPopup::Dialog);
+    let mut popover = Popover::new(key)
+        .title(label)
+        .trigger(trigger)
+        .placement(Placement::BottomStart)
+        .open(open)
+        .on_close(|app: &mut App| app.open_select = None);
+    if open {
+        popover = popover.child(palette(lang, kit, selected, false, move |app, color| {
+            if let Some(color) = color {
+                choose(app, color);
+            }
+        }));
+    }
+    popover.build(kit, layers)
+}
+
+pub(crate) fn tanda_picker(
+    app: &App,
+    kit: &Kit,
+    current: Option<Option<TrackColor>>,
+    pending: Option<Option<TrackColor>>,
+    choose: fn(&mut App, Option<Option<TrackColor>>),
+) -> El {
+    const KEY: &str = "tanda-track-color";
+    let lang = app.language();
+    let open = app.open_select == Some(KEY);
+    let label = lang.tr("Track colors", "Couleur des morceaux", "Color de los temas");
+    let color = pending.or(current);
+    let value = color.map_or(
+        lang.tr("Mixed colors", "Couleurs différentes", "Colores distintos"),
+        |color| color.map_or_else(|| default_label(lang), |color| color.label(lang)),
+    );
+    let chevron = if open {
+        kit.glyph.chevron_up
+    } else {
+        kit.glyph.chevron_down
+    };
+    col()
+        .key(KEY)
+        .gap(6.0)
+        .child(text(label).font(kit.ty.ui).color(kit.c.text_base))
+        .child(row().child(
+            Button::new(format!("{label} : {value}"))
+                .variant(ButtonVariant::Outline)
+                .label_with(move |font, ink| {
+                    row()
+                        .center_y()
+                        .gap(8.0)
+                        .children(color.flatten().map(|color| swatch(color, ink)))
+                        .child(text(value).font(font).color(ink))
+                        .child(icon(chevron, 12.0).color(ink))
+                })
+                .on_press_tx(|app: &mut App, tx| {
+                    app.open_select = (app.open_select != Some(KEY)).then_some(KEY);
+                    if app.open_select == Some(KEY) {
+                        tx.scroll_into_view(KEY);
+                    }
+                })
+                .build(kit)
+                .key("tanda-track-color-trigger")
+                .expanded(open),
+        ))
+        .children(open.then(|| {
+            col()
+                .gap(6.0)
+                .child(
+                    text(lang.tr(
+                        "Apply to all tracks",
+                        "Appliquer à tous les morceaux",
+                        "Aplicar a todos los temas",
+                    ))
+                    .font(kit.ty.ui)
+                    .color(kit.c.text_muted),
+                )
+                .child(palette(lang, kit, pending, true, choose).key("tanda-track-color-palette"))
+        }))
+}
+
+fn palette(
+    lang: Language,
+    kit: &Kit,
+    selected: Option<Option<TrackColor>>,
+    can_keep: bool,
+    choose: impl Fn(&mut App, Option<Option<TrackColor>>) + Copy + 'static,
+) -> El {
+    let columns = if can_keep { 8 } else { 4 };
     let option = |label, active| {
         Button::new(label)
             .control_size(ControlSize::Small)
@@ -145,57 +225,51 @@ pub(crate) fn picker(
         choose(app, color);
         app.open_select = None;
     };
-    let mut popover = Popover::new(key)
-        .title(title)
-        .trigger(trigger)
-        .placement(Placement::BottomStart)
-        .open(open)
-        .on_close(|app: &mut App| app.open_select = None);
-    if open {
-        popover = popover.child(
-            col()
+    col()
+        .gap(5.0)
+        .children(TrackColor::ALL.chunks(columns).map(|family| {
+            row()
                 .gap(5.0)
-                .children(TrackColor::ALL.chunks_exact(4).map(|family| {
-                    row()
-                        .gap(5.0)
-                        .center()
-                        .children(family.iter().copied().map(|color| {
-                            let name = color.label(lang);
-                            option(name, selected == Some(Some(color)))
-                                .label_with(move |_, ink| swatch(color, ink))
-                                .help(name)
-                                .on_press(move |app: &mut App| pick(app, Some(color)))
-                                .build(kit)
-                                .key(color.id)
-                        }))
+                .flex_wrap()
+                .children(family.iter().copied().map(|color| {
+                    let name = color.label(lang);
+                    option(name, selected == Some(Some(color)))
+                        .label_with(move |_, ink| swatch(color, ink))
+                        .help(name)
+                        .on_press(move |app: &mut App| pick(app, Some(Some(color))))
+                        .build(kit)
+                        .key(color.id)
                 }))
+        }))
+        .child(
+            row()
+                .gap(5.0)
+                .flex_wrap()
                 .child(
-                    row()
-                        .gap(5.0)
-                        .center()
-                        .child(
-                            option(default, selected == Some(None))
-                                .on_press(move |app: &mut App| pick(app, None))
-                                .build(kit)
-                                .key("default"),
-                        )
-                        .children(unchanged.map(|reset| {
-                            option(keep, selected.is_none())
-                                .on_press(move |app: &mut App| {
-                                    reset(app);
-                                    app.open_select = None;
-                                })
-                                .build(kit)
-                                .key("unchanged")
-                        })),
-                ),
-        );
-    }
-    popover.build(kit, layers)
+                    option(default_label(lang), selected == Some(None))
+                        .on_press(move |app: &mut App| pick(app, Some(None)))
+                        .build(kit)
+                        .key("default"),
+                )
+                .children(can_keep.then(|| {
+                    option(
+                        lang.tr("No change", "Sans changement", "Sin cambios"),
+                        selected.is_none(),
+                    )
+                    .on_press(move |app: &mut App| pick(app, None))
+                    .build(kit)
+                    .key("unchanged")
+                })),
+        )
 }
 
-fn swatch(color: TrackColor, ink: Color) -> El {
-    el().size(16.0, 16.0)
+fn default_label(lang: Language) -> &'static str {
+    lang.tr("Default", "Par défaut", "Por defecto")
+}
+
+pub(crate) fn swatch(color: TrackColor, ink: Color) -> El {
+    el()
+        .size(16.0, 16.0)
         .radius(4.0)
         .fill(color.color())
         .border(1.0, ink.alpha(0.35))

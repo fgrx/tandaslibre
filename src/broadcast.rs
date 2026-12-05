@@ -160,6 +160,7 @@ pub(crate) struct QueueDrag {
 pub(crate) struct History {
     pub sets: Vec<(PathBuf, PastSet)>,
     pub errors: Vec<String>,
+    pub preview_path: Option<PathBuf>,
     loading: Option<Receiver<HistoryResult>>,
 }
 
@@ -686,7 +687,7 @@ impl Broadcast {
         )
     }
 
-    pub(crate) fn set_volume(&self, percent: u8, now: Instant) {
+    pub(crate) fn set_volume(&mut self, percent: u8, now: Instant) {
         let gain = match self.transport {
             Transport::Playing {
                 fade: Some(fade),
@@ -795,7 +796,8 @@ impl Broadcast {
         &mut self,
         settings: &Settings,
         changed: &[i64],
-        gains: [i8; 3],
+        gains: Option<[i8; 3]>,
+        gain_db: Option<i8>,
         update_speed: bool,
     ) {
         self.refresh(settings);
@@ -807,7 +809,12 @@ impl Broadcast {
             .iter()
             .find(|entry| entry.id == id && changed.contains(&entry.track))
         {
-            self.playback.set_track_equalizer(gains);
+            if let Some(gains) = gains {
+                self.playback.set_track_equalizer(gains);
+            }
+            if let Some(gain_db) = gain_db {
+                self.playback.set_track_gain(gain_db);
+            }
             if update_speed {
                 match self.playback.prepare_speed(entry.speed) {
                     Ok(change) => self.playback.apply_speed(change),
@@ -931,6 +938,7 @@ impl Broadcast {
                     return false;
                 };
                 let position = playing.position();
+                let player_empty = playing.player.empty();
                 let auto_due = self.auto_cortina
                     && position.saturating_sub(playing.initial_position)
                         >= Duration::from_secs(u64::from(self.seconds[2]))
@@ -946,7 +954,7 @@ impl Broadcast {
                     self.playback.set_volume(f32::from(percent) / 100.0);
                 } else if fade.is_none()
                     && paused_at.is_none()
-                    && !playing.player.empty()
+                    && !player_empty
                     && auto_due
                 {
                     fade = Some(Fade {
@@ -968,7 +976,7 @@ impl Broadcast {
                     return fade_changed;
                 }
                 let fading = fade.map(|fade| (fade, now.saturating_duration_since(fade.start)));
-                if playing.player.empty()
+                if player_empty
                     || fading.is_some_and(|(fade, elapsed)| elapsed >= fade.duration)
                 {
                     if !self.complete_current(settings) || self.next().is_none() {
@@ -1171,7 +1179,8 @@ pub(crate) fn read_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
                 coalesce(pt.broadcast_path, nullif(t.file_path, '')), pt.is_cortina,
                  pt.broadcast_played, t.artist,
                  CASE WHEN pt.has_broadcast_speed_override THEN pt.broadcast_speed ELSE t.playback_speed END,
-                 t.rating, (t.eq_bass != 0 OR t.eq_mid != 0 OR t.eq_treble != 0 OR t.playback_speed != 100),
+                  t.rating, (t.eq_bass != 0 OR t.eq_mid != 0 OR t.eq_treble != 0
+                     OR t.playback_speed != 100 OR t.playback_gain_db != 0),
                    o.id, o.name, ty.id, ty.name, pt.broadcast_tanda_start, t.display_color
          FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id
          JOIN tracks t ON t.id = pt.track_id JOIN orchestras o ON o.id = t.primary_orchestra_id

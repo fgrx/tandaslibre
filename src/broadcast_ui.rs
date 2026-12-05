@@ -1,11 +1,12 @@
 use crate::{
     audio_ui::{
-        timestamp, volume_control, PreviewTrack, NEXT_ICON, PAUSE_ICON, PLAY_ICON, PREVIOUS_ICON,
+        broadcast_slider_kit, timestamp, volume_control, PreviewTrack, NEXT_ICON, PAUSE_ICON,
+        PLAY_ICON, PREVIOUS_ICON,
     },
     broadcast::{graph_tandas, Edit, Entry, QueueDrag, Removal, Transport, MAX_SECONDS},
     catalog::{self, PlaybackMode},
     music_ui,
-    playlist_import::{self, PastOrchestras, PastTrack},
+    playlist_import::{self, PastOrchestras, PastSet, PastTrack},
     track_audio_ui::{modified_label, track_button},
     ui::{self, App, BROADCAST_TAB_ICON, HEADPHONES_ICON},
 };
@@ -17,7 +18,7 @@ use rune_kit::{
     ButtonVariant, Checkbox, ControlSize, Dialog, Divider, IconButtonVariant,
     NumberField, Slider, Switch,
 };
-use crate::appearance::{readable_tint, Button, IconButton, Role};
+use crate::appearance::{contrasting_tint, readable_tint, Button, IconButton, Role};
 use std::{
     collections::{HashMap, HashSet},
     time::Instant,
@@ -30,7 +31,8 @@ const PLAYER: &str = "broadcast-player";
 const PLAYER_ROW: &str = "broadcast-player-row";
 pub(crate) const TRANSPORT_CONTROLS: &str = "broadcast-transport-controls";
 const PLAYER_HORIZONTAL_INSET: f32 = 10.0;
-const PLAYER_ARTWORK_SIZE: f32 = 64.0;
+const PLAYER_RADIUS: f32 = 16.0;
+const PLAYER_ARTWORK_WIDTH: f32 = 104.0;
 const PLAYER_MIN_BODY_WIDTH: f32 = 260.0;
 const STOP_ICON: Icon = Icon::svg(
     "broadcast-stop-icon",
@@ -68,6 +70,11 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     }
     if let Some(removal) = queue.pending_removal {
         removal_dialog(app, removal, layers);
+    }
+    if let Some(path) = &queue.history.preview_path {
+        if let Some((_, set)) = queue.history.sets.iter().find(|(file, _)| file == path) {
+            history_dialog(app, set, layers);
+        }
     }
     let render_track = |entry: &Entry, key: &TitleKey| {
         let mut matches: Vec<PastMatch<'_>> = Vec::new();
@@ -123,12 +130,11 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     };
     let viewport = queue.viewport.bind(
         col()
-            .key(LIST)
             .grow(1.0)
             .min_h(0.0)
-            .scroll(ScrollSpec::default())
             .child(content),
     );
+    let viewport = app.tab_scroll(LIST, viewport);
     row()
         .key("broadcast-tab-content")
         .grow(1.0)
@@ -159,11 +165,19 @@ fn sidebar(app: &App) -> El {
     let queue = &app.audio.broadcast;
     let history = &queue.history;
     let kit = &app.panel_kit(Role::Sidebars);
+    let mut button_kit = kit.clone();
+    let background = kit.c.layer_01;
+    button_kit.c.border_muted = contrasting_tint(background, background, 3.0);
     let lang = app.language();
-    let entries = history.sets.iter().map(|(path, set)| {
+    let close_icon = kit.glyph.close;
+    let view_icon = kit.glyph.eye;
+    let view_label = lang.tr("View playlist", "Voir la playlist", "Ver la lista");
+    let entries = history.sets.iter().enumerate().map(|(index, (path, set))| {
         let help = path.display().to_string();
         let path = path.clone();
+        let preview_path = path.clone();
         row()
+            .key(format!("broadcast-history-{index}"))
             .w_full()
             .center_y()
             .gap(4.0)
@@ -188,20 +202,36 @@ fn sidebar(app: &App) -> El {
                     )),
             )
             .child(
-                IconButton::new(kit.glyph.close)
-                    .label(lang.tr(
-                        "Unload playlist",
-                        "Décharger la playlist",
-                        "Quitar la lista",
-                    ))
+                Button::new(view_label)
+                    .label_with(move |_, ink| icon(view_icon, 16.0).color(ink))
+                    .variant(ButtonVariant::Outline)
                     .on_press(move |app: &mut App| {
-                        app.audio
-                            .broadcast
-                            .history
-                            .sets
-                            .retain(|(file, _)| *file != path);
+                        app.audio.broadcast.history.preview_path = Some(preview_path.clone());
                     })
-                    .build(kit),
+                    .build(&button_kit)
+                    .help(view_label)
+                    .w(24.0)
+                    .px(0.0)
+                    .key("view-playlist"),
+            )
+            .child(
+                Button::new(lang.tr(
+                    "Unload playlist",
+                    "Décharger la playlist",
+                    "Quitar la lista",
+                ))
+                .label_with(move |_, ink| icon(close_icon, 16.0).color(ink))
+                .variant(ButtonVariant::Outline)
+                .on_press(move |app: &mut App| {
+                    app.audio
+                        .broadcast
+                        .history
+                        .sets
+                        .retain(|(file, _)| *file != path);
+                })
+                .build(&button_kit)
+                .w(24.0)
+                .px(0.0),
             )
     });
     let content = col()
@@ -225,14 +255,14 @@ fn sidebar(app: &App) -> El {
                     )
                     .key("broadcast-graph-view"),
                 )
-                .children(queue.graph_view.then(|| graph::save_controls(app)))
-                .child(music_ui::save_broadcast_button(app).w_full())
-                .child(music_ui::export_broadcast_button(app).w_full())
+                .children(queue.graph_view.then(|| graph::save_controls(app, &button_kit)))
+                .child(music_ui::save_broadcast_button(app, &button_kit).w_full())
+                .child(music_ui::export_broadcast_button(app, &button_kit).w_full())
                 .child(
                     Button::new(lang.tr(
-                        "Clear playlist…",
-                        "Vider la playlist…",
-                        "Vaciar la lista…",
+                        "Clear playlist",
+                        "Vider la playlist",
+                        "Vaciar la lista",
                     ))
                     .icon(&music_ui::TRASH_ICON)
                     .variant(ButtonVariant::Outline)
@@ -240,7 +270,7 @@ fn sidebar(app: &App) -> El {
                     .on_press(|app: &mut App| {
                         app.audio.broadcast.pending_removal = Some(Removal::Clear);
                     })
-                    .build(kit)
+                    .build(&button_kit)
                     .w_full()
                     .key("broadcast-clear"),
                 ),
@@ -320,7 +350,7 @@ fn sidebar(app: &App) -> El {
         ))
         .child(
             Button::new(if history.is_loading() {
-                lang.tr("Loading…", "Chargement…", "Cargando…")
+                lang.tr("Loading", "Chargement", "Cargando")
             } else {
                 lang.tr(
                     "Load playlists",
@@ -328,9 +358,12 @@ fn sidebar(app: &App) -> El {
                     "Cargar listas",
                 )
             })
+            .icon(&music_ui::IMPORT_ICON)
+            .variant(ButtonVariant::Outline)
             .disabled(history.is_loading())
             .on_press_tx(pick_history)
-            .build(kit)
+            .build(&button_kit)
+            .w_full()
             .key("broadcast-load-history"),
         )
         .child(ui::copy(
@@ -348,17 +381,78 @@ fn sidebar(app: &App) -> El {
                 .iter()
                 .map(|error| ui::copy(error, kit).color(kit.c.danger.fg)),
         );
-    let viewport = col()
-        .key("broadcast-sidebar")
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .child(content);
+    let viewport = app.tab_scroll(
+        "broadcast-sidebar",
+        col().grow(1.0).min_h(0.0).child(content),
+    );
     col()
         .w(210.0)
         .min_h(0.0)
         .fill(kit.c.layer_01)
         .child(kit.scroll_bar(viewport).grow(1.0).min_h(0.0))
+}
+
+fn history_dialog(app: &App, set: &PastSet, layers: &mut Vec<El>) {
+    let kit = &app.dialog_kit();
+    let lang = app.language();
+    let count = set.tracks.len();
+    let settings = app.catalog.as_ref().ok().map(|(_, settings)| settings);
+    let tracks = set.tracks.iter().enumerate().map(|(index, track)| {
+        row()
+            .key(format!("broadcast-history-track-{index}"))
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .padding(8.0)
+            .radius(6.0)
+            .fill(if index % 2 == 0 { kit.c.layer_02 } else { kit.c.layer_01 })
+            .child(ui::copy((index + 1).to_string(), kit).w(34.0))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(
+                        text(&track.title)
+                            .font(kit.ty.body_medium)
+                            .color(kit.c.text_base)
+                            .wrap(),
+                    )
+                    .children(track.artist.as_deref().map(|artist| ui::copy(artist, kit))),
+            )
+            .children(
+                settings
+                    .into_iter()
+                    .flat_map(|settings| {
+                        settings.listening_links_for(&track.title, track.artist.as_deref())
+                    })
+                    .map(|(service, url)| music_ui::listening_button(kit, lang, service, url)),
+            )
+    });
+    let viewport = col()
+        .key("broadcast-history-tracks")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(col().w_full().children(tracks));
+    Dialog::new("broadcast-history-preview", &set.name)
+        .open(true)
+        .width(880.0)
+        .fit()
+        .description(format!("{count} {}", ui::recording_unit(lang, count)))
+        .close_label(lang.close())
+        .on_close(|app: &mut App| app.audio.broadcast.history.preview_path = None)
+        .child(
+            col()
+                .h(560.0)
+                .shrink()
+                .min_h(0.0)
+                .padding(12.0)
+                .child(kit.scroll_bar(viewport).grow(1.0).shrink().min_h(0.0)),
+        )
+        .build(kit, layers);
 }
 
 fn sidebar_switch(app: &App, switch: Switch, label: &str) -> El {
@@ -462,9 +556,9 @@ fn player(app: &App, cx: &Cx<App>) -> El {
     let playing = queue.playback.playing.as_ref();
     let width = cx.layout_size(PLAYER_ROW).map_or(386.0, |size| size[0]);
     let artwork = current
-        .filter(|_| width >= PLAYER_MIN_BODY_WIDTH + PLAYER_ARTWORK_SIZE)
+        .filter(|_| width >= PLAYER_MIN_BODY_WIDTH + PLAYER_ARTWORK_WIDTH)
         .and_then(|entry| app.player_artwork(entry.orchestra_id, entry.cortina));
-    let body_width = width - artwork.as_ref().map_or(0.0, |_| PLAYER_ARTWORK_SIZE);
+    let body_width = width - artwork.as_ref().map_or(0.0, |_| PLAYER_ARTWORK_WIDTH);
     let mut body = col()
         .key(PLAYER)
         .w(0.0)
@@ -496,7 +590,7 @@ fn player(app: &App, cx: &Cx<App>) -> El {
                                 .truncate()
                         })),
                 )
-                .children(current.map(|entry| {
+                .children(current.and_then(|entry| {
                     track_button(
                         app,
                         entry.track,
@@ -549,7 +643,7 @@ fn player(app: &App, cx: &Cx<App>) -> El {
                             tx,
                         );
                     })
-                    .build(kit),
+                    .build(&broadcast_slider_kit(kit.clone())),
             );
         }
         body = body.child(
@@ -584,18 +678,27 @@ fn player(app: &App, cx: &Cx<App>) -> El {
     row()
         .key(PLAYER_ROW)
         .w_full()
-        .center_y()
         .fill(kit.c.layer_01)
+        .radius(PLAYER_RADIUS)
+        .clip_rounded(PLAYER_RADIUS)
         .children(artwork.map(|artwork| {
-            artwork
-                .key("broadcast-player-artwork")
-                .size(PLAYER_ARTWORK_SIZE, PLAYER_ARTWORK_SIZE)
+            // Stretch the slot to the controls; the portrait's intrinsic size must not set the row height.
+            el()
+                .w(PLAYER_ARTWORK_WIDTH)
+                .self_stretch()
+                .child(
+                    artwork
+                        .key("broadcast-player-artwork")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full(),
+                )
         }))
         .child(body.child(toolbar))
 }
 
 fn waveform(app: &App, progress: Option<f32>) -> El {
-    const HEIGHT: f32 = 16.0;
+    const HEIGHT: f32 = 22.0;
     let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let queue = &app.audio.broadcast;
@@ -634,17 +737,22 @@ fn waveform(app: &App, progress: Option<f32>) -> El {
                     .truncate(),
             );
     };
-    let (played, unplayed) = (kit.c.text_accent, kit.c.border_muted);
-    canvas_with(move |[width, height], _| {
+    let played = kit.c.text_accent;
+    let surface = kit.c.layer_01;
+    let unplayed = contrasting_tint(kit.c.text_muted.mix(surface, 0.18), surface, 4.5);
+    // Give quiet recordings a readable outline without scaling silence to full height.
+    let peak_scale = peaks.iter().copied().fold(0.10, f32::max);
+    canvas_with(move |[width, height], scale| {
         // Match the travel of the mini slider's knob (12 points in diameter).
         let inset = 6.0;
         let step = (width - 2.0 * inset).max(0.0) / peaks.len() as f32;
+        let bar_width = (step * 0.78).max(1.0 / scale).min(step);
         peaks
             .iter()
             .enumerate()
             .fold(Shape::new(), |shape, (index, peak)| {
                 let x = index as f32 + 0.5;
-                let bar_height = 2.0 + peak * (height - 2.0);
+                let bar_height = 2.0 + peak / peak_scale * (height - 2.0);
                 let color = if x / peaks.len() as f32 <= progress {
                     played
                 } else {
@@ -652,9 +760,9 @@ fn waveform(app: &App, progress: Option<f32>) -> El {
                 };
                 shape.rect(
                     [
-                        inset + (x - 0.36) * step,
+                        inset + x * step - bar_width / 2.0,
                         (height - bar_height) / 2.0,
-                        step * 0.72,
+                        bar_width,
                         bar_height,
                     ],
                     color,
@@ -825,12 +933,17 @@ struct TitleKey {
 
 impl TitleKey {
     fn new(title: &str) -> Self {
-        let base = title.split(['(', '[']).next().unwrap_or(title);
+        let unnumbered = playlist_import::without_track_number(title);
+        let base = unnumbered.split(['(', '[']).next().unwrap_or(unnumbered);
         let base = base
             .split(['–', '—', '−'])
             .next()
             .unwrap_or(base);
         let base = base.split(" - ").next().unwrap_or(base);
+        let base = base
+            .rsplit_once('-')
+            .filter(|(_, suffix)| suffix.trim().eq_ignore_ascii_case("instrumental"))
+            .map_or(base, |(title, _)| title);
         Self {
             full: catalog::key(title),
             base: catalog::key(base),
@@ -1186,7 +1299,7 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[PastMatch<'_>]) 
                     format!("broadcast-track-details-{id}"),
                     entry.track,
                 ))
-                .child(track_button(app, entry.track, "track-audio-settings-button", ControlSize::Large))
+                .children(track_button(app, entry.track, "track-audio-settings-button", ControlSize::Large))
                 .child(
                     Switch::new(cortina)
                         .label("Cortina")
@@ -1243,7 +1356,7 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[PastMatch<'_>]) 
 }
 
 fn removal_dialog(app: &App, removal: Removal, layers: &mut Vec<El>) {
-    let kit = &app.panel_kit(Role::Surface);
+    let kit = &app.dialog_kit();
     let lang = app.language();
     let queue = &app.audio.broadcast;
     let remove = lang.tr("Remove", "Retirer", "Quitar");
@@ -1365,11 +1478,12 @@ mod tests {
                 runtime.frame(0.3);
             }
 
-            let ([_, _, artwork_width, artwork_height], _) =
+            let ([_, artwork_top, artwork_width, artwork_height], _) =
                 runtime.presented("broadcast-player-artwork").unwrap();
-            assert!((artwork_width - PLAYER_ARTWORK_SIZE).abs() <= 1.0);
-            assert!((artwork_height - PLAYER_ARTWORK_SIZE).abs() <= 1.0);
-            let ([_, _, _, player_height], _) = runtime.presented(PLAYER_ROW).unwrap();
+            let ([_, player_top, _, player_height], _) = runtime.presented(PLAYER_ROW).unwrap();
+            assert!((artwork_width - PLAYER_ARTWORK_WIDTH).abs() <= 1.0);
+            assert!((artwork_top - player_top).abs() <= 1.0);
+            assert!((artwork_height - player_height).abs() <= 1.0);
             let ([_, _, _, queue_height], _) = runtime.presented(LIST).unwrap();
             assert!(player_height <= 128.0, "player height: {player_height}");
             assert!(queue_height > player_height, "queue height: {queue_height}");
@@ -1491,7 +1605,7 @@ mod tests {
         }
         click(&mut rt, &collapse);
         assert!(rt.find(&first_track).is_some());
-        assert!(rt.find(&format!("{first_track}/track-audio-settings-button")).is_some());
+        assert!(rt.find(&format!("{first_track}/track-audio-settings-button")).is_none());
 
         let last_track = format!("{second}/broadcast-track-{}", ids[9]);
         let second_track = format!("{second}/broadcast-track-{}", ids[8]);
@@ -1717,13 +1831,91 @@ mod tests {
     }
 
     #[test]
+    fn past_sets_match_numbered_titles_with_typos_and_version_suffixes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("milonga.m3u8");
+        fs::write(
+            &path,
+            "#EXTM3U\n\
+             15- el amanecer - instrumental.mp3\n\
+             #EXTINF:42,13 - El Amancer\nmissing.mp3\n\
+             15 - El Abandono.mp3\n\
+             9 de julio.mp3\n",
+        )
+        .unwrap();
+        let set = playlist_import::read_past_set(
+            &path,
+            crate::i18n::Language::English,
+            &PastOrchestras::default(),
+        )
+        .unwrap();
+        assert_eq!(set.tracks[0].title, "el amanecer - instrumental");
+        assert_eq!(set.tracks[1].title, "El Amancer");
+        assert_eq!(set.tracks[3].title, "9 de julio");
+        assert!(set.tracks.iter().all(|track| track.artist.is_none()));
+        for (title, past) in [
+            ("13 - El Amancer", &set.tracks[0]),
+            ("15- el amanecer - instrumental", &set.tracks[1]),
+        ] {
+            let key = TitleKey::new(title);
+            let past_key = TitleKey::new(&past.title);
+            assert!(key.similar(&past_key));
+            assert!(!key.same_title(&past_key));
+            assert!(!key.similar(&TitleKey::new(&set.tracks[2].title)));
+        }
+    }
+
+    #[test]
+    fn past_sets_match_virtual_dj_titles_from_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("virtual-dj.m3u");
+        fs::write(
+            &path,
+            "\u{feff}#EXTVDJ:<artist>Orquesta Típica Francisco Canaro</artist><title>Mimosa</title><remix>27-11-1929</remix>\n\
+             CANARO - Mimosa (27-11-1929).flac\n\
+             #EXTVDJ:<artist>Roberto Firpo</artist><title>El Amanecer</title>\n\
+             13 El Amanecer.mp3\n\
+             #EXTVDJ:<artist>Pugliese - Instrumental</artist><title>Gallo ciego</title>\n\
+             Gallo ciego 4172_TT_a.flac\n\
+             #EXTINF:42,Orquesta desconocida - El vals\n\
+             missing.mp3\n",
+        )
+        .unwrap();
+        let orchestras = PastOrchestras::new([(1, "Francisco Canaro"), (2, "Roberto Firpo")]);
+        let set = playlist_import::read_past_set(&path, crate::i18n::Language::English, &orchestras)
+            .unwrap();
+        for (queued, title, artist) in [
+            (
+                "Mimosa - Francisco Canaro - (1929)",
+                "Mimosa",
+                "Orquesta Típica Francisco Canaro",
+            ),
+            ("15-El Amanecer-Instrumental", "El Amanecer", "Roberto Firpo"),
+            ("Gallo Ciego - 1937", "Gallo ciego", "Pugliese - Instrumental"),
+        ] {
+            let key = TitleKey::new(queued);
+            let matches: Vec<_> = set
+                .tracks
+                .iter()
+                .filter(|track| key.similar(&TitleKey::new(&track.title)))
+                .map(|track| (track.title.as_str(), track.artist.as_deref()))
+                .collect();
+            assert_eq!(matches, [(title, Some(artist))], "{queued}");
+        }
+        assert_eq!(set.tracks[0].orchestra_id, Some(1));
+        assert_eq!(set.tracks[3].title, "El vals");
+    }
+
+    #[test]
     fn broadcast_queue_persists_but_past_sets_only_mark_matches_in_the_session() {
         let directory = tempfile::tempdir().unwrap();
         let db_path = directory.path().join("broadcast.sqlite");
         fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
         let local_file = directory.path().join("recording.flac");
         fs::write(&local_file, []).unwrap();
-        let db = catalog::connect(&db_path).unwrap();
+        let (_, mut settings) = catalog::open(&db_path).unwrap();
+        settings.set_show_track_colors(true).unwrap();
+        let db = &settings.db;
         db.execute(
             "UPDATE tracks SET is_user_track = 1, is_local = 1, title = 'Café du bal', file_path = ?1,
                     rating = 4, comments = 'Broadcast cortina comment'
@@ -1782,11 +1974,12 @@ mod tests {
             runtime.frame(0.3);
         };
         click(&mut runtime, &format!("{row_a}/track-audio-settings-button"));
+        click(&mut runtime, "track-tab-playback");
         assert!(runtime.elements().iter().any(|item| item.text.as_deref()
-            == Some("Saving replaces any previous speed set for this track in the Broadcast queue.")));
+            == Some("Saving playback settings replaces any previous speed set for this track in the Broadcast queue.")));
         adjust(&mut runtime, "track-audio-speed", 102.0);
         adjust(&mut runtime, "track-eq-bass", 3.0);
-        click(&mut runtime, "track-audio-save");
+        click(&mut runtime, "music-track-save");
         assert_eq!(runtime.state.audio.broadcast.entries[0].speed, 102);
         assert_eq!(runtime.state.audio.broadcast.entries[1].speed, 102);
         assert!(runtime.find(&format!("{row_a}/broadcast-drag-track/track-modified")).is_some());
@@ -1866,7 +2059,9 @@ mod tests {
         });
         runtime.frame(0.3);
         click(&mut runtime, "broadcast-player/broadcast-player-track-audio");
+        click(&mut runtime, "track-tab-playback");
         click(&mut runtime, "track-audio-reset");
+        click(&mut runtime, "music-track-save");
         assert!(runtime.state.audio.broadcast.entries.iter().all(|entry| entry.speed == 100));
         assert_eq!(saved.track_audio(1).unwrap(), catalog::TrackAudio::default());
         click(
@@ -1981,11 +2176,12 @@ mod tests {
         assert_eq!(copied.artist.as_deref(), Some("Artiste de la cortina"));
 
         let m3u = directory.path().join("Milonga.m3u8");
-        fs::write(
-            &m3u,
-            "#EXTM3U\n#EXTINF:42,Orquesta Anterior - CAFE DU BALS (1938)\nmissing.flac\n",
-        )
-        .unwrap();
+        let mut m3u_content =
+            "#EXTM3U\n#EXTINF:42,Orquesta Anterior - CAFE DU BALS (1938)\nmissing.flac\n".to_owned();
+        for index in 1..24 {
+            m3u_content.push_str(&format!("#EXTINF:42,Past track {index}\nmissing-{index}.flac\n"));
+        }
+        fs::write(&m3u, m3u_content).unwrap();
         let pls = directory.path().join("Domingo.pls");
         fs::write(
             &pls,
@@ -2026,6 +2222,49 @@ mod tests {
                     text.starts_with("Same title and orchestra in a previous set")
                 })
         }));
+
+        runtime.update(|app, _| {
+            let (_, settings) = app.catalog.as_mut().unwrap();
+            settings
+                .set_listening_service(catalog::ListeningService::Spotify, true)
+                .unwrap();
+        });
+        runtime.frame(0.3);
+        let (x, y) = runtime.find("broadcast-sidebar").unwrap();
+        runtime.wheel(x, y, -280.0);
+        runtime.frame(0.3);
+        click(&mut runtime, "broadcast-history-0/view-playlist");
+        let dialog = "broadcast-history-preview-dialog";
+        let ([x, y, width, height], _) = runtime.presented(dialog).unwrap();
+        assert!(width > 550.0 && height > 500.0);
+        assert!(x + width <= 640.0 && y + height <= 600.0);
+        assert!(runtime.elements().iter().any(|element| {
+            element.path.contains(dialog) && element.text.as_deref() == Some("Milonga")
+        }));
+        for service in ["youtube", "spotify"] {
+            assert!(runtime
+                .find(&format!("broadcast-history-track-0/listen-{service}"))
+                .is_some());
+        }
+        assert!(runtime.find("broadcast-history-track-0/listen-deezer").is_none());
+        let (x, y) = runtime.find("broadcast-history-tracks").unwrap();
+        let (_, before) = runtime.find("broadcast-history-track-23").unwrap();
+        runtime.wheel(x, y, -2000.0);
+        runtime.frame(0.3);
+        let (_, after) = runtime.find("broadcast-history-track-23").unwrap();
+        assert!(before > 600.0 && after < 600.0);
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        runtime.frame(0.3);
+        assert!(runtime.find(dialog).is_none());
+        click(&mut runtime, "broadcast-history-1/view-playlist");
+        assert!(runtime.elements().iter().any(|element| {
+            element.path.contains(dialog) && element.text.as_deref() == Some("Domingo")
+        }));
+        click(&mut runtime, &format!("{dialog}/header/close"));
+        assert!(runtime.find(dialog).is_none());
 
         let (x, y) = runtime.find("broadcast-list").unwrap();
         runtime.wheel(x, y, -280.0);

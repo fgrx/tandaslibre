@@ -85,11 +85,9 @@ impl Language {
                     "Tout ramener au premier plan",
                     "Traer todo al frente",
                 ),
-                Label::StartDictation => self.tr(
-                    "Start Dictation…",
-                    "Démarrer la dictée…",
-                    "Iniciar dictado…",
-                ),
+                Label::StartDictation => {
+                    self.tr("Start Dictation", "Démarrer la dictée", "Iniciar dictado")
+                }
                 Label::EmojiAndSymbols => {
                     self.tr("Emoji & Symbols", "Emoji et symboles", "Emojis y símbolos")
                 }
