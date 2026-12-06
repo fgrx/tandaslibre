@@ -456,7 +456,7 @@ pub(crate) fn add_imported_tracks(
     target: ImportTarget<'_>,
     is_cortina: bool,
     tracks: &[i64],
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<i64> {
     let playlist = match target {
         ImportTarget::Existing(id) => db.query_row(
             "SELECT id FROM playlists WHERE id = ?1 AND is_system = 0 AND is_cortina = ?2",
@@ -468,7 +468,7 @@ pub(crate) fn add_imported_tracks(
     for &track in tracks {
         add_track(db, playlist, track)?;
     }
-    Ok(())
+    Ok(playlist)
 }
 
 fn classify_cortina_playlist(db: &Connection, playlist: i64) -> rusqlite::Result<()> {

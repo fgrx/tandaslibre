@@ -80,6 +80,20 @@ impl TrackAudio {
 }
 
 impl Track {
+    pub(crate) fn is_instrumental(&self) -> bool {
+        self.singers.iter().all(|singer| instrumental_label(singer))
+    }
+
+    pub(crate) fn matches_search(&self, words: &[String]) -> bool {
+        words.iter().all(|word| {
+            if instrumental_search_word(word) {
+                self.is_instrumental()
+            } else {
+                self.search.contains(word)
+            }
+        })
+    }
+
     pub(crate) fn playback_path(&self) -> Option<&Path> {
         self.version.chosen().or(self.file_path.as_deref())
     }
@@ -739,6 +753,18 @@ pub(crate) fn search_words(query: &str) -> Vec<String> {
         .map(key)
         .filter(|word| !word.is_empty())
         .collect()
+}
+
+pub(crate) fn instrumental_search_word(word: &str) -> bool {
+    matches!(
+        word,
+        "instru" | "instrumental" | "instrumentals" | "instrumentale" | "instrumentales" | "instrumentaux"
+    )
+}
+
+pub(crate) fn instrumental_label(label: &str) -> bool {
+    let word = key(label);
+    instrumental_search_word(&word) || word == "instr"
 }
 
 pub fn load(path: Option<PathBuf>) -> Result<(Catalog, Settings), Box<dyn Error>> {
@@ -1453,7 +1479,7 @@ mod tests {
     }
 
     #[test]
-    fn track_search_combines_orchestra_type_and_tag() {
+    fn track_search_combines_orchestra_type_tag_and_instrumentals() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalogue.sqlite");
         fs::write(&path, SHIPPED_DATABASE).unwrap();
@@ -1461,10 +1487,15 @@ mod tests {
         // Tag one Di Sarli vals and one Di Sarli tango; leave a second vals untagged.
         connection
             .execute_batch(
-                "INSERT INTO tags (name) VALUES ('Soirée test');
+                "DELETE FROM track_singers WHERE track_id IN (2213, 2231);
+                 INSERT INTO singers (name) VALUES ('Instrumental');
+                 INSERT INTO track_singers (track_id, singer_id) VALUES (2231, last_insert_rowid());
+                 INSERT INTO tags (name) VALUES ('Soirée test'), ('Instrumental');
                  INSERT INTO track_tags (track_id, tag_id)
                  SELECT tracks.id, tags.id FROM tracks CROSS JOIN tags
-                 WHERE tracks.id IN (2202, 2213) AND tags.name = 'Soirée test';",
+                 WHERE tracks.id IN (2202, 2213) AND tags.name = 'Soirée test';
+                 INSERT INTO track_tags (track_id, tag_id)
+                 SELECT 2202, id FROM tags WHERE name = 'Instrumental';",
             )
             .unwrap();
 
@@ -1474,7 +1505,7 @@ mod tests {
                 let words = search_words(query);
                 tracks
                     .iter()
-                    .filter(|track| words.iter().all(|word| track.search.contains(word)))
+                    .filter(|track| track.matches_search(&words))
                     .map(|track| track.id)
                     .collect::<Vec<_>>()
             };
@@ -1483,6 +1514,9 @@ mod tests {
             assert!(valses.contains(&2231));
             assert!(!valses.contains(&2202));
             assert_eq!(results("di sarli vals soiree test"), [2213]);
+            assert_eq!(results("di sarli soiree test instrumental"), [2213]);
+            assert_eq!(results("di sarli soiree test INSTRU"), [2213]);
+            assert!(results("di sarli vals instrumentaux").contains(&2231));
 
             if !user_tracks {
                 connection

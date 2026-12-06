@@ -9,15 +9,16 @@ use crate::{
     ui::{self, App},
 };
 use rune::{col, row, text, El, FileDialogOptions, ScrollSpec, TextEdit, Tx};
-use crate::appearance::{contrasting_tint, Button, Role};
+use crate::appearance::{contrasting_tint, Button, IconButton, Role};
 use rune_kit::{
-    ButtonVariant, Dialog, Divider, Kit, ScrollBar, ScrollBarStyle, SelectAppearance, Switch,
-    TextArea, TextInput,
+    ButtonVariant, Dialog, Divider, IconButtonVariant, Kit, ScrollBar, ScrollBarStyle,
+    SelectAppearance, Switch, TextArea, TextInput,
 };
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::path::{Path, PathBuf};
 
 pub(crate) mod bulk;
+mod database;
 pub(crate) mod restore;
 
 const ORCHESTRA_SELECT: &str = "music-track-orchestra";
@@ -37,6 +38,7 @@ const RESTORATION_ICON: rune::Icon = rune::Icon::svg(
 enum SettingsTab {
     #[default]
     Information,
+    Database,
     Playback,
     Restoration,
 }
@@ -45,6 +47,7 @@ impl SettingsTab {
     fn label(self, lang: Language) -> &'static str {
         match self {
             Self::Information => lang.tr("Information", "Informations", "Información"),
+            Self::Database => lang.tr("Database", "Base de données", "Base de datos"),
             Self::Playback => lang.tr("Playback", "Lecture", "Reproducción"),
             Self::Restoration => lang.tr("Sound enhancement","Amélioration du son","Mejora del sonido"),
         }
@@ -55,6 +58,7 @@ fn settings_tabs(
     app: &App,
     active: SettingsTab,
     single: bool,
+    compact: bool,
     select: impl Fn(&mut App, SettingsTab) + Copy + 'static,
 ) -> El {
     let lang = app.language();
@@ -70,33 +74,50 @@ fn settings_tabs(
         .gap(8.0)
         .children([
             (SettingsTab::Information, "track-tab-information"),
+            (SettingsTab::Database, "track-tab-database"),
             (SettingsTab::Playback, "track-tab-playback"),
             (SettingsTab::Restoration, "track-tab-restoration"),
         ]
         .into_iter()
-        .filter(|(tab,_)| single || *tab != SettingsTab::Restoration)
+        .filter(|(tab, _)| {
+            single || !matches!(tab, SettingsTab::Database | SettingsTab::Restoration)
+        })
         .map(|(tab, key)| {
             let selected = active == tab;
             let icon = match tab {
                 SettingsTab::Information => &INFO_ICON,
+                SettingsTab::Database => &database::ICON,
                 SettingsTab::Playback => &track_audio_ui::EQUALIZER_ICON,
                 SettingsTab::Restoration => &RESTORATION_ICON,
             };
-            Button::new(tab.label(lang))
-                .icon(icon)
-                .variant(if selected {
-                    ButtonVariant::Neutral
-                } else {
-                    ButtonVariant::Outline
-                })
-                .on_press(move |app: &mut App| {
-                    app.open_select = None;
-                    select(app, tab);
-                })
-                .build(&kit)
-                .key(key)
-                .role("tab")
-                .focus_selected(selected)
+            let label = tab.label(lang);
+            let on_press = move |app: &mut App| {
+                app.open_select = None;
+                select(app, tab);
+            };
+            let button = if compact {
+                IconButton::new(icon)
+                    .label(label)
+                    .help(label)
+                    .variant(if selected {
+                        IconButtonVariant::Neutral
+                    } else {
+                        IconButtonVariant::Ghost
+                    })
+                    .on_press(on_press)
+                    .build(&kit)
+            } else {
+                Button::new(label)
+                    .icon(icon)
+                    .variant(if selected {
+                        ButtonVariant::Neutral
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .on_press(on_press)
+                    .build(&kit)
+            };
+            button.key(key).role("tab").focus_selected(selected)
         }))
 }
 
@@ -233,6 +254,7 @@ pub(crate) struct TrackForm {
     original_color: Option<TrackColor>,
     original: Option<TrackInformation>,
     tab: SettingsTab,
+    database_selection: Option<i64>,
     restoration: restore::State,
     pub(crate) playback: PlaybackForm,
     error: Option<String>,
@@ -297,6 +319,7 @@ impl TrackForm {
                     original_color: color,
                     original: None,
                     tab: SettingsTab::default(),
+                    database_selection: None,
                     restoration: restore::State::read(row)?,
                     playback,
                     error: None,
@@ -1027,13 +1050,19 @@ fn save(app: &mut App) {
     }
 }
 
-pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
+pub(crate) fn dialog(
+    app: &App,
+    form: &TrackForm,
+    window_size: Option<[f32; 2]>,
+    layers: &mut Vec<El>,
+) {
     let kit = &app.dialog_kit();
     let lang = app.language();
     let mut select_layers = Vec::new();
     let (scroll_key, fields) = match form.tab {
         SettingsTab::Restoration => ("music-restoration-scroll", restore::fields(app,form)),
         SettingsTab::Information => ("music-track-form-scroll", information_fields(app, form, &mut select_layers)),
+        SettingsTab::Database => ("music-track-database-scroll", database::fields(app, form)),
         SettingsTab::Playback => {
             let bpm = if optional(&form.bpm) == form.original_bpm.map(ui::format_bpm).as_deref() {
                 form.original_bpm
@@ -1057,14 +1086,18 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
         .child(fields);
     let restored = app.catalog.as_ref().ok().and_then(|(db,_)|db.find_track(form.id)).is_some_and(|t|t.version.restored());
     let heading = if restored {format!("{} · {}",settings_label(lang),crate::restoration::badge(lang))} else {settings_label(lang).into()};
+    let compact_tabs = window_size.is_some_and(|[width, _]| width < 560.0);
     Dialog::new("music-track-edit", heading)
         .open(true)
         .width(DIALOG_WIDTH)
         .fit()
         .close_label(lang.close())
         .on_close(close)
-        .child(settings_tabs(app, form.tab, true, |app, tab| {
+        .child(settings_tabs(app, form.tab, true, compact_tabs, |app, tab| {
             if let Some(form) = &mut app.music.track_form {
+                if form.tab != tab {
+                    form.database_selection = None;
+                }
                 form.tab = tab;
             }
         }))

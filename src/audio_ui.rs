@@ -1658,7 +1658,7 @@ impl AudioUi {
         result
     }
 
-    fn clear_preview(&mut self) {
+    pub(crate) fn clear_preview(&mut self) {
         self.preview_sequence = None;
         self.clear_preview_playback();
     }

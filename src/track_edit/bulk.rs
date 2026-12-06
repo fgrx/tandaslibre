@@ -413,7 +413,7 @@ pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
         lang.tr("tracks to edit", "morceaux à modifier", "temas para editar")
     };
     let instruction = match form.tab {
-        SettingsTab::Information => lang.tr(
+        SettingsTab::Information | SettingsTab::Database => lang.tr(
             "Only checked fields will change. A blank value clears an optional field.",
             "Seuls les champs cochés seront modifiés. Laissez un champ facultatif vide pour l’effacer.",
             "Solo se modificarán los campos marcados. Deja vacío un campo opcional para borrarlo.",
@@ -437,7 +437,7 @@ pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
                 .child(ui::copy(&format!("{count} {summary}"), kit).key("bulk-track-count"))
                 .child(ui::copy(instruction, kit).wrap()),
         )
-        .child(settings_tabs(app, form.tab, false, |app, tab| form_mut(app).tab = tab))
+        .child(settings_tabs(app, form.tab, false, false, |app, tab| form_mut(app).tab = tab))
         .child(
             kit.scroll_bar(
                 col()

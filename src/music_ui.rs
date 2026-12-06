@@ -135,6 +135,9 @@ pub(crate) struct MusicUi {
     dialog: Option<MusicDialog>,
     confirmation: Option<Deletion>,
     pub(crate) tanda_form: Option<TandaForm>,
+    pub(crate) tanda_create_menu: bool,
+    pub(crate) tanda_generation: Option<tandas::GenerationForm>,
+    pub(crate) add_to_tanda: Option<tandas::AddTrackForm>,
     pub(crate) tandas: Vec<Tanda>,
     pub(crate) tanda_filters: TandaFilters,
     pub(crate) expanded_tanda_details: HashSet<i64>,
@@ -151,8 +154,8 @@ pub(crate) struct MusicUi {
     folder_create_menu: Option<i64>,
     active: Option<i64>,
     show_orphans: bool,
+    show_without_tanda: bool,
     show_duplicates: bool,
-    show_missing_files: bool,
     scope: Option<Vec<MusicResult>>,
     last: Option<Filters>,
     results: Vec<MusicResult>,
@@ -176,8 +179,8 @@ pub(crate) struct LibrarySearch {
 struct LibraryScope {
     playlist: Option<i64>,
     orphans: bool,
+    without_tanda: bool,
     duplicates: bool,
-    missing_files: bool,
 }
 
 fn search_index(tab: Tab) -> usize {
@@ -360,6 +363,12 @@ impl MusicUi {
         self.track_drag = None;
     }
 
+    pub(crate) fn tanda_membership_changed(&mut self) {
+        if self.show_without_tanda {
+            self.scope = None;
+        }
+    }
+
     pub fn close_dialog(&mut self) {
         self.dialog = None;
         self.folder_create_menu = None;
@@ -367,6 +376,9 @@ impl MusicUi {
         self.import_dialog = None;
         self.confirmation = None;
         self.tanda_form = None;
+        self.tanda_create_menu = false;
+        self.tanda_generation = None;
+        self.add_to_tanda = None;
         self.selection_menu = false;
         self.track_form = None;
         self.bulk_track_form = None;
@@ -472,8 +484,8 @@ impl MusicUi {
     }
 
     fn select(&mut self, playlist: Option<i64>) {
-        if self.show_missing_files {
-            self.set_missing_files(false);
+        if self.show_without_tanda {
+            self.set_without_tanda(false);
         }
         self.select_scope(playlist, false, false);
     }
@@ -491,21 +503,21 @@ impl MusicUi {
         self.search_mut(self.library_tab).scope = LibraryScope {
             playlist: self.active,
             orphans: self.show_orphans,
+            without_tanda: self.show_without_tanda,
             duplicates: self.show_duplicates,
-            missing_files: self.show_missing_files,
         };
         let scope = self.search(tab).scope;
         self.library_tab = tab;
         self.active = scope.playlist;
         self.show_orphans = scope.orphans;
+        self.show_without_tanda = scope.without_tanda;
         self.show_duplicates = scope.duplicates;
-        self.show_missing_files = scope.missing_files;
         self.clear_selection();
         self.invalidate();
     }
 
-    fn set_missing_files(&mut self, show: bool) {
-        self.show_missing_files = show;
+    fn set_without_tanda(&mut self, show: bool) {
+        self.show_without_tanda = show;
         self.clear_selection();
         self.invalidate();
     }
@@ -561,7 +573,13 @@ impl MusicUi {
         self.revision += 1;
     }
 
-    pub fn refresh_results(&mut self, tracks: &[Track], tab: Tab, tx: &mut Tx) -> bool {
+    pub fn refresh_results(
+        &mut self,
+        tracks: &[Track],
+        db: &rusqlite::Connection,
+        tab: Tab,
+        tx: &mut Tx,
+    ) -> rusqlite::Result<bool> {
         let scope_changed = self.scope.is_none();
         if scope_changed {
             let cortinas_only = tab == Tab::Cortinas;
@@ -584,7 +602,7 @@ impl MusicUi {
                 let duplicates = self.show_duplicates.then(|| {
                     duplicate_tracks(tracks.iter().filter(|track| track.is_cortina == cortinas_only))
                 });
-                let assigned: HashSet<_> = if self.show_orphans {
+                let mut assigned: HashSet<_> = if self.show_orphans {
                     self.playlists
                         .items
                         .iter()
@@ -593,6 +611,20 @@ impl MusicUi {
                 } else {
                     HashSet::new()
                 };
+                if self.show_without_tanda {
+                    let membership = (|| -> rusqlite::Result<()> {
+                        let mut stmt = db.prepare("SELECT DISTINCT track_id FROM tanda_tracks")?;
+                        let ids = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+                        for id in ids {
+                            assigned.insert(id?);
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = membership {
+                        self.set_without_tanda(false);
+                        return Err(error);
+                    }
+                }
                 tracks
                     .iter()
                     .enumerate()
@@ -600,7 +632,6 @@ impl MusicUi {
                         track.is_cortina == cortinas_only
                             && !assigned.contains(&track.id)
                             && duplicates.as_ref().is_none_or(|ids| ids.contains(&track.id))
-                            && (!self.show_missing_files || track.missing_file())
                     })
                     .map(|(index, track)| MusicResult {
                         index,
@@ -619,7 +650,7 @@ impl MusicUi {
         search.filters.values.query.clone_from(&search.query.text);
         let filters_changed = self.last.as_ref() != Some(&search.filters.values);
         if !scope_changed && !filters_changed {
-            return false;
+            return Ok(false);
         }
         let words = catalog::search_words(&search.filters.values.query);
         self.results = self
@@ -650,7 +681,7 @@ impl MusicUi {
             self.track_drag = None;
             tx.scroll_to_instant(TRACK_SCROLL, 0.0, 0.0);
         }
-        true
+        Ok(true)
     }
 }
 
@@ -670,6 +701,23 @@ fn duplicate_tracks<'a>(tracks: impl Iterator<Item = &'a Track>) -> HashSet<i64>
         }
     }
     duplicates
+}
+
+pub(crate) fn show_recent_imports(app: &mut App, tab: Tab, playlist: Option<i64>) {
+    app.select_tab(tab);
+    app.music.select(playlist);
+    let search = app.music.search_mut(tab);
+    search.playlist_query.clear();
+    search.query.clear();
+    search.filters = TrackFilters::default();
+    let sort = if playlist.is_some() {
+        TrackSort::Usual
+    } else {
+        TrackSort::NewestFirst
+    };
+    app.music.set_track_sort(tab, sort);
+    app.music.invalidate();
+    app.forget_tab_scroll(tab, TRACK_SCROLL);
 }
 
 pub(crate) fn load_playlists(app: &mut App) {
@@ -1508,8 +1556,8 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
     folder_create_menu(app, layers);
     let playlist = app.music.active_playlist();
     let show_orphans = app.music.show_orphans;
+    let show_without_tanda = app.music.show_without_tanda;
     let show_duplicates = app.music.show_duplicates;
-    let show_missing_files = app.music.show_missing_files;
     let title = playlist.map_or(all_tracks(app), |p| p.name.as_str());
     let description = playlist.and_then(|p| p.description.as_deref());
     let count = app.music.results.len();
@@ -1603,11 +1651,17 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                 "Aucun morceau ne correspond à la recherche et aux filtres.",
                 "Ningún tema coincide con la búsqueda y los filtros.",
             )
-        } else if show_missing_files {
+        } else if show_without_tanda && (show_orphans || show_duplicates) {
             lang.tr(
-                "No tracks with missing files match the active filters.",
-                "Aucun morceau avec un fichier introuvable ne correspond aux filtres actifs.",
-                "Ningún tema con un archivo no encontrado coincide con los filtros activos.",
+                "No tracks without a tanda match the active filters.",
+                "Aucun morceau sans tanda ne correspond aux filtres actifs.",
+                "Ningún tema sin tanda coincide con los filtros activos.",
+            )
+        } else if show_without_tanda {
+            lang.tr(
+                "No tracks without a tanda.",
+                "Aucun morceau sans tanda.",
+                "No hay temas sin tanda.",
             )
         } else if show_duplicates && show_orphans {
             lang.tr(
@@ -1695,8 +1749,8 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
 fn library_toggles(app: &App) -> El {
     let lang = app.language();
     let show_orphans = app.music.show_orphans;
+    let show_without_tanda = app.music.show_without_tanda;
     let show_duplicates = app.music.show_duplicates;
-    let show_missing_files = app.music.show_missing_files;
     let toggle = |label, icon, active| {
         Button::new(label)
             .icon(icon)
@@ -1712,7 +1766,7 @@ fn library_toggles(app: &App) -> El {
         .gap(8.0)
         .child(
             toggle(
-                lang.tr("Without a playlist only", "Sans playlist uniquement", "Solo sin lista"),
+                lang.tr("Without a playlist", "Sans playlist", "Sin lista"),
                 &ORPHAN_TRACKS_ICON,
                 show_orphans,
             )
@@ -1721,6 +1775,17 @@ fn library_toggles(app: &App) -> El {
             .checked(show_orphans)
             .key("music-orphan-filter"),
         )
+        .children((app.active_tab == Tab::Music).then(|| {
+            toggle(
+                lang.tr("Without a tanda", "Sans tanda", "Sin tanda"),
+                &REMOVE_FROM_LIST_ICON,
+                show_without_tanda,
+            )
+            .on_press(move |s: &mut App| s.music.set_without_tanda(!show_without_tanda))
+            .build(&app.kit)
+            .checked(show_without_tanda)
+            .key("music-without-tanda-filter")
+        }))
         .child(
             toggle(
                 lang.tr("Show duplicates", "Voir les doublons", "Ver duplicados"),
@@ -1731,17 +1796,6 @@ fn library_toggles(app: &App) -> El {
             .build(&app.kit)
             .checked(show_duplicates)
             .key("music-duplicate-filter"),
-        )
-        .child(
-            toggle(
-                lang.tr("Missing files", "Fichiers introuvables", "Archivos no encontrados"),
-                &FOLDER_ICON,
-                show_missing_files,
-            )
-            .on_press(move |s: &mut App| s.music.set_missing_files(!show_missing_files))
-            .build(&app.kit)
-            .checked(show_missing_files)
-            .key("music-missing-files-filter"),
         )
 }
 
@@ -3078,18 +3132,24 @@ fn track_actions(app: &App, kit: &Kit, menu: TrackMenu) -> El {
         .expanded(open)
 }
 
-pub(crate) fn track_overlays(app: &App, layers: &mut Vec<El>) {
+pub(crate) fn track_overlays(app: &App, window_size: Option<[f32; 2]>, layers: &mut Vec<El>) {
     track_menu(app, layers);
     track_version_dialog(app, layers);
     dialog(app, layers);
     if let Some(form) = &app.music.tanda_form {
         tandas::dialog(app, form, layers);
     }
+    if let Some(form) = &app.music.tanda_generation {
+        tandas::generation_dialog(app, form, layers);
+    }
+    if let Some(form) = &app.music.add_to_tanda {
+        tandas::add_track_dialog(app, form, layers);
+    }
     track_details_overlay(app, layers);
     import_dialog(app, layers);
     confirmation_dialog(app, layers);
     if let Some(form) = &app.music.track_form {
-        track_edit::dialog(app, form, layers);
+        track_edit::dialog(app, form, window_size, layers);
     }
     if let Some(form) = &app.music.bulk_track_form {
         track_edit::bulk::dialog(app, form, layers);
@@ -3186,6 +3246,31 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
         menu = menu.separator();
     }
     if is_local {
+        if app.active_tab == Tab::Music && matches!(target, TrackMenu::Music { .. }) {
+            if let Some(track) = recording.filter(|track| !track.is_cortina) {
+                let id = track.id;
+                menu = menu
+                    .item(
+                        MenuItem::new(tandas::add_track_label(lang))
+                            .key("music-menu-add-tanda")
+                            .icon(&PLAYLIST_ICON)
+                            .on_select(move |app: &mut App| {
+                                app.music.track_menu = None;
+                                tandas::open_add_track(app, id);
+                            }),
+                    )
+                    .item(
+                        MenuItem::new(tandas::create_label(lang))
+                            .key("music-menu-create-tanda")
+                            .icon(&ADD_ICON)
+                            .on_select(move |app: &mut App| {
+                                app.music.track_menu = None;
+                                tandas::open(app, vec![id]);
+                            }),
+                    )
+                    .separator();
+            }
+        }
         menu = menu
             .item(
                 MenuItem::new(lang.tr(
@@ -4482,7 +4567,7 @@ mod tests {
             let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
-            rt.frame(0.3);
+        rt.frame(0.3);
         };
         let choose = |rt: &mut Runtime<App>, option: &str| {
             click(rt, "music-edit-folder-trigger");
@@ -4585,10 +4670,15 @@ mod tests {
             rt.pointer_up(x, y);
             rt.frame(0.3);
         };
-        click(&mut rt, "music-missing-files-filter");
-        assert_eq!(rt.state.music.results.len(), 1);
-        assert_eq!(rt.state.music.results[0].track, 1);
-        click(&mut rt, "music-track-actions-0-trigger");
+        let track_index = rt
+            .state
+            .music
+            .results
+            .iter()
+            .position(|result| result.track == 1)
+            .unwrap();
+        let track_actions = format!("music-track-actions-{track_index}-trigger");
+        click(&mut rt, &track_actions);
         click(&mut rt, "music-menu-edit-track");
         click(&mut rt, "music-track-edit-change-file");
         assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Open);
@@ -4600,11 +4690,9 @@ mod tests {
         };
         assert_eq!(Path::new(&saved_path()), missing);
         click(&mut rt, "music-track-save");
-        assert!(rt.state.music.results.is_empty());
         assert_eq!(Path::new(&saved_path()), replacement);
 
         // The quick action from the information popover still saves the file directly.
-        click(&mut rt, "music-missing-files-filter");
         click(&mut rt, "music-library-details-1");
         click(&mut rt, "track-change-file");
         assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Open);
@@ -4614,7 +4702,7 @@ mod tests {
     }
 
     #[test]
-    fn combines_duplicate_and_orphan_filters_in_the_music_library() {
+    fn combines_duplicate_and_membership_filters_in_the_music_library() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("orphans.sqlite");
         std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
@@ -4622,13 +4710,18 @@ mod tests {
         catalog::connect(&path)
             .unwrap()
             .execute_batch(
-                "UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = (id IN (3, 4)),
+                "BEGIN;
+                 UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = (id IN (3, 4)),
                     title = CASE id WHEN 2 THEN 'Á Media Luz' ELSE 'A media luz' END,
                     artist = CASE id WHEN 5 THEN 'Different artist' ELSE 'Test artist' END
                  WHERE id BETWEEN 1 AND 5;
                  INSERT INTO playlists (id, name) VALUES (21, 'Mixed playlist');
                  INSERT INTO playlist_tracks (playlist_id, position, track_id)
-                 VALUES (21, 1, 1), (21, 2, 3);",
+                 VALUES (21, 1, 1), (21, 2, 3);
+                 INSERT INTO tandas (id, musical_type_id) VALUES (10, 1);
+                 INSERT INTO tanda_tracks (tanda_id, position, track_id)
+                 VALUES (10, 1, 3), (10, 2, 5);
+                 COMMIT;",
             )
             .unwrap();
         let mut rt = rune::App::new(ui::spec())
@@ -4656,6 +4749,12 @@ mod tests {
 
         click(&mut rt, "music-orphan-filter");
         assert_eq!(fixture_ids(&rt), [2, 5]);
+        click(&mut rt, "music-without-tanda-filter");
+        assert_eq!(fixture_ids(&rt), [2]);
+        click(&mut rt, "music-orphan-filter");
+        assert_eq!(fixture_ids(&rt), [1, 2]);
+        click(&mut rt, "music-without-tanda-filter");
+        click(&mut rt, "music-orphan-filter");
         click(&mut rt, "music-duplicate-filter");
         assert_eq!(fixture_ids(&rt), [2]);
         click(&mut rt, "music-orphan-filter");
@@ -4664,9 +4763,11 @@ mod tests {
         assert_eq!(fixture_ids(&rt), [1, 2, 5]);
         click(&mut rt, "select-playlist");
         assert!(rt.find("music-orphan-filter").is_none());
+        assert!(rt.find("music-without-tanda-filter").is_none());
         assert!(rt.find("music-duplicate-filter").is_none());
 
         click(&mut rt, "t-cortinas");
+        assert!(rt.find("music-without-tanda-filter").is_none());
         assert_eq!(fixture_ids(&rt), [3, 4]);
         click(&mut rt, "music-duplicate-filter");
         assert_eq!(fixture_ids(&rt), [3, 4]);
@@ -4674,7 +4775,6 @@ mod tests {
         assert_eq!(fixture_ids(&rt), [4]);
         click(&mut rt, "music-orphan-filter");
         assert_eq!(fixture_ids(&rt), [3, 4]);
-
         click(&mut rt, "t-music");
         assert_eq!(fixture_ids(&rt), [1, 3]);
         click(&mut rt, "music-all-tracks");
@@ -4688,6 +4788,21 @@ mod tests {
         assert_eq!(fixture_ids(&rt), [5]);
         assert!(save(&mut rt.state, Edit::DeletePlaylist(21)));
         rt.frame(0.9);
+        assert_eq!(fixture_ids(&rt), [1, 2, 5]);
+        click(&mut rt, "music-without-tanda-filter");
+        assert_eq!(fixture_ids(&rt), [1, 2]);
+        click(&mut rt, "t-cortinas");
+        assert!(rt.find("music-without-tanda-filter").is_none());
+        assert_eq!(fixture_ids(&rt), [3, 4]);
+        click(&mut rt, "t-music");
+        assert_eq!(fixture_ids(&rt), [1, 2]);
+        let (_, settings) = rt.state.catalog.as_ref().unwrap();
+        settings
+            .db
+            .execute("DELETE FROM tanda_tracks WHERE track_id = 5", [])
+            .unwrap();
+        tandas::load(&mut rt.state);
+        rt.frame(0.3);
         assert_eq!(fixture_ids(&rt), [1, 2, 5]);
         click(&mut rt, "t-tandas");
         assert!(rt.find("tandas-orphan-tracks").is_none());
@@ -4771,7 +4886,11 @@ mod tests {
             assert!((sort_x + sort_width - right_edge).abs() <= 1.0);
             assert!(count_y >= sort_y + sort_height);
             let mut previous_right = count_x + count_width;
-            for key in ["music-orphan-filter", "music-duplicate-filter", "music-missing-files-filter"] {
+            for key in [
+                "music-orphan-filter",
+                "music-without-tanda-filter",
+                "music-duplicate-filter",
+            ] {
                 let [x, y, width, height] = bounds(rt, key);
                 assert!(x >= count_x && x + width <= right_edge + 1.0);
                 if fits_on_one_row {
@@ -4780,7 +4899,7 @@ mod tests {
                     previous_right = x + width;
                 }
             }
-            let [x, _, width, _] = bounds(rt, "music-missing-files-filter");
+            let [x, _, width, _] = bounds(rt, "music-duplicate-filter");
             assert!((x + width - right_edge).abs() <= 1.0);
         };
         let sort = |rt: &mut Runtime<App>, option| {
@@ -6423,6 +6542,7 @@ mod tests {
                                 WHEN 3 THEN 'Matin' ELSE 'Midi' END,
                 bpm = CASE id WHEN 1 THEN 120 ELSE 80 END
              WHERE id IN (1, 2, 3, 4);
+             INSERT INTO track_singers (track_id, singer_id) VALUES (3, 1);
              INSERT INTO playlists (id, name, is_cortina) VALUES
                  (10, 'Soirée', 0), (11, 'Intermèdes', 1);",
         )
@@ -6456,6 +6576,8 @@ mod tests {
         enter(&mut rt, "music-bpm-min/value/input", "100");
         assert_eq!(ids(&rt), [1]);
 
+        rt.set_viewport((640.0, 480.0), 1.0);
+        rt.frame(0.3);
         click(&mut rt, "t-cortinas");
         assert_eq!(ids(&rt), [3, 4]);
         assert!(rt.find("music-playlist-root-11/select-playlist").is_some());
@@ -6464,6 +6586,17 @@ mod tests {
         assert_eq!(ids(&rt), [3]);
         click(&mut rt, "clear-search");
         assert_eq!(ids(&rt), [3, 4]);
+        let (search_x, _) = rt.find("music-search").unwrap();
+        let (checkbox_x, checkbox_y) = rt.find("music-instrumentals-filter").unwrap();
+        let (advanced_x, advanced_y) = rt.find("music-advanced-search").unwrap();
+        assert!(search_x < checkbox_x && checkbox_x < advanced_x);
+        assert!((checkbox_y - advanced_y).abs() <= 1.0);
+        click(&mut rt, "music-instrumentals-filter");
+        assert_eq!(ids(&rt), [4]);
+        click(&mut rt, "music-instrumentals-filter");
+        enter(&mut rt, "music-search", "instrumental");
+        assert_eq!(ids(&rt), [4]);
+        click(&mut rt, "clear-search");
         enter(&mut rt, "music-search", "midi");
 
         click(&mut rt, "t-music");
@@ -6562,6 +6695,19 @@ mod tests {
         }
         assert_eq!(ids(&rt), [1, 2, 4]);
         click(&mut rt, "music-advanced-search");
+        click(&mut rt, "music-instrumentals-filter");
+        assert_eq!(ids(&rt), [2, 4]);
+        click(&mut rt, "music-reset-filters");
+        assert_eq!(ids(&rt), [1, 2, 4]);
+        click(&mut rt, "clear-search");
+        click(&mut rt, "music-search");
+        rt.paste("Instrumental nuit");
+        rt.frame(0.3);
+        assert_eq!(ids(&rt), [2, 4]);
+        click(&mut rt, "clear-search");
+        click(&mut rt, "music-search");
+        rt.paste("nuit");
+        rt.frame(0.3);
         click(&mut rt, "music-tag-filter-trigger");
         click(&mut rt, "option1");
         assert_eq!(ids(&rt), [1]);

@@ -81,6 +81,8 @@ fn play(app: &mut App, index: usize, at: Duration) {
             state.selected = index;
             state.confirm = false;
             f.error = None;
+            app.audio.clear_preview();
+            app.music.close_preview_menu();
         }
         Err(e) => f.error = Some(e.to_string()),
     }
@@ -116,7 +118,9 @@ fn toggle(app: &mut App) {
         .filter(|p| !p.player.empty() && !s.player.playback.output_failed())
     {
         if p.player.is_paused() {
+            app.audio.clear_preview();
             p.player.play();
+            app.music.close_preview_menu();
         } else {
             p.player.pause();
         }
@@ -247,6 +251,7 @@ pub(super) fn view(app: &App, state: &State) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio_ui::{PreviewSource, PreviewTrack};
 
     #[test]
     #[ignore = "requires FFmpeg and an available preview audio output"]
@@ -286,7 +291,45 @@ mod tests {
         open_restoration(&mut app, 1);
         let render = restoration::render(&source, music::Settings::default())?;
         app.music.track_form.as_mut().unwrap().restoration.render = Some(render);
+        // Use the muted preview output to exercise the separate broadcast player.
+        let (_, settings) = app.catalog.as_ref().unwrap();
+        app.audio
+            .broadcast
+            .playback
+            .play(
+                "Broadcast track".into(),
+                source.clone(),
+                settings,
+                PlaybackMode::Preview,
+                None,
+                TrackPlayback::default(),
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let start_preview = |app: &mut App| {
+            let (_, settings) = app.catalog.as_ref().unwrap();
+            let track = PreviewTrack {
+                id: 1,
+                playlist_entry: None,
+                as_cortina: false,
+            };
+            app.audio.play_preview(
+                PreviewSource::Track(track),
+                track,
+                "Preview track".into(),
+                source.clone(),
+                settings,
+            );
+            assert!(app.audio.preview_track().is_some());
+        };
+        let assert_playback_handoff = |app: &App| {
+            assert!(app.audio.preview_track().is_none());
+            let playback = &app.audio.broadcast.playback;
+            let broadcast = &playback.playing.as_ref().unwrap().player;
+            assert!(!broadcast.is_paused() && !broadcast.empty());
+        };
+        start_preview(&mut app);
         play(&mut app, 0, Duration::from_secs(2));
+        assert_playback_handoff(&app);
         let state = |app: &App| {
             let f = app.music.track_form.as_ref().unwrap();
             assert!(f.error.is_none(), "{:?}", f.error);
@@ -307,7 +350,11 @@ mod tests {
         assert_eq!(state(&app), (2, false, paused));
         toggle(&mut app);
         assert!(state(&app).1);
-        assert!(app.audio.preview_track().is_none());
+        toggle(&mut app);
+        start_preview(&mut app);
+        toggle(&mut app);
+        assert!(state(&app).1);
+        assert_playback_handoff(&app);
         Ok(())
     }
 }

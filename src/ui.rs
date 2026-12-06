@@ -13,7 +13,7 @@ use rune::{
 };
 use rune_kit::{
     shell::{TabDragState, TabItem, TabOrientation, TabStrip},
-    ButtonVariant, Card, ControlSize, Dialog, Divider,
+    ButtonVariant, Card, Checkbox, ControlSize, Dialog, Divider,
     IconButtonVariant, Kit, NumberField, NumberFieldState, Placement,
     Select as RuneSelect, SelectAppearance, TextInput,
 };
@@ -154,10 +154,10 @@ impl Filters {
             && self.matches_bpm(t)
             && match &self.voice {
                 Voice::All => true,
-                Voice::Instrumental => t.singers.is_empty(),
+                Voice::Instrumental => t.is_instrumental(),
                 Voice::Singer(s) => t.singers.contains(s),
             }
-            && words.iter().all(|word| t.search.contains(word))
+            && t.matches_search(words)
     }
 
     fn matches_bpm(&self, track: &Track) -> bool {
@@ -174,7 +174,6 @@ impl Filters {
 
 #[derive(Default)]
 struct FilterOptions {
-    orchestras: Vec<(i64, String)>,
     types: Vec<String>,
     singers: Vec<String>,
     tags: Vec<String>,
@@ -210,13 +209,11 @@ impl TrackFilters {
     }
 
     pub(crate) fn set_scope<'a>(&mut self, tracks: impl Iterator<Item = &'a Track>) {
-        let mut orchestras = BTreeSet::new();
         let mut types = BTreeSet::new();
         let mut singers = BTreeSet::new();
         let mut tags = BTreeSet::new();
         let mut bounds: Option<(i32, i32)> = None;
         for track in tracks {
-            orchestras.extend(track.orchestra_names.iter().zip(&track.orchestras));
             types.insert(&track.track_type);
             singers.extend(&track.singers);
             tags.extend(&track.tags);
@@ -225,21 +222,10 @@ impl TrackFilters {
             }
         }
         self.options = FilterOptions {
-            orchestras: orchestras
-                .into_iter()
-                .map(|(name, &id)| (id, name.clone()))
-                .collect(),
             types: types.into_iter().cloned().collect(),
             singers: singers.into_iter().cloned().collect(),
             tags: tags.into_iter().cloned().collect(),
         };
-        if self
-            .values
-            .orchestra
-            .is_some_and(|id| !self.options.orchestras.iter().any(|(o, _)| *o == id))
-        {
-            self.values.orchestra = None;
-        }
         if self
             .values
             .track_type
@@ -312,6 +298,7 @@ pub struct App {
     portraits: HashMap<i64, Image>,
     query: TextEdit,
     filters: TrackFilters,
+    discovery_advanced: bool,
     browsed_orchestra: Option<i64>,
     last: Option<Filters>,
     results: Vec<usize>,
@@ -415,6 +402,7 @@ impl App {
                     .map(|year| NumberFieldState::new(Some(f64::from(year)))),
                 ..TrackFilters::default()
             },
+            discovery_advanced: false,
             browsed_orchestra: None,
             last: None,
             results: Vec::new(),
@@ -650,9 +638,7 @@ impl App {
     }
 
     fn gallery_active(&self) -> bool {
-        self.filters.values.orchestra.is_none()
-            && self.filters.values.stars.is_none()
-            && self.query.text.trim().is_empty()
+        !self.filters.is_constrained() && self.query.text.trim().is_empty()
     }
 
     fn reset_filters(&mut self) {
@@ -704,7 +690,20 @@ impl App {
             self.music.invalidate();
         }
         let music_changed = self.active_tab.is_music_library()
-            && self.music.refresh_results(&db.music_tracks, self.active_tab, tx);
+            && match self.music.refresh_results(&db.music_tracks, &settings.db, self.active_tab, tx) {
+                Ok(changed) => changed,
+                Err(error) => {
+                    self.error = Some((
+                        settings.language().tr(
+                            "Could not filter tracks without a tanda",
+                            "Impossible de filtrer les morceaux sans tanda",
+                            "No se pudieron filtrar los temas sin tanda",
+                        ),
+                        error.to_string(),
+                    ));
+                    true
+                }
+            };
         let files_changed = self.active_tab == Tab::Database
             && !self.gallery_active()
             && self.discovery_files.is_none();
@@ -763,12 +762,39 @@ impl App {
             })
     }
 
+    pub(crate) fn forget_tab_scroll(&self, tab: Tab, key: &'static str) {
+        self.tab_offsets.borrow_mut().remove(&(tab.id(), key));
+    }
+
     pub(crate) fn tracks_imported(&mut self) {
         self.last = None;
         self.scope = None;
         self.results_revision += 1;
         self.discovery_files = None;
         self.music.invalidate();
+    }
+
+    pub(crate) fn select_tab(&mut self, tab: Tab) {
+        if self.active_tab != tab {
+            self.music.close_dialog();
+            self.audio.broadcast.pending_removal = None;
+            self.audio.broadcast.history.preview_path = None;
+            self.audio.broadcast.drag = None;
+            self.active_tab = tab;
+            if tab == Tab::Database {
+                self.discovery_files = None;
+            }
+            if tab.is_music_library() {
+                music_ui::load_playlists(self);
+            }
+            if tab == Tab::Tandas {
+                crate::tandas::load(self);
+            }
+            if let (Tab::Broadcast, Ok((_, settings))) = (tab, &self.catalog) {
+                self.audio.broadcast.refresh(settings);
+            }
+        }
+        self.open_select = None;
     }
 
     pub(crate) fn reference_data_changed(&mut self, updated: Catalog) {
@@ -800,25 +826,13 @@ impl App {
     }
 
     fn refresh_results(&mut self, tx: &mut Tx) -> bool {
-        if self.gallery_active() {
-            if self.last.take().is_some() {
-                self.reset_filters();
-                self.results.clear();
-                self.music.close_catalog_menu();
-                return true;
-            }
-            return false;
-        }
         let Ok((db, _)) = &self.catalog else {
             return false;
         };
-        self.filters.values.query.clone_from(&self.query.text);
-        if self.last.as_ref() == Some(&self.filters.values) {
-            return false;
-        }
 
         let scope = self.browsed_orchestra;
-        if self.scope != Some(scope) {
+        let scope_changed = self.scope != Some(scope);
+        if scope_changed {
             let mut types = BTreeSet::new();
             let mut singers = BTreeSet::new();
             for track in db
@@ -827,19 +841,32 @@ impl App {
                 .filter(|t| scope.is_none_or(|o| t.orchestras.contains(&o)))
             {
                 types.insert(&track.track_type);
-                singers.extend(&track.singers);
+                singers.extend(
+                    track
+                        .singers
+                        .iter()
+                        .filter(|name| !catalog::instrumental_label(name)),
+                );
             }
             self.filters.options = FilterOptions {
-                orchestras: db
-                    .orchestras
-                    .iter()
-                    .map(|o| (o.id, o.name.clone()))
-                    .collect(),
                 types: types.into_iter().cloned().collect(),
                 singers: singers.into_iter().cloned().collect(),
                 ..FilterOptions::default()
             };
             self.scope = Some(scope);
+        }
+        if self.gallery_active() {
+            if self.last.take().is_some() {
+                self.reset_filters();
+                self.results.clear();
+                self.music.close_catalog_menu();
+                return true;
+            }
+            return scope_changed;
+        }
+        self.filters.values.query.clone_from(&self.query.text);
+        if !scope_changed && self.last.as_ref() == Some(&self.filters.values) {
+            return false;
         }
         let words = catalog::search_words(&self.filters.values.query);
         self.results = db
@@ -996,11 +1023,11 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                     .min_h(0.0)
                     .pt(16.0)
                     .gap(12.0)
-                    .child(track_search(app, false, &mut layers).px(24.0))
+                    .child(discovery_search(app, &mut layers).px(24.0))
                     .child(if app.gallery_active() {
                         gallery(app, db, cx)
                     } else {
-                        repertoire(app, db, &mut layers)
+                        repertoire(app, db)
                     })
             } else if app.active_tab.is_music_library() {
                 music_ui::view(app, &mut layers)
@@ -1009,7 +1036,8 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             } else {
                 crate::tandas::view(app, cx, &mut layers)
             };
-            music_ui::track_overlays(app, &mut layers);
+            let window_size = cx.layout_size("app-page");
+            music_ui::track_overlays(app, window_size, &mut layers);
             let mut page = col()
                 .key("app-page")
                 .min_h(0.0)
@@ -1024,7 +1052,6 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             if let Some(player) = app.audio.preview_player(app, cx, &mut layers) {
                 page = page.child(player);
             }
-            let window_size = cx.layout_size("app-page");
             app.audio.dialog(app, settings, window_size, &mut layers);
             if app.credits {
                 credits(&app.dialog_kit(), lang, &mut layers);
@@ -1181,26 +1208,7 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
         .drag_state(&app.tab_drag, |s: &mut App| &mut s.tab_drag)
         .on_select(|s, id, _| {
             if let Some(tab) = Tab::from_id(id) {
-                if s.active_tab != tab {
-                    s.music.close_dialog();
-                    s.audio.broadcast.pending_removal = None;
-                    s.audio.broadcast.history.preview_path = None;
-                    s.audio.broadcast.drag = None;
-                    s.active_tab = tab;
-                    if tab == Tab::Database {
-                        s.discovery_files = None;
-                    }
-                    if tab.is_music_library() {
-                        music_ui::load_playlists(s);
-                    }
-                    if tab == Tab::Tandas {
-                        crate::tandas::load(s);
-                    }
-                    if let (Tab::Broadcast, Ok((_, settings))) = (tab, &s.catalog) {
-                        s.audio.broadcast.refresh(settings);
-                    }
-                }
-                s.open_select = None;
+                s.select_tab(tab);
             }
         })
         .on_reorder(|s, change, _| {
@@ -1261,7 +1269,7 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
         )
 }
 
-fn track_search(app: &App, music: bool, layers: &mut Vec<El>) -> El {
+fn track_search(app: &App, music: bool) -> El {
     let lang = app.language();
     let edit: fn(&mut App) -> &mut TextEdit;
     let (key, query, label) = if music {
@@ -1283,17 +1291,8 @@ fn track_search(app: &App, music: bool, layers: &mut Vec<El>) -> El {
             ),
         )
     };
-    let placeholder = if music {
-        lang.tr("Search tracks…", "Rechercher…", "Buscar temas…")
-    } else {
-        lang.tr(
-            "Search for an orchestra, track, or singer…",
-            "Rechercher un orchestre, un titre ou un chanteur…",
-            "Busca una orquesta, un título o un cantante…",
-        )
-    };
-    search_bar(app, key, query, label, placeholder, edit, music)
-        .children((!music).then(|| rating_filter(app, layers)))
+    let placeholder = lang.tr("Search tracks…", "Rechercher…", "Buscar temas…");
+    search_bar(app, key, query, label, placeholder, edit)
 }
 
 pub(crate) fn search_bar(
@@ -1303,7 +1302,6 @@ pub(crate) fn search_bar(
     label: &str,
     placeholder: &str,
     edit: fn(&mut App) -> &mut TextEdit,
-    inline_clear: bool,
 ) -> El {
     let kit = &app.kit;
     let lang = app.language();
@@ -1320,32 +1318,17 @@ pub(crate) fn search_bar(
         .height(40.0)
         .width(None)
         .on_edit(edit);
-    if inline_clear {
-        if !query.text.is_empty() {
-            input = input.trailing(
-                IconButton::new(kit.glyph.clear)
-                    .label(clear_label)
-                    .help(clear_label)
-                    .on_press_tx(clear)
-                    .build(&field_kit)
-                    .key("clear-search"),
-            );
-        }
-        return input.build(&field_kit).key(key);
-    }
-    row()
-        .w_full()
-        .center_y()
-        .gap(10.0)
-        .child(input.build(&field_kit).key(key).grow(1.0).shrink())
-        .child(
-            action(clear_label)
-                .variant(ButtonVariant::Ghost)
-                .disabled(query.text.is_empty())
+    if !query.text.is_empty() {
+        input = input.trailing(
+            IconButton::new(kit.glyph.clear)
+                .label(clear_label)
+                .help(clear_label)
                 .on_press_tx(clear)
-                .build(kit)
+                .build(&field_kit)
                 .key("clear-search"),
-        )
+        );
+    }
+    input.build(&field_kit).key(key)
 }
 
 fn gallery(app: &App, db: &Catalog, cx: &Cx<App>) -> El {
@@ -1482,7 +1465,7 @@ pub(crate) fn recording_unit(lang: Language, count: usize) -> &'static str {
     }
 }
 
-fn repertoire(app: &App, db: &Catalog, layers: &mut Vec<El>) -> El {
+fn repertoire(app: &App, db: &Catalog) -> El {
     let kit = &app.kit;
     let lang = app.language();
     let count = app.results.len();
@@ -1530,15 +1513,7 @@ fn repertoire(app: &App, db: &Catalog, layers: &mut Vec<El>) -> El {
         .px(24.0)
         .pb(24.0)
         .gap(12.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .flex_wrap()
-                .gap(8.0)
-                .child(title)
-                .child(track_filters(app, layers)),
-        )
+        .child(title)
         .child(
             text(format!("{count} {unit}"))
                 .font(kit.ty.body)
@@ -1655,6 +1630,33 @@ pub(crate) fn filter_field(kit: &Kit, label: &str, control: El) -> El {
         .child(control)
 }
 
+pub(crate) fn instrumentals_checkbox(
+    kit: &Kit,
+    lang: Language,
+    checked: bool,
+    on_toggle: impl Fn(&mut App) + 'static,
+) -> El {
+    Checkbox::new(checked)
+        .label(lang.tr("Instrumentals", "Instrumentaux", "Instrumentales"))
+        .on_toggle(on_toggle)
+        .build(kit)
+}
+
+fn instrumental_track_filter(
+    app: &App,
+    state: &TrackFilters,
+    edit: fn(&mut App) -> &mut TrackFilters,
+) -> El {
+    let checked = state.values.voice == Voice::Instrumental;
+    instrumentals_checkbox(&app.kit, app.language(), checked, move |s| {
+        edit(s).values.voice = if checked {
+            Voice::All
+        } else {
+            Voice::Instrumental
+        };
+    })
+}
+
 pub(crate) fn reset_filters_button(app: &App, on_reset: impl Fn(&mut App) + 'static) -> El {
     let lang = app.language();
     Button::new(lang.tr("Reset", "Réinitialiser", "Restablecer"))
@@ -1676,14 +1678,27 @@ pub(crate) fn music_track_filters(app: &App, layers: &mut Vec<El>) -> El {
         row()
             .w_full()
             .center_y()
+            .flex_wrap()
             .gap(8.0)
-            .child(track_search(app, true, layers).grow(1.0).min_w(0.0).shrink())
             .child(
-                advanced_search_button(app, expanded, state.is_constrained(), |s| {
-                    let search = s.music.search_mut(s.active_tab);
-                    search.advanced = !search.advanced;
-                })
-                .key("music-advanced-search"),
+                row()
+                    .w(360.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .shrink()
+                    .center_y()
+                    .gap(8.0)
+                    .child(track_search(app, true).grow(1.0).min_w(0.0).shrink())
+                    .child(
+                        instrumental_track_filter(app, state, edit).key("music-instrumentals-filter"),
+                    )
+                    .child(
+                        advanced_search_button(app, expanded, state.is_constrained(), |s| {
+                            let search = s.music.search_mut(s.active_tab);
+                            search.advanced = !search.advanced;
+                        })
+                        .key("music-advanced-search"),
+                    ),
             )
             .child(
                 Button::new(track_import::label(lang, app.active_tab == Tab::Cortinas))
@@ -1769,46 +1784,39 @@ pub(crate) fn music_track_filters(app: &App, layers: &mut Vec<El>) -> El {
     )
 }
 
-fn track_filters(app: &App, layers: &mut Vec<El>) -> El {
+fn discovery_search(app: &App, layers: &mut Vec<El>) -> El {
+    let toolbar = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(track_search(app, false).grow(1.0).min_w(0.0).shrink())
+        .child(
+            instrumental_track_filter(app, &app.filters, |s| &mut s.filters)
+                .key("discover-instrumentals-filter"),
+        )
+        .child(
+            advanced_search_button(
+                app,
+                app.discovery_advanced,
+                app.filters.is_constrained(),
+                |s| s.discovery_advanced = !s.discovery_advanced,
+            )
+            .key("discover-advanced-search"),
+        );
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(toolbar)
+        .children(app.discovery_advanced.then(|| discovery_filters(app, layers)))
+}
+
+fn discovery_filters(app: &App, layers: &mut Vec<El>) -> El {
     let kit = &app.kit;
     let lang = app.language();
     let state = &app.filters;
     let values = &state.values;
     let choices = &state.options;
-    let orchestra = app.browsed_orchestra.is_none().then(|| {
-        let all = lang.tr(
-            "All orchestras",
-            "Tous les orchestres",
-            "Todas las orquestas",
-        );
-        let current = choices
-            .orchestras
-            .iter()
-            .position(|(id, _)| Some(*id) == values.orchestra)
-            .map_or(0, |index| index + 1);
-        let options = std::iter::once(all.into())
-            .chain(choices.orchestras.iter().map(|(_, name)| name.clone()))
-            .collect();
-        let label = lang.tr("Orchestra", "Orchestre", "Orquesta");
-        select(
-            app,
-            "orchestra-filter",
-            label,
-            options,
-            Some(current),
-            all,
-            |s, index| {
-                let state = &mut s.filters;
-                state.values.orchestra = index
-                    .checked_sub(1)
-                    .and_then(|i| state.options.orchestras.get(i))
-                    .map(|(id, _)| *id);
-            },
-        )
-        .appearance(SelectAppearance::Inline)
-        .width(124.0)
-        .build(kit, layers)
-    });
+    let labeled = |label, control| filter_field(kit, label, control);
     let all_types = lang.tr("All types", "Tous les types", "Todos los tipos");
     let all_voices = lang.tr("All voices", "Toutes les voix", "Todas las voces");
     let track_type = values
@@ -1820,15 +1828,14 @@ fn track_filters(app: &App, layers: &mut Vec<El>) -> El {
         .collect();
     let voice = match &values.voice {
         Voice::All => Some(0),
-        Voice::Instrumental => Some(1),
+        Voice::Instrumental => None,
         Voice::Singer(singer) => choices
             .singers
             .iter()
             .position(|s| s == singer)
-            .map(|index| index + 2),
+            .map(|index| index + 1),
     };
-    let voice_options = [all_voices.into(), "Instrumental".into()]
-        .into_iter()
+    let voice_options = std::iter::once(all_voices.into())
         .chain(choices.singers.iter().cloned())
         .collect();
     let type_label = lang.tr("Type", "Type", "Tipo");
@@ -1847,8 +1854,9 @@ fn track_filters(app: &App, layers: &mut Vec<El>) -> El {
                 .cloned();
         },
     )
-    .appearance(SelectAppearance::Inline)
-    .width(118.0)
+    .appearance(SelectAppearance::Field)
+    .width(144.0)
+    .menu_width(220.0)
     .build(kit, layers);
     let voice_label = lang.tr("Voice", "Voix", "Voz");
     let voice = select(
@@ -1860,32 +1868,33 @@ fn track_filters(app: &App, layers: &mut Vec<El>) -> El {
         all_voices,
         |s, index| {
             let state = &mut s.filters;
-            state.values.voice = match index {
-                0 => Voice::All,
-                1 => Voice::Instrumental,
-                _ => state
-                    .options
-                    .singers
-                    .get(index - 2)
-                    .cloned()
-                    .map_or(Voice::All, Voice::Singer),
-            };
+            state.values.voice = index
+                .checked_sub(1)
+                .and_then(|i| state.options.singers.get(i))
+                .cloned()
+                .map_or(Voice::All, Voice::Singer);
         },
     )
-    .appearance(SelectAppearance::Inline)
-    .width(118.0)
+    .appearance(SelectAppearance::Field)
+    .width(168.0)
+    .menu_width(280.0)
+    .build(kit, layers);
+    let rating = rating_select(
+        app,
+        "rating-filter",
+        SelectAppearance::Field,
+        values.stars,
+        |s, stars| s.filters.values.stars = stars,
+    )
+    .width(144.0)
+    .menu_width(220.0)
     .build(kit, layers);
 
     let years = state.bounds.unwrap_or_default();
     let field_kit = app.field_kit(kit, Role::Form);
     let year_range = row()
         .center_y()
-        .gap(5.0)
-        .child(
-            text(lang.tr("From", "De", "De"))
-                .font(kit.ty.ui)
-                .color(kit.c.text_muted),
-        )
+        .gap(4.0)
         .child(year_field(
             &field_kit,
             state,
@@ -1895,11 +1904,7 @@ fn track_filters(app: &App, layers: &mut Vec<El>) -> El {
             (years.0, values.years.1),
             false,
         ))
-        .child(
-            text(lang.tr("to", "à", "a"))
-                .font(kit.ty.ui)
-                .color(kit.c.text_muted),
-        )
+        .child(text("–").font(kit.ty.ui).color(kit.c.text_muted))
         .child(year_field(
             &field_kit,
             state,
@@ -1909,31 +1914,19 @@ fn track_filters(app: &App, layers: &mut Vec<El>) -> El {
             (values.years.0, years.1),
             false,
         ));
-    let reset_label = lang.tr(
-        "Reset filters",
-        "Réinitialiser les filtres",
-        "Restablecer los filtros",
-    );
     row()
-        .grow(1.0)
-        .min_w(0.0)
-        .center_y()
+        .w_full()
+        .items_end()
         .flex_wrap()
         .gap(8.0)
-        .justify_end()
-        .children(orchestra)
-        .child(track_type)
-        .child(voice)
-        .child(year_range)
-        .child(
-            Button::new(lang.tr("Reset", "Réinitialiser", "Restablecer"))
-                .control_size(ControlSize::Small)
-                .variant(ButtonVariant::Ghost)
-                .help(reset_label)
-                .on_press(|s: &mut App| s.filters.reset(s.browsed_orchestra))
-                .build(kit)
-                .key("reset-filters"),
-        )
+        .child(labeled(type_label, track_type))
+        .child(labeled(voice_label, voice))
+        .child(labeled(lang.tr("Rating", "Note", "Puntuación"), rating))
+        .child(labeled(
+            lang.tr("Recording year", "Année d’enregistrement", "Año de grabación"),
+            year_range,
+        ))
+        .child(reset_filters_button(app, App::reset_filters).key("reset-filters"))
 }
 
 pub(crate) fn tag_labels(lang: Language) -> (&'static str, &'static str) {
@@ -1969,17 +1962,6 @@ pub(crate) fn name_select(
     )
     .appearance(SelectAppearance::Field)
     .width(144.0)
-}
-
-fn rating_filter(app: &App, layers: &mut Vec<El>) -> El {
-    rating_select(
-        app,
-        "rating-filter",
-        SelectAppearance::Inline,
-        app.filters.values.stars,
-        |s, stars| s.filters.values.stars = stars,
-    )
-    .build(&app.kit, layers)
 }
 
 pub(crate) fn rating_select(
@@ -2026,7 +2008,7 @@ fn year_field(
         .stepper(true)
         .range(f64::from(bounds.0)..=f64::from(bounds.1))
         .label(label)
-        .width(Some(if music { 92.0 } else { 96.0 }))
+        .width(Some(92.0))
         .disabled(state.bounds.is_none())
         .on_edit(move |s: &mut App| &mut edit(s).year_fields[index])
         .on_change(move |s: &mut App, value| {
@@ -2885,6 +2867,13 @@ mod tests {
         let first_orchestra = rt.state.catalog.as_ref().unwrap().0.orchestras[0].id;
         click(&mut rt, &format!("orchestra-{first_orchestra}"));
         assert_eq!(rt.state.browsed_orchestra, Some(first_orchestra));
+        let db = &rt.state.catalog.as_ref().unwrap().0;
+        assert!(rt
+            .state
+            .results
+            .iter()
+            .all(|&index| db.tracks[index].orchestras.contains(&first_orchestra)));
+        click(&mut rt, "discover-advanced-search");
         assert!(rt.find("orchestra-filter-trigger").is_none());
         click(&mut rt, "back-to-orchestras");
         assert!(rt.state.gallery_active());
@@ -2915,7 +2904,6 @@ mod tests {
             "Broadcast",
             "Listen on YouTube",
             "Rating",
-            "Orchestra",
         ] {
             assert!(has_label(&rt, label), "Missing control: {label}");
         }
@@ -2995,26 +2983,57 @@ mod tests {
         rt.set_viewport((1080.0, 740.0), 1.0);
         rt.frame(0.3);
         let (_, title_y) = rt.find("back-to-orchestras").unwrap();
-        let (_, filter_y) = rt.find("orchestra-filter-trigger").unwrap();
-        assert!((title_y - filter_y).abs() < 1.0);
-        assert!(rt.find("reset-filters").unwrap().0 > 1000.0);
+        let (_, filter_y) = rt.find("type-trigger").unwrap();
+        assert!(filter_y < title_y);
         rt.set_viewport((640.0, 480.0), 1.0);
         rt.frame(0.3);
         assert!(!has_label(&rt, "EXPLORE"));
         let all_results = rt.state.results.len();
-        click(&mut rt, "orchestra-filter-trigger");
-        click(&mut rt, "option1");
-        assert!(has_label(&rt, "Catalog search"));
-        assert_eq!(rt.state.filters.values.orchestra, Some(first_orchestra));
-        assert!((1..all_results).contains(&rt.state.results.len()));
+        for trigger in ["type-trigger", "voice-trigger", "rating-filter-trigger"] {
+            click(&mut rt, trigger);
+            assert!(rt.find("option1").is_some());
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            rt.frame(0.3);
+            assert_eq!(rt.state.open_select, None);
+        }
+        assert!(rt.find("orchestra-filter-trigger").is_none());
+        click(&mut rt, "discover-advanced-search");
+        assert!(rt.find("type-trigger").is_none());
+        let (search_x, _) = rt.find("search").unwrap();
+        let (checkbox_x, checkbox_y) = rt.find("discover-instrumentals-filter").unwrap();
+        let (advanced_x, advanced_y) = rt.find("discover-advanced-search").unwrap();
+        assert!(search_x < checkbox_x && checkbox_x < advanced_x);
+        assert!((checkbox_y - advanced_y).abs() <= 1.0);
+        click(&mut rt, "discover-instrumentals-filter");
+        let instrumentals = rt.state.results.clone();
+        assert!((1..all_results).contains(&instrumentals.len()));
+        click(&mut rt, "discover-advanced-search");
+        click(&mut rt, "reset-filters");
+        assert_eq!(rt.state.results.len(), all_results);
+        click(&mut rt, "clear-search");
+        click(&mut rt, "search");
+        rt.paste("bandoneon INSTRUMENTAL");
+        rt.frame(0.3);
+        assert_eq!(rt.state.results, instrumentals);
+        click(&mut rt, "clear-search");
+        assert!(rt.state.gallery_active());
+        assert!(rt.find("clear-search").is_none());
+        click(&mut rt, "discover-instrumentals-filter");
+        assert!(!rt.state.gallery_active());
         let db = &rt.state.catalog.as_ref().unwrap().0;
         assert!(rt
             .state
             .results
             .iter()
-            .all(|&index| db.tracks[index].orchestras.contains(&first_orchestra)));
-        click(&mut rt, "reset-filters");
-        assert_eq!(rt.state.results.len(), all_results);
+            .all(|&index| db.tracks[index].is_instrumental()));
+        click(&mut rt, "discover-instrumentals-filter");
+        assert!(rt.state.gallery_active());
+        click(&mut rt, "search");
+        rt.paste("bandoneon");
+        rt.frame(0.3);
 
         rt.key(KeyEvent {
             key: Key::Command(','),

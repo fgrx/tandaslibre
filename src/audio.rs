@@ -118,24 +118,17 @@ pub fn find_files(
     Ok(matches.into_iter().map(|(_, path)| path).collect())
 }
 
+pub(crate) const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "flac", "aac", "m4a", "ogg", "oga", "wav", "wave", "aif", "aiff", "aifc",
+];
+
 pub(crate) fn is_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "mp3"
-                    | "flac"
-                    | "aac"
-                    | "m4a"
-                    | "ogg"
-                    | "oga"
-                    | "wav"
-                    | "wave"
-                    | "aif"
-                    | "aiff"
-                    | "aifc"
-            )
+            AUDIO_EXTENSIONS
+                .iter()
+                .any(|supported| ext.eq_ignore_ascii_case(supported))
         })
 }
 
