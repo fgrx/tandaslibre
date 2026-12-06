@@ -24,6 +24,7 @@ pub struct Track {
     pub is_local: bool,
     pub is_cortina: bool,
     pub file_path: Option<PathBuf>,
+    pub(crate) version: crate::restoration::Version,
     pub rating: Option<u8>,
     pub(crate) color: Option<TrackColor>,
     pub title: String,
@@ -79,6 +80,14 @@ impl TrackAudio {
 }
 
 impl Track {
+    pub(crate) fn playback_path(&self) -> Option<&Path> {
+        self.version.chosen().or(self.file_path.as_deref())
+    }
+
+    pub(crate) fn display_title(&self, lang: Language) -> String {
+        let title = if self.title.is_empty() {lang.tr("Untitled","Sans titre","Sin título")} else {&self.title};
+        if self.version.restored() {format!("{title} · {}", crate::restoration::badge(lang))} else {title.to_owned()}
+    }
     pub(crate) fn credit(&self) -> &str {
         self.artist
             .as_deref()
@@ -90,8 +99,7 @@ impl Track {
     }
 
     pub(crate) fn missing_file(&self) -> bool {
-        self.file_path
-            .as_deref()
+        self.playback_path()
             .is_some_and(|path| !crate::audio::local_file_available(path))
     }
 }
@@ -293,6 +301,7 @@ pub struct Settings {
     custom_listening_url: Option<url::Url>,
     dark_mode: bool,
     show_track_colors: bool,
+    pub(crate) always_restored: bool,
     palettes: [crate::appearance::Palette; 2],
     tab_order: [Tab; Tab::ALL.len()],
 }
@@ -772,10 +781,6 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
     }
     migrate(&mut db)?;
     let catalog = read(&db)?;
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS settings (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)",
-        [],
-    )?;
     let read_setting = |key: &str| {
         db.query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
             row.get::<_, String>(0)
@@ -823,6 +828,7 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
         .and_then(parse_custom_listening_url);
     let dark_mode = read_setting("dark_mode")?.as_deref() == Some("true");
     let show_track_colors = read_setting("show_track_colors")?.as_deref() == Some("true");
+    let always_restored = read_setting("always_restored")?.as_deref() == Some("true");
     let read_palette = |dark| -> rusqlite::Result<_> {
         Ok(read_setting(crate::appearance::settings_key(dark))?
             .as_deref()
@@ -855,13 +861,14 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
             custom_listening_url,
             dark_mode,
             show_track_colors,
+            always_restored,
             palettes,
             tab_order,
         },
     ))
 }
 
-fn has_track_column(db: &Connection, column: &str) -> rusqlite::Result<bool> {
+pub(crate) fn has_track_column(db: &Connection, column: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('tracks') WHERE name = ?1)",
         [column],
@@ -1097,6 +1104,13 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
                  CHECK (playback_gain_db BETWEEN -12 AND 12);",
         )?;
     }
+    transaction.execute_batch("CREATE TABLE IF NOT EXISTS settings (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)")?;
+    if !has_track_column(&transaction, "restored_file_path")? {
+        transaction.execute_batch("ALTER TABLE tracks ADD COLUMN restored_file_path TEXT;
+            ALTER TABLE tracks ADD COLUMN prefer_restored INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE tracks ADD COLUMN original_restored INTEGER NOT NULL DEFAULT 0;
+            CREATE INDEX tracks_restored_path ON tracks(restored_file_path) WHERE restored_file_path IS NOT NULL")?;
+    }
     crate::reference_data::migrate(&transaction)?;
     crate::library_repair::migrate(&transaction)?;
     transaction.commit()
@@ -1177,10 +1191,13 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
     }
     let display_color = if has_track_column(db, "display_color")? { "t.display_color" } else { "NULL" };
     let gain_db = if has_track_column(db, "playback_gain_db")? { "t.playback_gain_db" } else { "0" };
+    let version = if has_track_column(db,"restored_file_path")? {
+        "t.restored_file_path, (t.prefer_restored OR EXISTS(SELECT 1 FROM settings WHERE key='always_restored' AND value='true')), t.original_restored"
+    } else {"NULL,0,0"};
     let mut q = db.prepare(&format!("SELECT t.id,t.title,t.date,ty.name,o.name,t.is_local,
             CASE WHEN ?1 THEN t.file_path END, t.rating, t.is_cortina, t.artist, t.genre,
              t.bpm, t.comments, datetime(t.added_at), t.eq_bass, t.eq_mid, t.eq_treble, t.playback_speed,
-               {gain_db}, o.id, {display_color}
+               {gain_db}, o.id, {display_color}, {version}
          FROM tracks t
         JOIN musical_types ty ON ty.id=t.musical_type_id JOIN orchestras o ON o.id=t.primary_orchestra_id
         WHERE t.is_user_track = ?1 AND (NOT ?1 OR t.is_local = 1)
@@ -1197,11 +1214,12 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
             links.remove(&id).unwrap_or_default().into_iter().unzip();
         let singers = singers.remove(&id).unwrap_or_default();
         let tags = tags.remove(&id).unwrap_or_default();
+        let track_type = row.get::<_, String>(3)?;
         let search = names
             .iter()
             .chain(&singers)
-            .chain(tags.iter().filter(|_| user_tracks))
-            .chain(std::iter::once(&title))
+            .chain(&tags)
+            .chain([&title, &track_type])
             .chain(&artist)
             .map(|s| key(s))
             .collect::<Vec<_>>()
@@ -1209,6 +1227,7 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
         tracks.push(Track {
             id,
             audio: TrackAudio::read(row, 14)?,
+            version: crate::restoration::Version::from_row(row,21)?,
             is_local: row.get(5)?,
             is_cortina: row.get(8)?,
             file_path: row
@@ -1222,7 +1241,7 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
             date,
             added_at: row.get(13)?,
             year,
-            track_type: row.get(3)?,
+            track_type,
             genre: row.get(10)?,
             bpm: row.get(11)?,
             comments: row.get(12)?,
@@ -1431,6 +1450,50 @@ mod tests {
         );
         assert!(db.tracks.iter().any(|t| t.singers.len() > 1));
         assert!(db.tracks.iter().any(|t| t.singers.is_empty()));
+    }
+
+    #[test]
+    fn track_search_combines_orchestra_type_and_tag() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalogue.sqlite");
+        fs::write(&path, SHIPPED_DATABASE).unwrap();
+        let connection = connect(&path).unwrap();
+        // Tag one Di Sarli vals and one Di Sarli tango; leave a second vals untagged.
+        connection
+            .execute_batch(
+                "INSERT INTO tags (name) VALUES ('Soirée test');
+                 INSERT INTO track_tags (track_id, tag_id)
+                 SELECT tracks.id, tags.id FROM tracks CROSS JOIN tags
+                 WHERE tracks.id IN (2202, 2213) AND tags.name = 'Soirée test';",
+            )
+            .unwrap();
+
+        for user_tracks in [false, true] {
+            let tracks = read_tracks(&connection, user_tracks).unwrap();
+            let results = |query| {
+                let words = search_words(query);
+                tracks
+                    .iter()
+                    .filter(|track| words.iter().all(|word| track.search.contains(word)))
+                    .map(|track| track.id)
+                    .collect::<Vec<_>>()
+            };
+            let valses = results("di sarli vals");
+            assert!(valses.contains(&2213));
+            assert!(valses.contains(&2231));
+            assert!(!valses.contains(&2202));
+            assert_eq!(results("di sarli vals soiree test"), [2213]);
+
+            if !user_tracks {
+                connection
+                    .execute(
+                        "UPDATE tracks SET is_user_track = 1, is_local = 1
+                         WHERE id IN (2202, 2213, 2231)",
+                        [],
+                    )
+                    .unwrap();
+            }
+        }
     }
 
     #[test]

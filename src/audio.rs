@@ -124,7 +124,17 @@ pub(crate) fn is_audio(path: &Path) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "mp3" | "flac" | "m4a" | "ogg" | "oga" | "wav" | "wave" | "aif" | "aiff" | "aifc"
+                "mp3"
+                    | "flac"
+                    | "aac"
+                    | "m4a"
+                    | "ogg"
+                    | "oga"
+                    | "wav"
+                    | "wave"
+                    | "aif"
+                    | "aiff"
+                    | "aifc"
             )
         })
 }
@@ -141,27 +151,9 @@ pub(crate) struct TrackTags {
 }
 
 pub(crate) fn track_tags(path: &Path) -> TrackTags {
-    use symphonia::core::{
-        formats::FormatOptions,
-        io::MediaSourceStream,
-        meta::{Metadata, MetadataOptions, StandardTagKey},
-        probe::Hint,
-    };
+    use symphonia::core::meta::{Metadata, StandardTagKey};
 
-    let mut hint = Hint::new();
-    if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
-        hint.with_extension(extension);
-    }
-    let Ok(file) = File::open(path) else {
-        return TrackTags::default();
-    };
-    let source = MediaSourceStream::new(Box::new(file), Default::default());
-    let Ok(mut probe) = symphonia::default::get_probe().format(
-        &hint,
-        source,
-        &FormatOptions::default(),
-        &MetadataOptions::default(),
-    ) else {
+    let Some(mut probe) = probe_audio(path) else {
         return TrackTags::default();
     };
     let mut tags = TrackTags::default();
@@ -191,8 +183,9 @@ pub(crate) fn track_tags(path: &Path) -> TrackTags {
                     _ => continue,
                 };
                 let value = tag.value.to_string();
-                if !value.trim().is_empty() && target.is_none() {
-                    *target = Some(value.trim().to_owned());
+                let value = value.trim_end_matches('\0').trim();
+                if !value.is_empty() && target.is_none() {
+                    *target = Some(value.to_owned());
                 }
             }
         }
@@ -202,6 +195,36 @@ pub(crate) fn track_tags(path: &Path) -> TrackTags {
         read(metadata);
     }
     tags
+}
+
+fn probe_audio(path: &Path) -> Option<symphonia::core::probe::ProbeResult> {
+    use symphonia::core::{
+        formats::FormatOptions,
+        io::{MediaSource, MediaSourceStream, ReadOnlySource},
+        meta::MetadataOptions,
+        probe::Hint,
+    };
+
+    let mut hint = Hint::new();
+    if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
+        hint.with_extension(extension);
+    }
+    let file = File::open(path).ok()?;
+    let file: Box<dyn MediaSource> = if is_aac_file(path) {
+        // Hide the file length so the ADTS reader skips its bitrate estimate.
+        Box::new(ReadOnlySource::new(file))
+    } else {
+        Box::new(file)
+    };
+    let source = MediaSourceStream::new(file, Default::default());
+    symphonia::default::get_probe()
+        .format(
+            &hint,
+            source,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()
 }
 
 pub(crate) struct Name {
@@ -315,10 +338,38 @@ pub(crate) fn track_duration(path: &Path) -> Option<Duration> {
     if !local_file_available(path) {
         return None;
     }
-    decoder_at(path, Duration::ZERO, None)
-        .ok()?
-        .total_duration()
-        .filter(|duration| !duration.is_zero())
+    let decoder = open_decoder(path).ok()?;
+    decoder_duration(path, &decoder).filter(|duration| !duration.is_zero())
+}
+
+fn is_aac_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("aac"))
+}
+
+fn decoder_duration(path: &Path, decoder: &impl Source) -> Option<Duration> {
+    if is_aac_file(path) {
+        aac_duration(path).or_else(|| decoder.total_duration())
+    } else {
+        decoder.total_duration()
+    }
+}
+
+fn aac_duration(path: &Path) -> Option<Duration> {
+    // ADTS has no duration header. Packet timestamps give the full duration
+    // even when the bitrate varies across the track.
+    let mut probe = probe_audio(path)?;
+    let track = probe.format.default_track()?;
+    let track_id = track.id;
+    let time_base = track.codec_params.time_base?;
+    let start = track.codec_params.start_ts;
+    let mut end = start;
+    while let Ok(packet) = probe.format.next_packet() {
+        if packet.track_id() == track_id {
+            end = end.max(packet.ts().saturating_add(packet.dur()));
+        }
+    }
+    (end > start).then(|| time_base.calc_time(end - start).into())
 }
 
 pub(crate) fn validate_playback_times(
@@ -585,6 +636,35 @@ pub struct Playback {
     equalizer: Option<Equalizer>,
     output_volume: f32,
     track_gain_db: i8,
+    pub(crate) using_preview_output_fallback: bool,
+}
+
+fn resolve_output<T>(
+    selected: Option<&str>,
+    mode: PlaybackMode,
+    find: impl FnOnce(&str) -> Option<T>,
+    default: impl FnOnce() -> Option<T>,
+    lang: Language,
+) -> Result<(T, bool), &'static str> {
+    if let Some(selected) = selected {
+        if let Some(output) = find(selected) {
+            return Ok((output, false));
+        }
+        if mode == PlaybackMode::Broadcast {
+            return Err(lang.tr(
+                "The selected broadcast output is unavailable. Reconnect it or choose another in Settings.",
+                "La sortie de diffusion choisie est indisponible. Reconnectez-la ou choisissez-en une autre dans les paramètres.",
+                "La salida de difusión elegida no está disponible. Vuelve a conectarla o elige otra en Configuración.",
+            ));
+        }
+    }
+    default().map(|output| (output, selected.is_some())).ok_or_else(|| {
+        lang.tr(
+            "No default system audio output.",
+            "Aucune sortie audio système par défaut.",
+            "No hay una salida de audio predeterminada del sistema.",
+        )
+    })
 }
 
 impl Playback {
@@ -696,30 +776,22 @@ impl Playback {
                 diagnostics::failure(component, "Could not prepare audio file", error.as_ref());
             })?;
         let host = cpal::default_host();
-        let (device, id) = match settings.audio_output(mode) {
-            Some(selected) => {
-                let output = selected.parse::<DeviceId>().ok().and_then(|id| {
-                    let device = host.device_by_id(&id)?;
-                    Some((device, Some(id)))
-                });
-                output.ok_or(lang.tr(
-                    "The selected audio output is unavailable. Reconnect it or choose another in Settings.",
-                    "La sortie audio choisie est indisponible. Reconnectez-la ou choisissez-en une autre dans les paramètres.",
-                    "La salida de audio elegida no está disponible. Vuelve a conectarla o elige otra en Configuración.",
-                ))
-                .inspect_err(|_| diagnostics::error(component, "Selected output unavailable"))?
-            }
-            None => {
-                let device = host.default_output_device().ok_or(lang.tr(
-                    "No default system audio output.",
-                    "Aucune sortie audio système par défaut.",
-                    "No hay una salida de audio predeterminada del sistema.",
-                ))
-                .inspect_err(|_| diagnostics::error(component, "No default audio output"))?;
+        let ((device, id), fallback) = resolve_output(
+            settings.audio_output(mode),
+            mode,
+            |selected| {
+                let id = selected.parse::<DeviceId>().ok()?;
+                let device = host.device_by_id(&id)?;
+                Some((device, Some(id)))
+            },
+            || {
+                let device = host.default_output_device()?;
                 let id = device.id().ok();
-                (device, id)
-            }
-        };
+                Some((device, id))
+            },
+            lang,
+        )
+        .inspect_err(|error| diagnostics::error(component, error))?;
         let output = match &self.output {
             Some(output) if id.is_some() && output.id == id && !self.output_failed() => output,
             _ => {
@@ -734,6 +806,10 @@ impl Playback {
                 output
             }
         };
+        if fallback && !self.using_preview_output_fallback {
+            diagnostics::info(component, "Selected preview output unavailable; using the system output");
+        }
+        self.using_preview_output_fallback = fallback;
         self.equalizer = Some(Equalizer::for_playback(
             playback.audio.gains,
             matches!(mode, PlaybackMode::Broadcast).then(|| settings.broadcast_eq()),
@@ -780,8 +856,8 @@ impl PlaybackSource {
         range: Option<Range<Duration>>,
         lang: crate::i18n::Language,
     ) -> Result<Self, Box<dyn Error>> {
-        let decoder = Decoder::try_from(File::open(path)?)?;
-        let file_duration = decoder.total_duration();
+        let decoder = open_decoder(path)?;
+        let file_duration = decoder_duration(path, &decoder);
         validate_playback_times(start_ms, end_ms, file_duration, lang)?;
         let cue = Duration::from_millis(u64::from(start_ms));
         // Honor an explicit cue even if silence trimming would remove it.
@@ -807,12 +883,25 @@ impl PlaybackSource {
     }
 }
 
+fn open_decoder(path: &Path) -> Result<Decoder<io::BufReader<File>>, Box<dyn Error>> {
+    let file = File::open(path)?;
+    if is_aac_file(path) {
+        // With no byte length, Rodio won't clamp seeks to the estimated ADTS duration.
+        return Ok(Decoder::builder()
+            .with_data(io::BufReader::new(file))
+            .with_seekable(true)
+            .with_hint("aac")
+            .build()?);
+    }
+    Ok(Decoder::try_from(file)?)
+}
+
 fn decoder_at(
     path: &Path,
     position: Duration,
     range: Option<&Range<Duration>>,
 ) -> Result<Decoder<io::BufReader<File>>, Box<dyn Error>> {
-    let decoder = Decoder::try_from(File::open(path)?)?;
+    let decoder = open_decoder(path)?;
     let offset = range.map_or(position, |range| range.start + position);
     seek_decoder(decoder, path, offset)
 }
@@ -824,7 +913,7 @@ fn seek_decoder(
 ) -> Result<Decoder<io::BufReader<File>>, Box<dyn Error>> {
     if !offset.is_zero() && decoder.try_seek(offset).is_err() {
         // Some formats can be decoded sequentially but do not support seeking.
-        decoder = Decoder::try_from(File::open(path)?)?;
+        decoder = open_decoder(path)?;
         let frames = (offset.as_secs_f64() * f64::from(decoder.sample_rate().get())).round();
         let samples = (frames as usize).saturating_mul(usize::from(decoder.channels().get()));
         if let Some(last) = samples.checked_sub(1) {
@@ -903,6 +992,30 @@ pub fn reveal(path: &Path, lang: Language) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aac_duration_counts_frames_instead_of_estimating_from_packet_sizes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Variable.AAC");
+        let mut bytes = Vec::new();
+        for size in [32_u16; 100].into_iter().chain([256; 100]) {
+            // ADTS AAC-LC at 44.1 kHz, stereo, with one 1024-sample frame per packet.
+            bytes.extend([
+                0xff,
+                0xf1,
+                0x50,
+                0x80 | (size >> 11) as u8,
+                (size >> 3) as u8,
+                ((size & 7) << 5) as u8 | 0x1f,
+                0xfc,
+            ]);
+            // The duration comes from the headers; the payload is never decoded here.
+            bytes.resize(bytes.len() + usize::from(size) - 7, 0);
+        }
+        fs::write(&path, bytes).unwrap();
+        let expected = Duration::from_secs_f64(200.0 * 1024.0 / 44_100.0);
+        assert!(aac_duration(&path).unwrap().abs_diff(expected) <= Duration::from_nanos(1));
+    }
 
     #[test]
     fn waveform_preserves_peaks_and_order_when_compacting_stereo_audio() {
@@ -1077,6 +1190,27 @@ mod tests {
         let (_, waveform_y) = runtime.find("broadcast-waveform").unwrap();
         let (_, slider_y) = runtime.find("broadcast-seek").unwrap();
         assert!(waveform_y < slider_y);
+    }
+
+    #[test]
+    fn disconnected_preview_uses_system_output_without_rerouting_broadcast() {
+        let resolve = |mode, requested, available, system| {
+            resolve_output(requested, mode, |_| available, || system, Language::French)
+        };
+        assert_eq!(
+            resolve(PlaybackMode::Preview, Some("headphones"), None, Some("speakers")),
+            Ok(("speakers", true)),
+        );
+        assert_eq!(
+            resolve(PlaybackMode::Preview, Some("headphones"), Some("headphones"), Some("speakers")),
+            Ok(("headphones", false)),
+        );
+        assert_eq!(
+            resolve(PlaybackMode::Broadcast, None, None, Some("speakers")),
+            Ok(("speakers", false)),
+        );
+        assert!(resolve(PlaybackMode::Broadcast, Some("mixer"), None, Some("speakers")).is_err());
+        assert!(resolve(PlaybackMode::Preview, Some("headphones"), None, None).is_err());
     }
 
     #[test]
@@ -1359,7 +1493,10 @@ mod tests {
 
     #[test]
     fn playlist_preview_follows_saved_order_past_the_natural_end() {
-        use crate::{audio_ui::PreviewTrack, ui};
+        use crate::{
+            audio_ui::{PreviewSource, PreviewTrack},
+            ui,
+        };
         use rune::{Env, Runtime};
 
         let directory = tempfile::tempdir().unwrap();
@@ -1394,6 +1531,13 @@ mod tests {
                 .nodes
                 .iter()
                 .any(|(_, node)| node.description() == Some(title))
+        };
+        let has_button_label = |runtime: &Runtime<ui::App>, label: &str| {
+            runtime
+                .accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(label))
         };
         click(&mut runtime, "t-music");
         click(&mut runtime, "music-playlist-root-21/select-playlist");
@@ -1453,6 +1597,12 @@ mod tests {
         assert!(!has_notice(&runtime, "Second in playlist"));
         assert!(disabled(&runtime, "Previous track"));
         assert!(!disabled(&runtime, "Next track"));
+        assert!(has_button_label(&runtime, "Pause preview"));
+        click(&mut runtime, "playlist-preview");
+        assert!(has_button_label(&runtime, "Resume preview"));
+        assert!(has_button_label(&runtime, "Resume"));
+        click(&mut runtime, "playlist-preview");
+        assert!(has_button_label(&runtime, "Pause preview"));
 
         source.by_ref().take(1000).for_each(drop);
         runtime.frame(0.3);
@@ -1466,6 +1616,10 @@ mod tests {
         let _source = simulate_playback(&mut runtime, 1, 42, "Second in playlist");
         assert!(!disabled(&runtime, "Previous track"));
         assert!(disabled(&runtime, "Next track"));
+        click(&mut runtime, "music-playlist-track-42/preview_output");
+        assert!(has_button_label(&runtime, "Resume"));
+        click(&mut runtime, "transport");
+        assert!(has_button_label(&runtime, "Pause preview"));
         click(&mut runtime, "preview-previous");
         assert!(has_notice(&runtime, "Cortina in playlist"));
 
@@ -1473,6 +1627,7 @@ mod tests {
         runtime.update(|app, _| {
             let (_, settings) = app.catalog.as_ref().unwrap();
             app.audio.play_preview(
+                PreviewSource::Broadcast(1),
                 PreviewTrack {
                     id: 1,
                     playlist_entry: Some((21, 42)),

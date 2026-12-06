@@ -4,12 +4,16 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 blake3 = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 directories = "6"
 encoding_rs = "0.8"
 lofty = "0.25"
 realfft = "3"
+rustfft = "6"
 rodio = { version = "0.22.2", default-features = false, features = ["playback", "flac", "mp3", "mp4", "symphonia-alac", "symphonia-aiff", "vorbis", "wav"] }
 roxmltree = "0.20"
 rune = { git = "https://github.com/anomalyco/rune", rev = "c8424ac797a2a7097a3530607c9ecadef37deec6", features = ["native-file-dialog"] }

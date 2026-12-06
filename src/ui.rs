@@ -1,5 +1,5 @@
 use crate::{
-    audio_ui::{export_log_button, AudioUi, PAUSE_ICON},
+    audio_ui::{export_log_button, AudioUi, PreviewSource, PreviewTrack, PAUSE_ICON},
     broadcast_ui,
     catalog::{self, Catalog, Orchestra, PlaybackMode, Settings, Tab, Track},
     i18n::Language,
@@ -316,7 +316,7 @@ pub struct App {
     last: Option<Filters>,
     results: Vec<usize>,
     results_revision: u64,
-    discovery_files: Option<HashSet<i64>>,
+    discovery_files: Option<HashMap<i64, bool>>,
     credits: bool,
     pub(crate) error: Option<(&'static str, String)>,
     scope: Option<Option<i64>>,
@@ -482,6 +482,7 @@ impl App {
 
     pub(crate) fn language_changed(&mut self) {
         self.language().apply_to_toolkit();
+        if let Ok((_,settings)) = &self.catalog {self.audio.broadcast.refresh(settings);}
         self.results_revision += 1;
         self.music.revision += 1;
     }
@@ -676,11 +677,13 @@ impl App {
     pub(crate) fn discovery_has_file(&self, id: i64) -> bool {
         self.discovery_files
             .as_ref()
-            .is_some_and(|files| files.contains(&id))
+            .is_some_and(|files| files.contains_key(&id))
     }
 
     fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let import_changed = track_import::poll(self);
+        let playlist_import_changed = music_ui::poll_import(self);
+        let restoration_changed = crate::track_edit::restore::poll(self,tx);
         let track_details_changed = self.music.poll_track_details(now, tx);
         let Ok((db, settings)) = &mut self.catalog else {
             return false;
@@ -707,9 +710,13 @@ impl App {
             && self.discovery_files.is_none();
         if files_changed {
             let (db, settings) = self.catalog.as_ref().unwrap();
-            let files = crate::library::matching_music_versions(settings, db)
-                .map(|versions| versions.map(|(recording, _, _)| recording).collect())
-                .unwrap_or_default();
+            let mut files = HashMap::new();
+            if let Ok(versions) = crate::library::matching_music_versions(settings, db) {
+                let restored: HashSet<_> = db.music_tracks.iter().filter(|t|t.version.restored()).map(|t|t.id).collect();
+                for (recording,id,_) in versions {
+                    *files.entry(recording).or_insert(true) &= restored.contains(&id);
+                }
+            }
             self.discovery_files = Some(files);
             self.results_revision += 1;
         }
@@ -730,6 +737,7 @@ impl App {
             }
         }
         tab_changed
+            || restoration_changed
             || discovery_changed
             || music_changed
             || files_changed
@@ -740,6 +748,7 @@ impl App {
             || repair_finished.is_some()
             || organized.is_some()
             || import_changed
+            || playlist_import_changed
             || track_details_changed
     }
 
@@ -916,10 +925,30 @@ pub(crate) fn select(
     app: &App,
     key: &'static str,
     label: &str,
-    mut options: Vec<String>,
+    options: Vec<String>,
     selected: Option<usize>,
     placeholder: &str,
     choose: impl Fn(&mut App, usize) + Clone + 'static,
+) -> Select {
+    select_tx(
+        app,
+        key,
+        label,
+        options,
+        selected,
+        placeholder,
+        move |app, index, _| choose(app, index),
+    )
+}
+
+pub(crate) fn select_tx(
+    app: &App,
+    key: &'static str,
+    label: &str,
+    mut options: Vec<String>,
+    selected: Option<usize>,
+    placeholder: &str,
+    choose: impl Fn(&mut App, usize, &mut Tx) + Clone + 'static,
 ) -> Select {
     // Select identifies choices by label. Keep distinct catalog values/devices selectable.
     let mut seen = HashSet::new();
@@ -942,10 +971,10 @@ pub(crate) fn select(
             s.open_select = (s.open_select != Some(key)).then_some(key);
         })
         .on_close(|s: &mut App| s.open_select = None)
-        .on_choose(move |s: &mut App, option, _| {
+        .on_choose(move |s: &mut App, option, tx| {
             s.open_select = None;
             if let Some(index) = options.iter().position(|label| label == option) {
-                choose(s, index);
+                choose(s, index, tx);
             }
         });
     Select {
@@ -1591,6 +1620,51 @@ const ADVANCED_SEARCH_ICON: Icon = Icon::svg(
     r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h6m4 0h6M4 12h10m4 0h2M4 18h2m4 0h10M10 4v4m8 2v4M6 16v4"/></svg>"#,
 );
 
+pub(crate) fn advanced_search_button(
+    app: &App,
+    expanded: bool,
+    constrained: bool,
+    on_toggle: impl Fn(&mut App) + 'static,
+) -> El {
+    let lang = app.language();
+    let label = lang.tr("Advanced search", "Recherche avancée", "Búsqueda avanzada");
+    Button::new(label)
+        .icon(&ADVANCED_SEARCH_ICON)
+        .variant(if expanded || constrained {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Outline
+        })
+        .help(if constrained {
+            lang.tr("Filters active", "Filtres actifs", "Filtros activos")
+        } else {
+            label
+        })
+        .on_press(move |s: &mut App| {
+            on_toggle(s);
+            s.open_select = None;
+        })
+        .build(&app.kit)
+        .expanded(expanded)
+}
+
+pub(crate) fn filter_field(kit: &Kit, label: &str, control: El) -> El {
+    col()
+        .gap(4.0)
+        .child(text(label).font(kit.ty.ui).color(kit.c.text_muted).a11y_hidden())
+        .child(control)
+}
+
+pub(crate) fn reset_filters_button(app: &App, on_reset: impl Fn(&mut App) + 'static) -> El {
+    let lang = app.language();
+    Button::new(lang.tr("Reset", "Réinitialiser", "Restablecer"))
+        .icon(&BROOM_ICON)
+        .variant(ButtonVariant::Ghost)
+        .help(lang.tr("Reset filters", "Réinitialiser les filtres", "Restablecer los filtros"))
+        .on_press(on_reset)
+        .build(&app.kit)
+}
+
 pub(crate) fn music_track_filters(app: &App, layers: &mut Vec<El>) -> El {
     let kit = &app.kit;
     let lang = app.language();
@@ -1598,8 +1672,6 @@ pub(crate) fn music_track_filters(app: &App, layers: &mut Vec<El>) -> El {
     let state = &active_search.filters;
     let edit: fn(&mut App) -> &mut TrackFilters = |s| &mut s.music.search_mut(s.active_tab).filters;
     let expanded = active_search.advanced;
-    let constrained = state.is_constrained();
-    let label = lang.tr("Advanced search", "Recherche avancée", "Búsqueda avanzada");
     let search = col().w_full().gap(8.0).child(
         row()
             .w_full()
@@ -1607,26 +1679,19 @@ pub(crate) fn music_track_filters(app: &App, layers: &mut Vec<El>) -> El {
             .gap(8.0)
             .child(track_search(app, true, layers).grow(1.0).min_w(0.0).shrink())
             .child(
-                Button::new(label)
-                    .icon(&ADVANCED_SEARCH_ICON)
-                    .variant(if expanded || constrained {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .help(if constrained {
-                        lang.tr("Filters active", "Filtres actifs", "Filtros activos")
-                    } else {
-                        label
-                    })
-                    .on_press(|s: &mut App| {
-                        let search = s.music.search_mut(s.active_tab);
-                        search.advanced = !search.advanced;
-                        s.open_select = None;
-                    })
+                advanced_search_button(app, expanded, state.is_constrained(), |s| {
+                    let search = s.music.search_mut(s.active_tab);
+                    search.advanced = !search.advanced;
+                })
+                .key("music-advanced-search"),
+            )
+            .child(
+                Button::new(track_import::label(lang, app.active_tab == Tab::Cortinas))
+                    .icon(&music_ui::ADD_ICON)
+                    .variant(ButtonVariant::Submit)
+                    .on_press(track_import::choose_source)
                     .build(kit)
-                    .expanded(expanded)
-                    .key("music-advanced-search"),
+                    .key("music-import-tracks"),
             ),
     );
     if !expanded {
@@ -1637,17 +1702,7 @@ pub(crate) fn music_track_filters(app: &App, layers: &mut Vec<El>) -> El {
     let values = &state.values;
     let years = state.bounds.unwrap_or_default();
     let (tag_label, all_tags) = tag_labels(lang);
-    let labeled = |label, control| {
-        col()
-            .gap(4.0)
-            .child(text(label).font(kit.ty.ui).color(kit.c.text_muted).a11y_hidden())
-            .child(control)
-    };
-    let reset_label = lang.tr(
-        "Reset filters",
-        "Réinitialiser les filtres",
-        "Restablecer los filtros",
-    );
+    let labeled = |label, control| filter_field(kit, label, control);
     search.child(
         row()
             .w_full()
@@ -1707,17 +1762,8 @@ pub(crate) fn music_track_filters(app: &App, layers: &mut Vec<El>) -> El {
                 "Tempo (BPM)",
                 bpm_filter(app, &field_kit, state, edit),
             ))
-            .child(labeled(
-                lang.tr("Date added", "Date d’ajout", "Fecha de alta"),
-                music_ui::track_sort_control(app, layers),
-            ))
             .child(
-                Button::new(lang.tr("Reset", "Réinitialiser", "Restablecer"))
-                    .icon(&BROOM_ICON)
-                    .variant(ButtonVariant::Ghost)
-                    .help(reset_label)
-                    .on_press(move |s: &mut App| edit(s).reset(None))
-                    .build(kit)
+                reset_filters_button(app, move |s| edit(s).reset(None))
                     .key("music-reset-filters"),
             ),
     )
@@ -2130,11 +2176,11 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         (None, false) => cards.c.layer_01,
     };
     let kit = &color.map_or(cards, |_| app.surface_kit(background));
-    let title = if t.title.is_empty() {
-        lang.tr("Untitled", "Sans titre", "Sin título")
-    } else {
-        &t.title
-    };
+    let mut display_title = t.display_title(lang);
+    if !music && app.discovery_files.as_ref().and_then(|files|files.get(&t.id))==Some(&true) {
+        display_title = format!("{display_title} · {}",crate::restoration::badge(lang));
+    }
+    let title = display_title.as_str();
     let date = if t.date.is_empty() {
         lang.tr("Unknown date", "Date inconnue", "Fecha desconocida")
     } else {
@@ -2341,14 +2387,24 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
             None
         })
         .children(local.then(|| {
-            IconButton::new(&HEADPHONES_ICON)
-                .control_size(ControlSize::Large)
-                .label(lang.tr("Preview", "Écouter", "Escuchar"))
-                .help(lang.tr(
+            let (glyph, label, help) = app.audio.preview_action(
+                PreviewSource::Track(PreviewTrack {
+                    id,
+                    playlist_entry,
+                    as_cortina: false,
+                }),
+                lang,
+                lang.tr("Preview", "Écouter", "Escuchar"),
+                lang.tr(
                     "Play on the preview output",
                     "Écouter sur la sortie d’écoute",
                     "Reproducir en la salida de escucha",
-                ))
+                ),
+            );
+            IconButton::new(glyph)
+                .control_size(ControlSize::Large)
+                .label(label)
+                .help(help)
                 .disabled(!playable)
                 .on_press(play(PlaybackMode::Preview))
                 .build(kit)
@@ -3505,6 +3561,7 @@ mod tests {
             is_local: false,
             is_cortina: false,
             file_path: None,
+            version: Default::default(),
             rating: None,
             color: None,
             title: "Sueño & café".into(),

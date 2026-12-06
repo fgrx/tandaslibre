@@ -1,9 +1,9 @@
 use crate::{
-    audio::{self, TrackTags},
+    audio::{self, TempoStyle, TrackTags},
     catalog::{self, Catalog, Tab},
     diagnostics,
     i18n::Language,
-    library::{self, FileCredits, TrackClassification, TrackWriter},
+    library::{self, FileBpm, FileCredits, TrackClassification, TrackWriter},
     music_ui, playlists,
     ui::{self, App},
 };
@@ -22,6 +22,8 @@ use std::{
 use walkdir::WalkDir;
 
 pub(crate) enum State {
+    ChooseSource(bool),
+    PickingSource(bool),
     SettingsRequired(Request),
     WaitingForSettings(Request),
     Discovering(mpsc::Receiver<Result<Files, String>>),
@@ -103,6 +105,7 @@ struct TrackRow {
     credits: [Option<usize>; 3],
     additional_singers: Vec<usize>,
     date: Option<String>,
+    tagged_bpm: Option<f64>,
     detected_type: Option<usize>,
     instrumental: bool,
     selected: bool,
@@ -234,12 +237,70 @@ pub(crate) fn accepts(path: &Path) -> bool {
     audio::is_audio(path) || path.is_dir()
 }
 
+pub(crate) fn label(lang: Language, cortinas: bool) -> &'static str {
+    if cortinas {
+        lang.tr("Import cortinas", "Importer des cortinas", "Importar cortinas")
+    } else {
+        lang.tr("Import", "Importer", "Importar")
+    }
+}
+
+pub(crate) fn choose_source(app: &mut App) {
+    if app.track_import.is_none() && !app.audio.organization_open() {
+        app.open_select = None;
+        app.track_import = Some(State::ChooseSource(app.active_tab == Tab::Cortinas));
+    }
+}
+
+fn pick_source_folder(app: &mut App, tx: &mut Tx) {
+    let Some(State::ChooseSource(from_cortinas)) = app.track_import else {
+        return;
+    };
+    app.track_import = Some(State::PickingSource(from_cortinas));
+    tx.open_folder(
+        FileDialogOptions {
+            title: app
+                .language()
+                .tr(
+                    "Choose a source folder",
+                    "Choisir un dossier source",
+                    "Elegir una carpeta de origen",
+                )
+                .into(),
+            ..Default::default()
+        },
+        |app: &mut App, result, _| {
+            let Some(State::PickingSource(from_cortinas)) = app.track_import else {
+                return;
+            };
+            app.track_import = None;
+            match result {
+                Ok(Some(path)) => start(
+                    app,
+                    Request {
+                        paths: vec![path],
+                        from_cortinas,
+                    },
+                ),
+                Ok(None) => app.track_import = Some(State::ChooseSource(from_cortinas)),
+                Err(error) => app.track_import = Some(State::Notice(error.to_string())),
+            }
+        },
+    );
+}
+
 pub(crate) fn drop_files(app: &mut App, paths: &[PathBuf], _: &mut Tx) {
+    let from_cortinas = match app.track_import {
+        Some(State::ChooseSource(from_cortinas)) => from_cortinas,
+        None => app.active_tab == Tab::Cortinas,
+        _ => return,
+    };
+    app.track_import = None;
     start(
         app,
         Request {
             paths: paths.to_vec(),
-            from_cortinas: app.active_tab == Tab::Cortinas,
+            from_cortinas,
         },
     );
 }
@@ -506,8 +567,10 @@ fn prepare(app: &App, files: Files, copy_to: Option<PathBuf>) -> State {
 
 fn existing_paths(db: &Connection) -> rusqlite::Result<HashMap<PathBuf, ExistingTrack>> {
     let mut statement = db.prepare(
-        "SELECT file_path, CASE WHEN is_user_track THEN id END, is_cortina
-         FROM tracks WHERE file_path IS NOT NULL ORDER BY is_user_track DESC, is_local DESC, id",
+        "SELECT path, CASE WHEN is_user_track THEN id END, is_cortina FROM
+         (SELECT file_path AS path, * FROM tracks WHERE file_path IS NOT NULL
+          UNION ALL SELECT restored_file_path, * FROM tracks WHERE restored_file_path IS NOT NULL)
+         ORDER BY is_user_track DESC, is_local DESC, id",
     )?;
     let mut paths = HashMap::new();
     for row in statement.query_map([], |row| {
@@ -541,6 +604,36 @@ fn track_title(stem: &str) -> &str {
         }
     }
     stem
+}
+
+fn clean_import_stem(stem: &str) -> String {
+    let mut cleaned = String::with_capacity(stem.len());
+    let mut depth = 0;
+    let mut group_start = 0;
+    for ch in stem.chars() {
+        match ch {
+            '(' => {
+                if depth == 0 {
+                    group_start = cleaned.len();
+                }
+                depth += 1;
+            }
+            ')' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    cleaned.truncate(group_start);
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        cleaned.push(if ch == '_' { ' ' } else { ch });
+    }
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return "Audio".to_owned();
+    }
+    cleaned
 }
 
 impl Review {
@@ -592,7 +685,7 @@ impl Review {
                 .into_iter()
                 .filter_map(|id| choice_index(Field::Singer, Some(id)));
             rows.push(Some(TrackRow {
-                title: TextEdit::new(track_title(stem)),
+                title: TextEdit::new(clean_import_stem(track_title(stem))),
                 credits: [
                     None,
                     choice_index(Field::Orchestra, suggestion.orchestra),
@@ -600,6 +693,7 @@ impl Review {
                 ],
                 additional_singers: singers.collect(),
                 date: suggestion.date,
+                tagged_bpm: tags.bpm,
                 detected_type: choice_index(Field::Type, suggestion.track_type),
                 instrumental: suggestion.instrumental,
                 selected: false,
@@ -649,32 +743,18 @@ impl Review {
     }
 
     fn copy_subfolder(&self, track: &TrackRow) -> PathBuf {
+        if self.destination.is_cortina() {
+            return PathBuf::new();
+        }
         let name = |field| {
             self.credit(track, field)
                 .map(|index| self.choices[field as usize][index].name.as_str())
         };
-        let (orchestra, track_type) = if self.destination.is_cortina() {
-            (library::UNKNOWN_ORCHESTRA, library::OTHER_TYPE)
-        } else {
-            (
-                name(Field::Orchestra).unwrap_or(library::UNKNOWN_ORCHESTRA),
-                name(Field::Type).unwrap_or(library::TANGO_TYPE),
-            )
-        };
-        let singers = if track.instrumental {
-            "Instrumental".to_owned()
-        } else {
-            let mut names: Vec<_> = track
-                .singers()
-                .map(|index| self.choices[Field::Singer as usize][index].name.as_str())
-                .collect();
-            names.sort_unstable();
-            names.join(" & ")
-        };
+        let orchestra = name(Field::Orchestra).unwrap_or(library::UNKNOWN_ORCHESTRA);
+        let track_type = name(Field::Type).unwrap_or(library::TANGO_TYPE);
         [
             folder_component(orchestra, library::UNKNOWN_ORCHESTRA),
             folder_component(track_type, library::TANGO_TYPE),
-            folder_component(&singers, "Chanteur inconnu"),
         ]
         .into_iter()
         .collect()
@@ -750,6 +830,26 @@ impl Review {
             .as_ref()
             .map(|folder| copy_folder(&self.directory, folder, lang))
             .transpose()?;
+        let is_cortina = self.destination.is_cortina();
+        let existing_before_analysis = existing_paths(db)?;
+        let bpms: HashMap<_, _> = self
+            .rows
+            .iter()
+            .flatten()
+            .filter(|row| {
+                existing_before_analysis.get(&row.path).is_none_or(|&track| {
+                    track.user_id.is_none() && self.destination.accepts_existing(track)
+                })
+            })
+            .filter_map(|row| {
+                let bpm = FileBpm::detect(&row.path, row.tagged_bpm)?;
+                let type_name = self.credit(row, Field::Type).map_or(library::TANGO_TYPE, |index| {
+                    self.choices[Field::Type as usize][index].name.as_str()
+                });
+                let style = TempoStyle::from_type_name(type_name, is_cortina);
+                Some((&row.path, bpm.value(style)))
+            })
+            .collect();
         let fingerprints: HashMap<_, _> = self
             .rows
             .iter()
@@ -763,7 +863,6 @@ impl Review {
         let mut writer = TrackWriter::default();
         let mut added = Vec::new();
         let mut skipped = 0;
-        let is_cortina = self.destination.is_cortina();
         for row in self.rows.iter().flatten() {
             let already = existing.get(&row.path).copied();
             if already.is_some_and(|track| !self.destination.accepts_existing(track)) {
@@ -787,18 +886,19 @@ impl Review {
                 .filter(|_| !row.path.starts_with(&self.directory))
             {
                 let subfolder = self.copy_subfolder(row);
-                let copy = copy_track(&row.path, base, &subfolder, &existing).map_err(|error| {
-                    format!(
-                        "{} {} → {}: {error}",
-                        lang.tr(
-                            "Could not copy",
-                            "Impossible de copier",
-                            "No se pudo copiar"
-                        ),
-                        row.path.display(),
-                        base.join(&subfolder).display(),
-                    )
-                })?;
+                let copy = copy_track(&row.path, &row.title.text, base, &subfolder, &existing)
+                    .map_err(|error| {
+                        format!(
+                            "{} {} → {}: {error}",
+                            lang.tr(
+                                "Could not copy",
+                                "Impossible de copier",
+                                "No se pudo copiar"
+                            ),
+                            row.path.display(),
+                            base.join(&subfolder).display(),
+                        )
+                    })?;
                 copies.push(copy);
                 &**copies.last().unwrap()
             } else {
@@ -845,7 +945,7 @@ impl Review {
                     is_cortina,
                     instrumental: row.instrumental,
                 },
-                None,
+                bpms.get(&row.path).copied(),
             )?;
             added.push(id);
         }
@@ -866,16 +966,22 @@ impl Review {
 }
 
 fn folder_component(name: &str, fallback: &str) -> String {
-    let name = name.trim().replace(
-        |c: char| {
-            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-        },
-        "_",
-    );
+    let name = name.trim().replace(invalid_path_character, "_");
     let name = name.trim_end_matches(['.', ' ']);
     if name.is_empty() {
         return fallback.to_owned();
     }
+    if is_windows_device_name(name) {
+        return format!("_{name}");
+    }
+    name.to_owned()
+}
+
+fn invalid_path_character(ch: char) -> bool {
+    ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+}
+
+fn is_windows_device_name(name: &str) -> bool {
     // Windows reserves device names even when they have an extension.
     let stem = name
         .split('.')
@@ -883,7 +989,7 @@ fn folder_component(name: &str, fallback: &str) -> String {
         .unwrap()
         .trim_end()
         .to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || stem
             .strip_prefix("COM")
             .or_else(|| stem.strip_prefix("LPT"))
@@ -893,14 +999,11 @@ fn folder_component(name: &str, fallback: &str) -> String {
                     "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
                 )
             })
-    {
-        return format!("_{name}");
-    }
-    name.to_owned()
 }
 
 fn copy_track(
     source: &Path,
+    title: &str,
     base: &Path,
     subfolder: &Path,
     existing: &HashMap<PathBuf, ExistingTrack>,
@@ -925,13 +1028,20 @@ fn copy_track(
         .prefix(".tangodb-import-")
         .tempfile_in(&folder)?;
     io::copy(&mut fs::File::open(source)?, temporary.as_file_mut())?;
-    let name = source.file_name().and_then(|name| name.to_str()).unwrap();
-    let stem = source.file_stem().and_then(|stem| stem.to_str()).unwrap();
+    let title = title.trim().replace(invalid_path_character, "-");
+    let stem = title.trim_end_matches(['.', ' ']);
+    let stem = if stem.is_empty() {
+        "Audio".to_owned()
+    } else if is_windows_device_name(stem) {
+        format!("Audio {stem}")
+    } else {
+        stem.to_owned()
+    };
     let suffix = source
         .extension()
         .map_or_else(String::new, |ext| format!(".{}", ext.to_string_lossy()));
-    let names = std::iter::once(name.to_owned())
-        .chain((2..).map(|index| format!("{stem} ({index}){suffix}")));
+    let names = std::iter::once(format!("{stem}{suffix}"))
+        .chain((2..).map(|index| format!("{stem} - {index}{suffix}")));
     for name in names {
         let path = folder.join(name);
         if existing.contains_key(&path) {
@@ -956,34 +1066,27 @@ fn review_mut(app: &mut App) -> &mut Review {
 }
 
 fn dismiss(app: &mut App) {
+    if matches!(app.track_import, Some(State::Saving(_))) {
+        return;
+    }
     app.open_select = None;
     app.track_import = None;
 }
 
 fn save(app: &mut App) {
     let lang = app.language();
-    let Ok((_, settings)) = &mut app.catalog else {
+    let Ok((_, settings)) = &app.catalog else {
         return;
     };
     let Some(State::Review(review)) = app.track_import.take() else {
         return;
     };
     app.open_select = None;
-    if review.copy_to.is_none() {
-        let result = review
-            .save(&mut settings.db, lang)
-            .inspect_err(|error| {
-                diagnostics::failure("import.tracks", "Track import failed", error.as_ref());
-            })
-            .map_err(|error| error.to_string());
-        finish_save(app, review, result);
-        return;
-    }
     let database = settings.database_path().to_owned();
     let wake = app.audio.waker.clone();
     let (sender, receiver) = mpsc::channel();
     let worker = thread::Builder::new()
-        .name("track-import-copy".into())
+        .name("track-import".into())
         .spawn(move || {
             let result = match catalog::connect(&database) {
                 Ok(mut db) => review
@@ -1070,15 +1173,56 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
     };
     let kit = &app.dialog_kit();
     let lang = app.language();
-    let dialog = Dialog::new(
-        "track-import",
-        lang.tr("Import tracks", "Importer des morceaux", "Importar temas"),
-    )
-    .open(true)
-    .close_label(lang.close())
-    .close_disabled(matches!(state, State::PickingFolder(_) | State::Saving(_)))
-    .on_close(dismiss);
+    let title = match state {
+        State::ChooseSource(cortinas) | State::PickingSource(cortinas) => label(lang, *cortinas),
+        _ => lang.tr("Import tracks", "Importer des morceaux", "Importar temas"),
+    };
+    let dialog = Dialog::new("track-import", title)
+        .open(true)
+        .close_label(lang.close())
+        .close_disabled(matches!(
+            state,
+            State::PickingSource(_) | State::PickingFolder(_) | State::Saving(_)
+        ))
+        .on_close(dismiss);
     match state {
+        State::ChooseSource(_) | State::PickingSource(_) => {
+            let picking = matches!(state, State::PickingSource(_));
+            let zone = col()
+                .w_full()
+                .padding(16.0)
+                .gap(12.0)
+                .items_center()
+                .radius(kit.radius.md)
+                .border(1.0, kit.c.border_muted)
+                .key("track-import-drop-zone")
+                .child(
+                    text(lang.tr(
+                        "Drop audio files or folders here",
+                        "Déposez des fichiers audio ou des dossiers ici",
+                        "Suelta aquí archivos de audio o carpetas",
+                    ))
+                    .font(kit.ty.body)
+                    .color(kit.c.text_muted)
+                    .wrap(),
+                )
+                .child(
+                    ui::action(lang.tr("Choose a folder", "Choisir un dossier", "Elegir una carpeta"))
+                        .disabled(picking)
+                        .on_press_tx(pick_source_folder)
+                        .build(kit)
+                        .key("track-import-source-folder"),
+                );
+            let zone = if picking {
+                zone
+            } else {
+                zone.on_drop_files(drop_files).accepts_files(accepts)
+            };
+            dialog
+                .fit()
+                .child(col().px(16.0).pb(16.0).child(zone))
+                .build(kit, layers);
+        }
         State::WaitingForSettings(_) => {}
         State::SettingsRequired(_) => dialog
             .fit()
@@ -1172,10 +1316,11 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
         State::Review(review) => review_view(app, review, dialog, layers),
         State::Saving(_) => dialog
             .fit()
+            .click_outside(false)
             .description(lang.tr(
-                "Copying and importing tracks…",
-                "Copie et import des morceaux…",
-                "Copiando e importando los temas…",
+                "Analyzing BPM and importing tracks",
+                "Analyse des BPM et import des morceaux",
+                "Análisis de BPM e importación de temas",
             ))
             .build(kit, layers),
         State::Notice(message) => dialog.fit().description(message).build(kit, layers),
@@ -1691,6 +1836,74 @@ mod tests {
     }
 
     #[test]
+    fn import_buttons_accept_a_source_folder_and_copy_dropped_cortinas_directly() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("catalog.sqlite");
+        fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
+        let (catalog, mut settings) = catalog::open(&database).unwrap();
+        let library = temp.path().join("Music");
+        let tango_source = library.join("Tangos");
+        let cortina_destination = library.join("Cortinas");
+        let cortina_source = temp.path().join("External");
+        fs::create_dir_all(&tango_source).unwrap();
+        fs::create_dir(&cortina_destination).unwrap();
+        fs::create_dir(&cortina_source).unwrap();
+        fs::write(tango_source.join("Tango.mp3"), []).unwrap();
+        let mut audio = Vec::new();
+        library::tests::write_click_track(&mut audio);
+        fs::write(cortina_source.join("Cortina.wav"), &audio).unwrap();
+        fs::write(cortina_destination.join("Cortina.wav"), "existing").unwrap();
+        settings.set_music_directory(library).unwrap();
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || App::new(Ok((catalog, settings))))
+            .headless_runtime((640.0, 480.0), Env::default());
+        rt.frame(0.3);
+
+        click(&mut rt, "t-music");
+        click(&mut rt, "music-import-tracks");
+        click(&mut rt, "track-import-source-folder");
+        assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Folder);
+        rt.resolve_file_dialog(None).unwrap();
+        wait_until(&mut rt, "source chooser after cancellation", |rt| {
+            matches!(rt.state.track_import, Some(State::ChooseSource(false)))
+        });
+        click(&mut rt, "track-import-source-folder");
+        rt.resolve_file_dialog(Some(tango_source)).unwrap();
+        wait_for(&mut rt, "track-import-confirm");
+        assert!(review_mut(&mut rt.state).destination == Destination::TangoOnly);
+        click(&mut rt, "track-import-dialog/header/close");
+
+        click(&mut rt, "t-cortinas");
+        click(&mut rt, "music-import-tracks");
+        let drop_point = rt.find("track-import-drop-zone").unwrap();
+        rt.drop_files(vec![cortina_source], Some(drop_point));
+        wait_for(&mut rt, "track-import-copy");
+        click(&mut rt, "track-import-copy");
+        rt.resolve_file_dialog(Some(cortina_destination.clone())).unwrap();
+        wait_for(&mut rt, "track-import-confirm");
+        assert!(review_mut(&mut rt.state).destination == Destination::CortinasOnly);
+        click(&mut rt, "track-import-confirm");
+        wait_until(&mut rt, "completed import", |rt| {
+            matches!(rt.state.track_import, Some(State::Notice(_)))
+        });
+
+        let destination = cortina_destination.canonicalize().unwrap();
+        let copied = destination.join("Cortina - 2.wav");
+        assert_eq!(fs::read(&copied).unwrap(), audio);
+        assert_eq!(
+            fs::read_to_string(destination.join("Cortina.wav")).unwrap(),
+            "existing"
+        );
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
+        let tracks = &rt.state.catalog.as_ref().unwrap().0.music_tracks;
+        let track = tracks.iter().find(|track| {
+            track.file_path.as_deref() == Some(copied.as_path())
+        }).unwrap();
+        assert!(track.is_cortina);
+        assert!((track.bpm.unwrap() - 120.0).abs() < 1.0);
+    }
+
+    #[test]
     fn copies_external_files_on_confirmation_and_rolls_back_if_a_source_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("catalog.sqlite");
@@ -1701,12 +1914,12 @@ mod tests {
         fs::create_dir(&library).unwrap();
         settings.set_music_directory(library.clone()).unwrap();
         let inside = library.join("Inside.mp3");
-        let first = dir.path().join("External.mp3");
-        let second = dir.path().join("Second.flac");
+        let first = dir.path().join("01 - External_(live).mp3");
+        let second = dir.path().join("02_Second_(live (remaster))_take_(2024).AAC");
         let removed = dir.path().join("Removed.mp3");
-        let track_folder = destination.join("Unknown/Tango/Chanteur inconnu");
+        let track_folder = destination.join("Unknown/Tango");
         let collision = track_folder.join("External.mp3");
-        let copied = track_folder.join("External (2).mp3");
+        let copied = track_folder.join("External - 2.mp3");
         for (path, bytes) in [
             (&inside, "inside"),
             (&first, "source"),
@@ -1799,7 +2012,7 @@ mod tests {
         assert!(!track_folder.join("Removed.mp3").exists());
         let tracks = &rt.state.catalog.as_ref().unwrap().0.music_tracks;
         assert_eq!(tracks.len(), 3);
-        for path in [inside, copied, track_folder.join("Second.flac")] {
+        for path in [inside, copied, track_folder.join("Second take.AAC")] {
             assert!(tracks
                 .iter()
                 .any(|track| track.file_path == Some(path.canonicalize().unwrap())));
@@ -1815,7 +2028,7 @@ mod tests {
         let album = music.join("Vals/D’Arienzo Collection");
         fs::create_dir_all(&album).unwrap();
         let inside = album.join("01 - La cumparsita.mp3");
-        let outside = temp.path().join("9 de julio.flac");
+        let outside = temp.path().join("9 de_julio_(live).flac");
         for path in [&inside, &album.join("cover.png"), &outside] {
             fs::write(path, []).unwrap();
         }
@@ -1894,6 +2107,9 @@ mod tests {
             Err(rusqlite::Error::QueryReturnedNoRows)
         ));
         click(&mut rt, "track-import-confirm");
+        wait_until(&mut rt, "completed import", |rt| {
+            matches!(rt.state.track_import, Some(State::Notice(_)))
+        });
         assert_eq!(ranking().unwrap(), 4);
         let (catalog, settings) = rt.state.catalog.as_mut().unwrap();
         assert!(settings.playlists().unwrap().items.is_empty());
@@ -1903,6 +2119,10 @@ mod tests {
             assert!(track.file_path.as_ref().unwrap().is_file());
             assert!(!track.is_cortina);
         }
+        let outside = outside.canonicalize().unwrap();
+        assert!(catalog.music_tracks.iter().any(|track| {
+            track.file_path.as_ref() == Some(&outside) && track.title == "9 de julio"
+        }));
 
         click(&mut rt, "track-import-dialog/header/close");
         assert!(rt.state.track_import.is_none());
@@ -1936,6 +2156,7 @@ mod tests {
         fs::create_dir(&library).unwrap();
         let files = discover(&library, &paths, false).unwrap();
         let mut review = Review::load(&settings.db, files, Some(library.clone())).unwrap();
+        review.rows[2].as_mut().unwrap().title = TextEdit::new("Titre corrigé / prise 2");
         let instrumental = review.rows[1].as_mut().unwrap();
         assert!(instrumental.instrumental);
         instrumental.selected = true;
@@ -1961,15 +2182,19 @@ mod tests {
         assert_eq!((added, skipped), (4, 0));
         let library = library.canonicalize().unwrap();
         let folders = [
-            "Juan D'ARIENZO/Vals/Francisco Fiorentino",
-            "Rodolfo BIAGI/Milonga/Instrumental",
-            "Orchestre _ invité/Tango/Chanteur inconnu",
-            "Ricardo TANTURI/Vals/Osvaldo Ribo & Roberto Videla",
+            "Juan D'ARIENZO/Vals",
+            "Rodolfo BIAGI/Milonga",
+            "Orchestre _ invité/Tango",
+            "Ricardo TANTURI/Vals",
+        ];
+        let names = [
+            "D’Arienzo CON Fiorentíno - Vals.mp3",
+            "Biagi Milonga Fiorentíno.flac",
+            "Titre corrigé - prise 2.mp3",
+            "Tanturi - Dos que se aman.mp3",
         ];
         let tracks = std::array::from_fn::<_, 4, _>(|index| {
-            let copied = library
-                .join(folders[index])
-                .join(paths[index].file_name().unwrap());
+            let copied = library.join(folders[index]).join(names[index]);
             assert!(copied.is_file(), "Missing copy at {}", copied.display());
             catalog
                 .music_tracks
@@ -1984,6 +2209,7 @@ mod tests {
         assert!(tracks[1].singers.is_empty());
         assert_eq!(tracks[1].track_type, "Milonga");
         assert_eq!(tracks[2].primary, "Orchestre / invité");
+        assert_eq!(tracks[2].title, "Titre corrigé / prise 2");
         assert_eq!(tracks[2].track_type, "Tango");
         assert_eq!(tracks[3].primary, "Ricardo TANTURI");
         assert_eq!(tracks[3].track_type, "Vals");
@@ -2071,7 +2297,9 @@ mod tests {
                 click(&mut rt, "option0");
             }
             click(&mut rt, "track-import-confirm");
-            assert!(matches!(rt.state.track_import, Some(State::Notice(_))));
+            wait_until(&mut rt, "completed import", |rt| {
+                matches!(rt.state.track_import, Some(State::Notice(_)))
+            });
             click(&mut rt, "track-import-dialog/header/close");
         }
 

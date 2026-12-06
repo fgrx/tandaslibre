@@ -40,6 +40,7 @@ pub(crate) struct Entry {
     pub id: i64,
     pub track: i64,
     pub title: String,
+    display_title: Option<String>,
     pub orchestra_id: i64,
     pub orchestra_name: String,
     pub musical_type_id: i64,
@@ -73,7 +74,9 @@ pub(crate) struct BroadcastTanda {
 
 impl Entry {
     pub fn title(&self, lang: Language) -> &str {
-        if self.title.is_empty() {
+        if let Some(title) = &self.display_title {
+            title
+        } else if self.title.is_empty() {
             lang.tr("Untitled", "Sans titre", "Sin título")
         } else {
             &self.title
@@ -505,7 +508,13 @@ impl Broadcast {
 
     pub fn refresh(&mut self, settings: &Settings) {
         match read_entries(&settings.db) {
-            Ok(entries) => {
+            Ok(mut entries) => {
+                if let Transport::Playing {id,..} = self.transport {
+                    if let (Some(active),Some(previous)) = (entries.iter_mut().find(|e|e.id==id),self.entries.iter().find(|e|e.id==id)) {
+                        active.path.clone_from(&previous.path);
+                        active.display_title.clone_from(&previous.display_title);
+                    }
+                }
                 if !self.selected.is_empty() {
                     let current = self.current();
                     self.selected = entries
@@ -614,7 +623,8 @@ impl Broadcast {
                  (playlist_id, track_id, position, is_system, broadcast_path, is_cortina, broadcast_tanda_start)
              SELECT p.id, t.id, coalesce((
                  SELECT max(position) FROM playlist_tracks WHERE playlist_id = p.id
-             ), 0) + 1, 1, ?2, t.is_cortina, ?3
+             ), 0) + 1, 1, coalesce((SELECT file_path FROM tracks
+                 WHERE restored_file_path=?2 ORDER BY id LIMIT 1), ?2), t.is_cortina, ?3
              FROM playlists p CROSS JOIN tracks t
              WHERE p.name = 'broadcast' AND p.is_system = 1 AND t.id = ?1"
         ).map_err(|error| error.to_string())?;
@@ -1041,6 +1051,7 @@ impl Broadcast {
     }
 
     fn start_track(&mut self, settings: &Settings, id: i64, tx: &mut Tx) {
+        self.refresh(settings);
         self.selected.remove(&id);
         if self
             .drag
@@ -1176,29 +1187,44 @@ fn remove_entries(
 pub(crate) fn read_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
     db.prepare(
          "SELECT pt.rowid, t.id, coalesce(t.title, ''), t.is_cortina,
-                coalesce(pt.broadcast_path, nullif(t.file_path, '')), pt.is_cortina,
+                coalesce(nullif(v.file_path,''),pt.broadcast_path,nullif(t.file_path,'')), pt.is_cortina,
                  pt.broadcast_played, t.artist,
                  CASE WHEN pt.has_broadcast_speed_override THEN pt.broadcast_speed ELSE t.playback_speed END,
                   t.rating, (t.eq_bass != 0 OR t.eq_mid != 0 OR t.eq_treble != 0
                      OR t.playback_speed != 100 OR t.playback_gain_db != 0),
-                   o.id, o.name, ty.id, ty.name, pt.broadcast_tanda_start, t.display_color
+                   o.id, o.name, ty.id, ty.name, pt.broadcast_tanda_start, t.display_color,
+                   v.restored_file_path, (v.prefer_restored OR EXISTS(SELECT 1 FROM settings WHERE key='always_restored' AND value='true')), coalesce(v.original_restored,0),
+                   (SELECT value FROM settings WHERE key='language')
          FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id
          JOIN tracks t ON t.id = pt.track_id JOIN orchestras o ON o.id = t.primary_orchestra_id
          JOIN musical_types ty ON ty.id = t.musical_type_id
+         LEFT JOIN tracks v ON v.id = CASE WHEN pt.broadcast_path IS NULL OR pt.broadcast_path IN(t.file_path,t.restored_file_path) THEN t.id ELSE
+             (SELECT id FROM tracks WHERE file_path=pt.broadcast_path OR restored_file_path=pt.broadcast_path LIMIT 1) END
          WHERE p.name = 'broadcast' AND p.is_system = 1 ORDER BY pt.position",
     )?
     .query_map([], |row| {
+        let version = crate::restoration::Version {
+            copy: row.get::<_,Option<String>>(17)?.map(Into::into),
+            prefer: row.get::<_,Option<bool>>(18)?.unwrap_or(false),
+            replaced: row.get(19)?,
+        };
+        let title: String = row.get(2)?;
+        let display_title = if version.restored() {
+            let lang = row.get::<_,Option<String>>(20)?.as_deref().and_then(Language::from_code).unwrap_or_default();
+            Some(format!("{title} · {}",crate::restoration::badge(lang)))
+        } else {None};
         Ok(Entry {
             id: row.get(0)?,
             track: row.get(1)?,
-            title: row.get(2)?,
+            title,
+            display_title,
             catalog_cortina: row.get(3)?,
             orchestra_id: row.get(11)?,
             orchestra_name: row.get(12)?,
             musical_type_id: row.get(13)?,
             musical_type: row.get(14)?,
             color: TrackColor::from_id(row.get::<_, Option<String>>(16)?.as_deref()),
-            path: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
+            path: version.chosen().map(Path::to_owned).or(row.get::<_, Option<String>>(4)?.map(PathBuf::from)),
              cortina: row.get(5)?,
              tanda_start: row.get(15)?,
             played: row.get(6)?,

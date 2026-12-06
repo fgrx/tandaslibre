@@ -1,6 +1,6 @@
 use realfft::RealFftPlanner;
-use rodio::{Decoder, Source};
-use std::{fs::File, path::Path};
+use rodio::Source;
+use std::path::Path;
 
 const MIN_SECONDS: f64 = 8.0;
 const MAX_SECONDS: f64 = 240.0;
@@ -139,7 +139,7 @@ impl Tempo {
 }
 
 pub(crate) fn analyze(path: &Path) -> Option<Tempo> {
-    let decoder = Decoder::try_from(File::open(path).ok()?).ok()?;
+    let decoder = super::open_decoder(path).ok()?;
     let channels = usize::from(decoder.channels().get());
     let source_rate = f64::from(decoder.sample_rate().get());
     let factor = ((source_rate / TARGET_RATE).round() as usize).max(1);

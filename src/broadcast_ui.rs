@@ -1,14 +1,14 @@
 use crate::{
     audio_ui::{
-        broadcast_slider_kit, timestamp, volume_control, PreviewTrack, NEXT_ICON, PAUSE_ICON,
-        PLAY_ICON, PREVIOUS_ICON,
+        broadcast_slider_kit, timestamp, volume_control, PreviewSource, PreviewTrack, NEXT_ICON,
+        PAUSE_ICON, PLAY_ICON, PREVIOUS_ICON,
     },
     broadcast::{graph_tandas, Edit, Entry, QueueDrag, Removal, Transport, MAX_SECONDS},
     catalog::{self, PlaybackMode},
     music_ui,
     playlist_import::{self, PastOrchestras, PastSet, PastTrack},
     track_audio_ui::{modified_label, track_button},
-    ui::{self, App, BROADCAST_TAB_ICON, HEADPHONES_ICON},
+    ui::{self, App, BROADCAST_TAB_ICON},
 };
 use rune::{
     canvas_with, col, el, icon, row, text, Cursor, Cx, Drag, El, FileDialogOptions,
@@ -1313,15 +1313,22 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[PastMatch<'_>]) 
                         .build(kit)
                         .key("broadcast-cortina-toggle"),
                 )
-                .child(
-                    IconButton::new(&HEADPHONES_ICON)
-                        .control_size(ControlSize::Large)
-                        .label(lang.tr("Preview", "Préécouter", "Escuchar"))
-                        .help(lang.tr(
+                .child({
+                    let source = PreviewSource::Broadcast(id);
+                    let (glyph, label, help) = app.audio.preview_action(
+                        source,
+                        lang,
+                        lang.tr("Preview", "Préécouter", "Escuchar"),
+                        lang.tr(
                             "Play on the preview output",
                             "Lire sur la sortie d’écoute",
                             "Reproducir en la salida de escucha",
-                        ))
+                        ),
+                    );
+                    IconButton::new(glyph)
+                        .control_size(ControlSize::Large)
+                        .label(label)
+                        .help(help)
                         .disabled(missing)
                         .on_press(move |app: &mut App| {
                             if let Ok((_, settings)) = &app.catalog {
@@ -1334,6 +1341,7 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[PastMatch<'_>]) 
                                 {
                                     if let Some(path) = &entry.path {
                                         app.audio.play_preview(
+                                            source,
                                             PreviewTrack {
                                                 id: entry.track,
                                                 playlist_entry: None,
@@ -1348,8 +1356,8 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[PastMatch<'_>]) 
                             }
                         })
                         .build(kit)
-                        .key("broadcast-preview"),
-                )
+                        .key("broadcast-preview")
+                })
                 .child(music_ui::broadcast_actions(app, id)),
         )
         .child(line(true))

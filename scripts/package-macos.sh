@@ -5,6 +5,7 @@ cargo build --locked --release
 app="dist/Tandas Libre.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/tangodb "$app/Contents/MacOS/TangoDB"
+cp src/restoration/beats/LICENSE "$app/Contents/Resources/BEATs-LICENSE.txt"
 
 icon_tmp=$(mktemp -d "${TMPDIR:-/tmp}/tands-libre-icon.XXXXXX")
 trap 'rm -r "$icon_tmp"' EXIT

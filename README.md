@@ -18,6 +18,10 @@ Dans le panneau **Sets précédents**, charger une ou plusieurs playlists M3U, M
 
 Dans **Diffusion**, cliquer ou faire glisser le curseur du lecteur pour changer la position de lecture. Le bouton casque de chaque piste préécoute sa version sur la sortie d’écoute. Le réglage **Fondu auto des cortinas**, désactivé par défaut, peut déclencher un fondu à une position réglable dans les cortinas (30 secondes par défaut).
 
+## Amélioration du son
+
+La restauration locale se trouve dans **Réglages de la piste → Amélioration du son** et nécessite `ffmpeg` et `ffprobe` (sur macOS : `brew install ffmpeg`). **Analyser le signal** propose trois préréglages ajustables. **Télécharger et installer les modèles IA** ajoute le diagnostic IA (BEATs et SQUIM). L’installation nécessite Internet et Python 3.9 à 3.13 ; ensuite, l’analyse reste sur la machine. Les modèles déjà installés par PerfectSound sont réutilisés. **Créer les rendus Fidèle et Moderne** ouvre le lecteur de comparaison : choisir un passage puis basculer entre Original, Fidèle, Moderne et Bruit retiré sans perdre sa position. Le volume des aperçus est ajusté pour la comparaison ; l’export conserve le niveau du master. La copie restaurée peut être enregistrée en **MP3 à 320 kb/s** ou en **WAV 24 bits** à côté de l’original. **Remplacer l’original** conserve son format et demande confirmation. Dans **Lecture**, choisir la version pour ce morceau. Le réglage global **Toujours prendre les morceaux restaurés** donne priorité aux restaurations disponibles sans effacer ces choix individuels.
+
 ## Compilation
 
 Avec Rust stable et les outils de compilation de la plateforme :

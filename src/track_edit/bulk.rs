@@ -418,7 +418,7 @@ pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
             "Seuls les champs cochés seront modifiés. Laissez un champ facultatif vide pour l’effacer.",
             "Solo se modificarán los campos marcados. Deja vacío un campo opcional para borrarlo.",
         ),
-        SettingsTab::Playback => lang.tr(
+        SettingsTab::Playback | SettingsTab::Restoration => lang.tr(
             "Checked settings apply to all selected tracks.",
             "Les réglages cochés s’appliquent à toutes les pistes sélectionnées.",
             "Los ajustes marcados se aplican a todos los temas seleccionados.",
@@ -437,7 +437,7 @@ pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
                 .child(ui::copy(&format!("{count} {summary}"), kit).key("bulk-track-count"))
                 .child(ui::copy(instruction, kit).wrap()),
         )
-        .child(settings_tabs(app, form.tab, |app, tab| form_mut(app).tab = tab))
+        .child(settings_tabs(app, form.tab, false, |app, tab| form_mut(app).tab = tab))
         .child(
             kit.scroll_bar(
                 col()
@@ -735,7 +735,17 @@ fn names_editor(app: &App, form: &BulkForm, field: Field, layers: &mut Vec<El>) 
                 .key(format!("{key}-replace")),
         )
         .child(ui::copy(hint, kit).wrap())
-        .child(names_field(app, kit, key, label, create, names, edit, layers))
+        .child(names_field(
+            app,
+            kit,
+            key,
+            label,
+            create,
+            names,
+            (field == Field::Tags).then_some("bulk-remove-tag"),
+            edit,
+            layers,
+        ))
         .into()
 }
 

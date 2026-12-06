@@ -88,6 +88,7 @@ pub struct AudioUi {
     pub(crate) repair: Repair,
     preview: Playback,
     preview_track: Option<PreviewTrack>,
+    preview_source: Option<PreviewSource>,
     preview_sequence: Option<PreviewSequence>,
     candidate_preview_error: Option<(PathBuf, String)>,
     status: Option<PlayerStatus>,
@@ -176,7 +177,16 @@ pub(crate) struct PreviewTrack {
     pub as_cortina: bool, // the broadcast entry marks this as a cortina
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewSource {
+    Track(PreviewTrack),
+    Broadcast(i64),
+    Playlist(i64),
+    Tanda(i64),
+}
+
 struct PreviewSequence {
+    source: PreviewSource,
     tracks: Vec<PreviewTrack>,
     current: Option<usize>,
     // Keep progressing past unavailable files without losing the position of the playing track.
@@ -242,13 +252,17 @@ impl AudioUi {
     ) {
         let action = match mode {
             PlaybackMode::Preview => {
+                let track = PreviewTrack {
+                    id: track.id,
+                    playlist_entry,
+                    as_cortina: false,
+                };
+                if self.toggle_preview_source(PreviewSource::Track(track)) {
+                    return;
+                }
                 self.preview_sequence = None;
                 FileAction::Preview {
-                    track: PreviewTrack {
-                        id: track.id,
-                        playlist_entry,
-                        as_cortina: false,
-                    },
+                    track,
                     sequence_index: None,
                 }
             }
@@ -263,19 +277,20 @@ impl AudioUi {
 
     fn find_track(&mut self, settings: &Settings, db: &Catalog, track: &Track, action: FileAction) {
         let credit = track.credit();
+        let title = track.display_title(settings.language());
         let label = if credit.is_empty() {
-            track.title.clone()
+            title
         } else {
-            format!("{} — {credit}", track.title)
+            format!("{title} — {credit}")
         };
-        if let Some(path) = &track.file_path {
+        if let Some(path) = track.playback_path() {
             self.use_file(action, label, path, settings);
             return;
         }
         if let Ok(versions) = library::music_versions(settings, db, track.id) {
             let files: Vec<_> = versions
                 .into_iter()
-                .filter_map(|id| db.find_track(id)?.file_path.clone())
+                .filter_map(|id| db.find_track(id)?.playback_path().map(Path::to_owned))
                 .collect();
             if !files.is_empty() {
                 self.use_files(action, label, files, settings);
@@ -517,7 +532,10 @@ impl AudioUi {
                 track,
                 sequence_index,
             } => {
-                if self.start_preview(track, title, path.to_owned(), settings) {
+                let source = sequence_index
+                    .and(self.preview_sequence.as_ref())
+                    .map_or(PreviewSource::Track(track), |sequence| sequence.source);
+                if self.start_preview(track, source, title, path.to_owned(), settings) {
                     if let (Some(sequence), Some(index)) =
                         (&mut self.preview_sequence, sequence_index)
                     {
@@ -585,13 +603,17 @@ impl AudioUi {
 
     pub(crate) fn play_preview(
         &mut self,
+        source: PreviewSource,
         track: PreviewTrack,
         title: String,
         path: PathBuf,
         settings: &Settings,
     ) {
+        if self.toggle_preview_source(source) {
+            return;
+        }
         self.preview_sequence = None;
-        self.start_preview(track, title, path, settings);
+        self.start_preview(track, source, title, path, settings);
     }
 
     fn toggle_candidate_preview(&mut self, path: &Path, settings: &Settings) {
@@ -626,6 +648,7 @@ impl AudioUi {
         ) {
             Ok(()) => {
                 self.preview_track = None;
+                self.preview_source = None;
                 if !matches!(
                     self.dialog,
                     Some(AudioDialog::Choose {
@@ -662,22 +685,28 @@ impl AudioUi {
 
     pub(crate) fn preview_sequence(
         &mut self,
+        source: PreviewSource,
         catalog: &Catalog,
         settings: &Settings,
         tracks: impl IntoIterator<Item = PreviewTrack>,
     ) {
+        if self.toggle_preview_source(source) {
+            return;
+        }
         let tracks: Vec<_> = tracks.into_iter().collect();
         if tracks.is_empty() {
             self.preview_sequence = None;
             return;
         }
         self.preview_sequence = Some(PreviewSequence {
+            source,
             tracks,
             current: None,
             next: 0,
         });
         self.preview.playing = None;
         self.preview_track = None;
+        self.preview_source = None;
         self.scrub_position = None;
         self.advance_preview(catalog, settings);
     }
@@ -742,11 +771,36 @@ impl AudioUi {
     fn start_preview(
         &mut self,
         track: PreviewTrack,
+        source: PreviewSource,
         title: String,
         path: PathBuf,
         settings: &Settings,
     ) -> bool {
         let lang = settings.language();
+        // A queued path can outlive a preference change (or a missing restoration).
+        // Resolve its owner, including a local file chosen for a discovery recording.
+        use rusqlite::OptionalExtension;
+        let version = settings.db.query_row(
+            "SELECT file_path, restored_file_path, prefer_restored OR ?3, original_restored,
+                    coalesce(title,''), coalesce(artist, '')
+             FROM tracks WHERE (restored_file_path IS NOT NULL OR original_restored)
+               AND (file_path=?1 OR restored_file_path=?1) ORDER BY id=?2 DESC, id LIMIT 1",
+            rusqlite::params![path.to_str(),track.id,settings.always_restored],
+            |r| Ok((r.get::<_,String>(0)?,crate::restoration::Version::from_row(r,1)?,
+                r.get::<_,String>(4)?,r.get::<_,String>(5)?))
+        ).optional();
+        let (path,title) = match version {
+            Ok(Some((original,version,mut name,artist))) => {
+                if version.restored() {name=format!("{name} · {}",crate::restoration::badge(lang));}
+                if !artist.is_empty() {name=format!("{name} — {artist}");}
+                (version.chosen().map(Path::to_owned).unwrap_or_else(||original.into()),name)
+            }
+            Ok(None) => (path,title),
+            Err(error) => {
+                self.notice(lang.tr("Preview unavailable","Préécoute indisponible","Escucha previa no disponible"),error.to_string());
+                return false;
+            }
+        };
         let result = settings
             .track_playback(track.id)
             .map_err(Into::into)
@@ -772,6 +826,7 @@ impl AudioUi {
             false
         } else {
             self.preview_track = Some(track);
+            self.preview_source = Some(source);
             self.scrub_position = None;
             true
         }
@@ -792,6 +847,11 @@ impl AudioUi {
     #[cfg(test)]
     pub(crate) fn set_preview_for_test(&mut self, track: PreviewTrack, playing: audio::Playing) {
         self.preview_track = Some(track);
+        self.preview_source = Some(
+            self.preview_sequence
+                .as_ref()
+                .map_or(PreviewSource::Track(track), |sequence| sequence.source),
+        );
         self.preview.playing = Some(playing);
         if let Some(sequence) = &mut self.preview_sequence {
             sequence.current = sequence
@@ -1059,6 +1119,25 @@ impl AudioUi {
                 );
                 body = body
                     .child(app.divider(kit, Divider::horizontal()))
+                    .child(Switch::new(settings.always_restored)
+                        .label(lang.tr("Always use restored tracks","Toujours prendre les morceaux restaurés","Usar siempre los temas restaurados"))
+                        .standard()
+                        .on_toggle(move |app: &mut App| {
+                            let Ok((catalog,settings)) = &mut app.catalog else {return};
+                            let enabled = !settings.always_restored;
+                            let result = (|| {
+                                let tx = settings.db.transaction()?;
+                                tx.execute("INSERT OR REPLACE INTO settings(key,value) VALUES ('always_restored',?1)", [enabled.to_string()])?;
+                                let tracks = crate::catalog::read_tracks(&tx,true)?;
+                                tx.commit()?;
+                                catalog.music_tracks = tracks;
+                                settings.always_restored = enabled;
+                                Ok::<_,rusqlite::Error>(())
+                            })();
+                            if let Err(e) = result {app.error=Some((lang.settings(),e.to_string()));return;}
+                            app.audio.broadcast.refresh(settings);
+                            app.tracks_imported();
+                        }).build(kit))
                     .child(listening_service_settings(app, settings, custom_url_draft.as_ref(), kit))
                     .child(app.divider(kit, Divider::horizontal()))
                     .child(broadcast_equalizer(app, settings));
@@ -1429,24 +1508,87 @@ impl AudioUi {
                 .build(kit),
             );
         }
+        if !status.failed && self.preview.using_preview_output_fallback {
+            body = body.child(
+                text(lang.tr(
+                    "Preview output disconnected. Using the system output.",
+                    "Sortie de préécoute déconnectée. La sortie système est utilisée.",
+                    "Salida de escucha desconectada. Se está usando la salida del sistema.",
+                ))
+                .font(kit.ty.ui)
+                .color(kit.c.text_muted)
+                .wrap(),
+            );
+        }
         Some(body.key("player-0"))
     }
 
-    pub(crate) fn toggle_preview(&mut self, settings: &Settings) -> bool {
-        let (Some(track), Some(playing)) = (self.preview_track, &self.preview.playing) else {
+    fn preview_source_player(&self, source: PreviewSource) -> Option<&rodio::Player> {
+        let current = self.preview_source?;
+        let matches = match source {
+            PreviewSource::Track(track) => {
+                !matches!(current, PreviewSource::Broadcast(_)) && self.preview_track == Some(track)
+            }
+            _ => current == source,
+        };
+        let player = &self.preview.playing.as_ref()?.player;
+        (matches && !player.empty() && !self.preview.output_failed()).then_some(player)
+    }
+
+    pub(crate) fn preview_action(
+        &self,
+        source: PreviewSource,
+        lang: Language,
+        label: &'static str,
+        help: &'static str,
+    ) -> (&'static Icon, &'static str, &'static str) {
+        if let Some(player) = self.preview_source_player(source) {
+            if player.is_paused() {
+                let resume = lang.tr(
+                    "Resume preview",
+                    "Reprendre la préécoute",
+                    "Reanudar la preescucha",
+                );
+                (&PLAY_ICON, resume, resume)
+            } else {
+                let pause = lang.tr(
+                    "Pause preview",
+                    "Mettre la préécoute en pause",
+                    "Pausar la preescucha",
+                );
+                (&PAUSE_ICON, pause, pause)
+            }
+        } else {
+            (&PLAY_ICON, label, help)
+        }
+    }
+
+    fn toggle_preview_source(&self, source: PreviewSource) -> bool {
+        let Some(player) = self.preview_source_player(source) else {
             return false;
         };
-        if playing.player.empty() || self.preview.output_failed() {
+        if player.is_paused() {
+            player.play();
+        } else {
+            player.pause();
+        }
+        true
+    }
+
+    pub(crate) fn toggle_preview(&mut self, settings: &Settings) -> bool {
+        let (Some(track), Some(source), Some(playing)) =
+            (self.preview_track, self.preview_source, &self.preview.playing)
+        else {
+            return false;
+        };
+        if !self.toggle_preview_source(source) {
             self.start_preview(
                 track,
+                source,
                 playing.title.clone(),
                 playing.path.clone(),
                 settings,
             );
-        } else if playing.player.is_paused() {
-            playing.player.play();
-        } else {
-            playing.player.pause();
         }
         true
     }
@@ -1524,6 +1666,7 @@ impl AudioUi {
     fn clear_preview_playback(&mut self) {
         self.preview = Playback::default();
         self.preview_track = None;
+        self.preview_source = None;
         self.status = None;
         self.scrub_position = None;
         self.preview_volume_open = false;

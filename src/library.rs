@@ -73,10 +73,11 @@ pub fn scan(
             report.skipped += 1;
             continue;
         };
+        let tags = audio::track_tags(entry.path());
         files.push((
             path.to_owned(),
-            audio::analyze_tempo(entry.path()),
-            audio::track_tags(entry.path()),
+            FileBpm::detect(entry.path(), tags.bpm),
+            tags,
             crate::library_repair::fingerprint(entry.path()),
         ));
     }
@@ -97,7 +98,15 @@ pub fn scan(
     .map(|(id, path)| (path, id))
     .collect();
 
-    for (file, tempo, tags, fingerprint) in files {
+    let restored_files = if catalog::has_track_column(&tx, "restored_file_path")? {
+        tx.prepare("SELECT restored_file_path FROM tracks WHERE restored_file_path IS NOT NULL")?
+            .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?
+    } else {HashSet::new()};
+    for (file, file_bpm, tags, fingerprint) in files {
+        if restored_files.contains(&file) {
+            report.existing += 1;
+            continue;
+        }
         let path = Path::new(&file);
         // A track can be deleted after discovery, while the scan waits for the database lock.
         if !path.is_file() {
@@ -106,7 +115,7 @@ pub fn scan(
         }
         let (stem, classification, recording) =
             credits.identify(path, Some(&directory), &[&tags], false);
-        let bpm = tempo.map(|tempo| tempo.bpm(credits.tempo_style(&classification)));
+        let bpm = file_bpm.map(|bpm| bpm.value(credits.tempo_style(&classification)));
         crate::library_repair::save_fingerprint(&tx, &file, fingerprint)?;
         if let Some(id) = existing_files.get(&file) {
             tx.prepare_cached(
@@ -135,19 +144,31 @@ pub(crate) struct BpmScanReport {
     pub skipped: usize,
 }
 
-enum FileBpm {
+pub(crate) enum FileBpm {
     Tagged(f64),
     Estimated(Tempo),
+}
+
+impl FileBpm {
+    pub(crate) fn detect(path: &Path, tagged: Option<f64>) -> Option<Self> {
+        tagged
+            .map(Self::Tagged)
+            .or_else(|| audio::analyze_tempo(path).map(Self::Estimated))
+    }
+
+    pub(crate) fn value(&self, style: TempoStyle) -> f64 {
+        match self {
+            Self::Tagged(bpm) => *bpm,
+            Self::Estimated(tempo) => tempo.bpm(style),
+        }
+    }
 }
 
 fn file_bpm(path: &Path) -> Option<FileBpm> {
     if !path.is_file() {
         return None;
     }
-    audio::track_tags(path)
-        .bpm
-        .map(FileBpm::Tagged)
-        .or_else(|| audio::analyze_tempo(path).map(FileBpm::Estimated))
+    FileBpm::detect(path, audio::track_tags(path).bpm)
 }
 
 pub(crate) fn reset_bpms(database: &Path) -> rusqlite::Result<()> {
@@ -219,15 +240,17 @@ pub(crate) fn scan_bpms(
     let updates: Vec<_> = tracks
         .iter()
         .filter_map(|(id, path, style, original_bpm)| {
-            let (bpm, tagged) = match &by_path[path.as_str()] {
-                Some(FileBpm::Tagged(bpm)) => (*bpm, true),
-                Some(FileBpm::Estimated(tempo)) => (tempo.bpm(*style), false),
-                None => {
-                    report.skipped += 1;
-                    return None;
-                }
+            let Some(bpm) = &by_path[path.as_str()] else {
+                report.skipped += 1;
+                return None;
             };
-            Some((id, path, original_bpm, bpm, tagged))
+            Some((
+                id,
+                path,
+                original_bpm,
+                bpm.value(*style),
+                matches!(bpm, FileBpm::Tagged(_)),
+            ))
         })
         .collect();
     if updates.is_empty() {
@@ -291,7 +314,8 @@ pub(crate) fn matching_music_versions<'a>(
             let recording = credits
                 .recordings
                 .find(stem, std::iter::once(track.title.as_str()), &hints)?;
-            audio::local_file_available(path).then_some((recording.id, track.id, path))
+            let playable = track.playback_path()?;
+            audio::local_file_available(playable).then_some((recording.id, track.id, playable))
         }))
 }
 
@@ -344,7 +368,7 @@ impl FileCredits {
     }
 
     // Unclassified tracks are saved as tangos unless they are cortinas.
-    fn tempo_style(&self, classification: &TrackClassification) -> TempoStyle {
+    pub(crate) fn tempo_style(&self, classification: &TrackClassification) -> TempoStyle {
         match classification.track_type {
             _ if classification.is_cortina => TempoStyle::Other,
             None => TempoStyle::Tango,
@@ -809,11 +833,11 @@ fn stored_file_stem(file: &str) -> Option<&str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{fs, io::Write};
 
-    fn write_click_track(mut wave: impl Write) {
+    pub(crate) fn write_click_track(mut wave: impl Write) {
         // Ten seconds of 8 kHz mono PCM with a click every half-second.
         wave.write_all(b"RIFF").unwrap();
         wave.write_all(&160_036_u32.to_le_bytes()).unwrap();

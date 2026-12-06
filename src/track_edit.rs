@@ -18,6 +18,7 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use std::path::{Path, PathBuf};
 
 pub(crate) mod bulk;
+pub(crate) mod restore;
 
 const ORCHESTRA_SELECT: &str = "music-track-orchestra";
 const TYPE_SELECT: &str = "music-track-type";
@@ -27,12 +28,17 @@ const DIALOG_WIDTH: f32 = 760.0;
 const FIELDS_HEIGHT: f32 = 500.0;
 const FIELDS_PADDING: f32 = 12.0;
 const WIDE_MENU_WIDTH: f32 = DIALOG_WIDTH - 2.0 * FIELDS_PADDING;
+const RESTORATION_ICON: rune::Icon = rune::Icon::svg(
+    "track-sound-restoration",
+    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3.3 18.2 11-11 3.5 3.5-11 11zM11.5 10l3.5 3.5M19 2v5m-2.5-2.5h5M7 3v4M5 5h4m10 11v4m-2-2h4"/></svg>"#,
+);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum SettingsTab {
     #[default]
     Information,
     Playback,
+    Restoration,
 }
 
 impl SettingsTab {
@@ -40,6 +46,7 @@ impl SettingsTab {
         match self {
             Self::Information => lang.tr("Information", "Informations", "Información"),
             Self::Playback => lang.tr("Playback", "Lecture", "Reproducción"),
+            Self::Restoration => lang.tr("Sound enhancement","Amélioration du son","Mejora del sonido"),
         }
     }
 }
@@ -47,6 +54,7 @@ impl SettingsTab {
 fn settings_tabs(
     app: &App,
     active: SettingsTab,
+    single: bool,
     select: impl Fn(&mut App, SettingsTab) + Copy + 'static,
 ) -> El {
     let lang = app.language();
@@ -63,13 +71,16 @@ fn settings_tabs(
         .children([
             (SettingsTab::Information, "track-tab-information"),
             (SettingsTab::Playback, "track-tab-playback"),
+            (SettingsTab::Restoration, "track-tab-restoration"),
         ]
         .into_iter()
+        .filter(|(tab,_)| single || *tab != SettingsTab::Restoration)
         .map(|(tab, key)| {
             let selected = active == tab;
             let icon = match tab {
                 SettingsTab::Information => &INFO_ICON,
                 SettingsTab::Playback => &track_audio_ui::EQUALIZER_ICON,
+                SettingsTab::Restoration => &RESTORATION_ICON,
             };
             Button::new(tab.label(lang))
                 .icon(icon)
@@ -222,6 +233,7 @@ pub(crate) struct TrackForm {
     original_color: Option<TrackColor>,
     original: Option<TrackInformation>,
     tab: SettingsTab,
+    restoration: restore::State,
     pub(crate) playback: PlaybackForm,
     error: Option<String>,
 }
@@ -244,7 +256,7 @@ impl TrackForm {
         let playback = PlaybackForm::read(settings, id)?;
         let (mut form, orchestra_id) = db.query_row(
             "SELECT t.title, t.date, ty.name, o.id, t.bpm, t.rating, t.artist, t.is_cortina,
-                    t.genre, t.comments, t.file_path, t.display_color
+                    t.genre, t.comments, t.file_path, t.display_color,t.restored_file_path,t.prefer_restored,t.original_restored
              FROM tracks t JOIN musical_types ty ON ty.id = t.musical_type_id
              LEFT JOIN orchestras o ON o.id = t.primary_orchestra_id
                 AND trim(o.name) != ?2 COLLATE NOCASE
@@ -285,6 +297,7 @@ impl TrackForm {
                     original_color: color,
                     original: None,
                     tab: SettingsTab::default(),
+                    restoration: restore::State::read(row)?,
                     playback,
                     error: None,
                 };
@@ -442,6 +455,7 @@ pub(crate) fn tags_field(
     app: &App,
     kit: &Kit,
     key: &'static str,
+    remove_key: &'static str,
     names: &Names,
     edit: fn(&mut App) -> Option<&mut Names>,
     layers: &mut Vec<El>,
@@ -458,6 +472,7 @@ pub(crate) fn tags_field(
             "Crear una nueva etiqueta",
         ),
         names,
+        Some(remove_key),
         edit,
         layers,
     )
@@ -470,6 +485,7 @@ fn names_field(
     label: &str,
     new_choice: &str,
     names: &Names,
+    remove_tag_key: Option<&'static str>,
     edit: fn(&mut App) -> Option<&mut Names>,
     layers: &mut Vec<El>,
 ) -> El {
@@ -480,34 +496,64 @@ fn names_field(
         "Choisir dans la liste",
         "Elegir de la lista",
     );
-    let remove = lang.tr("Remove", "Retirer", "Quitar");
     let options = std::iter::once(new_choice.into())
         .chain(choices.iter().cloned())
         .collect();
     let compact = key != SINGER_SELECT && key != TAG_SELECT;
-    let selected = col()
-        .gap(4.0)
-        .children(names.selected.iter().enumerate().map(|(index, name)| {
-            row()
-                .gap(8.0)
-                .items_center()
-                .child(ui::copy(name, kit).wrap().grow(1.0).min_w(0.0))
-                .child(
-                    Button::new(remove)
-                        .variant(ButtonVariant::Outline)
-                        .on_press(move |s: &mut App| {
-                            if let Some(names) = edit(s) {
-                                names.selected.remove(index);
-                            }
-                        })
-                        .build(kit)
-                        .key(format!("{key}-remove-{index}")),
-                )
-        }));
     col()
         .gap(4.0)
         .child(text(label).font(kit.ty.ui_medium).color(kit.c.text_base))
         .children((!names.selected.is_empty()).then(|| {
+            if let Some(remove_key) = remove_tag_key {
+                let remove = lang.tr("Remove a tag", "Retirer un tag", "Quitar una etiqueta");
+                let select = ui::select(
+                    app,
+                    remove_key,
+                    remove,
+                    names.selected.clone(),
+                    None,
+                    remove,
+                    move |s, index| {
+                        if let Some(names) = edit(s) {
+                            names.selected.remove(index);
+                        }
+                    },
+                );
+                return row()
+                    .key(format!("{key}-selected"))
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        ui::copy(names.selected.join(", "), kit)
+                            .wrap_anywhere()
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(select.build(kit, layers))
+                    .into();
+            }
+
+            let remove = lang.tr("Remove", "Retirer", "Quitar");
+            let selected = col()
+                .gap(4.0)
+                .children(names.selected.iter().enumerate().map(|(index, name)| {
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(ui::copy(name, kit).grow(1.0).min_w(0.0))
+                        .child(
+                            Button::new(remove)
+                                .variant(ButtonVariant::Outline)
+                                .on_press(move |s: &mut App| {
+                                    if let Some(names) = edit(s) {
+                                        names.selected.remove(index);
+                                    }
+                                })
+                                .build(kit)
+                                .key(format!("{key}-remove-{index}")),
+                        )
+                }));
             if compact {
                 kit.scroll_bar(
                     selected
@@ -670,6 +716,11 @@ fn close(app: &mut App) {
     app.music.track_form = None;
 }
 
+pub(crate) fn open_restoration(app: &mut App,id:i64) {
+    open(app,id);
+    if let Some(form)=&mut app.music.track_form { form.tab=SettingsTab::Restoration; }
+}
+
 pub(crate) fn open(app: &mut App, id: i64) {
     let Ok((_, settings)) = &app.catalog else {
         return;
@@ -814,7 +865,7 @@ pub(crate) fn write_audio_file(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let old_path = old_path.and_then(Path::to_str);
     let updated = db.execute(
-        "UPDATE tracks SET file_path = ?1
+        "UPDATE tracks SET file_path = ?1, restored_file_path=NULL, prefer_restored=0, original_restored=0
          WHERE id = ?2 AND is_user_track = 1 AND is_local = 1
            AND (file_path IS ?3 OR (?3 IS NULL AND trim(file_path) = ''))",
         params![new_path, id, old_path],
@@ -878,6 +929,9 @@ fn save(app: &mut App) {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let file_changed = replacement.is_some();
+        if !file_changed && form.restoration.prefer != form.restoration.saved_prefer {
+            tx.execute("UPDATE tracks SET prefer_restored=?1 WHERE id=?2", params![form.restoration.prefer,form.id])?;
+        }
         error_tab = SettingsTab::Playback;
         let times = form.playback.edited_times(lang)?;
         if times.is_some() || file_changed {
@@ -942,6 +996,7 @@ fn save(app: &mut App) {
     })();
     match result {
         Ok((tracks, file_changed, audio_saved)) => {
+            let form_version_changed = form.restoration.prefer != form.restoration.saved_prefer;
             catalog.music_tracks = tracks;
             if audio_saved {
                 let id = form.id;
@@ -958,7 +1013,7 @@ fn save(app: &mut App) {
                 app.audio.broadcast.refresh(settings);
             }
             close(app);
-            if file_changed {
+            if file_changed || form_version_changed {
                 app.tracks_imported();
             } else {
                 app.music.invalidate();
@@ -977,6 +1032,7 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
     let lang = app.language();
     let mut select_layers = Vec::new();
     let (scroll_key, fields) = match form.tab {
+        SettingsTab::Restoration => ("music-restoration-scroll", restore::fields(app,form)),
         SettingsTab::Information => ("music-track-form-scroll", information_fields(app, form, &mut select_layers)),
         SettingsTab::Playback => {
             let bpm = if optional(&form.bpm) == form.original_bpm.map(ui::format_bpm).as_deref() {
@@ -984,7 +1040,9 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
             } else {
                 parse_bpm(&form.bpm, lang).ok().flatten()
             };
-            ("music-track-playback-scroll", track_audio_ui::track_fields(app, &form.playback, optional(&form.title), bpm))
+            ("music-track-playback-scroll", track_audio_ui::track_fields(
+                app, &form.playback, optional(&form.title), bpm, restore::version_field(app,form),
+            ))
         }
     };
     let viewport = col()
@@ -997,13 +1055,15 @@ pub(crate) fn dialog(app: &App, form: &TrackForm, layers: &mut Vec<El>) {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(fields);
-    Dialog::new("music-track-edit", settings_label(lang))
+    let restored = app.catalog.as_ref().ok().and_then(|(db,_)|db.find_track(form.id)).is_some_and(|t|t.version.restored());
+    let heading = if restored {format!("{} · {}",settings_label(lang),crate::restoration::badge(lang))} else {settings_label(lang).into()};
+    Dialog::new("music-track-edit", heading)
         .open(true)
         .width(DIALOG_WIDTH)
         .fit()
         .close_label(lang.close())
         .on_close(close)
-        .child(settings_tabs(app, form.tab, |app, tab| {
+        .child(settings_tabs(app, form.tab, true, |app, tab| {
             if let Some(form) = &mut app.music.track_form {
                 form.tab = tab;
             }
@@ -1370,6 +1430,7 @@ fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) 
                 "Crear un nuevo cantante",
             ),
             &form.singers,
+            None,
             |s| Some(&mut s.music.track_form.as_mut()?.singers),
             select_layers,
         ))
@@ -1377,6 +1438,7 @@ fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) 
             app,
             kit,
             TAG_SELECT,
+            "music-track-remove-tag",
             &form.tags,
             |s| Some(&mut s.music.track_form.as_mut()?.tags),
             select_layers,

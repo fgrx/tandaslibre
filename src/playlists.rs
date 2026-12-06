@@ -2,7 +2,7 @@ use crate::{
     audio, broadcast,
     catalog::{self, Settings, Track},
     i18n::Language,
-    library::{self, FileCredits, TrackWriter},
+    library::{self, FileBpm, FileCredits, TrackWriter},
     playlist_import::{Import, TrackReference},
 };
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -62,6 +62,7 @@ pub(crate) enum Edit<'a> {
         playlist: i64,
         name: &'a str,
         description: Option<&'a str>,
+        folder: Option<FolderEdit<'a>>,
     },
     CreateFolder {
         name: &'a str,
@@ -93,6 +94,13 @@ pub(crate) enum Edit<'a> {
         playlist: i64,
         entries: &'a [PlaylistTrack],
     },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FolderEdit<'a> {
+    Root,
+    Existing(i64),
+    Create(&'a str),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -294,16 +302,7 @@ fn move_playlist(
             .map_or(order.len(), |i| i + 1)
     };
     if to.folder != from {
-        db.execute(
-            "DELETE FROM playlist_folder_playlists WHERE playlist_id = ?1",
-            [playlist],
-        )?;
-        if let Some(folder) = to.folder {
-            db.execute(
-                "INSERT INTO playlist_folder_playlists (folder_id, playlist_id) VALUES (?1, ?2)",
-                [folder, playlist],
-            )?;
-        }
+        set_playlist_folder(db, playlist, to.folder)?;
     }
     if current != index {
         order.insert(index, playlist);
@@ -313,6 +312,40 @@ fn move_playlist(
         }
     }
     Ok(())
+}
+
+fn set_playlist_folder(
+    db: &Connection,
+    playlist: i64,
+    folder: Option<i64>,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "DELETE FROM playlist_folder_playlists WHERE playlist_id = ?1",
+        [playlist],
+    )?;
+    if let Some(folder) = folder {
+        db.execute(
+            "INSERT INTO playlist_folder_playlists (folder_id, playlist_id) VALUES (?1, ?2)",
+            [folder, playlist],
+        )?;
+    }
+    Ok(())
+}
+
+fn create_folder(
+    db: &Connection,
+    name: &str,
+    is_cortina: bool,
+    parent: Option<i64>,
+) -> rusqlite::Result<i64> {
+    db.query_row(
+        "INSERT INTO playlist_folders (name, is_cortina, parent_id)
+         SELECT ?1, ?2, ?3 WHERE ?3 IS NULL OR EXISTS (
+             SELECT 1 FROM playlist_folders WHERE id = ?3 AND is_cortina = ?2
+         ) RETURNING id",
+        params![name, is_cortina, parent],
+        |row| row.get(0),
+    )
 }
 
 fn add_track(db: &Connection, playlist: i64, track: i64) -> rusqlite::Result<usize> {
@@ -459,8 +492,9 @@ pub(crate) struct MusicFile {
 pub(crate) fn music_files(db: &Connection) -> rusqlite::Result<HashMap<String, MusicFile>> {
     let mut tracks = HashMap::new();
     let mut select = db.prepare(
-        "SELECT id, file_path, is_local FROM tracks
-         WHERE is_user_track = 1 AND file_path IS NOT NULL ORDER BY is_local DESC, id",
+        "SELECT id, file_path, is_local FROM tracks WHERE is_user_track AND file_path IS NOT NULL
+         UNION ALL SELECT id, restored_file_path, is_local FROM tracks WHERE is_user_track AND restored_file_path IS NOT NULL
+         ORDER BY is_local DESC, id",
     )?;
     for row in select.query_map([], |row| {
         Ok((
@@ -541,6 +575,39 @@ fn file_key(path: &str) -> String {
         .unwrap_or_else(|| path.to_owned())
 }
 
+#[derive(Default)]
+pub(crate) struct ImportAudio {
+    tags: audio::TrackTags,
+    bpm: Option<FileBpm>,
+}
+
+pub(crate) fn analyze_import_audio(
+    db: &Connection,
+    imports: &[Import],
+) -> rusqlite::Result<HashMap<String, ImportAudio>> {
+    let existing = music_files(db)?;
+    let mut files = HashMap::new();
+    for entry in imports.iter().flat_map(|import| &import.tracks) {
+        let key = file_key(&entry.file);
+        if existing.contains_key(&key) {
+            continue;
+        }
+        files.entry(key).or_insert_with(|| {
+            let path = Path::new(&entry.file);
+            if !audio::local_file_available(path) {
+                return ImportAudio::default();
+            }
+            let tags = audio::track_tags(path);
+            let bpm = FileBpm::detect(
+                path,
+                entry.mixxx.as_ref().and_then(|meta| meta.bpm).or(tags.bpm),
+            );
+            ImportAudio { tags, bpm }
+        });
+    }
+    Ok(files)
+}
+
 struct StagedFile {
     original: PathBuf,
     directory: tempfile::TempDir,
@@ -577,16 +644,12 @@ fn insert_imported_track(
     directory: Option<&Path>,
     entry: &TrackReference,
     cortinas_only: bool,
+    audio: &ImportAudio,
 ) -> rusqlite::Result<i64> {
     let file = &entry.file;
     let path = Path::new(file);
-    let file_tags = if audio::local_file_available(path) {
-        audio::track_tags(path)
-    } else {
-        audio::TrackTags::default()
-    };
     let (stem, mut classification, _) =
-        credits.identify(path, directory, &[&entry.tags, &file_tags], cortinas_only);
+        credits.identify(path, directory, &[&entry.tags, &audio.tags], cortinas_only);
     classification.is_cortina =
         cortinas_only || entry.mixxx.as_ref().is_some_and(|meta| meta.is_cortina);
     let title = if entry.mixxx.is_some() {
@@ -594,13 +657,11 @@ fn insert_imported_track(
     } else {
         stem
     };
-    let id = writer.insert(
-        db,
-        file,
-        title,
-        classification,
-        entry.mixxx.as_ref().and_then(|meta| meta.bpm),
-    )?;
+    let bpm = entry.mixxx.as_ref().and_then(|meta| meta.bpm).or_else(|| {
+        let style = credits.tempo_style(&classification);
+        audio.bpm.as_ref().map(|bpm| bpm.value(style))
+    });
+    let id = writer.insert(db, file, title, classification, bpm)?;
     let Some(meta) = &entry.mixxx else {
         return Ok(id);
     };
@@ -661,13 +722,32 @@ impl Settings {
                 playlist,
                 name,
                 description,
+                folder,
             } => {
-                tx.execute(
+                let updated = tx.execute(
                     "UPDATE playlists SET name = ?2, description = ?3, updated_at = CURRENT_TIMESTAMP
                      WHERE id = ?1 AND is_system = 0
-                       AND (name IS NOT ?2 OR description IS NOT ?3)",
-                    params![playlist, name, description],
+                       AND (name IS NOT ?2 OR description IS NOT ?3 OR ?4)",
+                    params![playlist, name, description, folder.is_some()],
                 )?;
+                if let Some(folder) = folder {
+                    if updated == 0 {
+                        return Err(rusqlite::Error::QueryReturnedNoRows);
+                    }
+                    let destination = match folder {
+                        FolderEdit::Root => None,
+                        FolderEdit::Existing(id) => Some(id),
+                        FolderEdit::Create(name) => {
+                            let is_cortina = tx.query_row(
+                                "SELECT is_cortina FROM playlists WHERE id = ?1",
+                                [playlist],
+                                |row| row.get(0),
+                            )?;
+                            Some(create_folder(&tx, name, is_cortina, None)?)
+                        }
+                    };
+                    set_playlist_folder(&tx, playlist, destination)?;
+                }
                 None
             }
             Edit::CreateFolder {
@@ -675,16 +755,7 @@ impl Settings {
                 is_cortina,
                 parent,
             } => {
-                let inserted = tx.execute(
-                    "INSERT INTO playlist_folders (name, is_cortina, parent_id)
-                     SELECT ?1, ?2, ?3 WHERE ?3 IS NULL OR EXISTS (
-                         SELECT 1 FROM playlist_folders WHERE id = ?3 AND is_cortina = ?2
-                     )",
-                    params![name, is_cortina, parent],
-                )?;
-                if inserted == 0 {
-                    return Err(rusqlite::Error::QueryReturnedNoRows);
-                }
+                create_folder(&tx, name, is_cortina, parent)?;
                 None
             }
             Edit::RenameFolder { folder, name } => {
@@ -884,6 +955,7 @@ impl Settings {
         &mut self,
         imports: &[Import],
         cortinas_only: bool,
+        audio: &HashMap<String, ImportAudio>,
     ) -> rusqlite::Result<ImportedPlaylists> {
         let directory = self
             .music_directory()
@@ -911,6 +983,7 @@ impl Settings {
         let mut imported = Vec::with_capacity(imports.len());
         let mut writer = TrackWriter::default();
         let credits = FileCredits::load(&tx)?;
+        let unavailable = ImportAudio::default();
         {
             let mut link = tx.prepare(
                 "INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
@@ -942,6 +1015,7 @@ impl Settings {
                                 directory.as_deref(),
                                 entry,
                                 cortinas_only,
+                                audio.get(&key).unwrap_or(&unavailable),
                             )?;
                             tracks_by_file.insert(key, MusicFile { id, is_local: true });
                             id
@@ -1064,8 +1138,9 @@ mod tests {
              Piste sans indications.mp3\n",
         )
         .unwrap();
-        let import = crate::playlist_import::read(&playlist, Language::French).unwrap();
-        let result = settings.import_playlists(&[import], false).unwrap();
+        let imports = [crate::playlist_import::read(&playlist, Language::French).unwrap()];
+        let audio = analyze_import_audio(&settings.db, &imports).unwrap();
+        let result = settings.import_playlists(&imports, false, &audio).unwrap();
         let mut tracks = result.playlists.items[0].tracks.iter().map(|entry| {
             result
                 .tracks
@@ -1129,7 +1204,9 @@ mod tests {
                 .collect(),
             skipped: 0,
         };
-        let result = settings.import_playlists(&[import], true).unwrap();
+        let imports = [import];
+        let audio = analyze_import_audio(&settings.db, &imports).unwrap();
+        let result = settings.import_playlists(&imports, true, &audio).unwrap();
         let playlist = &result.playlists.items[0];
         assert!(playlist.is_cortina);
         let missing_tango = tango.to_str().unwrap();

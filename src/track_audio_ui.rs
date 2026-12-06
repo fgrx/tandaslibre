@@ -165,6 +165,7 @@ pub(crate) fn track_fields(
     form: &PlaybackForm,
     title: Option<&str>,
     bpm: Option<f64>,
+    version: Option<El>,
 ) -> El {
     let lang = app.language();
     let kit = &app.dialog_kit();
@@ -175,6 +176,7 @@ pub(crate) fn track_fields(
         .children(title.map(|title| {
             text(title).font(kit.ty.body_medium).color(kit.c.text_base).truncate()
         }))
+        .children(version)
         .child(ui::copy(lang.tr(
             "These settings are saved for Preview and Broadcast.",
             "Ces réglages sont sauvegardés pour la préécoute et la diffusion.",

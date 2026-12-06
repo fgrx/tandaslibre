@@ -2,7 +2,7 @@ use rune::{
     color::{hex, srgb_decode},
     Color, Shadow,
 };
-use rune_kit::{Hsv, Kit, PaletteFocus, PaletteSeed};
+use rune_kit::{CheckboxColors, Hsv, Kit, PaletteFocus, PaletteSeed};
 
 use crate::track_color::TrackColor;
 
@@ -322,6 +322,12 @@ impl Palette {
         let feedback = feedback_ink(c.text_base, surface);
         c.hover = feedback.alpha(0.06);
         c.pressed = feedback.alpha(0.10);
+        let checked_fill = c.text_accent;
+        kit.metrics.checkbox = Some(CheckboxColors {
+            fill: checked_fill,
+            border: checked_fill,
+            mark: readable_ink(Color::WHITE, checked_fill),
+        });
         kit
     }
 
@@ -463,6 +469,31 @@ mod tests {
             }
         }
         assert!(contrast(kit.c.submit_fg, kit.c.bg_icon_button_contrast) >= 4.5);
+    }
+
+    #[test]
+    fn checked_boxes_keep_a_visible_mark_on_track_backgrounds() {
+        for dark in [false, true] {
+            for (colors, background) in [
+                ("primary=#832783,text=#322263", "#dbe7fa"),
+                ("primary=#832783,text=#322263", "#832783"),
+                ("primary=#000000,text=#757575", "#777777"),
+            ] {
+                let palette = Palette::read(colors);
+                let (kit, _) = palette.build(dark);
+                for surface in [
+                    hex(background).unwrap(),
+                    palette.track_background(Role::OtherTrack, dark),
+                ] {
+                    let row = palette.on_surface(&kit, surface);
+                    let checked = row.metrics.checkbox.unwrap();
+                    let hovered = checked.fill.mix(row.c.hover.alpha(1.0), row.c.hover.a);
+                    assert!(contrast(checked.fill, surface) >= 4.5);
+                    assert!(contrast(checked.mark, checked.fill) >= 4.5);
+                    assert!(contrast(checked.mark, hovered) >= 3.0);
+                }
+            }
+        }
     }
 
     #[test]
