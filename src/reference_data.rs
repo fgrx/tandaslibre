@@ -1,4 +1,4 @@
-use crate::catalog::SHIPPED_DATABASE;
+use crate::catalog::{key, SHIPPED_DATABASE};
 use crate::library::{OTHER_TYPE, UNKNOWN_ORCHESTRA};
 use rusqlite::{params, Connection};
 
@@ -255,6 +255,58 @@ const ORCHESTRAS: &[&str] = &[
     "Adolfo BERÓN",
     UNKNOWN_ORCHESTRA,
 ];
+const MODERN_ORCHESTRAS: &[(&str, &[&str])] = &[
+    ("Astillero", &[]),
+    ("Bandonegro", &[]),
+    ("Color Tango", &[]),
+    ("Cuarteto SolTango", &["Sol Tango"]),
+    ("El Cachivache Quinteto", &["El Cachivache"]),
+    ("Hyperion Ensemble", &[]),
+    ("La Chicana", &[]),
+    ("La Juan D'Arienzo", &[]),
+    ("Los Herederos del Compás", &[]),
+    ("Los Mancifesta", &[]),
+    ("Los Reyes del Tango", &[]),
+    ("Los Solistas de D'Arienzo", &[]),
+    (
+        "Orquesta Escuela de Tango Emilio Balcarce",
+        &["Orquesta Escuela de Tango"],
+    ),
+    (
+        "Orquesta Gente de Tango",
+        &["Orquesta Gente de Tango Dir. Guillermo Durante"],
+    ),
+    ("Orquesta Rascasuelos", &[]),
+    ("Orquesta Típica Andariega", &[]),
+    ("Orquesta Típica Fernández Fierro", &[]),
+    ("Orquesta Típica Julián Peralta", &[]),
+    (
+        "Orquesta Típica Misteriosa Buenos Aires",
+        &[
+            "Típica Misterios Buenos Aires",
+            "Típica Misteriosa Buenos Aires",
+            "Misteriosa Buenos Aires",
+        ],
+    ),
+    ("Orquesta Típica Sans Souci", &["Sans Souci"]),
+    ("Otros Aires", &[]),
+    (
+        "Pablo Valle Sexteto",
+        &["Pablo Valle", "Sexteto Pablo Valle"],
+    ),
+    ("Quinteto Negro La Boca", &[]),
+    ("Romántica Milonguera", &["Orquesta Romántica Milonguera"]),
+    ("Sexteto Fantasma", &[]),
+    ("Sexteto Milonguero", &[]),
+    ("Sexteto Visceral", &[]),
+    ("Solo Tango Orquesta", &["Solo Tango"]),
+    ("Sonder Tango", &[]),
+    ("Tango Bardo", &[]),
+    ("Tango Lorca", &[]),
+    ("Tango Spleen", &["Tango Spleen Orquesta"]),
+    ("Típica Messiez", &["Orquesta Típica Messiez"]),
+];
+const ADDITIONAL_CLASSIC_ORCHESTRAS: &[&str] = &["Julio Pollero", "Juan Cambareri"];
 const TAGS: &[&str] = &[
     "romantic",
     "energetic",
@@ -314,24 +366,94 @@ pub(crate) fn migrate(db: &Connection) -> rusqlite::Result<()> {
                 mark.execute([name])?;
             }
         }
-        // Include key collisions so SQLite's REPLACE cannot implicitly delete a locked row.
-        let collision = format!(
-            "EXISTS (SELECT 1 FROM {table} WHERE is_builtin
-                     AND (id = NEW.id OR trim(name) = trim(NEW.name) COLLATE NOCASE))"
-        );
-        db.execute_batch(&format!(
-            "CREATE TRIGGER {table}_lock_insert BEFORE INSERT ON {table}
-             WHEN NEW.is_builtin OR {collision}
-             BEGIN SELECT RAISE(ABORT, 'Catalogue entry is locked'); END;
-             CREATE TRIGGER {table}_lock_update BEFORE UPDATE ON {table}
-             WHEN OLD.is_builtin OR NEW.is_builtin OR {collision}
-             BEGIN SELECT RAISE(ABORT, 'Catalogue entry is locked'); END;
-             CREATE TRIGGER {table}_lock_delete BEFORE DELETE ON {table}
-             WHEN OLD.is_builtin
-             BEGIN SELECT RAISE(ABORT, 'Catalogue entry is locked'); END;"
-        ))?;
+        install_lock_triggers(db, table)?;
+    }
+    if Kind::Orchestra.has_origin(db)? {
+        migrate_builtin_orchestras(db)?;
     }
     Ok(())
+}
+
+fn migrate_builtin_orchestras(db: &Connection) -> rusqlite::Result<()> {
+    let has_modern = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('orchestras') WHERE name = 'is_modern')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    let mut seeds = Vec::new();
+    if !has_modern {
+        db.execute_batch(
+            "ALTER TABLE orchestras ADD COLUMN is_modern INTEGER NOT NULL DEFAULT 0
+             CHECK (is_modern IN (0, 1));",
+        )?;
+        seeds.extend(
+            MODERN_ORCHESTRAS
+                .iter()
+                .map(|&(name, aliases)| (name, aliases, true)),
+        );
+    }
+    let mut already_builtin = db.prepare(
+        "SELECT EXISTS (SELECT 1 FROM orchestras WHERE name = ?1 AND is_builtin AND NOT is_modern)",
+    )?;
+    for &name in ADDITIONAL_CLASSIC_ORCHESTRAS {
+        if !already_builtin.query_row([name], |row| row.get::<_, bool>(0))? {
+            seeds.push((name, &[], false));
+        }
+    }
+    if seeds.is_empty() {
+        return Ok(());
+    }
+    // The catalogue migration runs in a transaction, including replacement of the locks.
+    db.execute_batch(
+        "DROP TRIGGER orchestras_lock_insert;
+         DROP TRIGGER orchestras_lock_update;
+         DROP TRIGGER orchestras_lock_delete;",
+    )?;
+    let existing = Kind::Orchestra.entries(db)?;
+    for (name, aliases, modern) in seeds {
+        let name_key = key(name);
+        let alias_keys: Vec<_> = aliases.iter().map(|alias| key(alias)).collect();
+        let matched = existing
+            .iter()
+            .find(|entry| entry.name == name)
+            .or_else(|| existing.iter().find(|entry| key(&entry.name) == name_key))
+            .or_else(|| {
+                existing
+                    .iter()
+                    .find(|entry| alias_keys.contains(&key(&entry.name)))
+            });
+        if let Some(entry) = matched {
+            db.execute(
+                "UPDATE orchestras SET name = ?1, is_builtin = 1, is_modern = ?2 WHERE id = ?3",
+                params![name, modern, entry.id],
+            )?;
+        } else {
+            db.execute(
+                "INSERT INTO orchestras (name, is_builtin, is_modern) VALUES (?1, 1, ?2)",
+                params![name, modern],
+            )?;
+        }
+    }
+    install_lock_triggers(db, Kind::Orchestra.table())
+}
+
+fn install_lock_triggers(db: &Connection, table: &str) -> rusqlite::Result<()> {
+    // Include key collisions so SQLite's REPLACE cannot implicitly delete a locked row.
+    let collision = format!(
+        "EXISTS (SELECT 1 FROM {table} WHERE is_builtin
+                 AND (id = NEW.id OR trim(name) = trim(NEW.name) COLLATE NOCASE))"
+    );
+    db.execute_batch(&format!(
+        "CREATE TRIGGER {table}_lock_insert BEFORE INSERT ON {table}
+         WHEN NEW.is_builtin OR {collision}
+         BEGIN SELECT RAISE(ABORT, 'Catalogue entry is locked'); END;
+         CREATE TRIGGER {table}_lock_update BEFORE UPDATE ON {table}
+         WHEN OLD.is_builtin OR NEW.is_builtin OR {collision}
+         BEGIN SELECT RAISE(ABORT, 'Catalogue entry is locked'); END;
+         CREATE TRIGGER {table}_lock_delete BEFORE DELETE ON {table}
+         WHEN OLD.is_builtin
+         BEGIN SELECT RAISE(ABORT, 'Catalogue entry is locked'); END;"
+    ))
 }
 
 #[cfg(test)]
@@ -359,7 +481,10 @@ mod tests {
         drop(original);
         let (_, settings) = catalog::open(&path).unwrap();
         for (kind, builtin_count) in [
-            (Kind::Orchestra, 40),
+            (
+                Kind::Orchestra,
+                40 + MODERN_ORCHESTRAS.len() + ADDITIONAL_CLASSIC_ORCHESTRAS.len(),
+            ),
             (Kind::Singer, 396),
             (Kind::Tag, 13),
             (Kind::MusicalType, 6),
@@ -392,6 +517,99 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|entry| { entry.id == 9000 && entry.name == "Renamed" && !entry.is_builtin }));
+        }
+    }
+
+    #[test]
+    fn modern_orchestras_upgrade_a_locked_catalogue_without_losing_track_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.sqlite");
+        std::fs::write(&path, SHIPPED_DATABASE).unwrap();
+        let db = catalog::connect(&path).unwrap();
+        db.execute_batch(
+            "ALTER TABLE orchestras ADD COLUMN is_builtin INTEGER NOT NULL DEFAULT 0;
+             UPDATE orchestras SET is_builtin = 1;
+             INSERT INTO orchestras (id, name) VALUES (9000, 'Tipica Misterios Buenos AIres');
+             INSERT INTO track_orchestras (track_id, orchestra_id) VALUES (1, 9000);",
+        )
+        .unwrap();
+        install_lock_triggers(&db, Kind::Orchestra.table()).unwrap();
+        drop(db);
+
+        for _ in 0..2 {
+            let (_, settings) = catalog::open(&path).unwrap();
+            let db = &settings.db;
+            let modern = db
+                .prepare("SELECT name FROM orchestras WHERE is_builtin AND is_modern ORDER BY name")
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let mut expected: Vec<_> = MODERN_ORCHESTRAS.iter().map(|(name, _)| *name).collect();
+            expected.sort_unstable();
+            assert_eq!(modern, expected);
+
+            let (name, tracks) = db
+                .query_row(
+                    "SELECT name, (SELECT count(*) FROM track_orchestras WHERE orchestra_id = o.id)
+                     FROM orchestras o WHERE id = 9000",
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .unwrap();
+            assert_eq!(name, "Orquesta Típica Misteriosa Buenos Aires");
+            assert_eq!(tracks, 1);
+            assert!(db
+                .execute("UPDATE orchestras SET is_modern = 0 WHERE id = 9000", [])
+                .is_err());
+            assert!(!db
+                .query_row("SELECT is_modern FROM orchestras WHERE id = 1", [], |row| {
+                    row.get::<_, bool>(0)
+                })
+                .unwrap());
+        }
+    }
+
+    #[test]
+    fn adds_classic_orchestras_to_a_catalogue_with_modern_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalogue.sqlite");
+        std::fs::write(&path, SHIPPED_DATABASE).unwrap();
+        let db = catalog::connect(&path).unwrap();
+        db.execute_batch(
+            "ALTER TABLE orchestras ADD COLUMN is_builtin INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE orchestras ADD COLUMN is_modern INTEGER NOT NULL DEFAULT 0;
+             INSERT INTO orchestras (id, name, is_builtin, is_modern) VALUES
+                 (9000, 'juan cambareri', 0, 0), (9001, 'Bandonegro', 1, 1);
+             INSERT INTO track_orchestras (track_id, orchestra_id) VALUES (1, 9000);",
+        )
+        .unwrap();
+        install_lock_triggers(&db, Kind::Orchestra.table()).unwrap();
+        drop(db);
+
+        for _ in 0..2 {
+            let (_, settings) = catalog::open(&path).unwrap();
+            let db = &settings.db;
+            let flags = |name| {
+                db.query_row(
+                    "SELECT id, is_builtin, is_modern FROM orchestras WHERE name = ?1",
+                    [name],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, bool>(1)?,
+                            row.get::<_, bool>(2)?,
+                        ))
+                    },
+                )
+                .unwrap()
+            };
+            assert_eq!(flags("Juan Cambareri"), (9000, true, false));
+            let (_, builtin, modern) = flags("Julio Pollero");
+            assert!(builtin && !modern);
+            assert_eq!(flags("Bandonegro"), (9001, true, true));
+            assert_eq!(Kind::Orchestra.usage(db, 9000).unwrap().tracks, 1);
         }
     }
 

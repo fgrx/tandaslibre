@@ -27,6 +27,8 @@ use std::{
 };
 
 const PORTRAITS: &[(i64, &[u8])] = include!("../assets/portraits.rs");
+const MODERN_PORTRAITS: &[(&str, &[u8])] = include!("../assets/modern-orchestras/portraits.rs");
+const BANDONEON: &[u8] = include_bytes!("../assets/modern-orchestras/bandoneon.jpg");
 const CREDITS: &str = include_str!("../assets/credits.tsv");
 const RESULTS: &str = "results-scroll";
 pub(crate) const TAB_CONTENT_INSET: f32 = 16.0;
@@ -296,6 +298,8 @@ pub struct App {
     pub(crate) track_import: Option<track_import::State>,
     logo: Option<Image>,
     portraits: HashMap<i64, Image>,
+    modern_portraits: HashMap<&'static str, Image>,
+    bandoneon: Option<Image>,
     query: TextEdit,
     filters: TrackFilters,
     discovery_advanced: bool,
@@ -391,6 +395,8 @@ impl App {
             track_import: None,
             logo: None,
             portraits: HashMap::new(),
+            modern_portraits: HashMap::new(),
+            bandoneon: None,
             query: TextEdit::default(),
             filters: TrackFilters {
                 bounds: Some(years),
@@ -440,6 +446,11 @@ impl App {
             .iter()
             .map(|&(id, bytes)| (id, cache.load(bytes)))
             .collect();
+        self.modern_portraits = MODERN_PORTRAITS
+            .iter()
+            .map(|&(name, bytes)| (name, cache.load(bytes)))
+            .collect();
+        self.bandoneon = Some(cache.load(BANDONEON));
     }
 
     pub(crate) fn language(&self) -> Language {
@@ -1334,7 +1345,8 @@ pub(crate) fn search_bar(
 fn gallery(app: &App, db: &Catalog, cx: &Cx<App>) -> El {
     let kit = &app.kit;
     let lang = app.language();
-    let orchestras = db.orchestras.len();
+    let visible_orchestras = db.orchestras.iter().filter(|o| o.count > 0);
+    let orchestras = visible_orchestras.clone().count();
     let tracks = db.tracks.len();
     let orchestra_unit = if orchestras == 1 {
         lang.tr("orchestra", "orchestre", "orquesta")
@@ -1347,9 +1359,7 @@ fn gallery(app: &App, db: &Catalog, cx: &Cx<App>) -> El {
     let columns = ((available + 12.0) / 194.0).floor().max(1.0);
     let width = ((available + 12.0) / columns - 12.0).floor();
     let cards = row().w_full().flex_wrap().gap(12.0).items_start().children(
-        db.orchestras
-            .iter()
-            .map(|o| orchestra_card(app, o).w(width)),
+        visible_orchestras.map(|o| orchestra_card(app, o).w(width)),
     );
     let viewport = col()
         .w_full()
@@ -1405,11 +1415,15 @@ fn orchestra_card(app: &App, orchestra: &Orchestra) -> El {
         .radius(PORTRAIT_SIZE / 2.0)
         .center()
         .a11y_hidden();
-    let photo = if let Some(image) = app
-        .portraits
-        .get(&id)
-        .filter(|image| image.error().is_none())
-    {
+    let image = if orchestra.is_modern {
+        app.modern_portraits
+            .get(orchestra.name.as_str())
+            .filter(|image| image.error().is_none())
+            .or(app.bandoneon.as_ref())
+    } else {
+        app.portraits.get(&id)
+    };
+    let photo = if let Some(image) = image.filter(|image| image.error().is_none()) {
         let image_size = PORTRAIT_SIZE - 2.0 * PORTRAIT_BORDER;
         portrait.border(PORTRAIT_BORDER, kit.c.bg_accent).child(
             el().size(image_size, image_size)
@@ -2852,6 +2866,18 @@ mod tests {
         assert!(tab_positions.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(rt.state.active_tab, Tab::Music);
         click(&mut rt, "t-database");
+        let empty_orchestra = rt
+            .state
+            .catalog
+            .as_ref()
+            .unwrap()
+            .0
+            .orchestras
+            .iter()
+            .find(|o| o.name == "Bandonegro" && o.count == 0)
+            .unwrap()
+            .id;
+        assert!(rt.find(&format!("orchestra-{empty_orchestra}")).is_none());
         rt.update(|_, tx| tx.scroll_to_bottom_instant("gallery-scroll"));
         rt.frame(0.3);
         let gallery_offset = |rt: &rune::Runtime<App>| {

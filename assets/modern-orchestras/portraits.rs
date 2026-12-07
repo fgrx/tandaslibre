@@ -1,0 +1,15 @@
+&[
+    ("Astillero", include_bytes!("astillero.jpg")),
+    ("Color Tango", include_bytes!("color-tango.jpg")),
+    ("Cuarteto SolTango", include_bytes!("cuarteto-soltango.jpg")),
+    ("El Cachivache Quinteto", include_bytes!("el-cachivache-quinteto.jpg")),
+    ("La Chicana", include_bytes!("la-chicana.jpg")),
+    ("Los Reyes del Tango", include_bytes!("los-reyes-del-tango.jpg")),
+    ("Orquesta Rascasuelos", include_bytes!("orquesta-rascasuelos.jpg")),
+    ("Orquesta Típica Andariega", include_bytes!("orquesta-tipica-andariega.jpg")),
+    ("Orquesta Típica Fernández Fierro", include_bytes!("fernandez-fierro.jpg")),
+    ("Orquesta Típica Julián Peralta", include_bytes!("orquesta-tipica-julian-peralta.jpg")),
+    ("Otros Aires", include_bytes!("otros-aires.jpg")),
+    ("Sexteto Fantasma", include_bytes!("sexteto-fantasma.jpg")),
+    ("Sexteto Milonguero", include_bytes!("sexteto-milonguero.jpg")),
+]

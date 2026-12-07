@@ -16,6 +16,7 @@ pub struct Orchestra {
     pub id: i64,
     pub name: String,
     pub count: usize,
+    pub is_modern: bool,
 }
 
 pub struct Track {
@@ -1145,11 +1146,12 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
 pub(crate) fn read(db: &Connection) -> rusqlite::Result<Catalog> {
     let mut orchestras = db
         .prepare(
-            "SELECT o.id,o.name FROM orchestras o
-             WHERE trim(o.name) != ?1 COLLATE NOCASE AND (o.ranking IS NOT NULL OR EXISTS (
-                 SELECT 1 FROM track_orchestras link JOIN tracks t ON t.id = link.track_id
-                 WHERE link.orchestra_id = o.id AND t.is_user_track = 0 AND t.is_cortina = 0
-             ))
+            "SELECT o.id,o.name,o.is_modern FROM orchestras o
+             WHERE trim(o.name) != ?1 COLLATE NOCASE
+               AND (o.is_modern OR o.ranking IS NOT NULL OR EXISTS (
+                   SELECT 1 FROM track_orchestras link JOIN tracks t ON t.id = link.track_id
+                   WHERE link.orchestra_id = o.id AND t.is_user_track = 0 AND t.is_cortina = 0
+               ))
              ORDER BY ranking NULLS LAST,name COLLATE NOCASE,id",
         )?
         .query_map([crate::library::UNKNOWN_ORCHESTRA], |r| {
@@ -1157,6 +1159,7 @@ pub(crate) fn read(db: &Connection) -> rusqlite::Result<Catalog> {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 count: 0,
+                is_modern: r.get(2)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1456,12 +1459,17 @@ mod tests {
 
     #[test]
     fn opens_bundled_catalog_without_losing_associations() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tangodb.sqlite");
-        let connection =
-            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let db = read(&connection).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalogue.sqlite");
+        fs::write(&path, SHIPPED_DATABASE).unwrap();
+        let (db, settings) = open(&path).unwrap();
         assert!(!db.tracks.is_empty());
-        let rankings = connection
+        assert!(db
+            .orchestras
+            .iter()
+            .any(|o| o.name == "Bandonegro" && o.count == 0));
+        let rankings = settings
+            .db
             .prepare("SELECT id, coalesce(ranking, 6) FROM orchestras")
             .unwrap()
             .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, u8>(1)?)))
@@ -1535,7 +1543,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalogue.sqlite");
         fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
-        let connection = Connection::open(&path).unwrap();
+        let mut connection = Connection::open(&path).unwrap();
+        migrate(&mut connection).unwrap();
         let original = read(&connection).unwrap();
         let id = connection
             .query_row("SELECT min(id) FROM tracks", [], |row| row.get::<_, i64>(0))
