@@ -138,6 +138,13 @@ pub(crate) fn poll(app: &mut App, tx: &mut Tx) -> bool {
 }
 fn start(app: &mut App, task: Task) {
     let lang = app.language();
+    let ai = app
+        .catalog
+        .as_ref()
+        .is_ok_and(|(_, settings)| settings.local_ai() == Some(true));
+    if matches!(task, Task::Install) && !ai {
+        return;
+    }
     let Some(form) = &mut app.music.track_form else {
         return;
     };
@@ -158,7 +165,7 @@ fn start(app: &mut App, task: Task) {
     std::thread::spawn(move || {
         let result = match task {
             Task::Diagnose => media::inspect(&path)
-                .and_then(|track| diagnostic::analyze(&track, models::installed(), lang, |_| {}))
+                .and_then(|track| diagnostic::analyze(&track, ai && models::installed(), lang, |_| {}))
                 .map(Outcome::Analysis),
             Task::Install => models::install(|_| {}).map(|()| Outcome::Installed),
             Task::Render => restoration::render(&path, settings).map(Outcome::Render),
@@ -215,7 +222,7 @@ pub(super) fn version_field(app: &App, form: &TrackForm) -> Option<El> {
     Some(field.into())
 }
 
-pub(super) fn fields(app: &App, form: &TrackForm) -> El {
+pub(super) fn fields(app: &App, form: &TrackForm, cx: &rune::Cx<App>) -> El {
     let kit = &app.dialog_kit();
     let lang = app.language();
     let state = &form.restoration;
@@ -238,7 +245,7 @@ pub(super) fn fields(app: &App, form: &TrackForm) -> El {
     let Some(render) = &state.render else {
         return fields.child(controls::settings(app, state)).into();
     };
-    fields = fields.child(player::view(app, state)).child(
+    fields = fields.child(player::view(app, state, cx)).child(
         ui::action(lang.tr(
             "Back to settings",
             "Retour aux réglages",
@@ -497,6 +504,7 @@ fn publish(app: &mut App, destination: Option<PathBuf>) {
             form.error = None;
             app.audio.broadcast.refresh(settings);
             app.tracks_imported();
+            app.notify_tracks_saved(1);
         }
         Err(e) => form.error = Some(e.to_string()),
     }
@@ -604,7 +612,21 @@ mod tests {
             app.music.track_form.as_mut().unwrap().restoration.render = Some(render);
         };
         prepare(&mut app);
-        publish(&mut app, Some(copy.clone()));
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || app)
+            .headless_runtime((640., 480.), rune::Env::default());
+        runtime.frame(0.);
+        runtime.frame(0.3);
+        let ([viewport_x, _, viewport_width, _], _) =
+            runtime.presented("music-restoration-scroll").unwrap();
+        let ([wave_x, _, wave_width, _], _) = runtime.presented("restoration-waveform").unwrap();
+        let ([seek_x, _, seek_width, _], _) = runtime.presented("restoration-position").unwrap();
+        assert!((wave_x - viewport_x - FIELDS_PADDING).abs() <= 1.0);
+        assert!((wave_width - (viewport_width - 2.0 * FIELDS_PADDING)).abs() <= 1.0);
+        assert!((seek_x - wave_x).abs() <= 1.0 && (seek_width - wave_width).abs() <= 1.0);
+
+        let app = &mut runtime.state;
+        publish(app, Some(copy.clone()));
         assert_eq!(fs::read(&source).unwrap(), wav);
         assert!(crate::audio::track_duration(&copy).is_some());
         let track = app.catalog.as_ref().unwrap().0.find_track(1).unwrap();
@@ -637,12 +659,12 @@ mod tests {
             app.audio.broadcast.entries[0].path.as_deref(),
             Some(source.as_path())
         );
-        prepare(&mut app);
+        prepare(app);
         let wav_copy = work.path().join("Tango - restored.wav");
-        publish(&mut app, Some(wav_copy.clone()));
+        publish(app, Some(wav_copy.clone()));
         assert!(fs::read(&wav_copy).unwrap().starts_with(b"RIFF"));
-        prepare(&mut app);
-        publish(&mut app, None);
+        prepare(app);
+        publish(app, None);
         let (catalog, _) = catalog::open(&database).unwrap();
         let track = catalog.find_track(1).unwrap();
         assert!(track.version.replaced && track.version.copy.is_none());

@@ -1,20 +1,33 @@
-use super::{error_label, TandaEditor, TandaForm};
+use super::{
+    error_label,
+    track_matching::{is_modern, same_era, tempo, TrackProfile},
+    TandaEditor, TandaForm,
+};
 use crate::{
     appearance::Role,
-    catalog::{instrumental_label, Catalog, Track},
+    catalog::{instrumental_label, search_words, Catalog, Track},
     i18n::Language,
     library::UNKNOWN_ORCHESTRA,
     ui::{self, App},
 };
-use rune::{col, row, El, ScrollSpec, TextEdit};
+use rune::{col, row, text, El, GrowthSpec, ScrollSpec, TextEdit};
 use rune_kit::{ButtonVariant, Dialog, SelectAppearance, TextInput};
 use std::{
+    borrow::Cow,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
+    rc::Rc,
 };
 
 const MIN_TRACKS: usize = 3;
 const MAX_TRACKS: usize = 10;
+const SEARCH_ROW_HEIGHT: f32 = 48.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GenerationMode {
+    Criteria,
+    Track,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Voice<S> {
@@ -23,11 +36,15 @@ enum Voice<S> {
 }
 
 pub(crate) struct GenerationForm {
+    mode: GenerationMode,
+    query: TextEdit,
+    track_id: Option<i64>,
     musical_type: Option<String>,
     orchestra: Option<i64>,
     voice: Option<Voice<String>>,
     year: TextEdit,
     count: usize,
+    seed: u64,
 }
 
 impl GenerationForm {
@@ -44,11 +61,39 @@ impl GenerationForm {
         }
     }
 
-    fn candidates<'a>(&'a self, catalog: &'a Catalog) -> impl Iterator<Item = &'a Track> + 'a {
+    fn reference<'a>(&self, catalog: &'a Catalog) -> Option<&'a Track> {
+        let id = self.track_id?;
+        library_tracks(catalog).find(|track| track.id == id)
+    }
+
+    fn candidates<'a>(
+        &'a self,
+        catalog: &'a Catalog,
+        reference: Option<&'a Track>,
+    ) -> impl Iterator<Item = &'a Track> + 'a {
+        let (musical_type, orchestra) = match self.mode {
+            GenerationMode::Criteria => (self.musical_type.as_deref(), self.orchestra),
+            GenerationMode::Track => (
+                reference.map(|track| track.track_type.as_str()),
+                reference.map(|track| track.primary_orchestra_id),
+            ),
+        };
         library_tracks(catalog).filter(move |track| {
-            self.musical_type.as_deref() == Some(track.track_type.as_str())
-                && self.orchestra == Some(track.primary_orchestra_id)
+            orchestra.is_some() && musical_type == Some(track.track_type.as_str())
         })
+    }
+
+    fn source<'a>(&'a self, reference: Option<&'a Track>) -> Option<Source<'a>> {
+        match self.mode {
+            GenerationMode::Criteria => {
+                let voice = match self.voice.as_ref()? {
+                    Voice::Instrumental => Voice::Instrumental,
+                    Voice::Singer(singer) => Voice::Singer(singer.as_str()),
+                };
+                Some(Source::Criteria(self.year().ok()?, voice))
+            }
+            GenerationMode::Track => reference.map(Source::Track),
+        }
     }
 }
 
@@ -60,11 +105,15 @@ pub(super) fn open(app: &mut App) {
     app.music.tanda_create_menu = false;
     app.open_select = None;
     app.music.tanda_generation = Some(GenerationForm {
+        mode: GenerationMode::Criteria,
+        query: TextEdit::default(),
+        track_id: None,
         musical_type: None,
         orchestra: None,
         voice: None,
         year: TextEdit::default(),
         count: 4,
+        seed: fastrand::u64(..),
     });
 }
 
@@ -73,11 +122,12 @@ fn close(app: &mut App) {
     app.open_select = None;
 }
 
+fn eligible(track: &Track) -> bool {
+    !track.is_cortina && !track.primary.eq_ignore_ascii_case(UNKNOWN_ORCHESTRA)
+}
+
 fn library_tracks(catalog: &Catalog) -> impl Iterator<Item = &Track> {
-    catalog
-        .music_tracks
-        .iter()
-        .filter(|track| !track.is_cortina && !track.primary.eq_ignore_ascii_case(UNKNOWN_ORCHESTRA))
+    catalog.music_tracks.iter().filter(|track| eligible(track))
 }
 
 fn voices(track: &Track) -> impl Iterator<Item = Voice<&str>> {
@@ -98,7 +148,11 @@ fn rating_order(track: &Track) -> (Reverse<Option<u8>>, i64) {
     (Reverse(track.rating), track.id)
 }
 
-fn reference_track<'a>(ranked: &[&'a Track], preferred: Voice<&str>) -> &'a Track {
+fn reference_track<'a>(
+    ranked: &[&'a Track],
+    preferred: impl Fn(&Track) -> bool,
+    seed: u64,
+) -> &'a Track {
     let has_dates = ranked.iter().any(|track| track.year.is_some());
     let eligible = || {
         ranked
@@ -109,20 +163,21 @@ fn reference_track<'a>(ranked: &[&'a Track], preferred: Voice<&str>) -> &'a Trac
     let best_rating = eligible().next().unwrap().rating;
     let minimum_rating = best_rating.map(|rating| rating.min(4));
     let well_rated = || eligible().filter(|track| track.rating >= minimum_rating);
-    let matching = well_rated().filter(|track| voices(track).any(|voice| voice == preferred));
-    fastrand::choose_multiple(matching, 1)
+    let matching = well_rated().filter(|track| preferred(track));
+    let mut rng = fastrand::Rng::with_seed(seed);
+    rng.choose_multiple(matching, 1)
         .pop()
-        .unwrap_or_else(|| fastrand::choose_multiple(well_rated(), 1).pop().unwrap())
+        .unwrap_or_else(|| rng.choose_multiple(well_rated(), 1).pop().unwrap())
 }
 
 fn take_tracks<'a>(
     mut candidates: Vec<&'a Track>,
     count: usize,
-    preferred: Voice<&str>,
+    preferred: impl Fn(&Track) -> bool,
     fallback: &mut Option<Voice<&'a str>>,
     selected: &mut Vec<&'a Track>,
 ) {
-    let matching = candidates.extract_if(.., |track| voices(track).any(|voice| voice == preferred));
+    let matching = candidates.extract_if(.., |track| preferred(track));
     selected.extend(matching.take(count - selected.len()));
     while selected.len() < count && !candidates.is_empty() {
         let mut by_voice = BTreeMap::<_, Vec<_>>::new();
@@ -148,62 +203,159 @@ fn take_tracks<'a>(
     }
 }
 
-fn generate(
-    mut candidates: Vec<&Track>,
+enum Source<'a> {
+    Criteria(Option<i32>, Voice<&'a str>),
+    Track(&'a Track),
+}
+
+fn take_historical<'a>(
+    candidates: Vec<&'a Track>,
     count: usize,
-    reference_year: Option<i32>,
-    preferred: Voice<&str>,
-) -> Vec<i64> {
-    candidates.sort_by_key(|track| rating_order(track));
-    let mut selected = Vec::with_capacity(count);
+    year: Option<i32>,
+    preferred: impl Fn(&Track) -> bool,
+    selected: &mut Vec<&'a Track>,
+) {
     let mut fallback = None;
-    let period_center = match reference_year {
-        Some(year) => Some(year).filter(|year| *year < 1960),
-        None => {
-            let reference = reference_track(&candidates, preferred);
-            candidates.retain(|track| track.id != reference.id);
-            selected.push(reference);
-            reference.year
-        }
-    };
-    if let Some(year) = period_center {
+    if let Some(year) = year {
         let distance = |track: &Track| track.year.map_or(u32::MAX, |date| date.abs_diff(year));
         let (nearby, mut outside): (Vec<_>, Vec<_>) = candidates
             .into_iter()
             .partition(|track| distance(track) <= 2);
-        take_tracks(nearby, count, preferred, &mut fallback, &mut selected);
+        take_tracks(nearby, count, &preferred, &mut fallback, selected);
         let remaining = count - selected.len();
         if remaining > 0 {
             // Widen only as far as necessary, keeping all choices at the boundary.
             let mut distances: Vec<_> = outside.iter().map(|track| distance(track)).collect();
             let (_, limit, _) = distances.select_nth_unstable(remaining - 1);
             outside.retain(|track| distance(track) <= *limit);
-            take_tracks(outside, count, preferred, &mut fallback, &mut selected);
+            take_tracks(outside, count, preferred, &mut fallback, selected);
         }
     } else {
-        take_tracks(candidates, count, preferred, &mut fallback, &mut selected);
+        take_tracks(candidates, count, preferred, &mut fallback, selected);
     }
+}
+
+fn take_ranked<'a>(
+    candidates: impl Iterator<Item = &'a Track>,
+    count: usize,
+    profile: TrackProfile,
+    preferred: impl Fn(&Track) -> bool,
+    selected: &mut Vec<&'a Track>,
+) {
+    let remaining = count - selected.len();
+    if remaining == 0 {
+        return;
+    }
+    let mut ranked: Vec<_> = candidates
+        .map(|track| (profile.fit(track), preferred(track), track))
+        .collect();
+    ranked.sort_unstable_by(
+        |(left_fit, left_voice, left), (right_fit, right_voice, right)| {
+            right_fit
+                .compare(left_fit)
+                .then_with(|| right_voice.cmp(left_voice))
+                .then_with(|| rating_order(left).cmp(&rating_order(right)))
+        },
+    );
+    selected.extend(
+        ranked
+            .into_iter()
+            .take(remaining)
+            .map(|(_, _, track)| track),
+    );
+}
+
+fn generate(
+    candidates: Vec<&Track>,
+    orchestra: i64,
+    count: usize,
+    source: Source<'_>,
+    seed: u64,
+) -> Vec<i64> {
+    let (mut same_orchestra, other_orchestras): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|track| track.primary_orchestra_id == orchestra);
+    if same_orchestra.is_empty() {
+        return Vec::new();
+    }
+    same_orchestra.sort_by_key(|track| rating_order(track));
+    let preferred = |track: &Track| match source {
+        Source::Criteria(_, voice) => voices(track).any(|profile| profile == voice),
+        Source::Track(reference) => {
+            voices(track).any(|profile| voices(reference).any(|v| v == profile))
+        }
+    };
+    let (reference, year) = match source {
+        Source::Track(track) => (Some(track), track.year),
+        Source::Criteria(None, _) => {
+            let track = reference_track(&same_orchestra, preferred, seed);
+            (Some(track), track.year)
+        }
+        Source::Criteria(Some(year), _) => (None, Some(year)),
+    };
+    let bpm = reference.and_then(tempo).or_else(|| {
+        let year = year.filter(|&year| is_modern(Some(year)))?;
+        same_orchestra
+            .iter()
+            .filter_map(|&track| Some((track.year?, tempo(track)?, track)))
+            .filter(|&(date, _, _)| is_modern(Some(date)))
+            .min_by_key(|&(date, _, track)| (date.abs_diff(year), !preferred(track)))
+            .map(|(_, bpm, _)| bpm)
+    });
+    let profile = TrackProfile {
+        year,
+        instrumental: match source {
+            Source::Track(track) => track.is_instrumental(),
+            Source::Criteria(_, voice) => voice == Voice::Instrumental,
+        },
+        bpm,
+    };
+    let mut selected = Vec::with_capacity(count);
+    let same_orchestra_count = count.min(same_orchestra.len());
+    if let Some(reference) = reference {
+        same_orchestra.retain(|track| track.id != reference.id);
+        selected.push(reference);
+    }
+    if is_modern(year) {
+        take_ranked(
+            same_orchestra.into_iter(),
+            same_orchestra_count,
+            profile,
+            preferred,
+            &mut selected,
+        );
+    } else {
+        take_historical(
+            same_orchestra,
+            same_orchestra_count,
+            year,
+            preferred,
+            &mut selected,
+        );
+    }
+    take_ranked(
+        other_orchestras
+            .into_iter()
+            .filter(|track| same_era(year, track.year)),
+        count,
+        profile,
+        preferred,
+        &mut selected,
+    );
     selected.sort_by_key(|track| rating_order(track));
-    selected[1..].rotate_left(1);
+    if selected.len() > 2 {
+        selected[1..].rotate_left(1);
+    }
     selected.into_iter().map(|track| track.id).collect()
 }
 
-fn submit(app: &mut App, count: usize) {
-    let (Some(form), Ok((catalog, settings))) = (&app.music.tanda_generation, &app.catalog) else {
+fn submit(app: &mut App, tracks: Vec<i64>) {
+    let (Some(_), Ok((catalog, settings))) = (&app.music.tanda_generation, &app.catalog) else {
         return;
     };
-    let (Ok(year), Some(voice)) = (form.year(), &form.voice) else {
-        return;
-    };
-    let candidates: Vec<_> = form.candidates(catalog).collect();
-    if count != form.count.min(candidates.len()) || count < MIN_TRACKS {
+    if tracks.len() < MIN_TRACKS {
         return;
     }
-    let preferred = match voice {
-        Voice::Instrumental => Voice::Instrumental,
-        Voice::Singer(singer) => Voice::Singer(singer.as_str()),
-    };
-    let tracks = generate(candidates, count, year, preferred);
     match TandaForm::new(&settings.db, tracks, None) {
         Ok(mut draft) => {
             draft.editor = Some(TandaEditor::default());
@@ -215,14 +367,16 @@ fn submit(app: &mut App, count: usize) {
     }
 }
 
-pub(crate) fn dialog(app: &App, form: &GenerationForm, layers: &mut Vec<El>) {
-    let Ok((catalog, _)) = &app.catalog else {
-        return;
-    };
+fn criteria_fields(
+    app: &App,
+    form: &GenerationForm,
+    catalog: &Catalog,
+    candidates: &[&Track],
+    popups: &mut Vec<El>,
+) -> El {
     let lang = app.language();
     let kit = &app.dialog_kit();
     let field_kit = app.field_kit(kit, Role::Form);
-    let mut popups = Vec::new();
     let choose = lang.tr("Choose", "Choisir", "Elegir");
     let types: Vec<_> = library_tracks(catalog)
         .map(|track| track.track_type.clone())
@@ -234,9 +388,13 @@ pub(crate) fn dialog(app: &App, form: &GenerationForm, layers: &mut Vec<El>) {
         .filter(|track| form.musical_type.as_deref() == Some(track.track_type.as_str()))
         .map(|track| (track.primary.as_str(), track.primary_orchestra_id))
         .collect();
-    let candidates: Vec<_> = form.candidates(catalog).collect();
     let mut profiles = BTreeSet::from([Voice::Instrumental]);
-    profiles.extend(candidates.iter().flat_map(|track| voices(track)));
+    profiles.extend(
+        candidates
+            .iter()
+            .filter(|track| Some(track.primary_orchestra_id) == form.orchestra)
+            .flat_map(|track| voices(track)),
+    );
     let profiles: Vec<_> = profiles
         .into_iter()
         .map(|voice| match voice {
@@ -244,21 +402,9 @@ pub(crate) fn dialog(app: &App, form: &GenerationForm, layers: &mut Vec<El>) {
             Voice::Singer(singer) => Voice::Singer(singer.to_owned()),
         })
         .collect();
-    let count = candidates.len().min(form.count);
-
-    let mut select_field = |label, select: ui::Select| {
-        ui::filter_field(
-            kit,
-            label,
-            select
-                .appearance(SelectAppearance::Field)
-                .fill()
-                .build(kit, &mut popups),
-        )
-        .w_full()
-    };
     let type_label = lang.tr("Type", "Type", "Tipo");
-    let type_field = select_field(
+    let type_field = ui::filter_field(
+        kit,
         type_label,
         ui::select(
             app,
@@ -279,13 +425,17 @@ pub(crate) fn dialog(app: &App, form: &GenerationForm, layers: &mut Vec<El>) {
                 }
             },
         )
-        .disabled(!has_types),
+        .appearance(SelectAppearance::Field)
+        .fill()
+        .disabled(!has_types)
+        .build(kit, popups),
     );
     let orchestra_label = lang.tr("Orchestra", "Orchestre", "Orquesta");
     let orchestra_ids: Vec<_> = orchestras.iter().map(|&(_, id)| id).collect();
-    let orchestra_field = select_field(
+    let orchestra_field = ui::filter_field(
+        kit,
         orchestra_label,
-        ui::select(
+        ui::search_select(
             app,
             "tanda-generation-orchestra",
             orchestra_label,
@@ -296,7 +446,11 @@ pub(crate) fn dialog(app: &App, form: &GenerationForm, layers: &mut Vec<El>) {
             orchestra_ids
                 .iter()
                 .position(|&id| Some(id) == form.orchestra),
-            choose,
+            lang.tr(
+                "Search orchestras",
+                "Rechercher un orchestre",
+                "Buscar una orquesta",
+            ),
             move |app, index| {
                 if let Some(form) = &mut app.music.tanda_generation {
                     if form.orchestra != orchestra_ids.get(index).copied() {
@@ -306,16 +460,19 @@ pub(crate) fn dialog(app: &App, form: &GenerationForm, layers: &mut Vec<El>) {
                 }
             },
         )
-        .disabled(orchestras.is_empty()),
+        .fill()
+        .disabled(orchestras.is_empty())
+        .build(kit, popups),
     );
     let voice_label = lang.tr(
         "Voice",
         "Chanteur ou instrumental",
         "Cantante o instrumental",
     );
-    let voice_field = select_field(
+    let voice_field = ui::filter_field(
+        kit,
         voice_label,
-        ui::select(
+        ui::search_select(
             app,
             "tanda-generation-voice",
             voice_label,
@@ -331,37 +488,16 @@ pub(crate) fn dialog(app: &App, form: &GenerationForm, layers: &mut Vec<El>) {
             profiles
                 .iter()
                 .position(|voice| Some(voice) == form.voice.as_ref()),
-            choose,
+            lang.tr("Search voices", "Rechercher une voix", "Buscar una voz"),
             move |app, index| {
                 if let Some(form) = &mut app.music.tanda_generation {
                     form.voice = profiles.get(index).cloned();
                 }
             },
         )
-        .disabled(candidates.is_empty()),
-    );
-    let count_label = lang.tr(
-        "Number of tracks",
-        "Nombre de morceaux",
-        "Cantidad de temas",
-    );
-    let count_field = select_field(
-        count_label,
-        ui::select(
-            app,
-            "tanda-generation-count",
-            count_label,
-            (MIN_TRACKS..=MAX_TRACKS)
-                .map(|count| count.to_string())
-                .collect(),
-            Some(form.count - MIN_TRACKS),
-            choose,
-            |app, index| {
-                if let Some(form) = &mut app.music.tanda_generation {
-                    form.count = MIN_TRACKS + index;
-                }
-            },
-        ),
+        .fill()
+        .disabled(candidates.is_empty())
+        .build(kit, popups),
     );
     let year_label = lang.tr(
         "Reference year (optional)",
@@ -378,8 +514,7 @@ pub(crate) fn dialog(app: &App, form: &GenerationForm, layers: &mut Vec<El>) {
             .build(&field_kit)
             .key("tanda-generation-year"),
     );
-    let invalid_year = form.year().is_err();
-    let year_error = invalid_year.then(|| {
+    let year_error = form.year().is_err().then(|| {
         ui::copy(
             lang.tr(
                 "Enter a four-digit year.",
@@ -389,14 +524,268 @@ pub(crate) fn dialog(app: &App, form: &GenerationForm, layers: &mut Vec<El>) {
             kit,
         )
     });
-    let availability = if !has_types {
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(type_field)
+        .child(orchestra_field)
+        .child(voice_field)
+        .child(year_field)
+        .children(year_error)
+}
+
+fn track_details(track: &Track, lang: Language) -> String {
+    let voice = if track.is_instrumental() {
+        lang.tr("Instrumental", "Instrumental", "Instrumental")
+            .to_owned()
+    } else {
+        track
+            .singers
+            .iter()
+            .filter(|singer| !instrumental_label(singer))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut details = format!("{} · {} · {voice}", track.primary, track.track_type);
+    if let Some(year) = track.year {
+        details.push_str(&format!(" · {year}"));
+    }
+    details
+}
+
+fn track_fields(
+    app: &App,
+    form: &GenerationForm,
+    catalog: &Catalog,
+    reference: Option<&Track>,
+) -> El {
+    const SEARCH_KEY: &str = "tanda-generation-search";
+    const RESULTS_KEY: &str = "tanda-generation-results";
+    let lang = app.language();
+    let kit = &app.dialog_kit();
+    let label = lang.tr(
+        "Reference track",
+        "Morceau de référence",
+        "Tema de referencia",
+    );
+    let fields = col().w_full().gap(8.0);
+    if let Some(track) = reference {
+        return fields
+            .child(ui::filter_field(
+                kit,
+                label,
+                col()
+                    .w_full()
+                    .child(
+                        text(track.display_title(lang))
+                            .font(kit.ty.body)
+                            .color(kit.c.text_base)
+                            .wrap(),
+                    )
+                    .child(ui::copy(track_details(track, lang), kit)),
+            ))
+            .child(
+                row().child(
+                    ui::action(lang.tr("Change track", "Changer de morceau", "Cambiar de tema"))
+                        .variant(ButtonVariant::Outline)
+                        .on_press_tx(|app: &mut App, tx| {
+                            if let Some(form) = &mut app.music.tanda_generation {
+                                form.track_id = None;
+                                tx.focus(SEARCH_KEY, true);
+                            }
+                        })
+                        .build(kit)
+                        .key("tanda-generation-change-track"),
+                ),
+            );
+    }
+
+    let search = TextInput::new(&form.query)
+        .label(label)
+        .placeholder(lang.tr(
+            "Search by title, orchestra or singer",
+            "Rechercher par titre, orchestre ou chanteur",
+            "Buscar por título, orquesta o cantante",
+        ))
+        .leading_icon(kit.glyph.search)
+        .width(None)
+        .on_edit(|app: &mut App| &mut app.music.tanda_generation.as_mut().unwrap().query)
+        .on_change(|_: &mut App, tx| tx.scroll_to_instant(RESULTS_KEY, 0.0, 0.0))
+        .build(&app.field_kit(kit, Role::Search))
+        .key(SEARCH_KEY);
+    let fields = fields.child(ui::filter_field(kit, label, search));
+    let words = search_words(&form.query.text);
+    if words.is_empty() {
+        return fields;
+    }
+    let matches: Vec<_> = catalog
+        .music_tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, track)| eligible(track) && track.matches_search(&words))
+        .map(|(index, _)| index)
+        .collect();
+    if matches.is_empty() {
+        return fields.child(ui::copy(
+            lang.tr(
+                "No matching tracks.",
+                "Aucun morceau trouvé.",
+                "No se encontraron temas.",
+            ),
+            kit,
+        ));
+    }
+    let matches = Rc::new(matches);
+    let keys = matches.clone();
+    fields.child(
+        kit.scroll_bar(
+            col()
+                .key(RESULTS_KEY)
+                .h(matches.len().min(4) as f32 * SEARCH_ROW_HEIGHT)
+                .w_full()
+                .scroll(ScrollSpec::default())
+                .child(col().w_full().growth(GrowthSpec::default()).virtual_rows(
+                    matches.len(),
+                    SEARCH_ROW_HEIGHT,
+                    move |app: &App, index| {
+                        let (catalog, _) = app.catalog.as_ref().unwrap();
+                        Cow::Owned(format!(
+                            "tanda-generation-track-{}",
+                            catalog.music_tracks[keys[index]].id
+                        ))
+                    },
+                    move |app: &App, index| {
+                        let (catalog, _) = app.catalog.as_ref().unwrap();
+                        track_result(app, &catalog.music_tracks[matches[index]])
+                    },
+                )),
+        ),
+    )
+}
+
+fn track_result(app: &App, track: &Track) -> El {
+    let lang = app.language();
+    let id = track.id;
+    let title = track.display_title(lang);
+    let details = track_details(track, lang);
+    ui::action(&format!("{title} · {details}"))
+        .variant(ButtonVariant::Ghost)
+        .label_with(move |font, color| {
+            col()
+                .w_full()
+                .min_w(0.0)
+                .child(text(title).font(font).color(color).truncate().w_full())
+                .child(text(details).font(font).color(color).truncate().w_full())
+        })
+        .on_press_tx(move |app: &mut App, tx| {
+            if let Some(form) = &mut app.music.tanda_generation {
+                form.track_id = Some(id);
+                tx.focus("tanda-generation-change-track", true);
+            }
+        })
+        .build(&app.dialog_kit())
+        .h(SEARCH_ROW_HEIGHT)
+        .w_full()
+        .justify_start()
+}
+
+pub(crate) fn dialog(app: &App, form: &GenerationForm, layers: &mut Vec<El>) {
+    let Ok((catalog, _)) = &app.catalog else {
+        return;
+    };
+    let lang = app.language();
+    let kit = &app.dialog_kit();
+    let reference = form.reference(catalog);
+    let candidates: Vec<_> = form.candidates(catalog, reference).collect();
+    let orchestra = match form.mode {
+        GenerationMode::Criteria => form.orchestra,
+        GenerationMode::Track => reference.map(|track| track.primary_orchestra_id),
+    };
+    let mut popups = Vec::new();
+    let mode_controls = row().gap(8.0).flex_wrap().children(
+        [
+            (
+                GenerationMode::Criteria,
+                "tanda-generation-mode-criteria",
+                lang.tr("By criteria", "Par critères", "Por criterios"),
+            ),
+            (
+                GenerationMode::Track,
+                "tanda-generation-mode-track",
+                lang.tr(
+                    "From a track",
+                    "À partir d’un morceau",
+                    "A partir de un tema",
+                ),
+            ),
+        ]
+        .into_iter()
+        .map(|(mode, key, label)| {
+            let selected = form.mode == mode;
+            ui::action(label)
+                .variant(if selected {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .on_press(move |app: &mut App| {
+                    if let Some(form) = &mut app.music.tanda_generation {
+                        form.mode = mode;
+                        app.open_select = None;
+                    }
+                })
+                .build(kit)
+                .key(key)
+                .checked(selected)
+        }),
+    );
+    let source_fields = match form.mode {
+        GenerationMode::Criteria => criteria_fields(app, form, catalog, &candidates, &mut popups),
+        GenerationMode::Track => track_fields(app, form, catalog, reference),
+    };
+    let selection = orchestra
+        .zip(form.source(reference))
+        .map(|(orchestra, source)| generate(candidates, orchestra, form.count, source, form.seed));
+    let source_ready = selection.is_some();
+    let tracks = selection.unwrap_or_default();
+    let count = tracks.len();
+    let count_label = lang.tr(
+        "Number of tracks",
+        "Nombre de morceaux",
+        "Cantidad de temas",
+    );
+    let count_field = ui::filter_field(
+        kit,
+        count_label,
+        ui::select(
+            app,
+            "tanda-generation-count",
+            count_label,
+            (MIN_TRACKS..=MAX_TRACKS)
+                .map(|count| count.to_string())
+                .collect(),
+            Some(form.count - MIN_TRACKS),
+            lang.tr("Choose", "Choisir", "Elegir"),
+            |app, index| {
+                if let Some(form) = &mut app.music.tanda_generation {
+                    form.count = MIN_TRACKS + index;
+                }
+            },
+        )
+        .appearance(SelectAppearance::Field)
+        .fill()
+        .build(kit, &mut popups),
+    )
+    .w_full();
+    let availability = if library_tracks(catalog).next().is_none() {
         Some(lang.tr(
             "Add tracks with a known orchestra to your music library to generate a tanda.",
             "Ajoute des morceaux avec un orchestre identifié à ta bibliothèque pour générer une tanda.",
             "Añade temas con una orquesta identificada a la biblioteca para generar una tanda.",
         ).to_owned())
-    } else if form.orchestra.is_some() && count < form.count {
-        Some(shortage(lang, count))
+    } else if source_ready && count < form.count {
+        Some(shortage(lang, count, form.mode))
     } else {
         None
     };
@@ -422,6 +811,7 @@ pub(crate) fn dialog(app: &App, form: &GenerationForm, layers: &mut Vec<El>) {
                 .min_h(0.0)
                 .padding(12.0)
                 .gap(16.0)
+                .child(mode_controls)
                 .child(
                     kit.scroll_bar(
                         col()
@@ -433,13 +823,10 @@ pub(crate) fn dialog(app: &App, form: &GenerationForm, layers: &mut Vec<El>) {
                             .child(
                                 col()
                                     .w_full()
+                                    .padding(4.0)
                                     .gap(12.0)
-                                    .child(type_field)
-                                    .child(orchestra_field)
-                                    .child(voice_field)
+                                    .child(source_fields)
                                     .child(count_field)
-                                    .child(year_field)
-                                    .children(year_error)
                                     .children(availability.map(|message| ui::copy(message, kit))),
                             ),
                     ),
@@ -453,10 +840,8 @@ pub(crate) fn dialog(app: &App, form: &GenerationForm, layers: &mut Vec<El>) {
                         .child(
                             ui::action(&action)
                                 .variant(ButtonVariant::Submit)
-                                .disabled(
-                                    count < MIN_TRACKS || form.voice.is_none() || invalid_year,
-                                )
-                                .on_press(move |app| submit(app, count))
+                                .disabled(count < MIN_TRACKS)
+                                .on_press(move |app| submit(app, tracks.clone()))
                                 .build(kit)
                                 .key("tanda-generation-submit"),
                         ),
@@ -466,8 +851,15 @@ pub(crate) fn dialog(app: &App, form: &GenerationForm, layers: &mut Vec<El>) {
     layers.extend(popups);
 }
 
-fn shortage(lang: Language, count: usize) -> String {
+fn shortage(lang: Language, count: usize, mode: GenerationMode) -> String {
     if count < MIN_TRACKS {
+        if mode == GenerationMode::Track {
+            return match lang {
+                Language::English => format!("Tracks available: {count}. Choose another reference track to find at least 3 tracks."),
+                Language::French => format!("Morceaux disponibles : {count}. Choisis un autre morceau de référence pour trouver au moins 3 morceaux."),
+                Language::Spanish => format!("Temas disponibles: {count}. Elige otro tema de referencia para encontrar al menos 3 temas."),
+            };
+        }
         return match lang {
             Language::English => format!("Tracks available: {count}. Choose another type or orchestra to find at least 3 tracks."),
             Language::French => format!("Morceaux disponibles : {count}. Choisis un autre type ou orchestre pour trouver au moins 3 morceaux."),
@@ -475,11 +867,15 @@ fn shortage(lang: Language, count: usize) -> String {
         };
     }
     match lang {
-        Language::English => format!("Only {count} tracks match this type and orchestra."),
-        Language::French => {
-            format!("Seuls {count} morceaux correspondent à ce type et à cet orchestre.")
+        Language::English => {
+            format!("Only {count} tracks of this type are available for this tanda.")
         }
-        Language::Spanish => format!("Solo {count} temas coinciden con este tipo y esta orquesta."),
+        Language::French => {
+            format!("Seuls {count} morceaux de ce type sont disponibles pour cette tanda.")
+        }
+        Language::Spanish => {
+            format!("Solo hay {count} temas de este tipo disponibles para esta tanda.")
+        }
     }
 }
 
@@ -498,8 +894,10 @@ mod tests {
         let db = &settings.db;
         db.execute_batch(
             "UPDATE tracks SET is_user_track = 1, is_local = 1
-             WHERE id IN (1, 2, 3, 5, 12, 21, 176);
-             UPDATE tracks SET is_cortina = 1 WHERE id = 5;
+              WHERE id IN (1, 2, 3, 5, 12, 21, 176);
+              UPDATE tracks SET is_cortina = 1 WHERE id = 5;
+              UPDATE tracks SET musical_type_id = (SELECT musical_type_id FROM tracks WHERE id = 1),
+                  date = '1940-01-01', rating = 1 WHERE id = 176;
              UPDATE tracks SET rating = CASE id WHEN 3 THEN 5 WHEN 1 THEN 4 WHEN 12 THEN 3 ELSE 2 END
              WHERE id IN (1, 3, 12, 21);",
         )
@@ -517,6 +915,22 @@ mod tests {
         };
         let choose = |runtime: &mut Runtime<App>, key: &str, value: &str| {
             click(runtime, key);
+            if matches!(
+                key,
+                "tanda-generation-orchestra-trigger" | "tanda-generation-voice-trigger"
+            ) {
+                runtime.paste(value.split_whitespace().last().unwrap().to_lowercase());
+                runtime.frame(0.3);
+                assert!(runtime.elements().iter().any(|el| {
+                    el.role == "option" && el.label.as_deref() == Some(value) && !el.exiting
+                }));
+                runtime.key(KeyEvent {
+                    key: Key::Enter,
+                    mods: Mods::default(),
+                });
+                runtime.frame(0.3);
+                return;
+            }
             let option = runtime
                 .elements()
                 .into_iter()
@@ -556,7 +970,7 @@ mod tests {
         choose(&mut runtime, "tanda-generation-count-trigger", "6");
         assert!(runtime.elements().iter().any(|el| {
             el.path.ends_with("/tanda-generation-submit")
-                && el.label.as_deref().is_some_and(|label| label.contains('4'))
+                && el.label.as_deref().is_some_and(|label| label.contains('5'))
         }));
         click(&mut runtime, "tanda-generation-year");
         runtime.key(KeyEvent {
@@ -575,10 +989,34 @@ mod tests {
         click(&mut runtime, "tanda-generation-submit");
         let draft = runtime.state.music.tanda_form.as_ref().unwrap();
         assert!(draft.editor.is_some());
-        assert_eq!(draft.tracks, [3, 12, 21, 1]);
+        assert_eq!(draft.tracks, [3, 12, 21, 176, 1]);
         assert!(tandas::read(db, None).unwrap().is_empty());
         click(&mut runtime, "tanda-create");
-        assert_eq!(tandas::read(db, None).unwrap()[0].tracks, [3, 12, 21, 1]);
+        assert_eq!(
+            tandas::read(db, None).unwrap()[0].tracks,
+            [3, 12, 21, 176, 1]
+        );
+
+        click(&mut runtime, "tandas-create-trigger");
+        click(&mut runtime, "tandas-create-automatic");
+        click(&mut runtime, "tanda-generation-mode-track");
+        click(&mut runtime, "tanda-generation-submit");
+        assert!(runtime.state.music.tanda_form.is_none());
+        click(&mut runtime, "tanda-generation-search");
+        runtime.key(KeyEvent {
+            key: Key::Text("carillon biagi".to_owned()),
+            mods: Mods::default(),
+        });
+        runtime.frame(0.3);
+        click(&mut runtime, "tanda-generation-track-12");
+        click(&mut runtime, "tanda-generation-change-track");
+        assert!(runtime.find("tanda-generation-track-12").is_some());
+        click(&mut runtime, "tanda-generation-track-12");
+        choose(&mut runtime, "tanda-generation-count-trigger", "3");
+        click(&mut runtime, "tanda-generation-submit");
+        let draft = runtime.state.music.tanda_form.as_ref().unwrap();
+        assert_eq!(draft.tracks, [3, 21, 12]);
+        assert_eq!(tandas::read(db, None).unwrap().len(), 1);
     }
 
     #[test]
@@ -600,29 +1038,78 @@ mod tests {
             });
         }
         let tracks = || catalog.tracks.iter().collect();
+        let orchestra = catalog.find_track(1).unwrap().primary_orchestra_id;
         assert_eq!(
-            generate(tracks(), 3, Some(1940), Voice::Instrumental),
+            generate(
+                tracks(),
+                orchestra,
+                3,
+                Source::Criteria(Some(1940), Voice::Instrumental),
+                0,
+            ),
             [12, 3, 21]
-        );
-        assert_eq!(
-            generate(tracks(), 3, Some(1960), Voice::Singer("Hugo Duval")),
-            [1, 9, 19]
         );
         for track in &mut catalog.tracks {
             track.year = match track.id {
+                1 => Some(1959),
                 19 => Some(1959),
-                21 => Some(1962),
+                21 => Some(1961),
                 _ => track.year,
             };
         }
         assert_eq!(
             generate(
                 catalog.tracks.iter().collect(),
+                orchestra,
                 3,
-                None,
-                Voice::Singer("Hugo Duval")
+                Source::Criteria(None, Voice::Singer("Hugo Duval")),
+                0,
             ),
             [1, 21, 19]
         );
+    }
+
+    #[test]
+    fn fills_modern_tandas_by_voice_and_tempo_then_widens_the_year_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tandas.sqlite");
+        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        let (mut catalog, _) = catalog::open(&path).unwrap();
+        let fixtures = [
+            (1, 1, 2008, Some(120.0), Some("Alice")),
+            (2, 1, 2008, None, Some("Alice")),
+            (3, 2, 1998, Some(130.0), Some("Bruno")),
+            (4, 2, 2018, Some(125.0), Some("Camille")),
+            (5, 2, 2008, Some(121.0), None),
+            (6, 2, 2020, Some(120.0), Some("Camille")),
+            (7, 2, 1959, Some(120.0), Some("Bruno")),
+        ];
+        let tracks = &mut catalog.tracks[..fixtures.len()];
+        for (track, (id, orchestra, year, bpm, singer)) in tracks.iter_mut().zip(fixtures) {
+            track.id = id;
+            track.primary_orchestra_id = orchestra;
+            track.year = Some(year);
+            track.bpm = bpm;
+            track.singers = singer.into_iter().map(str::to_owned).collect();
+        }
+        let selection = |count, source| {
+            generate(tracks.iter().collect(), 1, count, source, 0)
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        };
+        let reference = &tracks[0];
+        assert_eq!(
+            selection(3, Source::Track(reference)),
+            BTreeSet::from([1, 2, 4]),
+        );
+        assert_eq!(
+            selection(4, Source::Criteria(Some(2008), Voice::Singer("Alice"))),
+            BTreeSet::from([1, 2, 3, 4]),
+        );
+        assert_eq!(
+            selection(6, Source::Track(reference)),
+            BTreeSet::from([1, 2, 3, 4, 5, 6]),
+        );
+        assert_eq!(selection(7, Source::Track(reference)).len(), 6);
     }
 }

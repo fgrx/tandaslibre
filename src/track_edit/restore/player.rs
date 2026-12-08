@@ -1,9 +1,9 @@
 use super::*;
 use crate::{
     audio::Playback,
+    audio_ui::waveform,
     catalog::{PlaybackMode, TrackPlayback},
 };
-use rune::{canvas_with, Shape};
 use rune_kit::Slider;
 
 #[derive(Default)]
@@ -133,46 +133,34 @@ fn clock(seconds: f64) -> String {
     let s = seconds as u64;
     format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
 }
-pub(super) fn view(app: &App, state: &State) -> El {
+pub(super) fn view(app: &App, state: &State, cx: &rune::Cx<App>) -> El {
+    const PLAYER: &str = "restoration-player";
     let l = app.language();
     let kit = &app.dialog_kit();
     let r = state.render.as_ref().unwrap();
     let v = &r.versions[state.selected];
     let time = state.player.position().as_secs_f64().min(v.duration);
-    let samples = v.wave.clone();
     let duration = v.duration;
-    let done = kit.c.text_accent;
-    let remaining = kit.c.text_muted;
-    let wave = canvas_with(move |[w, h], scale| {
-        let step = w / samples.len().max(1) as f32;
-        samples
-            .iter()
-            .enumerate()
-            .fold(Shape::new(), |shape, (i, sample)| {
-                let bar = (sample.sqrt() * h).clamp(1., h.max(1.));
-                shape.rect(
-                    [
-                        i as f32 * step,
-                        (h - bar) * 0.5,
-                        (step * 0.7).max(1. / scale),
-                        bar,
-                    ],
-                    if (i as f64 / samples.len() as f64) * duration <= time {
-                        done
-                    } else {
-                        remaining
-                    },
-                )
-            })
-    })
-    .w_full()
-    .h(44.);
+    let seek_width = cx.layout_with(PLAYER, |rect| rect[2]).unwrap_or(180.0);
+    // Keep the same amplitude scale across versions so their levels can be compared.
+    let wave = waveform::view(
+        kit,
+        l,
+        v.wave.clone(),
+        (time / duration.max(0.001)) as f32,
+        88.0,
+        9.0,
+        1.0,
+    )
+    .key("restoration-waveform");
     let transport = if state.player.active() {
         l.tr("Pause", "Pause", "Pausa")
     } else {
         l.tr("Play", "Lire", "Reproducir")
     };
     col()
+        .key(PLAYER)
+        .w_full()
         .gap(8.)
         .child(
             text(l.tr(
@@ -187,7 +175,7 @@ pub(super) fn view(app: &App, state: &State) -> El {
         .child(
             Slider::new("restoration-position", time as f32)
                 .range(0.0..=duration.max(0.001) as f32)
-                .width(460.)
+                .width(seek_width)
                 .label(l.tr(
                     "Playback position",
                     "Position de lecture",

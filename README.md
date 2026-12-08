@@ -22,6 +22,24 @@ Dans **Diffusion**, cliquer ou faire glisser le curseur du lecteur pour changer 
 
 La restauration locale se trouve dans **Réglages de la piste → Amélioration du son** et nécessite `ffmpeg` et `ffprobe` (sur macOS : `brew install ffmpeg`). **Analyser le signal** propose trois préréglages ajustables. **Télécharger et installer les modèles IA** ajoute le diagnostic IA (BEATs et SQUIM). L’installation nécessite Internet et Python 3.9 à 3.13 ; ensuite, l’analyse reste sur la machine. Les modèles déjà installés par PerfectSound sont réutilisés. **Créer les rendus Fidèle et Moderne** ouvre le lecteur de comparaison : choisir un passage puis basculer entre Original, Fidèle, Moderne et Bruit retiré sans perdre sa position. Le volume des aperçus est ajusté pour la comparaison ; l’export conserve le niveau du master. La copie restaurée peut être enregistrée en **MP3 à 320 kb/s** ou en **WAV 24 bits** à côté de l’original. **Remplacer l’original** conserve son format et demande confirmation. Dans **Lecture**, choisir la version pour ce morceau. Le réglage global **Toujours prendre les morceaux restaurés** donne priorité aux restaurations disponibles sans effacer ces choix individuels.
 
+## Prototype de classification audio
+
+`scripts/evaluate-track-types.py` mesure la qualité d’une suggestion **Tango**, **Vals**, **Milonga** ou **Neo** (tango électronique). Il analyse deux extraits par morceau avec BEATs et mesure la périodicité des attaques. Le catalogue est ouvert en lecture seule et aucun fichier audio n’est envoyé. Le prototype s’exécute en ligne de commande ; il ne propose pas encore de type à l’import.
+
+Après installation des modèles IA de restauration et de `ffmpeg`, lancer depuis la racine (exemple macOS) :
+
+```sh
+ps_dir="$HOME/Library/Application Support/PerfectSound"
+"$ps_dir/analysis-runtime-v1/venv/bin/python" -B scripts/evaluate-track-types.py \
+  --weights "$ps_dir/models-v2/beats.pt" \
+  --db "$HOME/Library/Application Support/TangoDB/tangodb.sqlite" \
+  --labels /chemin/vers/types-verifies.tsv
+```
+
+Si l’installation réutilise l’environnement Demucs de PerfectSound, remplacer `analysis-runtime-v1` par `demucs-v1`. Le TSV facultatif a trois colonnes séparées par une tabulation, `path`, `artist` et `type`. Il permet d’ajouter des fichiers ou de corriger les étiquettes du catalogue pour le test. Préciser le même nom d’artiste ou d’orchestre pour toutes ses pistes, utiliser `Outside` pour les exemples hors des quatre types et fournir au moins trois artistes distincts par type. Pour écarter les pistes non vérifiées d’un orchestre, répéter `--exclude-orchestra NOM`. `--cache DOSSIER` conserve localement les caractéristiques dérivées pour accélérer une nouvelle mesure.
+
+Chaque orchestre est testé avec un modèle entraîné sans ses morceaux. Le rapport indique les confusions entre types et, pour plusieurs seuils, la proportion de morceaux qui reçoivent une suggestion, la part de suggestions correctes et les suggestions faites sur des morceaux hors répertoire.
+
 ## Compilation
 
 Avec Rust stable et les outils de compilation de la plateforme :

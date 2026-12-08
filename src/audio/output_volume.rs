@@ -1,7 +1,4 @@
 use rodio::cpal::Device;
-use std::time::{Duration, Instant};
-
-const CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 #[cfg(target_os = "macos")]
 #[path = "output_volume/macos.rs"]
@@ -13,7 +10,6 @@ mod platform;
 pub(super) struct MaximumVolume {
     control: platform::VolumeControl,
     previous: f32,
-    next_check: Instant,
 }
 
 impl MaximumVolume {
@@ -23,21 +19,13 @@ impl MaximumVolume {
         if previous != 1.0 && !control.set(1.0) {
             return None;
         }
-        Some(Self {
-            control,
-            previous,
-            next_check: Instant::now() + CHECK_INTERVAL,
-        })
+        Some(Self { control, previous })
     }
 
-    pub(super) fn maintain(&mut self, now: Instant) -> Duration {
-        if now >= self.next_check {
-            if self.control.get().is_some_and(|volume| volume != 1.0) {
-                self.control.set(1.0);
-            }
-            self.next_check = now + CHECK_INTERVAL;
+    pub(super) fn maintain(&self) {
+        if self.control.get().is_some_and(|volume| volume != 1.0) {
+            self.control.set(1.0);
         }
-        self.next_check - now
     }
 }
 

@@ -264,7 +264,7 @@ fn move_playlist(
     playlist: i64,
     from: Option<i64>,
     to: Destination,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let memberships = links(
         db,
         "SELECT pf.playlist_id, pf.folder_id FROM playlist_folder_playlists pf
@@ -281,10 +281,10 @@ fn move_playlist(
         folder.map_or(folders.is_empty(), |folder| folders.contains(&folder))
     };
     let Some(current) = order.iter().position(|&id| id == playlist) else {
-        return Ok(());
+        return Ok(false);
     };
     if !in_folder(playlist, from) {
-        return Ok(());
+        return Ok(false);
     }
     order.remove(current);
     let index = if let Some((anchor, after)) = to.beside {
@@ -292,7 +292,7 @@ fn move_playlist(
             .iter()
             .position(|&id| id == anchor && in_folder(id, to.folder))
         else {
-            return Ok(());
+            return Ok(false);
         };
         index + usize::from(after)
     } else {
@@ -311,7 +311,7 @@ fn move_playlist(
             write.execute(params![position as i64 + 1, id])?;
         }
     }
-    Ok(())
+    Ok(to.folder != from || current != index)
 }
 
 fn set_playlist_folder(
@@ -371,7 +371,7 @@ pub(crate) fn move_tracks(
     anchor: i64,
     after: bool,
     excluded: Option<i64>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let mut slots = tx
         .prepare(
             "SELECT rowid, position FROM playlist_tracks
@@ -391,13 +391,14 @@ pub(crate) fn move_tracks(
     let (group, mut order): (Vec<_>, Vec<_>) =
         (0..slots.len()).partition(|&index| ids.contains(&slots[index].0));
     if group.is_empty() || group.len() != ids.len() {
-        return Ok(());
+        return Ok(false);
     }
     let Some(index) = order.iter().position(|&index| slots[index].0 == anchor) else {
-        return Ok(());
+        return Ok(false);
     };
     let insert = index + usize::from(after);
     order.splice(insert..insert, group);
+    let changed = order.iter().copied().ne(0..order.len());
 
     // Walk each cycle of the permutation, using one free position to avoid duplicate slots.
     let mut write = tx.prepare("UPDATE playlist_tracks SET position = ?2 WHERE rowid = ?1")?;
@@ -416,7 +417,7 @@ pub(crate) fn move_tracks(
             hole = source;
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn create_playlist(
@@ -692,10 +693,11 @@ impl Settings {
     pub(crate) fn edit_playlists(
         &mut self,
         edit: Edit<'_>,
-    ) -> rusqlite::Result<(Playlists, Option<i64>)> {
+    ) -> rusqlite::Result<(Playlists, Option<i64>, usize)> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut changed = 0;
         let new_playlist = match edit {
             Edit::CreatePlaylist {
                 name,
@@ -724,14 +726,14 @@ impl Settings {
                 description,
                 folder,
             } => {
-                let updated = tx.execute(
+                changed = tx.execute(
                     "UPDATE playlists SET name = ?2, description = ?3, updated_at = CURRENT_TIMESTAMP
                      WHERE id = ?1 AND is_system = 0
                        AND (name IS NOT ?2 OR description IS NOT ?3 OR ?4)",
                     params![playlist, name, description, folder.is_some()],
                 )?;
                 if let Some(folder) = folder {
-                    if updated == 0 {
+                    if changed == 0 {
                         return Err(rusqlite::Error::QueryReturnedNoRows);
                     }
                     let destination = match folder {
@@ -787,12 +789,12 @@ impl Settings {
                 None
             }
             Edit::Move { playlist, from, to } => {
-                move_playlist(&tx, playlist, from, to)?;
+                changed = usize::from(move_playlist(&tx, playlist, from, to)?);
                 None
             }
             Edit::AddTracks { playlist, tracks } => {
                 for &track in tracks {
-                    add_track(&tx, playlist, track)?;
+                    changed += add_track(&tx, playlist, track)?;
                 }
                 None
             }
@@ -808,12 +810,12 @@ impl Settings {
                     |row| row.get(0),
                 )?;
                 if editable {
-                    move_tracks(&tx, playlist, ids, anchor, after, None)?;
+                    changed = usize::from(move_tracks(&tx, playlist, ids, anchor, after, None)?);
                 }
                 None
             }
             Edit::DeletePlaylist(playlist) => {
-                tx.execute(
+                changed = tx.execute(
                     "DELETE FROM playlists WHERE id = ?1 AND is_system = 0",
                     [playlist],
                 )?;
@@ -825,14 +827,14 @@ impl Settings {
                      AND EXISTS (SELECT 1 FROM playlists WHERE id = ?1 AND is_system = 0)"
                 )?;
                 for entry in entries {
-                    delete.execute(params![playlist, entry.id, entry.track])?;
+                    changed += delete.execute(params![playlist, entry.id, entry.track])?;
                 }
                 None
             }
         };
         let playlists = Playlists::read(&tx)?;
         tx.commit()?;
-        Ok((playlists, new_playlist))
+        Ok((playlists, new_playlist, changed))
     }
 
     pub(crate) fn delete_music_tracks(

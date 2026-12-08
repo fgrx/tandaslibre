@@ -1,5 +1,5 @@
 use crate::{
-    audio::{self, Playback},
+    audio::{Playback, Waveform, WaveformWindow},
     catalog::{PlaybackMode, Settings},
     diagnostics,
     i18n::Language,
@@ -16,7 +16,6 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
         Arc,
     },
@@ -135,7 +134,6 @@ pub(crate) enum Edit<'a> {
 pub(crate) enum Removal {
     Track(i64),
     Tanda(i64),
-    Clear,
 }
 
 #[derive(Default)]
@@ -271,71 +269,6 @@ pub(crate) struct Broadcast {
     next_waveform: Option<Waveform>,
 }
 
-struct Waveform {
-    path: PathBuf,
-    analysis: Option<WaveformJob>,
-    result: Option<audio::TrackAnalysis>,
-}
-
-struct WaveformJob {
-    cancelled: Arc<AtomicBool>,
-    result: Receiver<Option<audio::TrackAnalysis>>,
-}
-
-impl Waveform {
-    fn start(
-        path: &Path,
-        trim_silence: bool,
-        range: Option<Range<Duration>>,
-        waker: Option<Waker>,
-    ) -> Self {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancelled = Arc::clone(&cancelled);
-        let worker_path = path.to_owned();
-        let (sender, receiver) = mpsc::channel();
-        let worker = thread::Builder::new()
-            .name("broadcast-waveform".into())
-            .spawn(move || {
-                let result =
-                    audio::analyze_track(&worker_path, trim_silence, range, &worker_cancelled);
-                if !worker_cancelled.load(Ordering::Relaxed) && sender.send(result).is_ok() {
-                    if let Some(wake) = waker {
-                        wake();
-                    }
-                }
-            });
-        Self {
-            path: path.to_owned(),
-            analysis: worker.ok().map(|_| WaveformJob {
-                cancelled,
-                result: receiver,
-            }),
-            result: None,
-        }
-    }
-
-    fn poll(&mut self) -> bool {
-        let Some(job) = &self.analysis else {
-            return false;
-        };
-        self.result = match job.result.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Disconnected) => None,
-            Err(TryRecvError::Empty) => return false,
-        };
-        self.analysis = None;
-        true
-    }
-}
-
-impl Drop for Waveform {
-    fn drop(&mut self) {
-        if let Some(job) = &self.analysis {
-            job.cancelled.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
 impl Default for Broadcast {
     fn default() -> Self {
         Self {
@@ -392,12 +325,8 @@ impl Broadcast {
             let waveform = self
                 .waveform
                 .get_or_insert_with(|| Waveform::start(path, true, None, waker.cloned()));
-            waveform.poll();
-            if waveform.analysis.is_some() {
-                // The worker wakes the app on completion; also allow polling without a waker.
-                if waker.is_none() {
-                    tx.wake_after(Duration::from_millis(100));
-                }
+            waveform.poll(tx);
+            if waveform.loading() {
                 return false;
             }
             let range = waveform
@@ -427,27 +356,27 @@ impl Broadcast {
         let Some(playing) = &self.playback.playing else {
             return self.waveform.take().is_some();
         };
-        if self
+        let started = self
             .waveform
             .as_ref()
-            .is_none_or(|waveform| waveform.path != playing.path)
-        {
+            .is_none_or(|waveform| waveform.path != playing.path);
+        if started {
             self.waveform = Some(Waveform::start(
                 &playing.path,
                 false,
                 playing.range.clone(),
                 waker.cloned(),
             ));
-            return true;
         }
-        self.waveform.as_mut().is_some_and(Waveform::poll)
+        let completed = self.waveform.as_mut().is_some_and(|waveform| waveform.poll(tx));
+        started || completed
     }
 
-    pub fn waveform(&self) -> Option<&Arc<[f32]>> {
+    pub fn waveform(&self) -> Option<&Arc<[WaveformWindow]>> {
         let waveform = self.waveform.as_ref()?;
         let playing = self.playback.playing.as_ref()?;
         if waveform.path == playing.path {
-            waveform.result.as_ref().map(|analysis| &analysis.peaks)
+            waveform.result.as_ref().map(|analysis| &analysis.envelope)
         } else {
             None
         }
@@ -455,7 +384,7 @@ impl Broadcast {
 
     pub fn waveform_loading(&self) -> bool {
         self.waveform.as_ref().is_none_or(|waveform| {
-            waveform.analysis.is_some()
+            waveform.loading()
                 || self
                     .playback
                     .playing
@@ -740,15 +669,15 @@ impl Broadcast {
         }
     }
 
-    pub fn edit(&mut self, settings: &mut Settings, edit: Edit<'_>) {
+    pub fn edit(&mut self, settings: &mut Settings, edit: Edit<'_>) -> bool {
         let current = self.current();
         match edit {
             Edit::Move { ids, anchor, .. }
                 if current.is_some_and(|id| anchor == id || ids.contains(&id)) =>
             {
-                return;
+                return false;
             }
-            Edit::Remove(Removal::Track(id)) if Some(id) == current => return,
+            Edit::Remove(Removal::Track(id)) if Some(id) == current => return false,
             _ => {}
         }
         let result = match edit {
@@ -762,18 +691,11 @@ impl Broadcast {
                 .db
                 .execute(
                     "UPDATE playlist_tracks SET is_cortina = ?2 WHERE rowid = ?1 AND playlist_id =
-                 (SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1)",
+                 (SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1)
+                 AND is_cortina IS NOT ?2",
                     params![id, value],
                 )
-                .map(|_| ()),
-            Edit::Remove(Removal::Clear) => settings
-                .db
-                .execute(
-                    "DELETE FROM playlist_tracks WHERE playlist_id =
-                     (SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1)",
-                    [],
-                )
-                .map(|_| ()),
+                .map(|changed| changed > 0),
             Edit::Remove(Removal::Track(id)) => {
                 let next_head = graph_tandas(&self.entries)
                     .find(|group| group[0].id == id && group[0].tanda_start)
@@ -784,21 +706,24 @@ impl Broadcast {
             Edit::Remove(Removal::Tanda(first)) => {
                 let Some(tanda) = graph_tandas(&self.entries).find(|group| group[0].id == first)
                 else {
-                    return;
+                    return false;
                 };
                 if tanda.iter().any(|entry| Some(entry.id) == current) {
-                    return;
+                    return false;
                 }
                 remove_entries(settings, tanda.iter().map(|entry| entry.id), None)
             }
         };
         match result {
-            Ok(()) if matches!(edit, Edit::Remove(Removal::Clear)) => self.reset_queue(),
-            Ok(()) => {
+            Ok(changed) => {
                 self.pending_removal = None;
                 self.refresh(settings);
+                changed
             }
-            Err(error) => self.error = Some(error.to_string()),
+            Err(error) => {
+                self.error = Some(error.to_string());
+                false
+            }
         }
     }
 
@@ -839,20 +764,29 @@ impl Broadcast {
             return;
         }
         self.error = None;
-        if self.next().is_none() && !self.entries.is_empty() {
-            if let Err(error) = settings.db.execute(
-                "UPDATE playlist_tracks SET broadcast_played = 0, is_last_track_played = 0
-                 WHERE playlist_id = (SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1)",
-                [],
-            ) {
-                self.error = Some(error.to_string());
-                return;
-            }
-            for entry in &mut self.entries {
-                entry.played = false;
-            }
+        if self.next().is_none() && !self.entries.is_empty() && !self.reset_playback(settings) {
+            return;
         }
         self.start_next(settings, tx);
+    }
+
+    pub fn reset_playback(&mut self, settings: &Settings) -> bool {
+        if let Err(error) = settings.db.execute(
+            "UPDATE playlist_tracks SET broadcast_played = 0, is_last_track_played = 0
+             WHERE playlist_id = (SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1)
+               AND (broadcast_played = 1 OR is_last_track_played = 1)",
+            [],
+        ) {
+            self.error = Some(error.to_string());
+            return false;
+        }
+        self.stop();
+        self.last_finished = None;
+        self.error = None;
+        for entry in &mut self.entries {
+            entry.played = false;
+        }
+        true
     }
 
     pub fn stop(&mut self) {
@@ -910,7 +844,7 @@ impl Broadcast {
 
     pub fn poll(&mut self, settings: &Settings, now: Instant, tx: &mut Tx) -> bool {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if let Some(delay) = self.playback.maintain_output_volume(now) {
+        if let Some(delay) = self.playback.maintain_output_volume(settings, now) {
             tx.wake_after(delay);
         }
         match self.transport {
@@ -1164,15 +1098,16 @@ fn remove_entries(
     settings: &mut Settings,
     ids: impl IntoIterator<Item = i64>,
     next_head: Option<i64>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let tx = settings.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut removed = 0;
     {
         let mut delete = tx.prepare(
             "DELETE FROM playlist_tracks WHERE rowid = ?1 AND playlist_id =
              (SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1)",
         )?;
         for id in ids {
-            delete.execute([id])?;
+            removed += delete.execute([id])?;
         }
     }
     if let Some(id) = next_head {
@@ -1181,7 +1116,8 @@ fn remove_entries(
             [id],
         )?;
     }
-    tx.commit()
+    tx.commit()?;
+    Ok(removed > 0)
 }
 
 pub(crate) fn read_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
@@ -1244,7 +1180,7 @@ fn move_entries(
     after: bool,
     current: Option<i64>,
     whole_tanda: bool,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let tx = settings
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1254,7 +1190,7 @@ fn move_entries(
         |row| row.get(0),
     )?;
     let previous = read_entries(&tx)?;
-    playlists::move_tracks(&tx, playlist, ids, anchor, after, current)?;
+    let changed = playlists::move_tracks(&tx, playlist, ids, anchor, after, current)?;
     let reordered = read_entries(&tx)?;
     if !previous
         .iter()
@@ -1289,7 +1225,8 @@ fn move_entries(
             update.execute(params![id, new_heads.contains(id)])?;
         }
     }
-    tx.commit()
+    tx.commit()?;
+    Ok(changed)
 }
 
 fn track_move_heads(

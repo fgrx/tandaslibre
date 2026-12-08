@@ -5,7 +5,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use rune::{col, row, text, El, FileDialogOptions, Tx};
-use rune_kit::{ButtonVariant, Kit, Spinner};
+use rune_kit::{ButtonVariant, Dialog, Kit, Spinner};
 use rusqlite::{Connection, OpenFlags, MAIN_DB};
 use std::{
     error::Error,
@@ -19,18 +19,21 @@ use std::{
 };
 use tempfile::NamedTempFile;
 use walkdir::WalkDir;
-use zip::{write::SimpleFileOptions, ZipWriter};
+use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
+
+const ARCHIVED_DATABASE: &str = "tandas-libre.sqlite";
 
 #[derive(Default)]
 pub(super) struct Backup {
-    choices_open: bool,
     status: Option<Status>,
+    restore: Option<PathBuf>,
 }
 
 enum Status {
-    ChoosingDestination,
+    ChoosingFile,
     Running(Receiver<Result<PathBuf, String>>),
     Finished(Result<PathBuf, String>),
+    Restored(Result<(), String>),
 }
 
 #[derive(Clone, Copy)]
@@ -40,15 +43,12 @@ enum Scope {
 }
 
 impl Backup {
-    pub(super) fn close_choices(&mut self) {
-        self.choices_open = false;
+    pub(super) fn cancel_restore(&mut self) {
+        self.restore = None;
     }
 
     pub(super) fn busy(&self) -> bool {
-        matches!(
-            self.status,
-            Some(Status::ChoosingDestination | Status::Running(_))
-        )
+        matches!(self.status, Some(Status::ChoosingFile | Status::Running(_)))
     }
 
     pub(super) fn poll(&mut self, lang: Language) -> bool {
@@ -70,78 +70,76 @@ impl Backup {
         true
     }
 
-    pub(super) fn view(&self, lang: Language, kit: &Kit, has_library: bool) -> El {
-        let title = lang.tr("Backup", "Sauvegarde", "Copia de seguridad");
+    pub(super) fn view(&self, app: &App, kit: &Kit, has_library: bool) -> El {
+        let lang = app.language();
+        let busy = self.busy() || app.audio.organize.open();
+        let title = lang.tr(
+            "Backup and restore",
+            "Sauvegarde et restauration",
+            "Copias de seguridad y restauración",
+        );
         let mut section = col()
             .gap(8.0)
-            .child(text(title).font(kit.ty.body_medium).color(kit.c.text_base));
-        if self.choices_open {
-            section = section
-                .child(copy(
-                    if has_library {
-                        lang.tr(
-                            "The full backup includes the entire music library folder.",
-                            "La sauvegarde complète inclut tout le dossier de la bibliothèque musicale.",
-                            "La copia completa incluye toda la carpeta de la biblioteca musical.",
-                        )
-                    } else {
-                        lang.tr(
-                            "Choose a music library folder above to include its files.",
-                            "Choisissez un dossier de bibliothèque ci-dessus pour inclure ses fichiers.",
-                            "Elige arriba una carpeta de biblioteca para incluir sus archivos.",
-                        )
-                    },
-                    kit,
-                ))
-                .child(
-                    row()
-                        .gap(8.0)
-                        .flex_wrap()
-                        .child(
-                            action(lang.tr(
-                                "Database only",
-                                "Base de données seule",
-                                "Solo base de datos",
-                            ))
-                            .on_press_tx(|app, tx| choose_destination(app, tx, Scope::Database))
-                            .build(kit)
-                            .key("backup-database"),
-                        )
-                        .child(
-                            action(lang.tr(
-                                "Database and files",
-                                "Base de données et fichiers",
-                                "Base de datos y archivos",
-                            ))
-                            .disabled(!has_library)
-                            .on_press_tx(|app, tx| {
-                                choose_destination(app, tx, Scope::DatabaseAndFiles)
-                            })
-                            .build(kit)
-                            .key("backup-with-files"),
-                        )
-                        .child(
-                            action(lang.cancel())
-                                .variant(ButtonVariant::Outline)
-                                .on_press(|app: &mut App| app.audio.backup.close_choices())
-                                .build(kit),
-                        ),
-                );
-        } else {
-            section = section.child(
+            .child(text(title).font(kit.ty.body_medium).color(kit.c.text_base))
+            .child(copy(
+                if has_library {
+                    lang.tr(
+                        "A full backup includes the database and the entire music library folder.",
+                        "La sauvegarde complète inclut la base de données et tout le dossier de la bibliothèque musicale.",
+                        "La copia completa incluye la base de datos y toda la carpeta de la biblioteca musical.",
+                    )
+                } else {
+                    lang.tr(
+                        "Choose a music library folder above to enable full backups.",
+                        "Choisissez un dossier de bibliothèque ci-dessus pour activer la sauvegarde complète.",
+                        "Elige arriba una carpeta de biblioteca para activar la copia completa.",
+                    )
+                },
+                kit,
+            ))
+            .child(
+                row()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(
+                        action(lang.tr(
+                            "Full backup",
+                            "Sauvegarde complète",
+                            "Copia de seguridad completa",
+                        ))
+                        .disabled(busy || !has_library)
+                        .on_press_tx(|app, tx| {
+                            choose_destination(app, tx, Scope::DatabaseAndFiles)
+                        })
+                        .build(kit)
+                        .key("backup-with-files"),
+                    )
+                    .child(
+                        action(lang.tr(
+                            "Back up database only",
+                            "Sauvegarder la base seule",
+                            "Copiar solo la base de datos",
+                        ))
+                        .disabled(busy)
+                        .on_press_tx(|app, tx| choose_destination(app, tx, Scope::Database))
+                        .build(kit)
+                        .key("backup-database"),
+                    ),
+            )
+            .child(
                 row().child(
                     action(lang.tr(
-                        "Create a backup",
-                        "Créer une sauvegarde",
-                        "Crear una copia de seguridad",
+                        "Restore database",
+                        "Restaurer la base de données",
+                        "Restaurar la base de datos",
                     ))
-                    .disabled(self.busy())
-                    .on_press(|app: &mut App| app.audio.backup.choices_open = true)
+                    .variant(ButtonVariant::Outline)
+                    .disabled(busy || !app.audio.can_reset(app))
+                    .on_press_tx(choose_restore_file)
                     .build(kit)
-                    .key("create-backup"),
+                    .key("restore-database"),
                 ),
             );
-        }
         match &self.status {
             Some(Status::Running(_)) => {
                 section = section.child(
@@ -159,7 +157,7 @@ impl Backup {
                         )),
                 )
             }
-            Some(Status::Finished(result)) if !self.choices_open => {
+            Some(Status::Finished(result)) => {
                 let message = match result {
                     Ok(path) => {
                         let label = lang.tr(
@@ -180,9 +178,84 @@ impl Backup {
                 };
                 section = section.child(message.wrap_anywhere());
             }
+            Some(Status::Restored(result)) => {
+                let message = match result {
+                    Ok(()) => copy(
+                        lang.tr(
+                            "Database restored.",
+                            "Base de données restaurée.",
+                            "Base de datos restaurada.",
+                        ),
+                        kit,
+                    ),
+                    Err(detail) => {
+                        let label = lang.tr(
+                            "Could not restore the database",
+                            "Impossible de restaurer la base de données",
+                            "No se pudo restaurar la base de datos",
+                        );
+                        copy(format!("{label}: {detail}"), kit).color(kit.c.danger.fg)
+                    }
+                };
+                section = section.child(message.wrap_anywhere());
+            }
             _ => {}
         }
         section.into()
+    }
+
+    pub(super) fn confirm_restore(&self, app: &App, kit: &Kit, layers: &mut Vec<El>) {
+        let Some(path) = &self.restore else {
+            return;
+        };
+        let lang = app.language();
+        let cancel = |app: &mut App| app.audio.backup.cancel_restore();
+        let title = lang.tr(
+            "Restore the database?",
+            "Restaurer la base de données ?",
+            "¿Restaurar la base de datos?",
+        );
+        Dialog::new("restore-database-confirmation", title)
+            .width(540.0)
+            .fit()
+            .open(true)
+            .close_label(lang.close())
+            .on_close(cancel)
+            .child(
+                col()
+                    .padding(16.0)
+                    .gap(12.0)
+                    .child(copy(
+                        lang.tr(
+                            "The backup will replace the current database, including your playlists, tandas and settings. Playback will stop. Audio files will stay as they are.",
+                            "La sauvegarde remplacera la base actuelle, y compris vos playlists, vos tandas et vos réglages. La lecture s’arrêtera. Les fichiers audio resteront tels quels.",
+                            "La copia reemplazará la base actual, incluidas tus listas de reproducción, tandas y preferencias. Se detendrá la reproducción. Los archivos de audio se conservarán tal como están.",
+                        ),
+                        kit,
+                    ))
+                    .child(copy(path.display().to_string(), kit).wrap_anywhere())
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .justify_end()
+                            .child(
+                                action(lang.cancel())
+                                    .variant(ButtonVariant::Outline)
+                                    .on_press(cancel)
+                                    .build(kit)
+                                    .key("cancel-restore-database"),
+                            )
+                            .child(
+                                action(lang.tr("Restore", "Restaurer", "Restaurar"))
+                                    .variant(ButtonVariant::Danger)
+                                    .disabled(!app.audio.can_reset(app))
+                                    .on_press_tx(restore_database)
+                                    .build(kit)
+                                    .key("confirm-restore-database"),
+                            ),
+                    ),
+            )
+            .build(kit, layers);
     }
 }
 
@@ -190,7 +263,7 @@ fn choose_destination(app: &mut App, tx: &mut Tx, scope: Scope) {
     let Ok((_, settings)) = &app.catalog else {
         return;
     };
-    if app.audio.backup.busy() {
+    if app.audio.backup.busy() || app.audio.organize.open() {
         return;
     }
     let library = match scope {
@@ -208,8 +281,7 @@ fn choose_destination(app: &mut App, tx: &mut Tx, scope: Scope) {
         Scope::Database => ("SQLite", "sqlite"),
         Scope::DatabaseAndFiles => ("ZIP", "zip"),
     };
-    app.audio.backup.close_choices();
-    app.audio.backup.status = Some(Status::ChoosingDestination);
+    app.audio.backup.status = Some(Status::ChoosingFile);
     tx.save_file(
         destination_options(lang, label, extension),
         move |app: &mut App, result, _| {
@@ -244,6 +316,80 @@ fn choose_destination(app: &mut App, tx: &mut Tx, scope: Scope) {
             });
         },
     );
+}
+
+fn choose_restore_file(app: &mut App, tx: &mut Tx) {
+    if !app.audio.can_reset(app) || app.audio.backup.busy() {
+        return;
+    }
+    let lang = app.language();
+    app.audio.backup.status = Some(Status::ChoosingFile);
+    tx.open_file(
+        FileDialogOptions {
+            title: lang
+                .tr(
+                    "Choose a backup",
+                    "Choisir une sauvegarde",
+                    "Elegir una copia de seguridad",
+                )
+                .into(),
+            ..Default::default()
+        }
+        .filter("SQLite / ZIP", &["sqlite", "zip"]),
+        |app: &mut App, result, _| {
+            app.audio.backup.status = None;
+            match result {
+                Ok(path) => app.audio.backup.restore = path,
+                Err(error) => {
+                    app.audio.backup.status = Some(Status::Restored(Err(error.to_string())))
+                }
+            }
+        },
+    );
+}
+
+fn restore_database(app: &mut App, tx: &mut Tx) {
+    if !app.audio.can_reset(app) || app.audio.backup.busy() {
+        return;
+    }
+    let (Some(path), Ok((catalog, settings))) = (app.audio.backup.restore.take(), &mut app.catalog)
+    else {
+        return;
+    };
+    app.audio.backup.status = Some(Status::Restored(match restore(settings, &path) {
+        Ok(restored) => {
+            *catalog = restored;
+            app.database_restored(tx);
+            Ok(())
+        }
+        Err(error) => {
+            diagnostics::failure("backup", "Could not restore database", error.as_ref());
+            Err(error.to_string())
+        }
+    }));
+}
+
+fn restore(
+    settings: &mut crate::catalog::Settings,
+    source: &Path,
+) -> Result<crate::catalog::Catalog, Box<dyn Error>> {
+    let staging = tempfile::tempdir()?;
+    let snapshot = staging.path().join(ARCHIVED_DATABASE);
+    if source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        let mut archive = ZipArchive::new(File::open(source)?)?;
+        // Only read the database entry; never extract audio files or archive paths.
+        io::copy(
+            &mut archive.by_name(ARCHIVED_DATABASE)?,
+            &mut File::create(&snapshot)?,
+        )?;
+    } else {
+        let database = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        database.backup(MAIN_DB, &snapshot, None)?;
+    }
+    settings.restore_database(&snapshot)
 }
 
 pub(super) fn destination_options(
@@ -391,7 +537,7 @@ fn write_archive(
     excluded: &[PathBuf],
 ) -> Result<(), Box<dyn Error>> {
     let mut zip = ZipWriter::new(BufWriter::new(output));
-    add_file(&mut zip, "tandas-libre.sqlite", snapshot)?;
+    add_file(&mut zip, ARCHIVED_DATABASE, snapshot)?;
     for entry in WalkDir::new(library) {
         let entry = entry?;
         let path = entry.path();
@@ -463,10 +609,9 @@ mod tests {
     use super::*;
     use rune::{Env, FileDialogKind};
     use std::io::Read;
-    use zip::ZipArchive;
 
     #[test]
-    fn management_offers_both_backup_formats() {
+    fn management_offers_both_backup_formats_and_confirms_restore() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("live.sqlite");
         fs::write(&database, crate::catalog::SHIPPED_DATABASE).unwrap();
@@ -488,7 +633,6 @@ mod tests {
         click(&mut runtime, "settings");
         click(&mut runtime, "t-management");
         for (choice, extension) in [("backup-database", "sqlite"), ("backup-with-files", "zip")] {
-            click(&mut runtime, "create-backup");
             click(&mut runtime, choice);
             let (kind, options) = runtime.file_dialog().unwrap();
             assert_eq!(kind, FileDialogKind::Save);
@@ -496,6 +640,82 @@ mod tests {
             runtime.resolve_file_dialog(None).unwrap();
             runtime.frame(0.3);
         }
+
+        let snapshot = directory.path().join("backup.sqlite");
+        create(&database, None, &snapshot, Language::English).unwrap();
+        crate::catalog::connect(&database)
+            .unwrap()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('restore_test', 'current')",
+                [],
+            )
+            .unwrap();
+        click(&mut runtime, "restore-database");
+        let (kind, options) = runtime.file_dialog().unwrap();
+        assert_eq!(kind, FileDialogKind::Open);
+        assert_eq!(options.filters[0].1, ["sqlite", "zip"]);
+        runtime.resolve_file_dialog(Some(snapshot.clone())).unwrap();
+        runtime.frame(0.3);
+        let has_current_value = || {
+            crate::catalog::connect(&database)
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM settings WHERE key = 'restore_test')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        };
+        assert!(has_current_value());
+        click(&mut runtime, "cancel-restore-database");
+        assert!(has_current_value());
+        click(&mut runtime, "restore-database");
+        runtime.resolve_file_dialog(Some(snapshot)).unwrap();
+        runtime.frame(0.3);
+        click(&mut runtime, "confirm-restore-database");
+        assert!(!has_current_value());
+    }
+
+    #[test]
+    fn restore_validates_the_snapshot_and_only_reads_the_database_from_a_full_backup() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("live.sqlite");
+        let source = directory.path().join("original.sqlite");
+        let library = directory.path().join("library");
+        let full_backup = directory.path().join("backup.zip");
+        let invalid = directory.path().join("invalid.sqlite");
+        for path in [&database, &source] {
+            fs::write(path, crate::catalog::SHIPPED_DATABASE).unwrap();
+        }
+        fs::create_dir(&library).unwrap();
+        let track = library.join("track.flac");
+        fs::write(&track, b"archived audio").unwrap();
+        let (_, mut settings) = crate::catalog::open(&database).unwrap();
+        settings
+            .db
+            .pragma_update(None, "journal_mode", "WAL")
+            .unwrap();
+        settings.set_music_directory(library.clone()).unwrap();
+
+        let (_, mut saved) = crate::catalog::open(&source).unwrap();
+        let saved_library = library.join("saved");
+        saved.set_music_directory(saved_library.clone()).unwrap();
+        create(&source, Some(&library), &full_backup, Language::English).unwrap();
+        fs::write(&track, b"current audio").unwrap();
+
+        Connection::open(&invalid)
+            .unwrap()
+            .execute_batch("CREATE TABLE unrelated (value TEXT);")
+            .unwrap();
+        assert!(restore(&mut settings, &invalid).is_err());
+        assert_eq!(settings.music_directory(), Some(library.as_path()));
+
+        restore(&mut settings, &full_backup).unwrap();
+        assert_eq!(settings.database_path(), database);
+        assert_eq!(settings.music_directory(), Some(saved_library.as_path()));
+        assert_eq!(fs::read(track).unwrap(), b"current audio");
+        let (_, reopened) = crate::catalog::open(&database).unwrap();
+        assert_eq!(reopened.music_directory(), Some(saved_library.as_path()));
     }
 
     #[test]

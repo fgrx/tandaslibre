@@ -188,8 +188,18 @@ pub(super) fn settings(app: &App, state: &State) -> El {
     let level = s.cleanup.strength;
     let preset = state.preset(level);
     let header = |v: &str| text(v).font(kit.ty.body_medium).color(kit.c.text_base);
-    let ai = models::installed();
-    let availability = if ai {
+    let enabled = app
+        .catalog
+        .as_ref()
+        .is_ok_and(|(_, settings)| settings.local_ai() == Some(true));
+    let ai = enabled && models::installed();
+    let availability = if !enabled {
+        l.tr(
+            "Signal analysis is available. You can enable local AI in Settings → Local models.",
+            "L’analyse du signal est disponible. Tu peux activer l’IA locale dans Paramètres → Modèles locaux.",
+            "El análisis de señal está disponible. Puedes activar la IA local en Ajustes → Modelos locales.",
+        )
+    } else if ai {
         l.tr(
             "Local models ready: BEATs and SQUIM.",
             "Modèles locaux disponibles : BEATs et SQUIM.",
@@ -228,7 +238,7 @@ pub(super) fn settings(app: &App, state: &State) -> El {
                         .on_press(|a| start(a, Task::Diagnose))
                         .build(kit),
                 )
-                .children((!ai || repair).then(|| {
+                .children((enabled && (!ai || repair)).then(|| {
                     ui::action(l.tr(
                         "Download and install AI models",
                         "Télécharger et installer les modèles IA",

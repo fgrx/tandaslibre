@@ -13,7 +13,7 @@ use crate::{
 };
 use rune::{
     col, el, icon, row, text, Align, Color, Cursor, Cx, Drag, El, GrowthSpec, HasPopup, Icon, Key, Live,
-    Phase, ScrollSpec, TextEdit, TextStyle, Tx,
+    Phase, Pick, ScrollSpec, TextEdit, TextStyle, Tx,
 };
 use rune_kit::{
     ButtonVariant, ControlSize, Dialog, IconButtonVariant, Menu, MenuItem, Placement, ScrollBar,
@@ -30,6 +30,8 @@ use std::{
 };
 
 mod generation;
+mod track_matching;
+mod inspiration;
 pub(crate) use generation::{dialog as generation_dialog, GenerationForm};
 
 const EDIT_TRACKS: &str = "tanda-edit-tracks";
@@ -37,7 +39,6 @@ const SEARCH_RESULTS: &str = "tanda-search-results";
 const TANDAS_SCROLL: &str = "tandas-scroll";
 const TRACK_HEIGHT: f32 = 52.0;
 const SEARCH_HEIGHT: f32 = 52.0;
-const GRIP_WIDTH: f32 = 26.0;
 const CARD_ROW_ESTIMATE: f32 = 240.0;
 const EDIT_WIDTH: f32 = 960.0;
 const EDIT_HEIGHT: f32 = 600.0;
@@ -169,10 +170,9 @@ impl TandaFilters {
             || self.stars.is_some()
     }
 
-    fn matches<'a>(
+    fn matches_filters<'a>(
         &self,
         tanda: &Tanda,
-        words: &[String],
         track_by_id: &impl Fn(i64) -> Option<&'a Track>,
     ) -> bool {
         let orchestra_matches = match &self.orchestra {
@@ -180,9 +180,7 @@ impl TandaFilters {
             OrchestraFilter::All => true,
             OrchestraFilter::Named(name) => tanda.orchestra.as_ref() == Some(name),
         };
-        let instrumentals =
-            self.instrumentals || words.iter().any(|word| catalog::instrumental_search_word(word));
-        let in_scope = orchestra_matches
+        orchestra_matches
             && self
                 .musical_type
                 .as_ref()
@@ -191,29 +189,43 @@ impl TandaFilters {
             && self
                 .stars
                 .is_none_or(|stars| stars == tanda.rating.unwrap_or(0))
-            && (!instrumentals || tanda.has_only_instrumental_tracks(track_by_id));
-        if !in_scope || words.is_empty() {
-            return in_scope;
-        }
-        let metadata = tanda
-            .title
-            .iter()
-            .chain(&tanda.orchestra)
-            .chain([&tanda.musical_type])
-            .chain(&tanda.comment)
-            .chain(&tanda.tags)
-            .map(|value| catalog::key(value))
-            .collect::<Vec<_>>();
-        words.iter().all(|word| {
-            catalog::instrumental_search_word(word)
-                || metadata.iter().any(|value| value.contains(word))
-                || tanda
-                    .tracks
-                    .iter()
-                    .filter_map(|&id| track_by_id(id))
-                    .any(|track| track.search.contains(word))
-        })
+            && (!self.instrumentals || tanda.has_only_instrumental_tracks(track_by_id))
     }
+}
+
+fn matches_query<'a>(
+    tanda: &Tanda,
+    words: &[String],
+    track_by_id: &impl Fn(i64) -> Option<&'a Track>,
+) -> bool {
+    if words.is_empty() {
+        return true;
+    }
+    if words
+        .iter()
+        .any(|word| catalog::instrumental_search_word(word))
+        && !tanda.has_only_instrumental_tracks(track_by_id)
+    {
+        return false;
+    }
+    let metadata = tanda
+        .title
+        .iter()
+        .chain(&tanda.orchestra)
+        .chain([&tanda.musical_type])
+        .chain(&tanda.comment)
+        .chain(&tanda.tags)
+        .map(|value| catalog::key(value))
+        .collect::<Vec<_>>();
+    words.iter().all(|word| {
+        catalog::instrumental_search_word(word)
+            || metadata.iter().any(|value| value.contains(word))
+            || tanda
+                .tracks
+                .iter()
+                .filter_map(|&id| track_by_id(id))
+                .any(|track| track.search.contains(word))
+    })
 }
 
 pub(crate) struct TandaForm {
@@ -261,6 +273,7 @@ enum EditTab {
     #[default]
     Tracks,
     Details,
+    Inspiration,
     Equalizer,
 }
 
@@ -268,21 +281,53 @@ impl EditTab {
     fn label(self, lang: Language) -> &'static str {
         match self {
             Self::Tracks => lang.tr("Tracks", "Morceaux", "Temas"),
+            Self::Inspiration => lang.tr("Inspiration", "Inspiration", "Inspiración"),
             Self::Details => lang.tr("Information", "Informations", "Información"),
             Self::Equalizer => lang.tr("Equalizer", "Égaliseur", "Ecualizador"),
         }
     }
 }
 
-pub(crate) struct TrackDrag {
+struct TrackDrag {
     from: usize,
     target: Option<(usize, bool)>,
 }
 
 impl TrackDrag {
     fn destination(&self, anchor: usize, after: bool) -> usize {
-        anchor - usize::from(self.from < anchor) + usize::from(after)
+        reordered_index(self.from, anchor, after)
     }
+}
+
+pub(crate) struct CardTrackDrag {
+    tanda: i64,
+    from: usize,
+    track: i64,
+    target: Option<CardTrackTarget>,
+}
+
+pub(crate) struct CardTrackRemoval {
+    tanda: i64,
+    index: usize,
+    tracks: Vec<i64>,
+}
+
+struct CardTrackTarget {
+    tanda: i64,
+    anchor: usize,
+    after: bool,
+}
+
+struct TandaCardHit(i64);
+
+struct CardTrackHandle {
+    index: usize,
+    track: i64,
+}
+
+struct CardTrackHit {
+    index: usize,
+    rect: Live<[f32; 4]>,
 }
 
 pub(crate) fn create_label(lang: Language) -> &'static str {
@@ -696,6 +741,14 @@ pub(crate) fn save_broadcast_batch(app: &mut App) {
                 Language::French => format!("Enregistrées : {saved} · Doublons ignorés : {skipped}"),
                 Language::Spanish => format!("Guardadas: {saved} · Duplicados omitidos: {skipped}"),
             });
+            if saved > 0 {
+                let label = if saved == 1 {
+                    lang.tr("tanda saved", "tanda enregistrée", "tanda guardada")
+                } else {
+                    lang.tr("tandas saved", "tandas enregistrées", "tandas guardadas")
+                };
+                app.notify(format!("{saved} {label}"));
+            }
         }
         Err(error) => app.error = Some((
             lang.tr(
@@ -770,6 +823,12 @@ fn submit_add_track(app: &mut App) {
         Ok(_) => {
             close_add_track(app);
             load(app);
+            let lang = app.language();
+            app.notify(lang.tr(
+                "Track added to the tanda",
+                "Morceau ajouté à la tanda",
+                "Tema añadido a la tanda",
+            ));
             return;
         }
         Err(error) => error.to_string(),
@@ -816,6 +875,8 @@ fn submit(app: &mut App) {
             }
             close(app);
             load(app);
+            let lang = app.language();
+            app.notify(lang.tr("Tanda created", "Tanda créée", "Tanda creada"));
         }
         Err(error) => app.error = Some((error_label(app.language()), error.to_string())),
     }
@@ -870,7 +931,11 @@ fn rate_tanda(app: &mut App, id: i64, rating: Option<u8>) {
         "UPDATE tandas SET rating = ?2 WHERE id = ?1",
         params![id, rating],
     ) {
-        Ok(1) => tanda.rating = rating,
+        Ok(1) => {
+            tanda.rating = rating;
+            let lang = app.language();
+            app.notify(lang.tr("Tanda updated", "Tanda modifiée", "Tanda modificada"));
+        }
         Ok(_) => load(app),
         Err(error) => app.error = Some((edit_error(app.language()), error.to_string())),
     }
@@ -893,23 +958,10 @@ fn reorder_tanda(app: &mut App, id: i64, from: usize, to: usize) -> bool {
     if tracks == tanda.tracks {
         return true;
     }
-    let result = (|| {
-        let tx = settings
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !read(&tx, Some(id))?
-            .first()
-            .is_some_and(|saved| saved.tracks == tanda.tracks)
-        {
-            return Ok(false);
-        }
-        replace_tracks(&tx, id, &tracks, &tanda.tracks)?;
-        tx.commit()?;
-        Ok::<_, rusqlite::Error>(true)
-    })();
-    match result {
+    match save_card_tracks(settings, id, &tanda.tracks, &tracks) {
         Ok(true) => {
             tanda.tracks = tracks;
+            app.notify(lang.tr("Tanda updated", "Tanda modifiée", "Tanda modificada"));
             true
         }
         Ok(false) => {
@@ -929,6 +981,133 @@ fn reorder_tanda(app: &mut App, id: i64, from: usize, to: usize) -> bool {
             app.error = Some((edit_error(lang), error.to_string()));
             false
         }
+    }
+}
+
+fn request_card_track_removal(app: &mut App, id: i64, index: usize, track: i64) {
+    if let Some(tanda) = app.music.tandas.iter().find(|tanda| {
+        tanda.id == id && tanda.tracks.len() > 1 && tanda.tracks.get(index) == Some(&track)
+    }) {
+        app.music.tanda_track_removal = Some(CardTrackRemoval {
+            tanda: id,
+            index,
+            tracks: tanda.tracks.clone(),
+        });
+    }
+}
+
+fn remove_card_track(app: &mut App) {
+    let lang = app.language();
+    let (Some(removal), Ok((_, settings))) = (app.music.tanda_track_removal.take(), &mut app.catalog)
+    else {
+        return;
+    };
+    let mut tracks = removal.tracks.clone();
+    tracks.remove(removal.index);
+    match save_card_tracks(settings, removal.tanda, &removal.tracks, &tracks) {
+        Ok(true) => {
+            load(app);
+            app.notify(lang.tr(
+                "Track removed from the tanda",
+                "Morceau retiré de la tanda",
+                "Tema quitado de la tanda",
+            ));
+        }
+        Ok(false) => {
+            load(app);
+            app.error = Some((
+                edit_error(lang),
+                lang.tr(
+                    "The tanda has changed. Its latest version is now shown.",
+                    "La tanda a changé. Sa version actuelle est maintenant affichée.",
+                    "La tanda ha cambiado. Ahora se muestra su versión actual.",
+                )
+                .into(),
+            ));
+        }
+        Err(error) => app.error = Some((edit_error(lang), error.to_string())),
+    }
+}
+
+fn save_card_tracks(
+    settings: &mut Settings,
+    id: i64,
+    original: &[i64],
+    tracks: &[i64],
+) -> rusqlite::Result<bool> {
+    let tx = settings
+        .db
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !read(&tx, Some(id))?
+        .first()
+        .is_some_and(|saved| saved.tracks == original)
+    {
+        return Ok(false);
+    }
+    replace_tracks(&tx, id, tracks, original)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+fn move_card_track(app: &mut App, drag: CardTrackDrag, target: CardTrackTarget) {
+    let lang = app.language();
+    let Ok((_, settings)) = &mut app.catalog else {
+        return;
+    };
+    let Some(source) = app.music.tandas.iter().find(|tanda| tanda.id == drag.tanda) else {
+        return;
+    };
+    let Some(destination) = app.music.tandas.iter().find(|tanda| tanda.id == target.tanda) else {
+        return;
+    };
+    if source.tracks.len() < 2
+        || source.tracks.get(drag.from) != Some(&drag.track)
+        || destination.tracks.contains(&drag.track)
+        || target.anchor >= destination.tracks.len()
+    {
+        return;
+    }
+
+    let mut remaining = source.tracks.clone();
+    remaining.remove(drag.from);
+    let mut received = destination.tracks.clone();
+    received.insert(target.anchor + usize::from(target.after), drag.track);
+    let result = (|| {
+        let tx = settings
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for tanda in [source, destination] {
+            if !read(&tx, Some(tanda.id))?
+                .first()
+                .is_some_and(|saved| saved.tracks == tanda.tracks)
+            {
+                return Ok(false);
+            }
+        }
+        replace_tracks(&tx, source.id, &remaining, &source.tracks)?;
+        // All received tracks were already linked to one of the two tandas.
+        replace_tracks(&tx, destination.id, &received, &received)?;
+        tx.commit()?;
+        Ok::<_, rusqlite::Error>(true)
+    })();
+    match result {
+        Ok(true) => {
+            load(app);
+            app.notify(lang.tr("Track moved", "Morceau déplacé", "Tema movido"));
+        }
+        Ok(false) => {
+            load(app);
+            app.error = Some((
+                edit_error(lang),
+                lang.tr(
+                    "One of the tandas has changed. Its latest version is now shown.",
+                    "Une des tandas a changé. Sa version actuelle est maintenant affichée.",
+                    "Una de las tandas ha cambiado. Ahora se muestra su versión actual.",
+                )
+                .into(),
+            ));
+        }
+        Err(error) => app.error = Some((edit_error(lang), error.to_string())),
     }
 }
 
@@ -974,6 +1153,11 @@ fn save_edit(app: &mut App, delete: bool) {
             }
             close(app);
             load(app);
+            app.notify(if delete {
+                lang.tr("Tanda deleted", "Tanda supprimée", "Tanda eliminada")
+            } else {
+                lang.tr("Tanda updated", "Tanda modifiée", "Tanda modificada")
+            });
         }
         Ok(false) => {
             close(app);
@@ -1068,7 +1252,7 @@ pub(crate) fn add_track_dialog(app: &App, form: &AddTrackForm, layers: &mut Vec<
     let mut matches: Vec<_> = tandas
         .iter()
         .enumerate()
-        .filter(|(_, tanda)| filters.matches(tanda, &words, &track_by_id))
+        .filter(|(_, tanda)| matches_query(tanda, &words, &track_by_id))
         .map(|(index, _)| index)
         .collect();
     filters.sort.sort(&mut matches, tandas);
@@ -1219,6 +1403,7 @@ pub(crate) fn dialog(app: &App, form: &TandaForm, layers: &mut Vec<El>) {
         Some(edit) => {
             let panel = match edit.tab {
                 EditTab::Tracks => editor_tracks(app, form, edit, &mut popups),
+                EditTab::Inspiration => inspiration::view(app, form),
                 EditTab::Details => col()
                     .key("tanda-information-scroll")
                     .w_full()
@@ -1335,10 +1520,13 @@ fn editor_tabs(app: &App, active: EditTab, heading: &str, editing: bool) -> El {
             [
                 (EditTab::Tracks, "tanda-tab-tracks", &TRACKS_ICON),
                 (EditTab::Details, "tanda-tab-information", &INFO_ICON),
+                (EditTab::Inspiration, "tanda-tab-inspiration", &inspiration::ICON),
                 (EditTab::Equalizer, "tanda-tab-equalizer", &track_audio_ui::EQUALIZER_ICON),
             ]
             .into_iter()
-            .filter(|(tab, _, _)| editing || *tab != EditTab::Equalizer)
+            .filter(|(tab, _, _)| {
+                editing || !matches!(tab, EditTab::Equalizer | EditTab::Inspiration)
+            })
             .map(|(tab, key, icon)| {
                 let selected = active == tab;
                 let button = Button::new(tab.label(lang))
@@ -1401,13 +1589,17 @@ fn details_fields(app: &App, form: &TandaForm, kit: &rune_kit::Kit, popups: &mut
         form.orchestra
     };
     let field_width = if has_editor { 640.0 } else { 540.0 };
-    let orchestra_select = ui::select(
+    let orchestra_select = ui::search_select(
         app,
         "tanda-orchestra",
         orchestra,
         orchestras,
         orchestra_index,
-        choose,
+        lang.tr(
+            "Search orchestras",
+            "Rechercher un orchestre",
+            "Buscar una orquesta",
+        ),
         move |app, index| {
             if let Some(form) = &mut app.music.tanda_form {
                 form.orchestra = if editing {
@@ -1421,7 +1613,6 @@ fn details_fields(app: &App, form: &TandaForm, kit: &rune_kit::Kit, popups: &mut
             }
         },
     )
-    .appearance(SelectAppearance::Field)
     .fill()
     .menu_width(field_width)
     .build(kit, popups)
@@ -1553,6 +1744,57 @@ fn edit_label(lang: Language) -> &'static str {
 
 fn delete_label(lang: Language) -> &'static str {
     lang.tr("Delete tanda", "Supprimer la tanda", "Eliminar la tanda")
+}
+
+fn remove_track_label(lang: Language) -> &'static str {
+    lang.tr("Remove from tanda", "Retirer de la tanda", "Quitar de la tanda")
+}
+
+pub(crate) fn remove_track_dialog(app: &App, removal: &CardTrackRemoval, layers: &mut Vec<El>) {
+    let lang = app.language();
+    let kit = &app.dialog_kit();
+    let track = app
+        .catalog
+        .as_ref()
+        .ok()
+        .and_then(|(catalog, _)| catalog.find_track(removal.tracks[removal.index]));
+    let cancel = |app: &mut App| app.music.tanda_track_removal = None;
+    let heading = lang.tr(
+        "Remove this track from the tanda?",
+        "Retirer ce morceau de la tanda ?",
+        "¿Quitar este tema de la tanda?",
+    );
+    Dialog::new("tanda-track-removal", heading)
+        .open(true)
+        .fit()
+        .close_label(lang.close())
+        .on_close(cancel)
+        .child(
+            col()
+                .padding(12.0)
+                .gap(12.0)
+                .child(ui::copy(track_title(track, lang), kit))
+                .child(
+                    row()
+                        .justify_end()
+                        .flex_wrap()
+                        .gap(8.0)
+                        .child(
+                            ui::action(lang.cancel())
+                                .on_press(cancel)
+                                .build(kit)
+                                .key("tanda-track-removal-cancel"),
+                        )
+                        .child(
+                            ui::action(remove_track_label(lang))
+                                .variant(ButtonVariant::Danger)
+                                .on_press(remove_card_track)
+                                .build(kit)
+                                .key("tanda-track-removal-confirm"),
+                        ),
+                ),
+        )
+        .build(kit, layers);
 }
 
 fn confirm_delete(app: &App, layers: &mut Vec<El>) {
@@ -1715,11 +1957,7 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
         return el();
     };
     let count = form.tracks.len();
-    let remove = lang.tr(
-        "Remove from tanda",
-        "Retirer de la tanda",
-        "Quitar de la tanda",
-    );
+    let remove = remove_track_label(lang);
     let reorder = lang.tr(
         "Drag to reorder",
         "Faire glisser pour changer l’ordre",
@@ -1735,6 +1973,24 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
             .children(form.tracks.iter().enumerate().map(|(index, &id)| {
                 let track = catalog.find_track(id);
                 let color = edit.track_color.unwrap_or_else(|| track.and_then(|track| track.color));
+                let moving = edit.drag.as_ref().is_some_and(|drag| drag.from == index);
+                let description = row()
+                    .key("tanda-draft-track-description")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .center_y()
+                    .gap(6.0)
+                    .children(color.map(|color| track_color::swatch(color, kit.c.text_base)))
+                    .child(track_text(app, kit, track, false));
+                let description = if count > 1 {
+                    description
+                        .cursor(if moving { Cursor::Grabbing } else { Cursor::Grab })
+                        .help(reorder)
+                        .on_drag(drag_track)
+                } else {
+                    description
+                };
                 let target = edit
                     .drag
                     .as_ref()
@@ -1746,27 +2002,9 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
                     .h(TRACK_HEIGHT)
                     .center_y()
                     .gap(6.0)
-                    .pr(4.0)
-                    .opacity(
-                        if edit.drag.as_ref().is_some_and(|drag| drag.from == index) {
-                            0.55
-                        } else {
-                            1.0
-                        },
-                    )
-                    .child(
-                        row()
-                            .w(GRIP_WIDTH)
-                            .min_w(GRIP_WIDTH)
-                            .center()
-                            .a11y_hidden()
-                            .children(
-                                (count > 1)
-                                    .then(|| icon(&ui::GRIP_ICON, 16.0).color(kit.c.text_accent)),
-                            ),
-                    )
-                    .children(color.map(|color| track_color::swatch(color, kit.c.text_base)))
-                    .child(track_text(app, kit, track, false))
+                    .px(4.0)
+                    .opacity(if moving { 0.55 } else { 1.0 })
+                    .child(description)
                     .child(music_ui::track_details_button(
                         app,
                         kit,
@@ -1851,29 +2089,10 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
             };
             ui::copy(message, kit).wrap()
         } else {
-            col()
+            viewport
+                .scroll_bar_styled(ScrollBarStyle::from_kit(kit).always_visible())
                 .grow(1.0)
                 .min_h(0.0)
-                .child(
-                    viewport
-                        .scroll_bar_styled(ScrollBarStyle::from_kit(kit).always_visible())
-                        .grow(1.0)
-                        .min_h(0.0),
-                )
-                .children((count > 1).then(|| {
-                    el().key("tanda-drag-lane")
-                        .pin(Some(0.0), Some(0.0), None, Some(0.0))
-                        .w(GRIP_WIDTH)
-                        .max_h(count as f32 * TRACK_HEIGHT)
-                        .wheel_scrolls(EDIT_TRACKS)
-                        .cursor(if edit.drag.is_some() {
-                            Cursor::Grabbing
-                        } else {
-                            Cursor::Grab
-                        })
-                        .help(reorder)
-                        .on_drag(drag_track)
-                }))
         });
     col()
         .w_full()
@@ -2032,27 +2251,27 @@ fn search(
     let mut filter = |key,
                       labels,
                       names: BTreeSet<&String>,
-                      current,
+                      current: &Option<String>,
                       width,
                       field: fn(&mut TandaEditor) -> &mut Option<String>| {
-        ui::name_select(
-            app,
-            key,
-            labels,
-            names.into_iter().cloned(),
-            current,
-            move |app, choice| {
-                if let Some(editor) = app.music.tanda_form.as_mut().and_then(|form| form.editor.as_mut())
-                {
-                    *field(editor) = choice;
-                    editor.search_filter_revision += 1;
-                }
-            },
-        )
-        .width(width)
-        .build(kit, popups)
-        .shrink()
-        .min_w(0.0)
+        let change = move |app: &mut App, choice| {
+            if let Some(editor) = app.music.tanda_form.as_mut().and_then(|form| form.editor.as_mut())
+            {
+                *field(editor) = choice;
+                editor.search_filter_revision += 1;
+            }
+        };
+        let names = names.into_iter().cloned();
+        let picker = if key == "tanda-search-orchestra" {
+            ui::search_name_select(app, key, labels, names, current.as_deref(), change)
+                .width(width)
+                .build(kit, popups)
+        } else {
+            ui::name_select(app, key, labels, names, current, change)
+                .width(width)
+                .build(kit, popups)
+        };
+        picker.shrink().min_w(0.0)
     };
     let result_key = format!("{SEARCH_RESULTS}-{}", edit.search_filter_revision);
     let query_result_key = result_key.clone();
@@ -2214,14 +2433,7 @@ fn search(
                                     .label(format!("{label} : {}", track_title(Some(track), lang)))
                                     .help(label)
                                     .disabled(added)
-                                    .on_press(move |app: &mut App| {
-                                        if let Some(form) = &mut app.music.tanda_form {
-                                             if !form.tracks.contains(&id) {
-                                                 form.tracks.push(id);
-                                                 refresh_draft_suggestion(app);
-                                             }
-                                        }
-                                    })
+                                     .on_press(move |app: &mut App| add_to_draft(app, id))
                                     .build(kit)
                                     .key("add"),
                             )
@@ -2234,6 +2446,15 @@ fn search(
             .grow(1.0)
             .min_h(0.0),
     )
+}
+
+fn add_to_draft(app: &mut App, id: i64) {
+    if let Some(form) = &mut app.music.tanda_form {
+        if !form.tracks.contains(&id) {
+            form.tracks.push(id);
+            refresh_draft_suggestion(app);
+        }
+    }
 }
 
 fn untitled(lang: Language) -> &'static str {
@@ -2447,12 +2668,23 @@ fn ranked_orchestra_label(name: &str, rank: Option<i64>) -> String {
     }
 }
 
-fn orchestra_select(app: &App, layers: &mut Vec<El>) -> El {
+fn orchestra_select<'a>(
+    app: &'a App,
+    layers: &mut Vec<El>,
+    tandas: impl Iterator<Item = &'a Tanda>,
+) -> El {
     let lang = app.language();
-    let names: Vec<_> = app
-        .music
-        .tandas
-        .iter()
+    let selected = &app.music.tanda_filters.orchestra;
+    let current = match selected {
+        OrchestraFilter::Named(name) => app
+            .music
+            .tandas
+            .iter()
+            .find(|tanda| tanda.orchestra.as_ref() == Some(name)),
+        _ => None,
+    };
+    let names: Vec<_> = tandas
+        .chain(current)
         .filter_map(|tanda| {
             Some((
                 tanda.orchestra_rank.unwrap_or(i64::MAX),
@@ -2476,14 +2708,14 @@ fn orchestra_select(app: &App, layers: &mut Vec<El>) -> El {
                 .map(|(rank, name)| ranked_orchestra_label(name, Some(*rank))),
         )
         .collect();
-    let selected = match &app.music.tanda_filters.orchestra {
+    let selected = match selected {
         OrchestraFilter::Instrumental => 0,
         OrchestraFilter::All => 1,
         OrchestraFilter::Named(name) => {
             names.iter().position(|(_, n)| n == name).map_or(1, |i| i + 2)
         }
     };
-    ui::select(
+    ui::search_select(
         app,
         "tandas-orchestra-filter",
         lang.tr("Orchestra", "Orchestre", "Orquesta"),
@@ -2498,7 +2730,6 @@ fn orchestra_select(app: &App, layers: &mut Vec<El>) -> El {
             };
         },
     )
-    .appearance(SelectAppearance::Field)
     .width(220.0)
     .build(&app.kit, layers)
 }
@@ -2580,16 +2811,21 @@ fn create_menu(app: &App, layers: &mut Vec<El>) -> El {
         .expanded(open)
 }
 
-fn search_controls(app: &App, layers: &mut Vec<El>) -> El {
+fn search_controls<'a>(
+    app: &'a App,
+    layers: &mut Vec<El>,
+    tandas: impl Iterator<Item = &'a Tanda> + Clone,
+    searching: bool,
+) -> El {
     let kit = &app.kit;
     let lang = app.language();
     let filters = &app.music.tanda_filters;
-    let tandas = &app.music.tandas;
+    let empty = app.music.tandas.is_empty();
     let toolbar = row()
         .w_full()
         .center_y()
         .gap(8.0)
-        .children((!tandas.is_empty()).then(|| {
+        .children((!empty).then(|| {
             ui::search_bar(
                 app,
                 "tandas-search",
@@ -2602,14 +2838,14 @@ fn search_controls(app: &App, layers: &mut Vec<El>) -> El {
             .grow(1.0)
             .min_w(0.0)
         }))
-        .children((!tandas.is_empty()).then(|| {
+        .children((!empty).then(|| {
             ui::instrumentals_checkbox(kit, lang, filters.instrumentals, |s| {
                 let filters = &mut s.music.tanda_filters;
                 filters.instrumentals = !filters.instrumentals;
             })
             .key("tandas-instrumentals-filter")
         }))
-        .children((!tandas.is_empty()).then(|| {
+        .children((!empty).then(|| {
             ui::advanced_search_button(app, filters.advanced, filters.is_constrained(), |s| {
                 let filters = &mut s.music.tanda_filters;
                 filters.advanced = !filters.advanced;
@@ -2617,17 +2853,18 @@ fn search_controls(app: &App, layers: &mut Vec<El>) -> El {
             .key("tandas-advanced-search")
         }))
         .child(create_menu(app, layers));
-    if tandas.is_empty() || !filters.advanced {
+    if empty || !filters.advanced {
         return toolbar;
     }
     let types: BTreeSet<_> = tandas
-        .iter()
+        .clone()
         .map(|tanda| tanda.musical_type.clone())
         .collect();
     let tags: BTreeSet<_> = tandas
-        .iter()
+        .clone()
         .flat_map(|tanda| tanda.tags.iter().cloned())
         .collect();
+    let ratings = searching.then(|| tandas.clone().map(|tanda| tanda.rating.unwrap_or(0)).collect());
     let type_label = lang.tr("Type", "Type", "Tipo");
     let (tag_label, all_tags) = ui::tag_labels(lang);
     let labeled = |label, control| ui::filter_field(kit, label, control);
@@ -2643,7 +2880,7 @@ fn search_controls(app: &App, layers: &mut Vec<El>) -> El {
                 .gap(12.0)
                 .child(labeled(
                     lang.tr("Orchestra", "Orchestre", "Orquesta"),
-                    orchestra_select(app, layers),
+                    orchestra_select(app, layers, tandas),
                 ))
                 .child(labeled(
                     type_label,
@@ -2679,6 +2916,7 @@ fn search_controls(app: &App, layers: &mut Vec<El>) -> El {
                         "tandas-rating-filter",
                         SelectAppearance::Field,
                         filters.stars,
+                        ratings.as_ref(),
                         |s, stars| s.music.tanda_filters.stars = stars,
                     )
                     .width(144.0)
@@ -2730,17 +2968,35 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     let Ok((catalog, _)) = &app.catalog else {
         return content;
     };
-    content = content.child(search_controls(app, layers));
     if app.music.tandas.is_empty() {
-        return content.child(ui::copy(
-            lang.tr(
-                "No tandas yet.",
-                "Aucune tanda pour le moment.",
-                "Aún no hay tandas.",
-            ),
-            kit,
-        ));
+        return content
+            .child(search_controls(app, layers, std::iter::empty(), false))
+            .child(ui::copy(
+                lang.tr(
+                    "No tandas yet.",
+                    "Aucune tanda pour le moment.",
+                    "Aún no hay tandas.",
+                ),
+                kit,
+            ));
     }
+    let tracks = track_index(catalog);
+    let track_by_id = |id| indexed_track(catalog, &tracks, id);
+    let filters = &app.music.tanda_filters;
+    let words = catalog::search_words(&filters.query.text);
+    let candidates: Vec<_> = app
+        .music
+        .tandas
+        .iter()
+        .enumerate()
+        .filter(|(_, tanda)| matches_query(tanda, &words, &track_by_id))
+        .collect();
+    content = content.child(search_controls(
+        app,
+        layers,
+        candidates.iter().map(|&(_, tanda)| tanda),
+        !words.is_empty(),
+    ));
     content = content.child(
         row()
             .w_full()
@@ -2758,16 +3014,9 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
             )
             .child(sort_control(app, layers)),
     );
-    let tracks = track_index(catalog);
-    let track_by_id = |id| indexed_track(catalog, &tracks, id);
-    let filters = &app.music.tanda_filters;
-    let words = catalog::search_words(&filters.query.text);
-    let mut matches: Vec<_> = app
-        .music
-        .tandas
-        .iter()
-        .enumerate()
-        .filter(|(_, tanda)| filters.matches(tanda, &words, &track_by_id))
+    let mut matches: Vec<_> = candidates
+        .into_iter()
+        .filter(|(_, tanda)| filters.matches_filters(tanda, &track_by_id))
         .map(|(index, _)| index)
         .collect();
     filters.sort.sort(&mut matches, &app.music.tandas);
@@ -2820,7 +3069,9 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
                 )
                 .virtual_overscan(0.75, 0.5),
         );
-    let items = app.tab_scroll(TANDAS_SCROLL, app.music.tanda_viewport.bind(items));
+    // Keep pointer capture when the source card scrolls out of the virtual list.
+    let items = app.music.tanda_viewport.bind(items).on_drag(drag_card_track);
+    let items = app.tab_scroll(TANDAS_SCROLL, items);
     content = content.child(kit.scroll_bar(items).grow(1.0).min_h(0.0));
     content
 }
@@ -2845,12 +3096,17 @@ fn card<'a>(
         .collect();
     let color = track_color::most_common(tracks.iter().filter_map(|&(_, _, color)| color));
     let kit = &color.map_or_else(|| app.panel_kit(Role::Cards), |color| app.surface_kit(color));
-    let border = if color.is_some() {
+    let id = tanda.id;
+    let receiving = app.music.tanda_drag.as_ref().is_some_and(|drag| {
+        drag.tanda != id && drag.target.as_ref().is_some_and(|target| target.tanda == id)
+    });
+    let border = if receiving {
+        kit.c.border_focus
+    } else if color.is_some() {
         kit.c.text_accent
     } else {
         kit.c.bg_accent
     };
-    let id = tanda.id;
     let title = tanda.title.as_deref().unwrap_or_else(|| untitled(lang));
     let orchestra = tanda.orchestra.as_deref();
     let heading_label = orchestra.unwrap_or(title);
@@ -2941,6 +3197,8 @@ fn card<'a>(
         );
     col()
         .key(format!("tanda-{id}"))
+        .hit()
+        .data(TandaCardHit(id))
         .w(width)
         .padding(12.0)
         .gap(6.0)
@@ -3004,18 +3262,21 @@ fn card_tracks(
 ) -> El {
     let lang = app.language();
     let count = tracks.len();
-    let rects: Rc<[_]> = (0..count).map(|_| Live::new([0.0; 4])).collect();
-    let drag = app
-        .music
-        .tanda_drag
-        .as_ref()
-        .filter(|(tanda_id, _)| *tanda_id == id)
-        .map(|(_, drag)| drag);
-    let help = lang.tr(
-        "Drag or use ↑ and ↓ to change the order",
-        "Faire glisser ou utiliser ↑ et ↓ pour changer l’ordre",
-        "Arrastra o usa ↑ y ↓ para cambiar el orden",
-    );
+    let remove = remove_track_label(lang);
+    let drag = app.music.tanda_drag.as_ref();
+    let help = if count > 1 {
+        lang.tr(
+            "Drag to move to another tanda, or use ↑ and ↓ to reorder",
+            "Faire glisser vers une autre tanda ou utiliser ↑ et ↓ pour réordonner",
+            "Arrastra a otra tanda o usa ↑ y ↓ para reordenar",
+        )
+    } else {
+        lang.tr(
+            "A tanda must keep at least one track",
+            "Une tanda doit garder au moins un morceau",
+            "Una tanda debe conservar al menos un tema",
+        )
+    };
     col()
         .w_full()
         .gap(2.0)
@@ -3023,31 +3284,20 @@ fn card_tracks(
         .children(tracks.iter().enumerate().map(|(index, &(track_id, track, color))| {
             let row_kit = color.map(|color| app.surface_kit(color));
             let kit = row_kit.as_ref().unwrap_or(card_kit);
-            let is_source = drag.is_some_and(|drag| drag.from == index);
+            let is_source = drag.is_some_and(|drag| drag.tanda == id && drag.from == index);
             let target = drag
-                .and_then(|drag| drag.target)
-                .filter(|&(anchor, _)| anchor == index);
-            let grip = (count > 1).then(|| {
-                let rects = rects.clone();
-                row()
-                    .key(card_grip_key(id, index))
-                    .size(GRIP_WIDTH, 32.0)
-                    .min_w(GRIP_WIDTH)
-                    .center()
-                    .cursor(if is_source {
-                        Cursor::Grabbing
-                    } else {
-                        Cursor::Grab
-                    })
+                .and_then(|drag| drag.target.as_ref())
+                .filter(|target| target.tanda == id && target.anchor == index);
+            let number = text(format!("{}", index + 1))
+                .font(kit.ty.body)
+                .color(kit.c.text_muted)
+                .min_w(18.0);
+            let number = if count > 1 {
+                number
+                    .key(card_track_focus_key(id, index))
                     .focusable(true)
-                    .focus_ring(2.0, 0.0, kit.c.border_focus)
+                    .no_focus_ring()
                     .label(format!("{help} : {}", track_title(track, lang)))
-                    .help(help)
-                    .child(
-                        icon(&ui::GRIP_ICON, 13.0)
-                            .color(kit.c.text_accent)
-                            .a11y_hidden(),
-                    )
                     .on_key(move |app: &mut App, event, tx| {
                         let destination = match event.key {
                             Key::Up => index.checked_sub(1),
@@ -3056,18 +3306,45 @@ fn card_tracks(
                         };
                         if let Some(to) = destination.filter(|_| app.music.tanda_drag.is_none()) {
                             if reorder_tanda(app, id, index, to) {
-                                tx.focus(card_grip_key(id, to), true);
+                                tx.focus(card_track_focus_key(id, to), true);
                             }
                         }
                         true
                     })
-                    .on_drag(move |app, drag, tx| {
-                        drag_card_track(app, id, index, &rects, drag, tx);
+            } else {
+                number
+            };
+            let title = track_text(app, kit, track, true)
+                .key(card_track_description_key(id, index))
+                .help(help);
+            let title = if count > 1 {
+                title
+                    .hit()
+                    .data(CardTrackHandle { index, track: track_id })
+                    .cursor(if is_source {
+                        Cursor::Grabbing
+                    } else {
+                        Cursor::Grab
                     })
-            });
+            } else {
+                title
+            };
+            let description = row()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(34.0)
+                .center_y()
+                .gap(4.0)
+                .pl(4.0)
+                .focus_ring_for(card_track_focus_key(id, index), 2.0, 0.0, kit.c.border_focus)
+                .child(number)
+                .child(title);
+            let rect = Live::new([0.0; 4]);
             row()
                 .key(format!("tanda-track-{index}"))
-                .drawn_rect_into(&rects[index])
+                .hit()
+                .drawn_rect_into(&rect)
+                .data(CardTrackHit { index, rect })
                 .w_full()
                 .center_y()
                 .gap(4.0)
@@ -3075,14 +3352,7 @@ fn card_tracks(
                 .radius(4.0)
                 .fill(color.unwrap_or(Color::TRANSPARENT))
                 .opacity(if is_source { 0.55 } else { 1.0 })
-                .children(grip)
-                .child(
-                    text(format!("{}", index + 1))
-                        .font(kit.ty.body)
-                        .color(kit.c.text_muted)
-                        .min_w(18.0),
-                )
-                .child(track_text(app, kit, track, true))
+                .child(description)
                 .children(crate::track_audio_ui::track_button(
                     app,
                     track_id,
@@ -3097,6 +3367,18 @@ fn card_tracks(
                     PlaybackMode::Preview,
                     ControlSize::Small,
                 ))
+                .child(
+                    IconButton::new(kit.glyph.close)
+                        .control_size(ControlSize::Small)
+                        .variant(IconButtonVariant::Ghost)
+                        .label(format!("{remove} : {}", track_title(track, lang)))
+                        .help(if count > 1 { remove } else { help })
+                        .disabled(count <= 1)
+                        .on_press(move |app| request_card_track_removal(app, id, index, track_id))
+                        .build(kit)
+                        .key("remove")
+                        .has_popup(HasPopup::Dialog),
+                )
                 .child(track_audio_button(
                     app,
                     kit,
@@ -3105,7 +3387,8 @@ fn card_tracks(
                     PlaybackMode::Broadcast,
                     ControlSize::Small,
                 ))
-                .children(target.map(|(_, after)| {
+                .children(target.map(|target| {
+                    let after = target.after;
                     el().key("tanda-drop-indicator")
                         .pin(
                             Some(0.0),
@@ -3120,65 +3403,110 @@ fn card_tracks(
         }))
 }
 
-fn card_grip_key(id: i64, index: usize) -> String {
-    format!("tanda-grip-{id}-{index}")
+fn card_track_description_key(id: i64, index: usize) -> String {
+    format!("tanda-track-description-{id}-{index}")
 }
 
-fn drag_card_track(
-    app: &mut App,
-    id: i64,
-    from: usize,
-    rects: &[Live<[f32; 4]>],
-    drag: &Drag,
-    tx: &mut Tx,
-) {
-    if drag.phase == Phase::Down {
-        app.music.tanda_drag = Some((id, TrackDrag { from, target: None }));
-        return;
-    }
-    let Some((_, state)) = app
-        .music
-        .tanda_drag
-        .as_mut()
-        .filter(|(tanda, state)| *tanda == id && state.from == from)
-    else {
-        return;
-    };
+fn card_track_focus_key(id: i64, index: usize) -> String {
+    format!("tanda-track-focus-{id}-{index}")
+}
+
+fn drag_card_track(app: &mut App, drag: &mut Drag, tx: &mut Tx) {
     let [x, y] = drag.window_point();
-    let [left, top, width, height] = app.music.tanda_viewport.rect.get();
-    let [row_left, _, row_width, _] = rects[from].get();
-    let over_card = (row_left..row_left + row_width).contains(&x);
-    let moved = drag.dx.hypot(drag.dy) > 4.0;
-    let target = if moved
-        && over_card
-        && (left..left + width).contains(&x)
-        && (top..top + height).contains(&y)
-    {
-        rects.iter().enumerate().find_map(|(index, rect)| {
-            let [_, top, _, height] = rect.get();
-            let after = y >= top + height / 2.0;
-            (index != from
-                && (top..top + height).contains(&y)
-                && state.destination(index, after) != from)
-                .then_some((index, after))
-        })
-    } else {
-        None
-    };
-    if drag.phase == Phase::Move {
-        state.target = target;
-        if moved && over_card {
-            app.music
-                .tanda_viewport
-                .scroll_near_edge(TANDAS_SCROLL, [x, y], tx);
-        }
-    } else {
-        let destination = target.map(|(anchor, after)| state.destination(anchor, after));
-        app.music.tanda_drag = None;
-        if let Some(to) = destination.filter(|_| !drag.cancelled()) {
-            reorder_tanda(app, id, from, to);
-        }
+    if drag.phase == Phase::Down {
+        tx.element_at_in_with(
+            TANDAS_SCROLL,
+            x,
+            y,
+            Pick::new().interactive(true),
+            |app: &mut App, hit, tx| {
+                app.music.tanda_drag = hit.and_then(|hit| {
+                    let &TandaCardHit(tanda) = hit.data::<TandaCardHit>()?;
+                    let &CardTrackHandle { index, track } = hit.data::<CardTrackHandle>()?;
+                    tx.focus(card_track_focus_key(tanda, index), false);
+                    Some(CardTrackDrag {
+                        tanda,
+                        from: index,
+                        track,
+                        target: None,
+                    })
+                });
+            },
+        );
+        return;
     }
+    let Some(state) = &mut app.music.tanda_drag else {
+        return;
+    };
+    let dropping = drag.phase == Phase::Up;
+    if drag.cancelled() || (dropping && drag.dx.hypot(drag.dy) <= 4.0) {
+        app.music.tanda_drag = None;
+        return;
+    }
+    if drag.dx.hypot(drag.dy) <= 4.0 {
+        state.target = None;
+        return;
+    }
+    if !dropping {
+        app.music.tanda_viewport.scroll_near_edge(TANDAS_SCROLL, [x, y], tx);
+    }
+    tx.element_at_in_with(
+        TANDAS_SCROLL,
+        x,
+        y,
+        Pick::new().interactive(true),
+        move |app: &mut App, hit, _| {
+            let Some(state) = app.music.tanda_drag.as_mut() else {
+                return;
+            };
+            let (id, from, track) = (state.tanda, state.from, state.track);
+            let target = hit.and_then(|hit| {
+                let &TandaCardHit(tanda) = hit.data::<TandaCardHit>()?;
+                let destination = app.music.tandas.iter().find(|item| item.id == tanda)?;
+                let row = hit.data::<CardTrackHit>();
+                let (anchor, after) = match row {
+                    Some(row) => {
+                        let [_, top, _, height] = row.rect.get();
+                        (row.index, y >= top + height / 2.0)
+                    }
+                    None if tanda != id => (destination.tracks.len().checked_sub(1)?, true),
+                    None => return None,
+                };
+                if tanda == id {
+                    if anchor == from || reordered_index(from, anchor, after) == from {
+                        return None;
+                    }
+                } else if destination.tracks.contains(&track) {
+                    return None;
+                }
+                Some(CardTrackTarget {
+                    tanda,
+                    anchor,
+                    after,
+                })
+            });
+            if dropping {
+                if let (Some(state), Some(target)) = (app.music.tanda_drag.take(), target) {
+                    if target.tanda == id {
+                        reorder_tanda(
+                            app,
+                            id,
+                            from,
+                            reordered_index(from, target.anchor, target.after),
+                        );
+                    } else {
+                        move_card_track(app, state, target);
+                    }
+                }
+            } else {
+                state.target = target;
+            }
+        },
+    );
+}
+
+fn reordered_index(from: usize, anchor: usize, after: bool) -> usize {
+    anchor - usize::from(from < anchor) + usize::from(after)
 }
 
 fn card_details(lang: Language, kit: &rune_kit::Kit, tanda: &Tanda) -> El {
@@ -3256,17 +3584,19 @@ fn add_to_broadcast(app: &mut App, id: i64) {
             );
             return Err(format!("{label}\n{}", missing.join("\n")));
         }
-        app.audio.broadcast.add_tracks(settings, &files, true)
+        app.audio.broadcast.add_tracks(settings, &files, true)?;
+        Ok(files.len())
     })();
-    if let Err(error) = result {
-        app.error = Some((
+    match result {
+        Ok(count) => app.audio.notify_broadcast_added(lang, count),
+        Err(error) => app.error = Some((
             lang.tr(
                 "Could not add the tanda to Broadcast",
                 "Impossible d’ajouter la tanda à la diffusion",
                 "No se pudo añadir la tanda a la difusión",
             ),
             error,
-        ));
+        )),
     }
 }
 
@@ -3405,6 +3735,10 @@ mod tests {
         let (_, search_y) = runtime.find("tanda-search").unwrap();
         let choose_filter = |runtime: &mut Runtime<App>, key: &str, value: &str| {
             click(runtime, key);
+            if key == "tanda-search-orchestra-trigger" {
+                runtime.paste(value);
+                runtime.frame(0.3);
+            }
             let option = runtime
                 .elements()
                 .into_iter()
@@ -3455,10 +3789,12 @@ mod tests {
         assert!(runtime.find("tanda-result-1/add").is_none());
         choose_filter(&mut runtime, orchestra_key, "Rodolfo BIAGI");
         click(&mut runtime, "tanda-result-1/add");
-        for key in [tag_key, type_key, orchestra_key] {
+        for key in [tag_key, type_key] {
             click(&mut runtime, key);
             click(&mut runtime, "option0");
         }
+        click(&mut runtime, orchestra_key);
+        click(&mut runtime, "tanda-search-orchestra-option-0");
         assert_eq!(
             fields(&runtime),
             (
@@ -3670,7 +4006,7 @@ mod tests {
 
         click(&mut runtime, "tandas-advanced-search");
         click(&mut runtime, trigger);
-        click(&mut runtime, "option0");
+        click(&mut runtime, "tandas-orchestra-filter-option-0");
         assert!(runtime.find("tanda-40/edit").is_some());
         assert!(runtime.find("tanda-41/edit").is_none());
         assert!(runtime.find("tanda-42/edit").is_some());
@@ -3680,12 +4016,12 @@ mod tests {
         assert!(runtime.find("tanda-41/edit").is_none());
         click(&mut runtime, "tandas-advanced-search");
         click(&mut runtime, trigger);
-        click(&mut runtime, "option2");
+        click(&mut runtime, "tandas-orchestra-filter-option-2");
         assert!(runtime.find("tanda-42/edit").is_some());
         assert!(runtime.find("tanda-41/edit").is_none());
 
         click(&mut runtime, trigger);
-        click(&mut runtime, "option3");
+        click(&mut runtime, "tandas-orchestra-filter-option-3");
         assert!(runtime.find("tanda-41/edit").is_some());
         assert!(runtime.find("tanda-42/edit").is_none());
 
@@ -3825,6 +4161,170 @@ mod tests {
     }
 
     #[test]
+    fn removes_a_card_track_only_after_confirmation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tandas.sqlite");
+        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        let db = &settings.db;
+        db.execute_batch(
+            "BEGIN;
+             INSERT INTO tandas (id, title, musical_type_id)
+             SELECT 41, 'Example tanda', min(id) FROM musical_types;
+             INSERT INTO tanda_tracks (tanda_id, position, track_id)
+             VALUES (41, 1, 1), (41, 3, 2);
+             COMMIT;",
+        )
+        .unwrap();
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((1080.0, 740.0), Env::default());
+        runtime.frame(0.0);
+        let click = |runtime: &mut Runtime<App>, key| {
+            let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            runtime.pointer_move(x, y);
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.3);
+        };
+        let remove = "tanda-41/tanda-track-0/remove";
+        let stored_tracks = || read(db, Some(41)).unwrap().remove(0).tracks;
+        click(&mut runtime, "t-tandas");
+        let (preview, _) = runtime.find("tanda-41/tanda-track-0/preview").unwrap();
+        let (cross, _) = runtime.find(remove).unwrap();
+        let (broadcast, _) = runtime.find("tanda-41/tanda-track-0/broadcast").unwrap();
+        assert!(preview < cross && cross < broadcast);
+
+        click(&mut runtime, remove);
+        assert_eq!(stored_tracks(), [1, 2]);
+        click(&mut runtime, "tanda-track-removal-cancel");
+        assert_eq!(stored_tracks(), [1, 2]);
+
+        click(&mut runtime, remove);
+        click(&mut runtime, "tanda-track-removal-confirm");
+        assert_eq!(stored_tracks(), [2]);
+        assert_eq!(
+            db.query_row("SELECT id FROM tracks WHERE id = 1", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1,
+        );
+        assert!(runtime.find("tanda-41/tanda-track-1/preview").is_none());
+        click(&mut runtime, remove);
+        assert!(runtime.state.music.tanda_track_removal.is_none());
+        assert_eq!(stored_tracks(), [2]);
+    }
+
+    #[test]
+    fn drags_tracks_between_tanda_cards() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tandas.sqlite");
+        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        let db = &settings.db;
+        db.execute_batch(
+            "BEGIN;
+             INSERT INTO tandas (id, title, musical_type_id)
+             SELECT 40, 'Destination', min(id) FROM musical_types;
+             INSERT INTO tandas (id, title, musical_type_id)
+             SELECT 41, 'Source', min(id) FROM musical_types;
+             INSERT INTO tanda_tracks (tanda_id, position, track_id)
+             VALUES (40, 1, 1), (41, 1, 1), (41, 4, 2);
+             WITH RECURSIVE ids(id) AS (
+                 SELECT 30 UNION ALL SELECT id + 1 FROM ids WHERE id < 39
+             )
+             INSERT INTO tandas (id, title, musical_type_id)
+             SELECT ids.id, 'Tanda ' || ids.id, (SELECT min(id) FROM musical_types) FROM ids;
+             INSERT INTO tanda_tracks (tanda_id, position, track_id)
+             SELECT id, 1, 1 FROM tandas WHERE id BETWEEN 30 AND 39;
+             COMMIT;",
+        )
+        .unwrap();
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((1080.0, 740.0), Env::default());
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("t-tandas").unwrap();
+        runtime.pointer_move(x, y);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.3);
+        let stored_tracks = |id| read(db, Some(id)).unwrap().remove(0).tracks;
+        let (x, y) = runtime.find("tanda-track-description-40-0").unwrap();
+        let target = (x, y - 6.0);
+        let drag_to = |runtime: &mut Runtime<App>, source: &str, (x, y)| {
+            let (start_x, start_y) = runtime.find(source).unwrap();
+            runtime.pointer_move(start_x, start_y);
+            runtime.pointer_down(start_x, start_y);
+            runtime.pointer_move(x, y);
+            runtime.frame(0.1);
+        };
+        let drop_at = |runtime: &mut Runtime<App>, (x, y)| {
+            runtime.pointer_up(x, y);
+            runtime.frame(0.3);
+        };
+
+        drag_to(&mut runtime, "tanda-track-description-41-0", target);
+        assert!(runtime.find("tanda-drop-indicator").is_none());
+        drop_at(&mut runtime, target);
+        assert_eq!(stored_tracks(41), [1, 2]);
+        assert_eq!(stored_tracks(40), [1]);
+
+        drag_to(&mut runtime, "tanda-track-description-41-1", target);
+        assert!(runtime.find("tanda-40/tanda-track-0/tanda-drop-indicator").is_some());
+        assert_eq!(stored_tracks(41), [1, 2]);
+        drop_at(&mut runtime, target);
+        assert_eq!(stored_tracks(41), [1]);
+        assert_eq!(stored_tracks(40), [2, 1]);
+        assert!(runtime.find("tanda-track-description-41-1").is_none());
+        assert!(runtime.find("tanda-track-description-40-1").is_some());
+
+        let target = runtime.find("tanda-track-description-40-0").unwrap();
+        drag_to(&mut runtime, "tanda-track-description-41-0", target);
+        assert!(runtime.state.music.tanda_drag.is_none());
+        drop_at(&mut runtime, target);
+        assert_eq!(stored_tracks(41), [1]);
+        assert_eq!(stored_tracks(40), [2, 1]);
+
+        let heading = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.text.as_deref() == Some("Source"))
+            .unwrap();
+        let [x, y, w, h] = heading.visible;
+        let target = (x + w / 2.0, y + h / 2.0);
+        drag_to(&mut runtime, "tanda-track-description-40-0", target);
+        assert!(runtime.find("tanda-41/tanda-track-0/tanda-drop-indicator").is_some());
+        drop_at(&mut runtime, target);
+        assert_eq!(stored_tracks(41), [1, 2]);
+        assert_eq!(stored_tracks(40), [1]);
+
+        runtime.set_viewport((640.0, 480.0), 1.0);
+        runtime.frame(0.3);
+        assert!(runtime.find("tanda-track-description-30-0").is_none());
+        let (x, _) = runtime.find("tanda-track-description-41-1").unwrap();
+        let [_, top, _, height] = runtime.state.music.tanda_viewport.rect.get();
+        drag_to(
+            &mut runtime,
+            "tanda-track-description-41-1",
+            (x, top + height - 1.0),
+        );
+        for _ in 0..300 {
+            runtime.frame(1.0 / 60.0);
+            let scroll = runtime.state.music.tanda_viewport.scroll.get();
+            if scroll.offset[1] == scroll.max[1] {
+                break;
+            }
+        }
+        let target = runtime.find("tanda-track-description-30-0").unwrap();
+        runtime.pointer_move(target.0, target.1);
+        runtime.frame(0.1);
+        assert!(runtime.find("tanda-30/tanda-track-0/tanda-drop-indicator").is_some());
+        drop_at(&mut runtime, target);
+        assert_eq!(stored_tracks(41), [1]);
+        assert_eq!(stored_tracks(30), [1, 2]);
+    }
+
+    #[test]
     fn edits_a_tanda_and_queues_its_tracks_as_one_ordered_batch() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
@@ -3914,6 +4414,12 @@ mod tests {
         runtime.frame(0.3);
         assert!(runtime.find("tanda-41/edit").is_some());
         assert!(runtime.find("tanda-40/edit").is_none());
+        click(&mut runtime, "tandas-advanced-search");
+        click(&mut runtime, "tandas-rating-filter-trigger");
+        assert!(runtime.find("option1").is_some());
+        assert!(runtime.find("option2").is_none());
+        click(&mut runtime, "option0");
+        click(&mut runtime, "tandas-advanced-search");
         click(&mut runtime, "clear-search");
         assert!(runtime.find("clear-search").is_none());
         assert!(runtime.find("tanda-40/edit").is_some());
@@ -3953,9 +4459,8 @@ mod tests {
         assert!(runtime.find("tanda-41/tanda-track-0/preview").is_some());
         runtime.set_viewport((640.0, 520.0), 1.0);
         runtime.frame(0.3);
-        assert!(runtime.find("tanda-grip-40-0").is_none());
-        let (x, from) = runtime.find("tanda-grip-41-0").unwrap();
-        let (_, second) = runtime.find("tanda-grip-41-1").unwrap();
+        let (x, from) = runtime.find("tanda-track-description-41-0").unwrap();
+        let (_, second) = runtime.find("tanda-track-description-41-1").unwrap();
         let target = second + 4.0;
         runtime.pointer_move(x, from);
         runtime.pointer_down(x, from);
@@ -3985,7 +4490,7 @@ mod tests {
         assert_eq!(read(db, Some(41)).unwrap()[0].tracks, [2, 1]);
         assert!(runtime.find("tanda-drop-indicator").is_none());
 
-        click(&mut runtime, "tanda-grip-41-1");
+        click(&mut runtime, "tanda-track-description-41-1");
         runtime.key(KeyEvent {
             key: Key::Up,
             mods: Mods::default(),
@@ -4037,9 +4542,10 @@ mod tests {
         );
 
         let form = runtime.state.music.tanda_form.as_ref().unwrap();
-        let [left, top, _, height] = form.editor.as_ref().unwrap().viewport.rect.get();
-        let x = left + GRIP_WIDTH / 2.0;
-        let from = top + TRACK_HEIGHT / 2.0;
+        let [_, top, _, height] = form.editor.as_ref().unwrap().viewport.rect.get();
+        let (x, from) = runtime
+            .find("tanda-draft-0/tanda-draft-track-description")
+            .unwrap();
         let target = top + TRACK_HEIGHT * 1.6;
         assert!(target < top + height);
         runtime.pointer_move(x, from);

@@ -1,15 +1,15 @@
+use crate::audio::{analyze_track, WaveformWindow};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use std::{
     fs,
-    io::{BufReader, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
+    sync::{atomic::AtomicBool, Arc},
 };
 use tempfile::TempDir;
 pub mod music;
 const FORMATS: &str = "wav,mp3,mov,aac,flac,aiff,ogg,matroska,webm,avi";
-const WAVE_POINTS: usize = 96;
 const SAMPLE_RATE: usize = 48_000;
 
 #[derive(Clone)]
@@ -45,7 +45,7 @@ pub enum VersionKind {
 pub struct Version {
     pub kind: VersionKind,
     pub preview: PathBuf,
-    pub wave: Vec<f32>,
+    pub wave: Arc<[WaveformWindow]>,
     pub duration: f64,
     pub loudness: Option<f64>,
     pub master: Option<PathBuf>,
@@ -250,67 +250,6 @@ pub(crate) fn analysis_clip(
         .collect())
 }
 
-fn waveform(path: &Path, stream: usize, duration: f64) -> Result<Vec<f32>> {
-    const RATE: usize = 4000;
-    let mut cmd = ffmpeg()?;
-    local_input(&mut cmd, path);
-    cmd.args([
-        "-map",
-        &format!("0:{stream}"),
-        "-ac",
-        "1",
-        "-ar",
-        &RATE.to_string(),
-        "-f",
-        "s16le",
-        "pipe:1",
-    ]);
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-    let mut reader = BufReader::new(child.stdout.take().unwrap());
-    let mut samples: usize = 0;
-    let mut wave = vec![0.0_f32; WAVE_POINTS];
-    let read = (|| -> Result<()> {
-        let mut bytes = [0; 8192];
-        loop {
-            // Read full PCM packets unless the decoder has reached EOF.
-            let count = read_block(&mut reader, &mut bytes)?;
-            if count == 0 {
-                break;
-            }
-            for sample in bytes[..count].as_chunks::<2>().0 {
-                let bucket =
-                    ((samples as f64 / (duration * RATE as f64)) * WAVE_POINTS as f64) as usize;
-                let bucket = bucket.min(WAVE_POINTS - 1);
-                let amplitude = f32::from(i16::from_le_bytes(*sample)).abs() / 32768.0;
-                wave[bucket] = wave[bucket].max(amplitude);
-                samples += 1;
-            }
-        }
-        Ok(())
-    })();
-    drop(reader);
-    let status = child.wait()?;
-    read?;
-    ensure!(
-        status.success() && samples > 0,
-        "La piste audio est vide ou illisible."
-    );
-    Ok(wave)
-}
-
-fn read_block(reader: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
-    let mut filled = 0;
-    while filled < buffer.len() {
-        match reader.read(&mut buffer[filled..]) {
-            Ok(0) => break,
-            Ok(count) => filled += count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(filled)
-}
-
 fn wav_output(cmd: &mut Command, output: &Path) -> Result<()> {
     checked(
         cmd.args(["-c:a", "pcm_f32le", "-rf64", "auto", "-f", "wav"])
@@ -445,7 +384,9 @@ fn render_versions(
                 ])
                 .arg(&preview),
         )?;
-        let wave = waveform(&preview, 0, duration)?;
+        let wave = analyze_track(&preview, false, None, &AtomicBool::new(false))
+            .context("La piste audio est vide ou illisible.")?
+            .envelope;
         let master = if matches!(kind, VersionKind::Original | VersionKind::RemovedNoise) {
             fs::remove_file(path)?;
             None

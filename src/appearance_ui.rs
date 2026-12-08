@@ -1,14 +1,17 @@
 use crate::{
-    appearance::{Palette, Role},
+    appearance::{IconButton, Palette, Role},
     catalog::Settings,
     i18n::Language,
     reference_ui::SettingsSection,
     ui::{action, copy, App},
 };
 use rune::{col, el, row, text, Color, El, TextEdit, Tx};
-use rune_kit::{ButtonVariant, ColorPicker, Divider, Hsv, Kit, Switch, TextInput};
+use rune_kit::{
+    glyphs, ButtonVariant, ColorPicker, ControlSize, Divider, Hsv, Kit, Switch, TextInput,
+};
 
 pub(crate) const TAB: &str = "appearance";
+const ZOOM_STEP: u8 = 10;
 
 #[derive(Default)]
 pub(crate) struct Panel {
@@ -34,6 +37,7 @@ impl Panel {
     pub fn view(&self, app: &App, settings: &Settings, kit: &Kit) -> El {
         let lang = settings.language();
         let mut body = col().padding(16.0).gap(12.0).w_full();
+        let error = self.error.as_ref().map(|error| copy(error, kit).color(kit.c.danger.fg));
         if let Some(editor) = &self.editor {
             let label = label(editor.role, lang);
             body = body
@@ -101,7 +105,8 @@ impl Panel {
                                 .build(kit)
                                 .key("appearance-apply-hex"),
                         ),
-                );
+                )
+                .children(error);
         } else {
             let name = if settings.dark_mode() {
                 lang.tr("Dark palette", "Palette sombre", "Paleta oscura")
@@ -124,9 +129,9 @@ impl Panel {
                 .child(
                     Switch::new(settings.show_track_colors())
                         .label(lang.tr(
-                            "Show track colors",
-                            "Afficher les couleurs des morceaux",
-                            "Mostrar los colores de los temas",
+                            "Track colors",
+                            "Couleurs des morceaux",
+                            "Colores de los temas",
                         ))
                         .standard()
                         .on_toggle_tx(|app: &mut App, tx| {
@@ -137,6 +142,8 @@ impl Panel {
                         .build(kit)
                         .key("appearance-show-track-colors"),
                 )
+                .child(zoom_controls(settings, kit))
+                .children(error)
                 .child(app.divider(kit, Divider::horizontal()))
                 .child(
                     col()
@@ -190,11 +197,80 @@ impl Panel {
                         )),
                 );
         }
-        if let Some(error) = &self.error {
-            body = body.child(copy(error, kit).color(kit.c.danger.fg));
-        }
         body.into()
     }
+}
+
+fn zoom_controls(settings: &Settings, kit: &Kit) -> El {
+    let lang = settings.language();
+    let percent = settings.interface_zoom();
+    let value = match lang {
+        Language::French => format!("{percent}\u{a0}%"),
+        _ => format!("{percent}%"),
+    };
+    col()
+        .gap(6.0)
+        .child(
+            text(lang.tr(
+                "Interface zoom",
+                "Zoom de l’interface",
+                "Zoom de la interfaz",
+            ))
+            .font(kit.ty.body_medium)
+            .color(kit.c.text_base),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    IconButton::new(&glyphs::MINUS)
+                        .control_size(ControlSize::Large)
+                        .help(lang.tr("Zoom out", "Dézoomer", "Alejar"))
+                        .disabled(percent == Settings::MIN_INTERFACE_ZOOM)
+                        .on_press_tx(|app, tx| {
+                            save(app, tx, |settings| {
+                                settings.set_interface_zoom(settings.interface_zoom() - ZOOM_STEP)
+                            });
+                        })
+                        .build(kit)
+                        .key("appearance-zoom-out"),
+                )
+                .child(
+                    row()
+                        .w(44.0)
+                        .justify_center()
+                        .child(text(value).font(kit.ty.body_medium).color(kit.c.text_base)),
+                )
+                .child(
+                    IconButton::new(&glyphs::PLUS)
+                        .control_size(ControlSize::Large)
+                        .help(lang.tr("Zoom in", "Zoomer", "Acercar"))
+                        .disabled(percent == Settings::MAX_INTERFACE_ZOOM)
+                        .on_press_tx(|app, tx| {
+                            save(app, tx, |settings| {
+                                settings.set_interface_zoom(settings.interface_zoom() + ZOOM_STEP)
+                            });
+                        })
+                        .build(kit)
+                        .key("appearance-zoom-in"),
+                )
+                .child(
+                    action(lang.tr("Reset", "Réinitialiser", "Restablecer"))
+                        .variant(ButtonVariant::Outline)
+                        .help(lang.tr("Reset to 100%", "Revenir à 100 %", "Volver al 100%"))
+                        .disabled(percent == Settings::DEFAULT_INTERFACE_ZOOM)
+                        .on_press_tx(|app, tx| {
+                            save(app, tx, |settings| {
+                                settings.set_interface_zoom(Settings::DEFAULT_INTERFACE_ZOOM)
+                            });
+                        })
+                        .build(kit)
+                        .key("appearance-zoom-reset"),
+                ),
+        )
+        .into()
 }
 
 pub(crate) fn reset_button(app: &App, kit: &Kit) -> El {

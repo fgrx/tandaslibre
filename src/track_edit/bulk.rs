@@ -297,6 +297,7 @@ fn save(app: &mut App) {
     }
     match form.save(&mut settings.db, lang) {
         Ok(tracks) => {
+            let count = form.ids.len();
             catalog.music_tracks = tracks;
             if form.apply_equalizer || form.apply_speed {
                 let gains = form.apply_equalizer.then_some(form.audio.gains);
@@ -318,6 +319,7 @@ fn save(app: &mut App) {
             }
             close(app);
             app.music.invalidate();
+            app.notify_tracks_saved(count);
         }
         Err(error) => {
             form.tab = SettingsTab::Information;
@@ -623,31 +625,30 @@ fn name_choice(
     let placeholder = app
         .language()
         .tr("Choose a value", "Choisir une valeur", "Elegir un valor");
-    col()
-        .gap(4.0)
-        .child(
-            ui::select(
-                app,
-                key,
-                label,
-                options,
-                selected,
-                placeholder,
-                move |app, index| {
-                    let choice = edit(form_mut(app));
-                    if index == 0 {
-                        choice.draft.get_or_insert_with(TextEdit::default);
-                    } else {
-                        choice.draft = None;
-                        choice.selected = index.checked_sub(offset);
-                    }
-                },
-            )
+    let choose = move |app: &mut App, index: usize| {
+        let choice = edit(form_mut(app));
+        if index == 0 {
+            choice.draft.get_or_insert_with(TextEdit::default);
+        } else {
+            choice.draft = None;
+            choice.selected = index.checked_sub(offset);
+        }
+    };
+    let picker = if empty.is_some() {
+        ui::search_select(app, key, label, options, selected, placeholder, choose)
+            .fill()
+            .menu_width(WIDE_MENU_WIDTH - 28.0)
+            .build(kit, layers)
+    } else {
+        ui::select(app, key, label, options, selected, placeholder, choose)
             .appearance(SelectAppearance::Field)
             .fill()
             .menu_width(WIDE_MENU_WIDTH - 28.0)
-            .build(kit, layers),
-        )
+            .build(kit, layers)
+    };
+    col()
+        .gap(4.0)
+        .child(picker)
         .children(choice.draft.as_ref().map(|draft| {
             TextInput::new(draft)
                 .label(create)

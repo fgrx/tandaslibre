@@ -159,7 +159,7 @@ mod tests {
                     .as_secs_f64()
                     > 1.9
             );
-            assert_eq!(v.wave.len(), 96);
+            assert!(!v.wave.is_empty());
             assert_eq!(
                 v.master.is_some(),
                 !matches!(

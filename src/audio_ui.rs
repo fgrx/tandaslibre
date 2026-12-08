@@ -14,8 +14,8 @@ use crate::{
     ui::{self, action, copy, App, BROADCAST_TAB_ICON, HEADPHONES_ICON},
 };
 use rune::{
-    col, icon, row, spacer, text, Cx, El, FileDialogOptions, HasPopup, Icon, ScrollSpec, TextEdit, Tx,
-    Waker,
+    col, icon, row, spacer, text, Cursor, Cx, El, FileDialogOptions, HasPopup, Icon, ScrollSpec,
+    TextEdit, Tx, Waker,
 };
 use rune_kit::{
     ButtonVariant, ControlSize, Dialog, Divider, IconButtonVariant, Kit,
@@ -34,12 +34,16 @@ use std::{
 
 mod backup;
 mod bpm;
+mod metadata;
 mod organize;
+pub(crate) mod waveform;
+pub(crate) mod local_models;
 
 const PLAYERS: &str = "audio-players";
 const PLAYER_INSET: f32 = 10.0;
 const PREVIEW_ARTWORK_SIZE: f32 = 44.0;
 const PREVIEW_MIN_BODY_WIDTH: f32 = 360.0;
+const PREVIEW_WAVEFORM_MAX_WIDTH: f32 = 163.2;
 
 const VOLUME_ICON: Icon = Icon::svg(
     "tangodb-volume",
@@ -80,13 +84,17 @@ pub(crate) const FOLDER_ICON: Icon = Icon::svg(
 #[derive(Default)]
 pub struct AudioUi {
     pub(crate) waker: Option<Waker>,
+    pub(crate) operation_notices: crate::ui::OperationNotices,
     dialog: Option<AudioDialog>,
     scan: Option<LibraryScan>,
     backup: backup::Backup,
     bpm_scan: bpm::Scan,
+    local_models: local_models::Panel,
+    metadata_scan: metadata::Scan,
     organize: organize::Organize,
     pub(crate) repair: Repair,
     preview: Playback,
+    preview_waveform: Option<audio::Waveform>,
     preview_track: Option<PreviewTrack>,
     preview_source: Option<PreviewSource>,
     preview_sequence: Option<PreviewSequence>,
@@ -150,6 +158,7 @@ enum AudioDialog {
         references: reference_ui::Panel,
         confirm_reset: bool,
         confirm_bpm: Option<bpm::Operation>,
+        confirm_metadata: bool,
     },
     Searching(Search),
     Choose {
@@ -228,6 +237,7 @@ impl AudioUi {
                 references: reference_ui::Panel::default(),
                 confirm_reset: false,
                 confirm_bpm: None,
+                confirm_metadata: false,
             });
         }
         if let (Some(section), Some(panel)) = (section, self.reference_panel_mut()) {
@@ -364,6 +374,7 @@ impl AudioUi {
                 .is_none_or(|playing| playing.player.empty() && !self.preview.output_failed())
             && self.advance_preview(catalog, settings);
         let search_changed = self.poll_search(settings);
+        let models_changed = self.local_models.poll(settings.language());
         let backup_changed = self.backup.poll(settings.language());
         let broadcast_changed = self.broadcast.poll(settings, Instant::now(), tx);
         let waveform_changed = self
@@ -371,6 +382,7 @@ impl AudioUi {
             .poll_waveform(settings, tx, self.waker.as_ref());
         let history_changed = self.broadcast.history.poll(settings.language());
         let status = self.preview_status(tx);
+        let preview_waveform_changed = self.poll_preview_waveform(tx);
         let status_changed = status != self.status;
         if status.is_some_and(|status| status.failed)
             && !self.status.is_some_and(|status| status.failed)
@@ -380,11 +392,46 @@ impl AudioUi {
         self.status = status;
         advanced
             || search_changed
+            || models_changed
             || backup_changed
             || status_changed
             || broadcast_changed
             || waveform_changed
+            || preview_waveform_changed
             || history_changed
+    }
+
+    fn poll_preview_waveform(&mut self, tx: &mut Tx) -> bool {
+        let Some(playing) = self
+            .preview
+            .playing
+            .as_ref()
+            .filter(|playing| {
+                self.preview_track.is_some()
+                    && playing.duration.is_some_and(|duration| !duration.is_zero())
+                    && !self.preview.output_failed()
+            })
+        else {
+            return self.preview_waveform.take().is_some();
+        };
+        let range = playing.range.as_ref();
+        let started = self
+            .preview_waveform
+            .as_ref()
+            .is_none_or(|waveform| !waveform.matches(&playing.path, range));
+        if started {
+            self.preview_waveform = Some(audio::Waveform::start(
+                &playing.path,
+                false,
+                range.cloned(),
+                self.waker.clone(),
+            ));
+        }
+        let completed = self
+            .preview_waveform
+            .as_mut()
+            .is_some_and(|waveform| waveform.poll(tx));
+        started || completed
     }
 
     fn preview_status(&self, tx: &mut Tx) -> Option<PlayerStatus> {
@@ -454,8 +501,13 @@ impl AudioUi {
         true
     }
 
-    pub(crate) fn poll_bpm_scan(&mut self, settings: &Settings, catalog: &mut Catalog) -> Option<bool> {
-        self.bpm_scan.poll(settings, catalog)
+    pub(crate) fn poll_bpm_scan(
+        &mut self,
+        settings: &Settings,
+        catalog: &mut Catalog,
+        tx: &mut Tx,
+    ) -> Option<bool> {
+        self.bpm_scan.poll(settings, catalog, tx)
     }
 
     pub(crate) fn bpm_scan_toast(&self, lang: Language, kit: &Kit) -> Option<El> {
@@ -577,6 +629,27 @@ impl AudioUi {
                 ),
                 error,
             );
+        } else {
+            self.notify_broadcast_added(settings.language(), 1);
+        }
+    }
+
+    pub(crate) fn notify_broadcast_added(&mut self, lang: Language, count: usize) {
+        let label = if count == 1 {
+            lang.tr(
+                "track added to the Broadcast list",
+                "morceau ajouté à la liste de diffusion",
+                "tema añadido a la lista de difusión",
+            )
+        } else {
+            lang.tr(
+                "tracks added to the Broadcast list",
+                "morceaux ajoutés à la liste de diffusion",
+                "temas añadidos a la lista de difusión",
+            )
+        };
+        if count > 0 {
+            self.operation_notices.push(format!("{count} {label}"), None);
         }
     }
 
@@ -897,6 +970,12 @@ impl AudioUi {
                 settings_window(app, kit, references, body, None, window_size)
             }
             Some(AudioDialog::Settings { references, .. })
+                if matches!(references.section, SettingsSection::LocalModels) =>
+            {
+                let body = self.local_models.view(app, settings, kit);
+                settings_window(app, kit, references, body, None, window_size)
+            }
+            Some(AudioDialog::Settings { references, .. })
                 if matches!(references.section, SettingsSection::Reference(_)) =>
             {
                 let body = references.view(app, settings, &mut select_layers);
@@ -961,6 +1040,7 @@ impl AudioUi {
                                     scanning
                                         || self.repair.busy()
                                         || self.bpm_scan.running()
+                                        || self.metadata_scan.running()
                                         || settings.music_directory().is_none(),
                                 )
                                 .on_press(scan_library)
@@ -1017,7 +1097,9 @@ impl AudioUi {
                 }
                 body = body
                     .child(app.divider(kit, Divider::horizontal()))
-                    .child(self.backup.view(lang, kit, settings.music_directory().is_some()))
+                    .child(self.backup.view(app, kit, settings.music_directory().is_some()))
+                    .child(app.divider(kit, Divider::horizontal()))
+                    .child(self.metadata_scan.view(lang, kit, self.can_organize(app)))
                     .child(app.divider(kit, Divider::horizontal()))
                     .child(
                         text(lang.tr("Reset", "Réinitialisation", "Restablecimiento"))
@@ -1264,6 +1346,12 @@ impl AudioUi {
         {
             bpm::confirmation(operation, app, kit, lang, layers);
         }
+        if matches!(self.dialog, Some(AudioDialog::Settings { confirm_metadata: true, .. })) {
+            metadata::confirmation(app, kit, lang, layers);
+        }
+        if matches!(self.dialog, Some(AudioDialog::Settings { .. })) {
+            self.backup.confirm_restore(app, kit, layers);
+        }
     }
 
     pub fn preview_player(&self, app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> Option<El> {
@@ -1280,7 +1368,25 @@ impl AudioUi {
                 )
             })
             .flatten();
-        let body_width = width - artwork.as_ref().map_or(0.0, |_| PREVIEW_ARTWORK_SIZE);
+        let artwork_width = artwork.as_ref().map_or(0.0, |_| PREVIEW_ARTWORK_SIZE);
+        let waveform_margin = if artwork.is_some() {
+            8.0
+        } else {
+            PLAYER_INSET
+        };
+        let waveform_width = (width * 0.192)
+            .min(PREVIEW_WAVEFORM_MAX_WIDTH)
+            .min(width - artwork_width - waveform_margin - PREVIEW_MIN_BODY_WIDTH);
+        let waveform = if waveform_width >= 64.0 {
+            self.preview_waveform(kit, app.language())
+                .map(|waveform| waveform.w(waveform_width).ml(waveform_margin))
+        } else {
+            None
+        };
+        let waveform_space = waveform
+            .as_ref()
+            .map_or(0.0, |_| waveform_width + waveform_margin);
+        let body_width = width - artwork_width - waveform_space;
         let player = self.preview_controls(app, (body_width - 2.0 * PLAYER_INSET).max(1.0), layers)?;
         Some(
             col()
@@ -1296,9 +1402,44 @@ impl AudioUi {
                             art.key("preview-player-artwork")
                                 .size(PREVIEW_ARTWORK_SIZE, PREVIEW_ARTWORK_SIZE)
                         }))
+                        .children(waveform)
                         .child(player),
                 ),
         )
+    }
+
+    fn preview_waveform(&self, kit: &Kit, lang: Language) -> Option<El> {
+        let playing = self.preview.playing.as_ref()?;
+        let status = self.status.filter(|status| !status.failed)?;
+        let duration = playing.duration.filter(|duration| !duration.is_zero())?;
+        let position = self.scrub_position.unwrap_or(status.elapsed);
+        let progress = (position.as_secs_f64() / duration.as_secs_f64()) as f32;
+        let analysis = self
+            .preview_waveform
+            .as_ref()
+            .filter(|waveform| waveform.matches(&playing.path, playing.range.as_ref()));
+        let waveform = if let Some(result) = analysis.and_then(|waveform| waveform.result.as_ref()) {
+            waveform::view(
+                kit,
+                lang,
+                Arc::clone(&result.envelope),
+                progress,
+                waveform::PLAYER_HEIGHT,
+                0.0,
+                waveform::peak_scale(&result.envelope),
+            )
+            .cursor(Cursor::Pointer)
+            .on_background_press_tx(move |app: &mut App, tx| {
+                if let Some(point) = tx.press_point().filter(|point| point.w > 0.0) {
+                    let fraction = f64::from((point.x / point.w).clamp(0.0, 1.0));
+                    let lang = app.language();
+                    app.audio.seek_preview(duration.mul_f64(fraction), lang);
+                }
+            })
+        } else {
+            waveform::pending(kit, lang, analysis.is_none_or(audio::Waveform::loading))
+        };
+        Some(waveform.key("preview-waveform"))
     }
 
     pub(crate) fn preview_transport(&self, app: &App, size: ControlSize) -> Option<El> {
@@ -1474,11 +1615,9 @@ impl AudioUi {
                 .truncate(),
             );
         } else if let Some(duration) = duration {
+            let progress = (position.as_secs_f64() / duration.as_secs_f64()) as f32;
             body = body.child(
-                Slider::new(
-                    "seek-0",
-                    (position.as_secs_f64() / duration.as_secs_f64()) as f32,
-                )
+                Slider::new("seek-0", progress)
                 .width(seek_width)
                 .control_size(ControlSize::Mini)
                 .label(lang.tr(
@@ -1490,19 +1629,11 @@ impl AudioUi {
                 .value_text(clock)
                 .on_change(move |s: &mut App, fraction, done| {
                     let target = duration.mul_f64(fraction.into());
-                    s.audio.scrub_position = (!done).then_some(target);
                     if done {
                         let lang = s.language();
-                        if let Err(error) = s.audio.preview.seek(target) {
-                            s.audio.notice(
-                                lang.tr(
-                                    "Could not change the playback position",
-                                    "Impossible de changer la position de lecture",
-                                    "No se pudo cambiar la posición de reproducción",
-                                ),
-                                error.to_string(),
-                            );
-                        }
+                        s.audio.seek_preview(target, lang);
+                    } else {
+                        s.audio.scrub_position = Some(target);
                     }
                 })
                 .build(kit),
@@ -1521,6 +1652,20 @@ impl AudioUi {
             );
         }
         Some(body.key("player-0"))
+    }
+
+    fn seek_preview(&mut self, target: Duration, lang: Language) {
+        self.scrub_position = None;
+        if let Err(error) = self.preview.seek(target) {
+            self.notice(
+                lang.tr(
+                    "Could not change the playback position",
+                    "Impossible de changer la position de lecture",
+                    "No se pudo cambiar la posición de reproducción",
+                ),
+                error.to_string(),
+            );
+        }
     }
 
     fn preview_source_player(&self, source: PreviewSource) -> Option<&rodio::Player> {
@@ -1637,9 +1782,34 @@ impl AudioUi {
     pub(crate) fn can_reset(&self, app: &App) -> bool {
         !matches!(self.scan, Some(LibraryScan::Running(_)))
             && !self.bpm_scan.running()
+            && !self.metadata_scan.running()
             && !self.repair.busy()
             && !self.organize.open()
             && app.track_import.is_none()
+    }
+
+    pub(crate) fn database_restored(&mut self, settings: &Settings) {
+        self.clear_preview();
+        self.preview_volume_open = false;
+        self.candidate_preview_error = None;
+        self.scan = None;
+        self.bpm_scan = bpm::Scan::default();
+        self.metadata_scan = metadata::Scan::default();
+        self.repair = Repair::default();
+        self.broadcast = Broadcast::default();
+        self.broadcast.load(settings);
+        if let Some(AudioDialog::Settings {
+            error,
+            custom_url_draft,
+            references,
+            ..
+        }) = &mut self.dialog
+        {
+            *error = None;
+            *custom_url_draft = None;
+            *references = reference_ui::Panel::default();
+            references.section = SettingsSection::Management;
+        }
     }
 
     fn can_organize(&self, app: &App) -> bool {
@@ -1658,6 +1828,14 @@ impl AudioUi {
         result
     }
 
+    pub(crate) fn poll_metadata_scan(&mut self, settings: &Settings, catalog: &mut Catalog) -> Option<bool> {
+        let refreshed = self.metadata_scan.poll(settings, catalog)?;
+        if let Some((title, detail)) = self.metadata_scan.completion(settings.language()) {
+            self.operation_notices.push(title, Some(detail));
+        }
+        Some(refreshed)
+    }
+
     pub(crate) fn clear_preview(&mut self) {
         self.preview_sequence = None;
         self.clear_preview_playback();
@@ -1665,6 +1843,7 @@ impl AudioUi {
 
     fn clear_preview_playback(&mut self) {
         self.preview = Playback::default();
+        self.preview_waveform = None;
         self.preview_track = None;
         self.preview_source = None;
         self.status = None;
@@ -1927,6 +2106,7 @@ fn reset_application(app: &mut App) {
         Ok(updated) => {
             app.audio.scan = None;
             app.audio.bpm_scan = bpm::Scan::default();
+            app.audio.metadata_scan = metadata::Scan::default();
             app.audio.repair = Repair::default();
             app.audio.clear_preview();
             app.audio.broadcast.reset_queue();
@@ -2186,7 +2366,8 @@ fn settings_window(
 
 pub(crate) fn close_dialog(app: &mut App) {
     app.audio.stop_candidate_preview();
-    app.audio.backup.close_choices();
+    app.audio.backup.cancel_restore();
+    app.audio.local_models.clear_confirmation();
     app.audio.dialog = None;
     app.open_select = None;
     crate::track_import::settings_closed(app);
@@ -2292,6 +2473,7 @@ fn scan_library(app: &mut App) {
     if matches!(app.audio.scan, Some(LibraryScan::Running(_)))
         || app.audio.repair.busy()
         || app.audio.bpm_scan.running()
+        || app.audio.metadata_scan.running()
     {
         return;
     }

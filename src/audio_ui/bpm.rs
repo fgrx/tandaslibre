@@ -4,10 +4,9 @@ use crate::{
     diagnostics,
     i18n::Language,
     library::{self, BpmScanReport},
-    ui::App,
+    ui::{notification_card, App, NOTIFICATION_DURATION},
 };
 use rune::{col, row, text, Tx};
-use rune_kit::{Toast, ToastRegion};
 use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
@@ -37,7 +36,7 @@ pub(super) enum Scan {
     Finished {
         operation: Operation,
         result: Result<Report, String>,
-        show_toast: bool,
+        toast_until: Option<Instant>,
     },
 }
 
@@ -52,7 +51,22 @@ impl Scan {
     }
 
     // Some(true) indicates the catalog was refreshed. Other updates only redraw the settings.
-    pub(super) fn poll(&mut self, settings: &Settings, catalog: &mut Catalog) -> Option<bool> {
+    pub(super) fn poll(
+        &mut self,
+        settings: &Settings,
+        catalog: &mut Catalog,
+        tx: &mut Tx,
+    ) -> Option<bool> {
+        if let Self::Finished { toast_until, .. } = self {
+            let deadline = (*toast_until)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                *toast_until = None;
+                return Some(false);
+            }
+            tx.wake_after(remaining);
+            return None;
+        }
         let Self::Running {
             operation,
             receiver,
@@ -93,8 +107,9 @@ impl Scan {
         *self = Self::Finished {
             operation: *operation,
             result,
-            show_toast: true,
+            toast_until: Some(Instant::now() + NOTIFICATION_DURATION),
         };
+        tx.wake_after(NOTIFICATION_DURATION);
         Some(refreshed)
     }
 
@@ -102,21 +117,24 @@ impl Scan {
         let Self::Finished {
             operation,
             result,
-            show_toast: true,
+            toast_until: Some(_),
         } = self
         else {
             return None;
         };
         let (title, detail) = completion_message(*operation, result, lang);
-        let toast = Toast::new("bpm-scan-completion", title)
-            .description(detail)
-            .on_close(|app: &mut App| {
-                if let Self::Finished { show_toast, .. } = &mut app.audio.bpm_scan {
-                    *show_toast = false;
+        Some(notification_card(
+            "bpm-scan-completion",
+            title,
+            Some(&detail),
+            lang,
+            kit,
+            |app| {
+                if let Self::Finished { toast_until, .. } = &mut app.audio.bpm_scan {
+                    *toast_until = None;
                 }
-            })
-            .build(kit);
-        Some(ToastRegion::new().toast(toast).build(kit))
+            },
+        ))
     }
 
     pub(super) fn view(&self, lang: Language, kit: &Kit, available: bool) -> El {
@@ -415,7 +433,7 @@ fn start(operation: Operation, app: &mut App, tx: &mut Tx) {
             Scan::Finished {
                 operation,
                 result: Err(error.to_string()),
-                show_toast: true,
+                toast_until: Some(Instant::now() + NOTIFICATION_DURATION),
             }
         }
     };
@@ -476,7 +494,7 @@ mod tests {
                     estimated: 0,
                     skipped: 0
                 })),
-                show_toast: true,
+                 toast_until: Some(_),
                 ..
             }
         ));
@@ -490,7 +508,7 @@ mod tests {
         assert!(matches!(
             rt.state.audio.bpm_scan,
             Scan::Finished {
-                show_toast: false,
+                 toast_until: None,
                 ..
             }
         ));

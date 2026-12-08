@@ -1,6 +1,6 @@
 use crate::i18n::Language;
 use crate::track_color::TrackColor;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior, MAIN_DB};
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
@@ -9,6 +9,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+
+mod builtin_tracks;
+pub(crate) mod review;
 
 pub(crate) const SHIPPED_DATABASE: &[u8] = include_bytes!("../tangodb.sqlite");
 
@@ -124,6 +127,7 @@ pub struct Catalog {
     pub tracks: Vec<Track>,
     pub music_tracks: Vec<Track>,
     pub years: (i32, i32),
+    pub(crate) pending_review: Vec<&'static review::Recording>,
 }
 
 impl Catalog {
@@ -254,7 +258,7 @@ impl ListeningService {
         self.search_url_for(&track.title, Some(credit), custom_url)
     }
 
-    fn search_url_for(
+    pub(crate) fn search_url_for(
         self,
         title: &str,
         credit: Option<&str>,
@@ -315,6 +319,7 @@ pub struct Settings {
     listening_services: [bool; ListeningService::ALL.len()],
     custom_listening_url: Option<url::Url>,
     dark_mode: bool,
+    interface_zoom: u8,
     show_track_colors: bool,
     pub(crate) always_restored: bool,
     palettes: [crate::appearance::Palette; 2],
@@ -322,6 +327,29 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub(crate) const DEFAULT_INTERFACE_ZOOM: u8 = 100;
+    pub(crate) const MIN_INTERFACE_ZOOM: u8 = 80;
+    pub(crate) const MAX_INTERFACE_ZOOM: u8 = 150;
+
+    pub(crate) fn restore_database(&mut self, snapshot: &Path) -> Result<Catalog, Box<dyn Error>> {
+        // Validate and migrate the private copy before writing any pages to the live database.
+        let (catalog, mut restored) = open(snapshot)?;
+        let integrity: String = restored
+            .db
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        if integrity != "ok" {
+            return Err(integrity.into());
+        }
+
+        // SQLite rolls back an incomplete restore and manages the live journal or WAL.
+        self.db
+            .restore(MAIN_DB, snapshot, None::<fn(rusqlite::backup::Progress)>)?;
+        std::mem::swap(&mut self.db, &mut restored.db);
+        std::mem::swap(&mut self.database_path, &mut restored.database_path);
+        *self = restored;
+        Ok(catalog)
+    }
+
     pub(crate) fn reset_personal_data(&mut self) -> rusqlite::Result<Catalog> {
         let tx = self
             .db
@@ -511,6 +539,18 @@ impl Settings {
         Ok(())
     }
 
+    pub(crate) fn local_ai(&self) -> Option<bool> {
+        self.db.query_row(
+            "SELECT value = '1' FROM settings WHERE key = 'local_ai'",
+            [],
+            |row| row.get::<_, bool>(0),
+        ).ok()
+    }
+
+    pub(crate) fn set_local_ai(&self, enabled: bool) -> rusqlite::Result<()> {
+        self.write("local_ai", if enabled { "1" } else { "0" })
+    }
+
     pub fn language(&self) -> Language {
         self.language
     }
@@ -596,6 +636,17 @@ impl Settings {
     pub fn set_dark_mode(&mut self, enabled: bool) -> rusqlite::Result<()> {
         self.write("dark_mode", if enabled { "true" } else { "false" })?;
         self.dark_mode = enabled;
+        Ok(())
+    }
+
+    pub(crate) fn interface_zoom(&self) -> u8 {
+        self.interface_zoom
+    }
+
+    pub(crate) fn set_interface_zoom(&mut self, percent: u8) -> rusqlite::Result<()> {
+        let percent = percent.clamp(Self::MIN_INTERFACE_ZOOM, Self::MAX_INTERFACE_ZOOM);
+        self.write("interface_zoom", &percent.to_string())?;
+        self.interface_zoom = percent;
         Ok(())
     }
 
@@ -854,6 +905,12 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
         .as_deref()
         .and_then(parse_custom_listening_url);
     let dark_mode = read_setting("dark_mode")?.as_deref() == Some("true");
+    let interface_zoom = read_setting("interface_zoom")?
+        .and_then(|value| value.parse::<u8>().ok())
+        .filter(|value| {
+            (Settings::MIN_INTERFACE_ZOOM..=Settings::MAX_INTERFACE_ZOOM).contains(value)
+        })
+        .unwrap_or(Settings::DEFAULT_INTERFACE_ZOOM);
     let show_track_colors = read_setting("show_track_colors")?.as_deref() == Some("true");
     let always_restored = read_setting("always_restored")?.as_deref() == Some("true");
     let read_palette = |dark| -> rusqlite::Result<_> {
@@ -887,6 +944,7 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
             listening_services,
             custom_listening_url,
             dark_mode,
+            interface_zoom,
             show_track_colors,
             always_restored,
             palettes,
@@ -1139,6 +1197,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
             CREATE INDEX tracks_restored_path ON tracks(restored_file_path) WHERE restored_file_path IS NOT NULL")?;
     }
     crate::reference_data::migrate(&transaction)?;
+    builtin_tracks::migrate(&transaction)?;
     crate::library_repair::migrate(&transaction)?;
     transaction.commit()
 }
@@ -1175,6 +1234,7 @@ pub(crate) fn read(db: &Connection) -> rusqlite::Result<Catalog> {
     let range = (years.clone().min().unwrap_or(0), years.max().unwrap_or(0));
     Ok(Catalog {
         orchestras,
+        pending_review: review::pending(&tracks),
         tracks,
         music_tracks: read_tracks(db, true)?,
         years: range,
@@ -1467,7 +1527,7 @@ mod tests {
         assert!(db
             .orchestras
             .iter()
-            .any(|o| o.name == "Bandonegro" && o.count == 0));
+            .any(|o| o.name == "Bandonegro" && o.count > 0));
         let rankings = settings
             .db
             .prepare("SELECT id, coalesce(ranking, 6) FROM orchestras")

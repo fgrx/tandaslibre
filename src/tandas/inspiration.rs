@@ -1,0 +1,537 @@
+use super::{
+    add_to_draft, track_audio_button,
+    track_matching::{same_era, TrackFit, TrackProfile},
+    track_text, track_title, TandaForm,
+};
+use crate::{
+    appearance::IconButton,
+    audio,
+    catalog::{self, Catalog, PlaybackMode, Track},
+    library::UNKNOWN_ORCHESTRA,
+    music_ui::{self, ADD_ICON},
+    ui::{self, App},
+};
+use rune::{col, row, text, El, Icon, ScrollSpec};
+use rune_kit::{ControlSize, Kit, ScrollBar, ScrollBarStyle};
+use std::{cmp::Ordering, collections::HashMap};
+
+pub(super) const ICON: Icon = Icon::svg(
+    "tanda-inspiration",
+    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M9 17v-1c0-1.6-2.5-2.5-2.5-5.5a5.5 5.5 0 0 1 11 0c0 3-2.5 3.9-2.5 5.5v1zM9.5 20h5M11 22h2M12 1v1M4.5 4l1 1M2 10.5h1.5M19.5 4l-1 1M22 10.5h-1.5"/>
+    </svg>"#,
+);
+
+struct Profile<'a> {
+    tracks: Vec<&'a Track>,
+    fallback_type: Option<&'a str>,
+    fallback_orchestra: Option<i64>,
+}
+
+struct Fit {
+    musical_type: usize,
+    orchestra: usize,
+    profile: Option<TrackFit>,
+    vocals: usize,
+}
+
+impl Fit {
+    fn compare(&self, other: &Self) -> Ordering {
+        (self.musical_type, self.orchestra)
+            .cmp(&(other.musical_type, other.orchestra))
+            .then_with(|| match (&self.profile, &other.profile) {
+                (Some(left), Some(right)) => left.compare(right),
+                _ => Ordering::Equal,
+            })
+            .then_with(|| self.vocals.cmp(&other.vocals))
+    }
+}
+
+impl Profile<'_> {
+    fn fit(&self, candidate: &Track) -> Option<Fit> {
+        if candidate.is_cortina {
+            return None;
+        }
+        let musical_type = if self.tracks.is_empty() {
+            match self.fallback_type {
+                Some(ty) if ty != candidate.track_type => return None,
+                _ => 0,
+            }
+        } else {
+            let count = self
+                .tracks
+                .iter()
+                .filter(|track| track.track_type == candidate.track_type)
+                .count();
+            if count == 0 {
+                return None;
+            }
+            count
+        };
+        let orchestra = if let Some(id) = self.fallback_orchestra {
+            usize::from(has_orchestra(candidate, id))
+        } else {
+            self.tracks
+                .iter()
+                .filter(|track| track.track_type == candidate.track_type)
+                .filter(|track| {
+                    (track.primary != UNKNOWN_ORCHESTRA
+                        && has_orchestra(candidate, track.primary_orchestra_id))
+                        || track
+                            .orchestras
+                            .iter()
+                            .any(|&id| has_orchestra(candidate, id))
+                })
+                .count()
+        };
+        if self.tracks.is_empty() && self.fallback_type.is_none() && orchestra == 0 {
+            return None;
+        }
+        let references = || {
+            self.tracks
+                .iter()
+                .copied()
+                .filter(|track| track.track_type == candidate.track_type)
+        };
+        let dated = references().any(|track| track.year.is_some());
+        let profile = references()
+            .filter(|track| {
+                orchestra > 0
+                    || !dated
+                    || (track.year.is_some() && same_era(track.year, candidate.year))
+            })
+            .map(|track| TrackProfile::from(track).fit(candidate))
+            .max_by(TrackFit::compare);
+        if !self.tracks.is_empty() && profile.is_none() {
+            return None;
+        }
+        let instrumental = candidate.is_instrumental();
+        let vocals = references()
+            .filter(|track| {
+                if instrumental {
+                    track.is_instrumental()
+                } else {
+                    candidate.singers.iter().any(|singer| {
+                        !catalog::instrumental_label(singer) && track.singers.contains(singer)
+                    })
+                }
+            })
+            .count();
+        Some(Fit {
+            musical_type,
+            orchestra,
+            profile,
+            vocals,
+        })
+    }
+
+    fn ranked<'a>(&self, tracks: &'a [Track]) -> Vec<&'a Track> {
+        let mut ranked = tracks
+            .iter()
+            .filter_map(|track| self.fit(track).map(|fit| (fit, track)))
+            .collect::<Vec<_>>();
+        ranked.sort_by(|(left_fit, left), (right_fit, right)| {
+            right_fit
+                .compare(left_fit)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        ranked.into_iter().map(|(_, track)| track).collect()
+    }
+}
+
+fn has_orchestra(track: &Track, id: i64) -> bool {
+    track.primary_orchestra_id == id || track.orchestras.contains(&id)
+}
+
+fn available(track: &Track) -> bool {
+    track
+        .playback_path()
+        .is_some_and(audio::local_file_available)
+}
+
+// Library copies and TangoDB recordings have different IDs. Match their musical
+// metadata too, keeping distinct recording dates for the same title.
+type Recordings<'a> = HashMap<(i64, &'a str, String), Vec<&'a str>>;
+
+fn recording_key(track: &Track) -> (i64, &str, String) {
+    (
+        track.primary_orchestra_id,
+        &track.track_type,
+        catalog::key(&track.title),
+    )
+}
+
+fn recordings<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> Recordings<'a> {
+    let mut index = Recordings::new();
+    for track in tracks {
+        if !track.is_cortina && !track.title.is_empty() {
+            index
+                .entry(recording_key(track))
+                .or_default()
+                .push(&track.date);
+        }
+    }
+    index
+}
+
+fn dates_match(left: &str, right: &str) -> bool {
+    left == right
+        || (!left.is_empty()
+            && !right.is_empty()
+            && (left.starts_with(right) || right.starts_with(left)))
+}
+
+fn contains_recording(
+    index: &Recordings<'_>,
+    track: &Track,
+    matches_date: impl Fn(&str, &str) -> bool,
+) -> bool {
+    index
+        .get(&recording_key(track))
+        .is_some_and(|dates| dates.iter().any(|&date| matches_date(date, &track.date)))
+}
+
+fn suggestions<'a>(catalog: &'a Catalog, form: &TandaForm) -> (Vec<&'a Track>, Vec<&'a Track>) {
+    let tracks = form
+        .tracks
+        .iter()
+        .filter_map(|&id| catalog.find_track(id))
+        .filter(|track| !track.is_cortina)
+        .collect::<Vec<_>>();
+    let known_orchestra = tracks
+        .iter()
+        .any(|track| track.primary != UNKNOWN_ORCHESTRA || !track.orchestras.is_empty());
+    let profile = Profile {
+        tracks,
+        fallback_type: form.musical_type.map(|index| form.types[index].1.as_str()),
+        fallback_orchestra: form
+            .orchestra
+            .filter(|_| !known_orchestra)
+            .map(|index| form.orchestras[index].0),
+    };
+    let selected = recordings(profile.tracks.iter().copied());
+    let already_in_tanda = |track: &Track| {
+        form.tracks.contains(&track.id)
+            || contains_recording(&selected, track, |left, right| {
+                // A missing date cannot distinguish a suggestion from a selected track.
+                left.is_empty() || right.is_empty() || dates_match(left, right)
+            })
+    };
+    let library = recordings(&catalog.music_tracks);
+    let local = profile
+        .ranked(&catalog.music_tracks)
+        .into_iter()
+        .filter(|track| !already_in_tanda(track) && available(track))
+        .take(6)
+        .collect();
+    let discovery = profile
+        .ranked(&catalog.tracks)
+        .into_iter()
+        .filter(|track| {
+            !track.is_local
+                && !already_in_tanda(track)
+                && !contains_recording(&library, track, dates_match)
+        })
+        .take(8)
+        .collect();
+    (local, discovery)
+}
+
+pub(super) fn view(app: &App, form: &TandaForm) -> El {
+    let kit = &app.dialog_kit();
+    let lang = app.language();
+    let Ok((catalog, settings)) = &app.catalog else {
+        return ui::copy(
+            lang.tr(
+                "Library unavailable",
+                "Bibliothèque indisponible",
+                "Biblioteca no disponible",
+            ),
+            kit,
+        );
+    };
+    let (local, discovery) = suggestions(catalog, form);
+    let local_section = section(
+        kit,
+        lang.tr(
+            "Tracks on your computer that could fit your tanda",
+            "Morceaux sur votre ordinateur qui pourraient convenir à votre tanda",
+            "Temas en tu equipo que podrían encajar en tu tanda",
+        ),
+        lang.tr(
+            "No matching tracks with an available audio file.",
+            "Aucun morceau correspondant avec un fichier audio disponible.",
+            "No hay temas compatibles con un archivo de audio disponible.",
+        ),
+        local.into_iter().map(|track| {
+            let id = track.id;
+            let add = lang.tr("Add to tanda", "Ajouter à la tanda", "Añadir a la tanda");
+            row()
+                .key(format!("tanda-inspiration-local-{id}"))
+                .w_full()
+                .min_h(48.0)
+                .center_y()
+                .gap(6.0)
+                .child(track_text(app, kit, Some(track), false))
+                .child(track_audio_button(
+                    app,
+                    kit,
+                    id,
+                    Some(track),
+                    PlaybackMode::Preview,
+                    ControlSize::Regular,
+                ))
+                .child(
+                    IconButton::new(&ADD_ICON)
+                        .label(format!("{add} : {}", track_title(Some(track), lang)))
+                        .help(add)
+                        .on_press(move |app: &mut App| {
+                            if app
+                                .catalog
+                                .as_ref()
+                                .ok()
+                                .and_then(|(catalog, _)| catalog.find_track(id))
+                                .is_some_and(available)
+                            {
+                                add_to_draft(app, id);
+                            }
+                        })
+                        .build(kit)
+                        .key("add"),
+                )
+        }),
+    );
+    let discovery_section = section(
+        kit,
+        lang.tr(
+            "Tracks that could complete your tanda",
+            "Morceaux qui pourraient compléter votre tanda",
+            "Temas que podrían completar tu tanda",
+        ),
+        lang.tr(
+            "No matching recordings outside your library.",
+            "Aucun enregistrement correspondant hors de votre bibliothèque.",
+            "No hay grabaciones compatibles fuera de tu biblioteca.",
+        ),
+        discovery.into_iter().map(|track| {
+            let title = track_title(Some(track), lang);
+            let year = track
+                .year
+                .map_or_else(|| "—".into(), |year| year.to_string());
+            let details = format!("{} · {} · {year}", track.track_type, track.primary);
+            row()
+                .key(format!("tanda-inspiration-discovery-{}", track.id))
+                .role("group")
+                .label(title)
+                .w_full()
+                .min_h(48.0)
+                .center_y()
+                .gap(6.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text(title)
+                                .font(kit.ty.body_medium)
+                                .color(kit.c.text_base)
+                                .max_lines(1)
+                                .help(title),
+                        )
+                        .child(
+                            text(&details)
+                                .font(kit.ty.body)
+                                .color(kit.c.text_muted)
+                                .max_lines(1)
+                                .help(details),
+                        ),
+                )
+                .children(
+                    settings
+                        .listening_links(track)
+                        .map(|(service, url)| music_ui::listening_button(kit, lang, service, url)),
+                )
+        }),
+    );
+    col()
+        .key("tanda-inspiration-scroll")
+        .w_full()
+        .scroll(ScrollSpec::default())
+        .child(
+            col()
+                .w_full()
+                .pr(16.0)
+                .gap(20.0)
+                .child(local_section)
+                .child(discovery_section),
+        )
+        .scroll_bar_styled(ScrollBarStyle::from_kit(kit).always_visible())
+}
+
+fn section(kit: &Kit, title: &str, empty: &str, rows: impl Iterator<Item = El>) -> El {
+    let mut rows = rows.peekable();
+    let heading = rune::TextStyle {
+        size: kit.ty.body_medium.size * 1.3,
+        line_height: 0.0,
+        ..kit.ty.body_medium
+    };
+    let section = col().w_full().gap(4.0).child(
+        text(title)
+            .font(heading)
+            .color(kit.c.text_base)
+            .wrap()
+            .w_full()
+            .role("heading"),
+    );
+    if rows.peek().is_none() {
+        section.child(ui::copy(empty, kit))
+    } else {
+        section.children(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{catalog::ListeningService, i18n::Language, tandas};
+    use rune::Env;
+    use rusqlite::params;
+
+    #[test]
+    fn inspiration_ranks_available_tracks_and_adds_them_to_the_draft() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tandas.sqlite");
+        let audio_path = directory.path().join("preview.mp3");
+        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        std::fs::write(&audio_path, []).unwrap();
+        let (_, mut settings) = catalog::open(&path).unwrap();
+        settings.set_language(Language::French).unwrap();
+        settings
+            .set_listening_service(ListeningService::Spotify, true)
+            .unwrap();
+        let db = &settings.db;
+        db.execute_batch(
+            "BEGIN;
+             INSERT INTO musical_types (id, name) VALUES (999, 'Tango inspiration');
+             UPDATE tracks SET musical_type_id = 999, is_cortina = 0,
+                 primary_orchestra_id = (SELECT primary_orchestra_id FROM tracks WHERE id = 1),
+                  is_user_track = (id <= 4 OR id = 9), is_local = (id <= 4 OR id IN (7, 9))
+              WHERE id BETWEEN 1 AND 9;
+             DELETE FROM track_singers WHERE track_id BETWEEN 1 AND 9;
+             UPDATE tracks SET title = 'Départ', date = '1940-01-01' WHERE id = 1;
+             UPDATE tracks SET title = 'Lointain', date = '1950-01-01' WHERE id = 2;
+             UPDATE tracks SET title = 'Indisponible', date = '1940-01-02' WHERE id = 3;
+             UPDATE tracks SET title = 'Clarté', date = '1941-01-01' WHERE id IN (4, 5);
+             UPDATE tracks SET title = 'Clarté', date = '1945-01-01' WHERE id = 6;
+             UPDATE tracks SET title = 'Départ', date = NULL WHERE id = 8;
+             UPDATE tracks SET title = 'Clarté', date = NULL WHERE id = 9;
+             INSERT INTO tandas (id, title, musical_type_id) VALUES (10, 'Soirée', 999);
+             INSERT INTO tanda_tracks (tanda_id, position, track_id) VALUES (10, 1, 1);
+             COMMIT;",
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE tracks SET file_path = ?1 WHERE id IN (1, 2, 4, 9)",
+            params![audio_path.to_str().unwrap()],
+        )
+        .unwrap();
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((640.0, 520.0), Env::default());
+        runtime.frame(0.0);
+        let click = |runtime: &mut rune::Runtime<App>, key| {
+            let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            runtime.pointer_move(x, y);
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.3);
+        };
+        click(&mut runtime, "t-tandas");
+        click(&mut runtime, "tanda-10/edit");
+        let (information, _) = runtime.find("tanda-tab-information").unwrap();
+        let (inspiration, _) = runtime.find("tanda-tab-inspiration").unwrap();
+        assert!(information < inspiration);
+        click(&mut runtime, "tanda-tab-inspiration");
+
+        assert!(runtime.find("tanda-inspiration-local-1").is_none());
+        assert!(runtime.find("tanda-inspiration-local-3").is_none());
+        let near = runtime.find("tanda-inspiration-local-4/preview").unwrap();
+        let far = runtime.find("tanda-inspiration-local-2/preview").unwrap();
+        assert!(near.1 < far.1);
+        assert!(runtime.find("tanda-inspiration-discovery-5").is_none());
+        assert!(runtime
+            .find("tanda-inspiration-discovery-6/listen-spotify")
+            .is_some());
+        assert!(runtime.find("tanda-inspiration-discovery-7").is_none());
+        assert!(runtime.find("tanda-inspiration-discovery-8").is_none());
+        assert!(runtime.find("tanda-inspiration-local-9").is_some());
+
+        click(&mut runtime, "tanda-inspiration-local-4/preview");
+        // The empty fixture reaches audio decoding without using an output device.
+        click(&mut runtime, "audio-notice-dialog/header/close");
+        click(&mut runtime, "tanda-inspiration-local-4/add");
+        assert!(runtime.find("tanda-inspiration-local-4").is_none());
+        assert!(runtime.find("tanda-inspiration-local-9").is_none());
+        assert!(runtime.find("tanda-inspiration-discovery-6").is_some());
+        assert_eq!(tandas::read(db, Some(10)).unwrap()[0].tracks, [1]);
+        click(&mut runtime, "tanda-save");
+        assert_eq!(tandas::read(db, Some(10)).unwrap()[0].tracks, [1, 4]);
+    }
+
+    #[test]
+    fn modern_inspiration_ranks_both_lists_by_voice_tempo_and_period() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tandas.sqlite");
+        let audio_path = directory.path().join("preview.mp3");
+        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        std::fs::write(&audio_path, []).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        settings
+            .db
+            .execute_batch(
+                "INSERT INTO musical_types (id, name) VALUES (999, 'Tango inspiration moderne');
+             INSERT OR IGNORE INTO track_orchestras (track_id, orchestra_id)
+                 SELECT id, (SELECT primary_orchestra_id FROM tracks WHERE id = 176)
+                 FROM tracks WHERE id BETWEEN 2 AND 7;
+             UPDATE tracks SET musical_type_id = 999, is_cortina = 0,
+                 is_user_track = (id <= 4), is_local = (id <= 4),
+                 primary_orchestra_id = (
+                     SELECT primary_orchestra_id FROM tracks WHERE id = 176
+                 )
+             WHERE id BETWEEN 2 AND 7;
+             UPDATE tracks SET musical_type_id = 999, is_cortina = 0,
+                 is_user_track = 1, is_local = 1, date = '2008', bpm = 120 WHERE id = 1;
+              DELETE FROM track_orchestras
+              WHERE track_id BETWEEN 2 AND 7
+                  AND orchestra_id != (SELECT primary_orchestra_id FROM tracks WHERE id = 176);
+             INSERT OR IGNORE INTO track_singers (track_id, singer_id)
+                 SELECT 3, singer_id FROM track_singers WHERE track_id = 1;
+             DELETE FROM track_singers WHERE track_id IN (1, 2, 4, 5, 6, 7);
+             UPDATE tracks SET date = '2018', bpm = 130 WHERE id = 2;
+             UPDATE tracks SET date = '2008', bpm = 121 WHERE id = 3;
+             UPDATE tracks SET date = '2020', bpm = 120 WHERE id = 4;
+             UPDATE tracks SET date = '1998', bpm = 130 WHERE id = 5;
+             UPDATE tracks SET date = '2008', bpm = 125 WHERE id = 6;
+             UPDATE tracks SET date = '1959', bpm = 120 WHERE id = 7;",
+            )
+            .unwrap();
+        settings
+            .db
+            .execute(
+                "UPDATE tracks SET file_path = ?1 WHERE id BETWEEN 1 AND 4",
+                params![audio_path.to_str().unwrap()],
+            )
+            .unwrap();
+        let (catalog, settings) = catalog::open(&path).unwrap();
+        let form = TandaForm::new(&settings.db, vec![1], None).unwrap();
+        let (local, discovery) = suggestions(&catalog, &form);
+        assert_eq!(
+            local.iter().map(|track| track.id).collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
+        assert_eq!(
+            discovery.iter().map(|track| track.id).collect::<Vec<_>>(),
+            [6, 5]
+        );
+    }
+}

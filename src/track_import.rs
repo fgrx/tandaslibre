@@ -1,3 +1,4 @@
+use crate::appearance::Role;
 use crate::{
     audio::{self, TempoStyle, TrackTags},
     catalog::{self, Catalog, Tab},
@@ -5,10 +6,10 @@ use crate::{
     i18n::Language,
     library::{self, FileBpm, FileCredits, TrackClassification, TrackWriter},
     music_ui, playlists,
+    restoration::models,
     ui::{self, App},
 };
 use rune::{col, row, text, El, FileDialogOptions, ScrollSpec, TextEdit, Tx};
-use crate::appearance::Role;
 use rune_kit::{ButtonVariant, Checkbox, Dialog, Divider, SelectAppearance, TextInput};
 use rusqlite::{Connection, TransactionBehavior};
 use std::{
@@ -29,6 +30,11 @@ pub(crate) enum State {
     Discovering(mpsc::Receiver<Result<Files, String>>),
     Outside(Files, Option<String>),
     PickingFolder(CopyFolderSource),
+    OfferModels(Review),
+    Analyzing {
+        installing: bool,
+        receiver: mpsc::Receiver<(Review, Result<(), String>)>,
+    },
     Review(Review),
     Saving(mpsc::Receiver<(Review, Result<Saved, String>)>),
     Complete {
@@ -112,6 +118,7 @@ struct TrackRow {
     additional_singers: Vec<usize>,
     date: Option<String>,
     tagged_bpm: Option<f64>,
+    bpm: TextEdit,
     detected_type: Option<usize>,
     instrumental: bool,
     selected: bool,
@@ -242,14 +249,6 @@ pub(crate) struct Review {
 
 pub(crate) fn accepts(path: &Path) -> bool {
     audio::is_audio(path) || path.is_dir()
-}
-
-pub(crate) fn label(lang: Language, cortinas: bool) -> &'static str {
-    if cortinas {
-        lang.tr("Import cortinas", "Importer des cortinas", "Importar cortinas")
-    } else {
-        lang.tr("Import", "Importer", "Importar")
-    }
 }
 
 pub(crate) fn choose_source(app: &mut App) {
@@ -435,6 +434,34 @@ fn discover(directory: &Path, dropped: &[PathBuf], from_cortinas: bool) -> std::
 }
 
 pub(crate) fn poll(app: &mut App) -> bool {
+    if let Some(State::Analyzing { receiver, .. }) = &app.track_import {
+        match receiver.try_recv() {
+            Ok((mut review, result)) => {
+                if let Err(error) = result {
+                    diagnostics::error("import.local_models", error);
+                    review.error = Some(app.language().tr(
+                        "Local analysis failed. You can continue with tags and classic BPM detection.",
+                        "L’analyse locale a échoué. Tu peux continuer avec les tags et le calcul classique du BPM.",
+                        "Falló el análisis local. Puedes continuar con las etiquetas y el cálculo clásico de BPM.",
+                    ).into());
+                }
+                app.track_import = Some(State::Review(review));
+            }
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                app.track_import = Some(State::Notice(
+                    app.language()
+                        .tr(
+                            "Track analysis interrupted.",
+                            "Analyse des morceaux interrompue.",
+                            "Se interrumpió el análisis de los temas.",
+                        )
+                        .into(),
+                ));
+            }
+        }
+        return true;
+    }
     if let Some(State::Saving(receiver)) = &app.track_import {
         match receiver.try_recv() {
             Ok((review, result)) => finish_save(app, review, result),
@@ -595,9 +622,66 @@ fn prepare(app: &App, files: Files, copy_to: Option<PathBuf>) -> State {
             unreadable_label(lang, files.unreadable).unwrap_or_default()
         ));
     }
+    let apply_ai = !files.from_cortinas && settings.local_ai() != Some(false);
     match Review::load(&settings.db, files, copy_to) {
+        Ok(review) if apply_ai && review.analysis_requests().next().is_some() => {
+            if settings.local_ai() == Some(true) && models::music_installed() {
+                analyze_review(app, review, false)
+            } else {
+                State::OfferModels(review)
+            }
+        }
         Ok(review) => State::Review(review),
         Err(error) => State::Notice(error.to_string()),
+    }
+}
+
+fn analyze_review(app: &App, mut review: Review, install: bool) -> State {
+    let (sender, receiver) = mpsc::channel();
+    let wake = app.audio.waker.clone();
+    let worker = thread::Builder::new()
+        .name("track-import-analysis".into())
+        .spawn(move || {
+            let result = (|| {
+                if install {
+                    models::install_music()?;
+                }
+                review.analyze()?;
+                Ok::<_, anyhow::Error>(())
+            })();
+            let _ = sender.send((review, result.map_err(|error| format!("{error:#}"))));
+            if let Some(wake) = wake {
+                wake();
+            }
+        });
+    match worker {
+        Ok(_) => State::Analyzing {
+            installing: install,
+            receiver,
+        },
+        Err(error) => State::Notice(error.to_string()),
+    }
+}
+
+fn model_choice(app: &mut App, enabled: Option<bool>) {
+    if !matches!(app.track_import, Some(State::OfferModels(_))) {
+        return;
+    }
+    if let Some(enabled) = enabled {
+        let Ok((_, settings)) = &app.catalog else {
+            return;
+        };
+        if let Err(error) = settings.set_local_ai(enabled) {
+            diagnostics::error("import.local_models", error);
+            return;
+        }
+    }
+    if let Some(State::OfferModels(review)) = app.track_import.take() {
+        app.track_import = Some(if enabled == Some(true) {
+            analyze_review(app, review, !models::music_installed())
+        } else {
+            State::Review(review)
+        });
     }
 }
 
@@ -730,6 +814,7 @@ impl Review {
                 additional_singers: singers.collect(),
                 date: suggestion.date,
                 tagged_bpm: tags.bpm,
+                bpm: TextEdit::new(tags.bpm.map(|value| value.to_string()).unwrap_or_default()),
                 detected_type: choice_index(Field::Type, suggestion.track_type),
                 instrumental: suggestion.instrumental,
                 selected: false,
@@ -758,6 +843,41 @@ impl Review {
             unreadable: files.unreadable,
             error: None,
         })
+    }
+
+    fn analysis_requests(&self) -> impl Iterator<Item = (usize, models::MusicTrack)> + '_ {
+        self.rows.iter().enumerate().filter_map(|(index, row)| {
+            let row = row.as_ref()?;
+            let detect_type = row.detected_type.is_none();
+            let detect_bpm = row.tagged_bpm.is_none();
+            (row.existing.is_none() && (detect_type || detect_bpm)).then(|| {
+                (
+                    index,
+                    models::MusicTrack {
+                        path: row.path.clone(),
+                        detect_type,
+                        detect_bpm,
+                    },
+                )
+            })
+        })
+    }
+
+    fn analyze(&mut self) -> anyhow::Result<()> {
+        let (indices, requests): (Vec<_>, Vec<_>) = self.analysis_requests().unzip();
+        let results = models::analyze_music(&requests)?;
+        for (index, result) in indices.into_iter().zip(results) {
+            let row = self.rows[index].as_mut().expect("analyzed import row");
+            if let Some(bpm) = result.bpm.filter(|bpm| bpm.is_finite() && *bpm > 0.0) {
+                row.bpm = TextEdit::new(bpm.to_string());
+            }
+            if let Some(kind) = result.kind {
+                row.detected_type = self.choices[Field::Type as usize]
+                    .iter()
+                    .position(|choice| choice.name.eq_ignore_ascii_case(&kind));
+            }
+        }
+        Ok(())
     }
 
     fn selected(&self) -> impl Iterator<Item = &TrackRow> {
@@ -873,18 +993,29 @@ impl Review {
             .iter()
             .flatten()
             .filter(|row| {
-                existing_before_analysis.get(&row.path).is_none_or(|&track| {
-                    track.user_id.is_none() && self.destination.accepts_existing(track)
-                })
+                existing_before_analysis
+                    .get(&row.path)
+                    .is_none_or(|&track| {
+                        track.user_id.is_none() && self.destination.accepts_existing(track)
+                    })
             })
-            .filter_map(|row| {
-                let bpm = FileBpm::detect(&row.path, row.tagged_bpm)?;
-                let type_name = self.credit(row, Field::Type).map_or(library::TANGO_TYPE, |index| {
-                    self.choices[Field::Type as usize][index].name.as_str()
-                });
+            .map(|row| {
+                let supplied = if is_cortina || row.existing.is_some() {
+                    row.tagged_bpm
+                } else {
+                    crate::track_edit::parse_bpm(&row.bpm, lang)?
+                };
+                let type_name = self
+                    .credit(row, Field::Type)
+                    .map_or(library::TANGO_TYPE, |index| {
+                        self.choices[Field::Type as usize][index].name.as_str()
+                    });
                 let style = TempoStyle::from_type_name(type_name, is_cortina);
-                Some((&row.path, bpm.value(style)))
+                Ok(FileBpm::detect(&row.path, supplied).map(|bpm| (&row.path, bpm.value(style))))
             })
+            .collect::<Result<Vec<_>, &'static str>>()?
+            .into_iter()
+            .flatten()
             .collect();
         let fingerprints: HashMap<_, _> = self
             .rows
@@ -1104,7 +1235,10 @@ fn review_mut(app: &mut App) -> &mut Review {
 }
 
 fn dismiss(app: &mut App) {
-    if matches!(app.track_import, Some(State::Saving(_))) {
+    if matches!(
+        app.track_import,
+        Some(State::Saving(_) | State::Analyzing { .. })
+    ) {
         return;
     }
     app.open_select = None;
@@ -1130,7 +1264,11 @@ fn save(app: &mut App) {
                 Ok(mut db) => review
                     .save(&mut db, lang)
                     .inspect_err(|error| {
-                        diagnostics::failure("import.tracks", "Track import failed", error.as_ref());
+                        diagnostics::failure(
+                            "import.tracks",
+                            "Track import failed",
+                            error.as_ref(),
+                        );
                     })
                     .map_err(|error| error.to_string()),
                 Err(error) => {
@@ -1186,6 +1324,15 @@ fn finish_save(app: &mut App, mut review: Review, result: Result<Saved, String>)
                 },
                 playlist,
             });
+            if added > 0 {
+                let lang = app.language();
+                let label = if added == 1 {
+                    lang.tr("track imported", "morceau importé", "tema importado")
+                } else {
+                    lang.tr("tracks imported", "morceaux importés", "temas importados")
+                };
+                app.notify(format!("{added} {label}"));
+            }
         }
         Err(error) => {
             review.error = Some(error);
@@ -1210,7 +1357,14 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
     let kit = &app.dialog_kit();
     let lang = app.language();
     let title = match state {
-        State::ChooseSource(cortinas) | State::PickingSource(cortinas) => label(lang, *cortinas),
+        State::ChooseSource(true) | State::PickingSource(true) => lang.tr(
+            "Import cortinas",
+            "Importer des cortinas",
+            "Importar cortinas",
+        ),
+        State::ChooseSource(false) | State::PickingSource(false) => {
+            lang.tr("Import", "Importer", "Importar")
+        }
         _ => lang.tr("Import tracks", "Importer des morceaux", "Importar temas"),
     };
     let dialog = Dialog::new("track-import", title)
@@ -1218,7 +1372,10 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
         .close_label(lang.close())
         .close_disabled(matches!(
             state,
-            State::PickingSource(_) | State::PickingFolder(_) | State::Saving(_)
+            State::PickingSource(_)
+                | State::PickingFolder(_)
+                | State::Saving(_)
+                | State::Analyzing { .. }
         ))
         .on_close(dismiss);
     match state {
@@ -1370,6 +1527,98 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
                 "Elige la carpeta de destino…",
             ))
             .build(kit, layers),
+        State::OfferModels(_) => {
+            let missing = models::missing_music_bytes();
+            let (description, activate) = if models::music_installed() {
+                (
+                    lang.tr(
+                        "The local models are ready to detect musical types and BPM.",
+                        "Les modèles locaux sont prêts à détecter les types musicaux et les BPM.",
+                        "Los modelos locales están listos para detectar tipos musicales y BPM.",
+                    )
+                    .to_owned(),
+                    lang.tr("Use local AI", "Utiliser l’IA locale", "Usar IA local"),
+                )
+            } else {
+                let size = crate::audio_ui::local_models::size(missing, lang);
+                let details = if missing == 0 {
+                    lang.tr(
+                        "Python dependencies required",
+                        "Dépendances Python requises",
+                        "Se requieren dependencias de Python",
+                    )
+                    .to_owned()
+                } else {
+                    format!(
+                        "{size} · {}",
+                        lang.tr(
+                            "plus Python dependencies",
+                            "hors dépendances Python",
+                            "más las dependencias de Python"
+                        )
+                    )
+                };
+                (format!("{}\n{details}", lang.tr(
+                    "Install the local models to detect musical types and BPM. Audio stays on this device.",
+                    "Installe les modèles locaux pour détecter les types musicaux et les BPM. Les fichiers audio restent sur cet appareil.",
+                    "Instala los modelos locales para detectar tipos musicales y BPM. El audio se queda en este dispositivo.",
+                )), lang.tr("Download models", "Télécharger les modèles", "Descargar modelos"))
+            };
+            dialog
+                .fit()
+                .description(description)
+                .child(
+                    row()
+                        .padding(12.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .child(
+                            ui::action(activate)
+                                .variant(ButtonVariant::Submit)
+                                .on_press(|app| model_choice(app, Some(true)))
+                                .build(kit)
+                                .key("track-import-use-ai"),
+                        )
+                        .child(
+                            ui::action(lang.tr(
+                                "Continue without AI",
+                                "Continuer sans IA",
+                                "Continuar sin IA",
+                            ))
+                            .on_press(|app| model_choice(app, None))
+                            .build(kit)
+                            .key("track-import-skip-ai"),
+                        )
+                        .child(
+                            ui::action(lang.tr(
+                                "Turn off local AI",
+                                "Désactiver l’IA locale",
+                                "Desactivar IA local",
+                            ))
+                            .on_press(|app| model_choice(app, Some(false)))
+                            .build(kit)
+                            .key("track-import-disable-ai"),
+                        ),
+                )
+                .build(kit, layers)
+        }
+        State::Analyzing { installing, .. } => dialog
+            .fit()
+            .click_outside(false)
+            .description(if *installing {
+                lang.tr(
+                    "Installing models and analyzing tracks",
+                    "Installation des modèles et analyse des morceaux",
+                    "Instalación de modelos y análisis de temas",
+                )
+            } else {
+                lang.tr(
+                    "Analyzing musical types and BPM",
+                    "Analyse des types musicaux et des BPM",
+                    "Análisis de tipos musicales y BPM",
+                )
+            })
+            .build(kit, layers),
         State::Review(review) => review_view(app, review, dialog, layers),
         State::Saving(_) => dialog
             .fit()
@@ -1398,7 +1647,11 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
                 .description(format!(
                     "{}: {added} · {}: {skipped}",
                     lang.tr("Tracks imported", "Morceaux importés", "Temas importados"),
-                    lang.tr("Duplicates skipped", "Doublons ignorés", "Duplicados omitidos"),
+                    lang.tr(
+                        "Duplicates skipped",
+                        "Doublons ignorés",
+                        "Duplicados omitidos"
+                    ),
                 ))
                 .child(
                     row().padding(12.0).justify_end().child(
@@ -1447,29 +1700,31 @@ fn metadata_select(app: &App, review: &Review, field: Field, layers: &mut Vec<El
     let current = first
         .filter(|first| selected.all(|value| value == *first))
         .map(|value| value.map_or(0, |index| index + first_choice));
-    let control = ui::select(
-        app,
-        field.key(),
-        label,
-        names,
-        current,
-        lang.tr("Mixed values", "Valeurs différentes", "Valores distintos"),
-        move |app, index| {
-            let review = review_mut(app);
-            if can_create && index == 1 {
-                review.new_name = Some(NewName {
-                    field,
-                    input: TextEdit::default(),
-                });
-            } else {
-                review.assign(field, index.checked_sub(first_choice));
-            }
-        },
-    )
-    .appearance(SelectAppearance::Field)
-    .fill()
-    .disabled(first.is_none() || (field != Field::Singer && review.destination.is_cortina()))
-    .build(kit, layers);
+    let placeholder = lang.tr("Mixed values", "Valeurs différentes", "Valores distintos");
+    let disabled = first.is_none() || (field != Field::Singer && review.destination.is_cortina());
+    let choose = move |app: &mut App, index: usize| {
+        let review = review_mut(app);
+        if can_create && index == 1 {
+            review.new_name = Some(NewName {
+                field,
+                input: TextEdit::default(),
+            });
+        } else {
+            review.assign(field, index.checked_sub(first_choice));
+        }
+    };
+    let control = if can_create {
+        ui::search_select(app, field.key(), label, names, current, placeholder, choose)
+            .fill()
+            .disabled(disabled)
+            .build(kit, layers)
+    } else {
+        ui::select(app, field.key(), label, names, current, placeholder, choose)
+            .appearance(SelectAppearance::Field)
+            .fill()
+            .disabled(disabled)
+            .build(kit, layers)
+    };
     col()
         .grow(1.0)
         .min_w(0.0)
@@ -1792,6 +2047,22 @@ fn track_row(app: &App, review: &Review, index: usize, track: &TrackRow) -> El {
             .build(&app.field_kit(kit, Role::Form))
             .key(format!("track-import-title-{index}"))
     };
+    let fields = row()
+        .w_full()
+        .gap(8.0)
+        .items_start()
+        .child(col().grow(1.0).min_w(0.0).child(title))
+        .children((!cortinas_only && track.existing.is_none()).then(|| {
+            TextInput::new(&track.bpm)
+                .label("BPM")
+                .placeholder("Auto")
+                .width(Some(90.0))
+                .on_edit(move |app: &mut App| {
+                    &mut review_mut(app).rows[index].as_mut().unwrap().bpm
+                })
+                .build(&app.field_kit(kit, Role::Form))
+                .key(format!("track-import-bpm-{index}"))
+        }));
     row()
         .key(format!("track-import-row-{index}"))
         .w_full()
@@ -1814,7 +2085,7 @@ fn track_row(app: &App, review: &Review, index: usize, track: &TrackRow) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(3.0)
-                .child(title)
+                .child(fields)
                 .child(ui::copy(details, kit))
                 .child(ui::copy(path.as_ref(), kit)),
         )
@@ -1964,12 +2235,25 @@ mod tests {
         click(&mut rt, "music-import-tracks");
         click(&mut rt, "track-import-source-files");
         rt.resolve_file_dialog_files(Some(paths.to_vec())).unwrap();
+        wait_for(&mut rt, "track-import-skip-ai");
+        click(&mut rt, "track-import-skip-ai");
+        assert_eq!(rt.state.catalog.as_ref().unwrap().1.local_ai(), None);
         wait_for(&mut rt, "track-import-confirm");
+        review_mut(&mut rt.state).rows[0].as_mut().unwrap().bpm = TextEdit::new("120,5");
+        let edited = review_mut(&mut rt.state).rows[0]
+            .as_ref()
+            .unwrap()
+            .path
+            .clone();
         click(&mut rt, "track-import-confirm");
         wait_for(&mut rt, "track-import-show-destination");
         assert!(matches!(
             rt.state.track_import,
-            Some(State::Complete { added: 5, skipped: 0, .. })
+            Some(State::Complete {
+                added: 5,
+                skipped: 0,
+                ..
+            })
         ));
         click(&mut rt, "track-import-show-destination");
         assert_eq!(rt.state.active_tab, Tab::Music);
@@ -1978,7 +2262,9 @@ mod tests {
         let tracks = &rt.state.catalog.as_ref().unwrap().0.music_tracks;
         assert_eq!(tracks.len(), paths.len());
         for row in 0..paths.len() {
-            assert!(rt.find(&format!("music-track-actions-{row}-trigger")).is_some());
+            assert!(rt
+                .find(&format!("music-track-actions-{row}-trigger"))
+                .is_some());
         }
         let cancelled = false.into();
         for path in &paths {
@@ -1987,6 +2273,9 @@ mod tests {
                 .find(|track| track.file_path.as_ref() == Some(path))
                 .unwrap();
             assert!(!track.is_cortina, "{path:?}");
+            if path == &edited {
+                assert_eq!(track.bpm, Some(120.5));
+            }
             let duration = audio::track_duration(path).unwrap_or_else(|| panic!("{path:?}"));
             assert!(
                 duration.abs_diff(Duration::from_millis(1200)) < Duration::from_millis(150),
@@ -1995,8 +2284,18 @@ mod tests {
             let cue = Duration::from_millis(600)..Duration::from_millis(900);
             let analysis = audio::analyze_track(path, false, Some(cue), &cancelled)
                 .unwrap_or_else(|| panic!("Cannot seek/decode {path:?}"));
-            assert!(analysis.peaks.iter().any(|&peak| peak > 0.01), "{path:?}");
+            assert!(
+                analysis.envelope.iter().any(|window| window.peak() > 0.01),
+                "{path:?}"
+            );
         }
+        rt.state.open_settings();
+        rt.frame(0.3);
+        click(&mut rt, "t-local-models");
+        click(&mut rt, "local-models-enable");
+        assert_eq!(rt.state.catalog.as_ref().unwrap().1.local_ai(), Some(true));
+        click(&mut rt, "local-models-enable");
+        assert_eq!(rt.state.catalog.as_ref().unwrap().1.local_ai(), Some(false));
     }
 
     #[test]
@@ -2005,6 +2304,7 @@ mod tests {
         let database = temp.path().join("catalog.sqlite");
         fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
         let (catalog, mut settings) = catalog::open(&database).unwrap();
+        settings.set_local_ai(false).unwrap();
         let library = temp.path().join("Music");
         let tango_source = library.join("Tangos");
         let cortina_destination = library.join("Cortinas");
@@ -2036,11 +2336,14 @@ mod tests {
             click(&mut rt, "track-import-source-files");
             assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Open);
             rt.resolve_file_dialog_files(None).unwrap();
-            wait_until(&mut rt, "source chooser after cancellation", |rt| {
-                matches!(rt.state.track_import, Some(State::ChooseSource(cortinas)) if cortinas == from_cortinas)
-            });
+            wait_until(
+                &mut rt,
+                "source chooser after cancellation",
+                |rt| matches!(rt.state.track_import, Some(State::ChooseSource(cortinas)) if cortinas == from_cortinas),
+            );
             click(&mut rt, "track-import-source-files");
-            rt.resolve_file_dialog_files(Some(selected.to_vec())).unwrap();
+            rt.resolve_file_dialog_files(Some(selected.to_vec()))
+                .unwrap();
             wait_for(&mut rt, "track-import-confirm");
             let review = review_mut(&mut rt.state);
             assert!(review.destination == destination);
@@ -2072,7 +2375,8 @@ mod tests {
         rt.drop_files(vec![cortina_source], Some(drop_point));
         wait_for(&mut rt, "track-import-copy");
         click(&mut rt, "track-import-copy");
-        rt.resolve_file_dialog(Some(cortina_destination.clone())).unwrap();
+        rt.resolve_file_dialog(Some(cortina_destination.clone()))
+            .unwrap();
         wait_for(&mut rt, "track-import-confirm");
         assert!(review_mut(&mut rt.state).destination == Destination::CortinasOnly);
         click(&mut rt, "track-import-confirm");
@@ -2089,9 +2393,10 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
         let tracks = &rt.state.catalog.as_ref().unwrap().0.music_tracks;
-        let track = tracks.iter().find(|track| {
-            track.file_path.as_deref() == Some(copied.as_path())
-        }).unwrap();
+        let track = tracks
+            .iter()
+            .find(|track| track.file_path.as_deref() == Some(copied.as_path()))
+            .unwrap();
         assert!(track.is_cortina);
         assert!((track.bpm.unwrap() - 120.0).abs() < 1.0);
     }
@@ -2102,13 +2407,16 @@ mod tests {
         let database = dir.path().join("catalog.sqlite");
         fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
         let (catalog, mut settings) = catalog::open(&database).unwrap();
+        settings.set_local_ai(false).unwrap();
         let library = dir.path().join("Music");
         let destination = library.join("Imports");
         fs::create_dir(&library).unwrap();
         settings.set_music_directory(library.clone()).unwrap();
         let inside = library.join("Inside.mp3");
         let first = dir.path().join("01 - External_(live).mp3");
-        let second = dir.path().join("02_Second_(live (remaster))_take_(2024).AAC");
+        let second = dir
+            .path()
+            .join("02_Second_(live (remaster))_take_(2024).AAC");
         let removed = dir.path().join("Removed.mp3");
         let track_folder = destination.join("Unknown/Tango");
         let collision = track_folder.join("External.mp3");
@@ -2226,6 +2534,7 @@ mod tests {
             fs::write(path, []).unwrap();
         }
         let (catalog, settings) = catalog::open(&database).unwrap();
+        settings.set_local_ai(false).unwrap();
         assert!(settings.music_directory().is_none());
         let mut rt = rune::App::new(ui::spec())
             .init(move || App::new(Ok((catalog, settings))))
@@ -2274,11 +2583,11 @@ mod tests {
 
         click(&mut rt, "track-import-select-all");
         for (field, name) in [
-            ("track-import-orchestra-trigger", "Orchestre du test"),
-            ("track-import-singer-trigger", "Voix du test"),
+            ("track-import-orchestra", "Orchestre du test"),
+            ("track-import-singer", "Voix du test"),
         ] {
-            click(&mut rt, field);
-            click(&mut rt, "option1");
+            click(&mut rt, &format!("{field}-trigger"));
+            click(&mut rt, &format!("{field}-option-1"));
             click(&mut rt, "track-import-new-name-input");
             rt.key(KeyEvent {
                 key: Key::Text(name.into()),
@@ -2426,6 +2735,7 @@ mod tests {
         let database = temp.path().join("catalog.sqlite");
         fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
         let (catalog, mut settings) = catalog::open(&database).unwrap();
+        settings.set_local_ai(false).unwrap();
         settings
             .set_music_directory(temp.path().to_owned())
             .unwrap();

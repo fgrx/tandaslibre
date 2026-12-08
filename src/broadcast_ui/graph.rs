@@ -142,53 +142,50 @@ fn card(
         )
     };
     let rect = Live::new([0.0; 4]);
+    let heading = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .child(
+            text(&title)
+                .font(if tanda {
+                    TextStyle::new(18.0, 670.0)
+                } else {
+                    kit.ty.body_medium
+                })
+                .color(kit.c.text_base)
+                .wrap(),
+        )
+        .children(playing.filter(|_| collapsed).map(|entry| {
+            let label = lang.tr("On air", "En cours de diffusion", "En reproducción");
+            ui::copy(format!("{label} : {}", entry.title(lang)), kit)
+                .color(kit.c.text_accent)
+        }));
+    let heading = if tanda && playing.is_none() {
+        let moving = queue
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.whole_tanda && drag.source == first);
+        heading
+            .key("broadcast-drag-tanda")
+            .help(lang.tr(
+                "Drag to move the tanda",
+                "Faire glisser pour déplacer la tanda",
+                "Arrastra para mover la tanda",
+            ))
+            .cursor(if moving {
+                Cursor::Grabbing
+            } else {
+                Cursor::Grab
+            })
+            .on_drag(move |app: &mut App, drag, tx| drag_entries(app, first, true, drag, tx))
+    } else {
+        heading
+    };
     let header = row()
         .w_full()
         .center_y()
         .gap(6.0)
-        .children((tanda && playing.is_none()).then(|| {
-            let moving = queue
-                .drag
-                .as_ref()
-                .is_some_and(|drag| drag.whole_tanda && drag.source == first);
-            let label = lang.tr("Move the tanda", "Déplacer la tanda", "Mover la tanda");
-            el().key("broadcast-drag-tanda")
-                .hit()
-                .padding(6.0)
-                .label(label)
-                .help(label)
-                .cursor(if moving {
-                    Cursor::Grabbing
-                } else {
-                    Cursor::Grab
-                })
-                .on_drag(move |app: &mut App, drag, tx| drag_entries(app, first, true, drag, tx))
-                .child(
-                    icon(&ui::GRIP_ICON, 16.0)
-                        .color(kit.c.text_accent)
-                        .a11y_hidden(),
-                )
-        }))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .child(
-                    text(&title)
-                        .font(if tanda {
-                            TextStyle::new(18.0, 670.0)
-                        } else {
-                            kit.ty.body_medium
-                        })
-                        .color(kit.c.text_base)
-                        .wrap(),
-                )
-                .children(playing.filter(|_| collapsed).map(|entry| {
-                    let label = lang.tr("On air", "En cours de diffusion", "En reproducción");
-                    ui::copy(format!("{label} : {}", entry.title(lang)), kit)
-                        .color(kit.c.text_accent)
-                })),
-        )
+        .child(heading)
         .children(tanda.then(|| {
             let label = lang.tr("Save tanda", "Enregistrer la tanda", "Guardar la tanda");
             IconButton::new(&SAVE_TANDA)

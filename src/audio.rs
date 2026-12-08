@@ -25,13 +25,17 @@ use std::{
     },
     time::Duration,
 };
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::time::Instant;
 use walkdir::WalkDir;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod output_volume;
 mod tempo;
+mod waveform;
 
 pub(crate) use tempo::{analyze as analyze_tempo, Style as TempoStyle, Tempo};
+pub(crate) use waveform::{Waveform, WaveformWindow};
 
 pub(crate) const NORMAL_SPEED: u8 = 100;
 pub(crate) const MIN_SPEED: u8 = 80;
@@ -266,6 +270,7 @@ impl Name {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct CreditName {
     full: String,
     reversed: String,
@@ -323,7 +328,7 @@ fn identify_orchestra(
 }
 
 pub(crate) struct TrackAnalysis {
-    pub peaks: Arc<[f32]>,
+    pub envelope: Arc<[WaveformWindow]>,
     pub range: Option<Range<Duration>>,
 }
 
@@ -407,32 +412,32 @@ pub(crate) fn analyze_track(
 ) -> Option<TrackAnalysis> {
     let decoder = decoder_at(path, Duration::ZERO, range.as_ref()).ok()?;
     if let Some(range) = range {
-        waveform_peaks(
+        waveform_envelope(
             decoder.take_duration(range.end - range.start),
             false,
             cancelled,
         )
     } else {
-        waveform_peaks(decoder, trim_silence, cancelled)
+        waveform_envelope(decoder, trim_silence, cancelled)
     }
 }
 
-fn waveform_peaks(
+fn waveform_envelope(
     source: impl Source,
     trim_silence: bool,
     cancelled: &AtomicBool,
 ) -> Option<TrackAnalysis> {
     const MAX_WINDOWS: usize = 4096;
-    const BARS: usize = 128;
+    const DISPLAY_WINDOWS: usize = 1024;
     // Begin with 10 ms windows, widening them for long recordings to bound memory.
     let rate = source.sample_rate().get() as usize;
     let channels = usize::from(source.channels().get());
     let mut window = (rate / 100).max(1) * channels;
     let mut remaining = window;
-    let mut peak = 0.0_f32;
+    let mut stats = WaveformWindow::default();
     let mut windows = Vec::new();
     for sample in source {
-        peak = peak.max(sample.abs());
+        stats.push(sample);
         remaining -= 1;
         if remaining != 0 {
             continue;
@@ -440,21 +445,21 @@ fn waveform_peaks(
         if cancelled.load(Ordering::Relaxed) {
             return None;
         }
-        windows.push(peak.min(1.0));
+        windows.push(stats);
         if windows.len() == MAX_WINDOWS {
             for index in 0..MAX_WINDOWS / 2 {
-                windows[index] = windows[2 * index].max(windows[2 * index + 1]);
+                windows[index] = windows[2 * index].merge(windows[2 * index + 1]);
             }
             windows.truncate(MAX_WINDOWS / 2);
             window *= 2;
         }
         remaining = window;
-        peak = 0.0;
+        stats = WaveformWindow::default();
     }
     let partial = window - remaining;
     let samples = windows.len() * window + partial;
     if partial != 0 {
-        windows.push(peak.min(1.0));
+        windows.push(stats);
     }
     if windows.is_empty() || cancelled.load(Ordering::Relaxed) {
         return None;
@@ -470,23 +475,33 @@ fn waveform_peaks(
     let range = (edges.start > 0 || edges.end < windows.len())
         .then(|| duration_at(edges.start)..duration_at(edges.end));
     let windows = &windows[edges];
-    let bars = windows.len().min(BARS);
+    let points = windows.len().min(DISPLAY_WINDOWS);
     Some(TrackAnalysis {
         range,
-        peaks: (0..bars)
+        envelope: (0..points)
             .map(|i| {
-                let range = i * windows.len() / bars..(i + 1) * windows.len() / bars;
-                windows[range].iter().copied().fold(0.0, f32::max)
+                let range = i * windows.len() / points..(i + 1) * windows.len() / points;
+                windows[range]
+                    .iter()
+                    .copied()
+                    .fold(WaveformWindow::default(), WaveformWindow::merge)
             })
             .collect(),
     })
 }
 
-fn audible_windows(windows: &[f32], window: usize, samples_per_second: usize) -> Range<usize> {
+fn audible_windows(
+    windows: &[WaveformWindow],
+    window: usize,
+    samples_per_second: usize,
+) -> Range<usize> {
     // Use a low threshold (about -50 dBFS), lowered further for quiet recordings.
-    let peak = windows.iter().copied().fold(0.0, f32::max);
+    let peak = windows
+        .iter()
+        .map(|window| window.peak())
+        .fold(0.0, f32::max);
     let threshold = 0.00316_f32.min(peak * 0.01);
-    let audible = |&peak: &f32| peak > threshold;
+    let audible = |window: &WaveformWindow| window.peak() > threshold;
     let Some(first) = windows.iter().position(audible) else {
         return 0..windows.len();
     };
@@ -534,6 +549,8 @@ struct Output {
     failed: Arc<AtomicBool>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     broadcast_volume: Option<output_volume::MaximumVolume>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    next_volume_check: Instant,
 }
 
 impl Output {
@@ -552,7 +569,34 @@ impl Output {
             failed,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             broadcast_volume: None,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            next_volume_check: Instant::now(),
         })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn maintain_broadcast_volume(&mut self, settings: &Settings, now: Instant) -> Duration {
+        if now < self.next_volume_check {
+            return self.next_volume_check - now;
+        }
+
+        const CHECK_INTERVAL: Duration = Duration::from_millis(250);
+        self.next_volume_check = now + CHECK_INTERVAL;
+        let host = cpal::default_host();
+        let preview_id = resolve_device(&host, settings, PlaybackMode::Preview)
+            .ok()
+            .and_then(|((_, id), _)| id);
+        match (&self.id, preview_id) {
+            (Some(broadcast_id), Some(preview_id)) if *broadcast_id != preview_id => {
+                if let Some(volume) = &self.broadcast_volume {
+                    volume.maintain();
+                } else if let Some(device) = host.device_by_id(broadcast_id) {
+                    self.broadcast_volume = output_volume::MaximumVolume::set(&device);
+                }
+            }
+            _ => self.broadcast_volume = None,
+        }
+        CHECK_INTERVAL
     }
 }
 
@@ -660,11 +704,37 @@ fn resolve_output<T>(
     })
 }
 
+fn resolve_device(
+    host: &cpal::Host,
+    settings: &Settings,
+    mode: PlaybackMode,
+) -> Result<((cpal::Device, Option<DeviceId>), bool), &'static str> {
+    resolve_output(
+        settings.audio_output(mode),
+        mode,
+        |selected| {
+            let id = selected.parse::<DeviceId>().ok()?;
+            let device = host.device_by_id(&id)?;
+            Some((device, Some(id)))
+        },
+        || {
+            let device = host.default_output_device()?;
+            let id = device.id().ok();
+            Some((device, id))
+        },
+        settings.language(),
+    )
+}
+
 impl Playback {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(crate) fn maintain_output_volume(&mut self, now: std::time::Instant) -> Option<Duration> {
-        let volume = self.output.as_mut()?.broadcast_volume.as_mut()?;
-        Some(volume.maintain(now))
+    pub(crate) fn maintain_output_volume(
+        &mut self,
+        settings: &Settings,
+        now: Instant,
+    ) -> Option<Duration> {
+        let output = self.output.as_mut()?;
+        Some(output.maintain_broadcast_volume(settings, now))
     }
 
     pub fn output_failed(&self) -> bool {
@@ -769,36 +839,22 @@ impl Playback {
                 diagnostics::failure(component, "Could not prepare audio file", error.as_ref());
             })?;
         let host = cpal::default_host();
-        let ((device, id), fallback) = resolve_output(
-            settings.audio_output(mode),
-            mode,
-            |selected| {
-                let id = selected.parse::<DeviceId>().ok()?;
-                let device = host.device_by_id(&id)?;
-                Some((device, Some(id)))
-            },
-            || {
-                let device = host.default_output_device()?;
-                let id = device.id().ok();
-                Some((device, id))
-            },
-            lang,
-        )
-        .inspect_err(|error| diagnostics::error(component, error))?;
-        let output = match &self.output {
-            Some(output) if id.is_some() && output.id == id && !self.output_failed() => output,
-            _ => {
-                let output = Output::open(&device, id).inspect_err(|error| {
-                    diagnostics::failure(component, "Could not open audio output", error.as_ref());
-                })?;
-                let output = self.output.insert(output);
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                if mode == PlaybackMode::Broadcast {
-                    output.broadcast_volume = output_volume::MaximumVolume::set(&device);
-                }
+        let ((device, id), fallback) = resolve_device(&host, settings, mode)
+            .inspect_err(|error| diagnostics::error(component, error))?;
+        let output = match &mut self.output {
+            Some(output)
+                if id.is_some() && output.id == id && !output.failed.load(Ordering::Relaxed) =>
+            {
                 output
             }
+            slot => slot.insert(Output::open(&device, id).inspect_err(|error| {
+                diagnostics::failure(component, "Could not open audio output", error.as_ref());
+            })?),
         };
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if mode == PlaybackMode::Broadcast {
+            output.maintain_broadcast_volume(settings, Instant::now());
+        }
         if fallback && !self.using_preview_output_fallback {
             diagnostics::info(component, "Selected preview output unavailable; using the system output");
         }
@@ -1015,14 +1071,18 @@ mod tests {
         use rodio::buffer::SamplesBuffer;
 
         let mut samples = vec![0.0; 4000 * 20];
-        samples.extend([0.0, -0.6].repeat(1000 * 10));
+        samples.extend([0.2, -0.6].repeat(1000 * 10));
         let source = SamplesBuffer::new(rodio::nz!(2), rodio::nz!(1000), samples);
-        let peaks = waveform_peaks(source, false, &AtomicBool::new(false))
+        let envelope = waveform_envelope(source, false, &AtomicBool::new(false))
             .unwrap()
-            .peaks;
-        assert_eq!(peaks.len(), 128);
-        assert!(peaks[..100].iter().all(|&peak| peak == 0.0));
-        assert!(peaks[104..].iter().all(|&peak| peak == 0.6));
+            .envelope;
+        assert_eq!(envelope.len(), 1024);
+        assert!(envelope[..800].iter().all(|window| window.peak() == 0.0));
+        assert!(envelope[830..].iter().all(|window| {
+            window.min == -0.6
+                && window.max == 0.2
+                && (window.rms() - 0.2_f32.sqrt()).abs() < 1e-6
+        }));
     }
 
     #[test]
@@ -1096,16 +1156,16 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let full = analyze_track(file.path(), false, None, &cancelled).unwrap();
         assert!(full.range.is_none());
-        assert_eq!(full.peaks[10], 0.0);
+        assert_eq!(full.envelope[10].peak(), 0.0);
         let trimmed = analyze_track(file.path(), true, None, &cancelled).unwrap();
         let range = trimmed.range.unwrap();
         assert_eq!(
             range,
             Duration::from_millis(480)..Duration::from_millis(1520)
         );
-        assert_eq!(trimmed.peaks[10], 0.5);
-        assert_eq!(trimmed.peaks[trimmed.peaks.len() / 2], 0.0);
-        assert_eq!(trimmed.peaks[trimmed.peaks.len() - 10], 0.5);
+        assert_eq!(trimmed.envelope[10].peak(), 0.5);
+        assert_eq!(trimmed.envelope[trimmed.envelope.len() / 2].peak(), 0.0);
+        assert_eq!(trimmed.envelope[trimmed.envelope.len() - 10].peak(), 0.5);
 
         let (mixer, mut samples) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(8000));
         let mut playing = Playing {
@@ -1183,6 +1243,71 @@ mod tests {
         let (_, waveform_y) = runtime.find("broadcast-waveform").unwrap();
         let (_, slider_y) = runtime.find("broadcast-seek").unwrap();
         assert!(waveform_y < slider_y);
+    }
+
+    #[test]
+    fn preview_loads_a_compact_waveform_beside_the_artwork_even_while_paused() {
+        use crate::{audio_ui::PreviewTrack, library, ui};
+        use rune::Env;
+        use std::sync::mpsc;
+
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("preview.sqlite");
+        fs::write(&db, include_bytes!("../tangodb.sqlite")).unwrap();
+        let path = directory.path().join("preview.wav");
+        library::tests::write_click_track(File::create(&path).unwrap());
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || ui::App::new(catalog::open(&db)))
+            .headless_runtime((640.0, 480.0), Env::default());
+        runtime.frame(0.0);
+
+        let (sender, completed) = mpsc::channel();
+        runtime.state.audio.waker = Some(Arc::new(move || {
+            let _ = sender.send(());
+        }));
+        let (player, _source) = Player::new();
+        player.append(rodio::source::SineWave::new(440.0));
+        player.pause();
+        runtime.state.audio.set_preview_for_test(
+            PreviewTrack {
+                id: 4660, // A recording with an orchestra portrait.
+                playlist_entry: None,
+                as_cortina: false,
+            },
+            Playing {
+                title: "Preview waveform test".into(),
+                path,
+                player,
+                duration: Some(Duration::from_secs(1)),
+                speed: NORMAL_SPEED,
+                initial_position: Duration::ZERO,
+                start: Duration::ZERO,
+                range: Some(Duration::from_secs(1)..Duration::from_secs(2)),
+            },
+        );
+        runtime.frame(0.3);
+        completed.recv_timeout(Duration::from_secs(5)).unwrap();
+        runtime.frame(0.3);
+
+        let ([art_x, art_y, art_width, art_height], _) =
+            runtime.presented("preview-player-artwork").unwrap();
+        let ([wave_x, wave_y, wave_width, wave_height], _) =
+            runtime.presented("preview-waveform").unwrap();
+        let ([seek_x, _, seek_width, _], _) = runtime.presented("seek-0").unwrap();
+        assert!((wave_x - (art_x + art_width) - 8.0).abs() <= 1.0);
+        assert!((wave_y + wave_height / 2.0 - (art_y + art_height / 2.0)).abs() <= 1.0);
+        assert!((wave_width - 122.88).abs() <= 1.0 && seek_x >= wave_x + wave_width);
+        assert!(seek_width > 3.0 * wave_width && seek_x + seek_width <= 640.0);
+        let label = runtime.state.language().tr(
+            "Audio waveform",
+            "Forme d’onde audio",
+            "Forma de onda de audio",
+        );
+        assert!(runtime
+            .accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some(label)));
     }
 
     #[test]

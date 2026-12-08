@@ -49,6 +49,7 @@ pub(crate) enum SettingsSection {
     #[default]
     General,
     Management,
+    LocalModels,
     Appearance(appearance_ui::Panel),
     Reference(Kind),
 }
@@ -58,6 +59,7 @@ impl SettingsSection {
         match self {
             Self::General => GENERAL,
             Self::Management => MANAGEMENT,
+            Self::LocalModels => "local-models",
             Self::Appearance(_) => appearance_ui::TAB,
             Self::Reference(kind) => kind.table(),
         }
@@ -108,7 +110,12 @@ impl Panel {
             lang.tr("Appearance", "Apparence", "Apariencia"),
             &APPEARANCE_ICON,
         );
-        let sections = [general, management, appearance]
+        let models = (
+            "local-models",
+            lang.tr("Local models", "Modèles locaux", "Modelos locales"),
+            &MUSICAL_TYPE_ICON,
+        );
+        let sections = [general, management, models, appearance]
             .into_iter()
             .chain(Kind::ALL.map(|kind| {
                 let (label, icon) = reference_tab(kind, lang);
@@ -135,6 +142,7 @@ impl Panel {
                                 let section = match id {
                                     GENERAL => SettingsSection::General,
                                     MANAGEMENT => SettingsSection::Management,
+                                    "local-models" => SettingsSection::LocalModels,
                                     appearance_ui::TAB => {
                                         SettingsSection::Appearance(appearance_ui::Panel::default())
                                     }
@@ -173,6 +181,7 @@ impl Panel {
         match &self.section {
             SettingsSection::General => "audio-settings-scroll",
             SettingsSection::Management => "management-settings-scroll",
+            SettingsSection::LocalModels => "local-models-settings-scroll",
             SettingsSection::Appearance(panel) => panel.scroll_key(),
             SettingsSection::Reference(Kind::Orchestra) => "reference-orchestras-scroll",
             SettingsSection::Reference(Kind::Singer) => "reference-singers-scroll",
@@ -213,6 +222,7 @@ impl Panel {
                 replacement,
             }) => body.child(delete_editor(
                 app,
+                kind,
                 entry,
                 *usage,
                 replacement.as_ref(),
@@ -388,6 +398,7 @@ fn name_editor(app: &App, renaming: bool, input: &TextEdit) -> El {
 
 fn delete_editor(
     app: &App,
+    kind: Kind,
     entry: &Entry,
     usage: Usage,
     replacement: Option<&Entry>,
@@ -438,26 +449,27 @@ fn delete_editor(
                 .position(|item| item.id == replacement.id && item.name == replacement.name)
         });
         disabled = selected.is_none();
-        let field = ui::select(
-            app,
-            "reference-replacement",
-            label,
-            options.iter().map(|item| item.name.clone()).collect(),
-            selected,
-            placeholder,
-            move |app, index| {
-                if let Some(Edit::Delete { replacement, .. }) = app
-                    .audio
-                    .reference_panel_mut()
-                    .and_then(|panel| panel.edit.as_mut())
-                {
-                    *replacement = Some(options[index].clone());
-                }
-            },
-        )
-        .appearance(SelectAppearance::Field)
-        .fill()
-        .build(kit, layers);
+        let names = options.iter().map(|item| item.name.clone()).collect();
+        let choose = move |app: &mut App, index: usize| {
+            if let Some(Edit::Delete { replacement, .. }) = app
+                .audio
+                .reference_panel_mut()
+                .and_then(|panel| panel.edit.as_mut())
+            {
+                *replacement = Some(options[index].clone());
+            }
+        };
+        let key = "reference-replacement";
+        let field = if matches!(kind, Kind::Orchestra | Kind::Singer) {
+            ui::search_select(app, key, label, names, selected, placeholder, choose)
+                .fill()
+                .build(kit, layers)
+        } else {
+            ui::select(app, key, label, names, selected, placeholder, choose)
+                .appearance(SelectAppearance::Field)
+                .fill()
+                .build(kit, layers)
+        };
         body = body
             .child(copy(impact, kit))
             .child(copy(label, kit))

@@ -1,7 +1,7 @@
 use crate::{
     audio_ui::{
-        broadcast_slider_kit, timestamp, volume_control, PreviewSource, PreviewTrack, NEXT_ICON,
-        PAUSE_ICON, PLAY_ICON, PREVIOUS_ICON,
+        broadcast_slider_kit, timestamp, volume_control, waveform, PreviewSource,
+        PreviewTrack, NEXT_ICON, PAUSE_ICON, PLAY_ICON, PREVIOUS_ICON,
     },
     broadcast::{graph_tandas, Edit, Entry, QueueDrag, Removal, Transport, MAX_SECONDS},
     catalog::{self, PlaybackMode},
@@ -11,8 +11,8 @@ use crate::{
     ui::{self, App, BROADCAST_TAB_ICON},
 };
 use rune::{
-    canvas_with, col, el, icon, row, text, Cursor, Cx, Drag, El, FileDialogOptions,
-    Icon, Live, Phase, Pick, ScrollSpec, Shape, TextStyle, Tx,
+    col, el, icon, row, text, Cursor, Cx, Drag, El, FileDialogOptions,
+    Icon, Live, Phase, Pick, ScrollSpec, TextStyle, Tx,
 };
 use rune_kit::{
     ButtonVariant, Checkbox, ControlSize, Dialog, Divider, IconButtonVariant,
@@ -260,19 +260,31 @@ fn sidebar(app: &App) -> El {
                 .child(music_ui::export_broadcast_button(app, &button_kit).w_full())
                 .child(
                     Button::new(lang.tr(
-                        "Clear playlist",
-                        "Vider la playlist",
-                        "Vaciar la lista",
+                        "Reset playback",
+                        "Réinitialiser la lecture",
+                        "Restablecer la reproducción",
                     ))
-                    .icon(&music_ui::TRASH_ICON)
+                    .help(lang.tr(
+                        "Stop playback and mark all tracks as unplayed",
+                        "Arrêter la lecture et marquer tous les morceaux comme non lus",
+                        "Detener la reproducción y marcar todos los temas como no reproducidos",
+                    ))
                     .variant(ButtonVariant::Outline)
-                    .disabled(queue.entries.is_empty())
+                    .disabled(queue.entries.is_empty() && matches!(queue.transport, Transport::Idle))
                     .on_press(|app: &mut App| {
-                        app.audio.broadcast.pending_removal = Some(Removal::Clear);
+                        if let Ok((_, settings)) = &app.catalog {
+                            if app.audio.broadcast.reset_playback(settings) {
+                                app.notify(app.language().tr(
+                                    "Playback reset",
+                                    "Lecture réinitialisée",
+                                    "Reproducción restablecida",
+                                ));
+                            }
+                        }
                     })
                     .build(&button_kit)
                     .w_full()
-                    .key("broadcast-clear"),
+                    .key("broadcast-reset-playback"),
                 ),
         )
         .child(seconds_field(
@@ -618,7 +630,7 @@ fn player(app: &App, cx: &Cx<App>) -> El {
             .grow(1.0)
             .min_w(0.0)
             .gap(2.0)
-            .child(waveform(app, Some(progress)));
+            .child(broadcast_waveform(app, Some(progress)));
         if let Some(duration) = duration {
             let seek_width =
                 body_width - 2.0 * PLAYER_HORIZONTAL_INSET - CLOCK_WIDTH - TIMELINE_GAP;
@@ -657,7 +669,7 @@ fn player(app: &App, cx: &Cx<App>) -> El {
             ),
         );
     } else {
-        body = body.child(waveform(app, None));
+        body = body.child(broadcast_waveform(app, None));
     }
     let volume = volume_control(app, PlaybackMode::Broadcast);
     // Reserve room for both groups even when the player's artwork is visible.
@@ -697,8 +709,7 @@ fn player(app: &App, cx: &Cx<App>) -> El {
         .child(body.child(toolbar))
 }
 
-fn waveform(app: &App, progress: Option<f32>) -> El {
-    const HEIGHT: f32 = 22.0;
+fn broadcast_waveform(app: &App, progress: Option<f32>) -> El {
     let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let queue = &app.audio.broadcast;
@@ -710,74 +721,20 @@ fn waveform(app: &App, progress: Option<f32>) -> El {
             .fill(kit.c.border_muted)
             .a11y_hidden();
     };
-    let Some(peaks) = queue.waveform().cloned() else {
-        let status = if queue.waveform_loading() {
-            lang.tr(
-                "Analyzing waveform…",
-                "Analyse de la forme d’onde…",
-                "Analizando la forma de onda…",
-            )
-        } else {
-            lang.tr(
-                "Waveform unavailable",
-                "Forme d’onde indisponible",
-                "Forma de onda no disponible",
-            )
-        };
-        return row()
-            .key("broadcast-waveform")
-            .w_full()
-            .h(HEIGHT)
-            .center_y()
-            .justify_center()
-            .child(
-                text(status)
-                    .font(kit.ty.ui_compact)
-                    .color(kit.c.text_muted)
-                    .truncate(),
-            );
+    let Some(samples) = queue.waveform().cloned() else {
+        return waveform::pending(kit, lang, queue.waveform_loading()).key("broadcast-waveform");
     };
-    let played = kit.c.text_accent;
-    let surface = kit.c.layer_01;
-    let unplayed = contrasting_tint(kit.c.text_muted.mix(surface, 0.18), surface, 4.5);
-    // Give quiet recordings a readable outline without scaling silence to full height.
-    let peak_scale = peaks.iter().copied().fold(0.10, f32::max);
-    canvas_with(move |[width, height], scale| {
-        // Match the travel of the mini slider's knob (12 points in diameter).
-        let inset = 6.0;
-        let step = (width - 2.0 * inset).max(0.0) / peaks.len() as f32;
-        let bar_width = (step * 0.78).max(1.0 / scale).min(step);
-        peaks
-            .iter()
-            .enumerate()
-            .fold(Shape::new(), |shape, (index, peak)| {
-                let x = index as f32 + 0.5;
-                let bar_height = 2.0 + peak / peak_scale * (height - 2.0);
-                let color = if x / peaks.len() as f32 <= progress {
-                    played
-                } else {
-                    unplayed
-                };
-                shape.rect(
-                    [
-                        inset + x * step - bar_width / 2.0,
-                        (height - bar_height) / 2.0,
-                        bar_width,
-                        bar_height,
-                    ],
-                    color,
-                )
-            })
-    })
+    let peak_scale = waveform::peak_scale(&samples);
+    waveform::view(
+        kit,
+        lang,
+        samples,
+        progress,
+        waveform::PLAYER_HEIGHT,
+        waveform::MINI_INSET,
+        peak_scale,
+    )
     .key("broadcast-waveform")
-    .w_full()
-    .h(HEIGHT)
-    .role("image")
-    .label(lang.tr(
-        "Audio waveform",
-        "Forme d’onde audio",
-        "Forma de onda de audio",
-    ))
 }
 
 fn controls(app: &App) -> El {
@@ -1065,11 +1022,9 @@ fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut
                     .then_some((anchor, after))
             });
             if dropping {
-                if let (Some(state), Some((anchor, after)), Ok((_, settings))) =
-                    (queue.drag.take(), target, &mut app.catalog)
-                {
-                    queue.edit(
-                        settings,
+                if let (Some(state), Some((anchor, after))) = (queue.drag.take(), target) {
+                    edit_queue(
+                        app,
                         Edit::Move {
                             ids: &state.ids,
                             anchor,
@@ -1186,12 +1141,6 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[PastMatch<'_>]) 
         .grow(1.0)
         .center_y()
         .min_w(0.0)
-        .gap(8.0)
-        .children((!current).then(|| {
-            icon(&ui::GRIP_ICON, 16.0)
-                .color(kit.c.text_accent)
-                .a11y_hidden()
-        }))
         .child(
             col()
                 .grow(1.0)
@@ -1304,11 +1253,7 @@ fn track_row(app: &App, entry: &Entry, duplicate: bool, past: &[PastMatch<'_>]) 
                     Switch::new(cortina)
                         .label("Cortina")
                         .on_toggle(move |app: &mut App| {
-                            if let Ok((_, settings)) = &mut app.catalog {
-                                app.audio
-                                    .broadcast
-                                    .edit(settings, Edit::Cortina(id, !cortina));
-                            }
+                            edit_queue(app, Edit::Cortina(id, !cortina));
                         })
                         .build(kit)
                         .key("broadcast-cortina-toggle"),
@@ -1400,21 +1345,6 @@ fn removal_dialog(app: &App, removal: Removal, layers: &mut Vec<El>) {
                 entries.iter().any(|entry| Some(entry.id) == queue.current()),
             )
         }
-        Removal::Clear => (
-            lang.tr(
-                "Clear the Broadcast playlist?",
-                "Vider la playlist de diffusion ?",
-                "¿Vaciar la lista de difusión?",
-            ),
-            lang.tr(
-                "This removes all tracks from the Broadcast playlist and stops playback.",
-                "Tous les morceaux seront retirés de la playlist de diffusion et la lecture sera arrêtée.",
-                "Se quitarán todos los temas de la lista de difusión y se detendrá la reproducción.",
-            )
-            .to_owned(),
-            lang.tr("Clear playlist", "Vider la playlist", "Vaciar la lista"),
-            queue.entries.is_empty(),
-        ),
     };
     let close = |app: &mut App| app.audio.broadcast.pending_removal = None;
     Dialog::new("broadcast-confirm-remove", title)
@@ -1435,15 +1365,41 @@ fn removal_dialog(app: &App, removal: Removal, layers: &mut Vec<El>) {
                         .disabled(disabled)
                         .on_press(move |app: &mut App| {
                             close(app);
-                            if let Ok((_, settings)) = &mut app.catalog {
-                                app.audio.broadcast.edit(settings, Edit::Remove(removal));
-                            }
+                            edit_queue(app, Edit::Remove(removal));
                         })
                         .build(kit)
                         .key("broadcast-remove-confirm"),
                 ),
         )
         .build(kit, layers);
+}
+
+pub(crate) fn edit_queue(app: &mut App, edit: Edit<'_>) {
+    let lang = app.language();
+    let Ok((_, settings)) = &mut app.catalog else {
+        return;
+    };
+    if !app.audio.broadcast.edit(settings, edit) {
+        return;
+    }
+    let title = match edit {
+        Edit::Move { .. } | Edit::Cortina(..) => lang.tr(
+            "Broadcast list updated",
+            "Liste de diffusion modifiée",
+            "Lista de difusión modificada",
+        ),
+        Edit::Remove(Removal::Track(_)) => lang.tr(
+            "Track removed from Broadcast",
+            "Morceau retiré de la diffusion",
+            "Tema quitado de la difusión",
+        ),
+        Edit::Remove(Removal::Tanda(_)) => lang.tr(
+            "Tanda removed from Broadcast",
+            "Tanda retirée de la diffusion",
+            "Tanda quitada de la difusión",
+        ),
+    };
+    app.notify(title);
 }
 
 #[cfg(test)]
@@ -1704,14 +1660,6 @@ mod tests {
         assert!(reopened.audio.broadcast.graph_view);
         assert_eq!(reopened.audio.broadcast.entries.len(), 11);
 
-        click(&mut rt, "broadcast-clear");
-        rt.key(KeyEvent {
-            key: Key::Escape,
-            mods: Mods::default(),
-        });
-        rt.frame(0.3);
-        assert_eq!(rt.state.audio.broadcast.entries.len(), 11);
-
         let (_, settings) = rt.state.catalog.as_mut().unwrap();
         let queue = &mut rt.state.audio.broadcast;
         queue.edit(
@@ -1736,12 +1684,39 @@ mod tests {
         assert!(rt.find(&opening_cortina).is_none());
         assert!(rt.find(&cortina).is_some());
 
-        rt.state.audio.broadcast.transport = Transport::PausedGap(Duration::from_secs(2));
-        click(&mut rt, "broadcast-clear");
-        click(&mut rt, "broadcast-remove-confirm");
-        assert!(matches!(rt.state.audio.broadcast.transport, Transport::Idle));
-        assert!(rt.state.audio.broadcast.entries.is_empty());
-        assert!(App::new(catalog::open(&path)).audio.broadcast.entries.is_empty());
+        let (_, settings) = rt.state.catalog.as_ref().unwrap();
+        settings
+            .db
+            .execute(
+                "UPDATE playlist_tracks SET broadcast_played = 1, is_last_track_played = 1
+                 WHERE rowid = ?1",
+                [ids[9]],
+            )
+            .unwrap();
+        let queue = &mut rt.state.audio.broadcast;
+        queue.refresh(settings);
+        queue.transport = Transport::PausedGap(Duration::from_secs(2));
+        assert!(queue.entries.iter().any(|entry| entry.id == ids[9] && entry.played));
+        let order: Vec<_> = queue.entries.iter().map(|entry| entry.id).collect();
+        click(&mut rt, "broadcast-reset-playback");
+        let queue = &rt.state.audio.broadcast;
+        assert!(matches!(queue.transport, Transport::Idle));
+        assert_eq!(queue.next().unwrap().id, order[0]);
+        let reopened = App::new(catalog::open(&path));
+        for queue in [queue, &reopened.audio.broadcast] {
+            assert!(queue.entries.iter().map(|entry| entry.id).eq(order.iter().copied()));
+            assert!(queue.entries.iter().all(|entry| !entry.played));
+        }
+        let (_, settings) = reopened.catalog.as_ref().unwrap();
+        let was_last_played: bool = settings
+            .db
+            .query_row(
+                "SELECT is_last_track_played FROM playlist_tracks WHERE rowid = ?1",
+                [ids[9]],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!was_last_played);
         assert_eq!(tanda_count(&rt.state), baseline + 4);
     }
 

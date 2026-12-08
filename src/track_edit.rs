@@ -1,14 +1,14 @@
 use crate::{
     catalog::{self, Settings},
     i18n::Language,
-    library::{named_id, UNKNOWN_ORCHESTRA},
+    library::{named_id, update_orchestra_link, UNKNOWN_ORCHESTRA},
     library_repair::{self, Fingerprint},
     music_ui::INFO_ICON,
     track_audio_ui::{self, PlaybackForm},
     track_color::{self, TrackColor},
     ui::{self, App},
 };
-use rune::{col, row, text, El, FileDialogOptions, ScrollSpec, TextEdit, Tx};
+use rune::{col, row, text, Cx, El, FileDialogOptions, ScrollSpec, TextEdit, Tx};
 use crate::appearance::{contrasting_tint, Button, IconButton, Role};
 use rune_kit::{
     ButtonVariant, Dialog, Divider, IconButtonVariant, Kit, ScrollBar, ScrollBarStyle,
@@ -455,25 +455,6 @@ impl TrackForm {
     }
 }
 
-fn update_orchestra_link(
-    db: &Connection,
-    id: i64,
-    previous_primary: i64,
-    primary: i64,
-) -> rusqlite::Result<()> {
-    if primary != previous_primary {
-        db.execute(
-            "DELETE FROM track_orchestras WHERE track_id = ?1 AND orchestra_id = ?2",
-            [id, previous_primary],
-        )?;
-        db.execute(
-            "INSERT INTO track_orchestras (track_id, orchestra_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
-            [id, primary],
-        )?;
-    }
-    Ok(())
-}
-
 pub(crate) fn tags_field(
     app: &App,
     kit: &Kit,
@@ -605,7 +586,7 @@ fn names_field(
             )
         }))
         .child({
-            let select = ui::select(app, key, label, options, None, choose, move |s, index| {
+            let add = move |s: &mut App, index: usize| {
                 if let Some(names) = edit(s) {
                     if let Some(index) = index.checked_sub(1) {
                         names.add(choices[index].clone());
@@ -613,14 +594,30 @@ fn names_field(
                         names.draft.get_or_insert_with(TextEdit::default);
                     }
                 }
-            })
-            .appearance(SelectAppearance::Field);
-            let select = if key == SINGER_SELECT {
-                select.fill().menu_width(WIDE_MENU_WIDTH)
-            } else {
-                select.fill()
             };
-            let select = select.build(kit, layers);
+            let select = if remove_tag_key.is_none() {
+                ui::search_select(
+                    app,
+                    key,
+                    label,
+                    options,
+                    None,
+                    lang.tr(
+                        "Search singers",
+                        "Rechercher un chanteur",
+                        "Buscar un cantante",
+                    ),
+                    add,
+                )
+                .fill()
+                .menu_width(WIDE_MENU_WIDTH)
+                .build(kit, layers)
+            } else {
+                ui::select(app, key, label, options, None, choose, add)
+                    .appearance(SelectAppearance::Field)
+                    .fill()
+                    .build(kit, layers)
+            };
             if compact {
                 select
             } else {
@@ -806,7 +803,7 @@ pub(crate) fn set_cortina_status(
     Ok(tracks)
 }
 
-fn parse_bpm(edit: &TextEdit, lang: Language) -> Result<Option<f64>, &'static str> {
+pub(crate) fn parse_bpm(edit: &TextEdit, lang: Language) -> Result<Option<f64>, &'static str> {
     optional(edit)
         .map(|s| {
             s.replace(',', ".")
@@ -1041,6 +1038,7 @@ fn save(app: &mut App) {
             } else {
                 app.music.invalidate();
             }
+            app.notify_tracks_saved(1);
         }
         Err(error) => {
             form.tab = error_tab;
@@ -1053,14 +1051,14 @@ fn save(app: &mut App) {
 pub(crate) fn dialog(
     app: &App,
     form: &TrackForm,
-    window_size: Option<[f32; 2]>,
+    cx: &Cx<App>,
     layers: &mut Vec<El>,
 ) {
     let kit = &app.dialog_kit();
     let lang = app.language();
     let mut select_layers = Vec::new();
     let (scroll_key, fields) = match form.tab {
-        SettingsTab::Restoration => ("music-restoration-scroll", restore::fields(app,form)),
+        SettingsTab::Restoration => ("music-restoration-scroll", restore::fields(app, form, cx)),
         SettingsTab::Information => ("music-track-form-scroll", information_fields(app, form, &mut select_layers)),
         SettingsTab::Database => ("music-track-database-scroll", database::fields(app, form)),
         SettingsTab::Playback => {
@@ -1086,7 +1084,7 @@ pub(crate) fn dialog(
         .child(fields);
     let restored = app.catalog.as_ref().ok().and_then(|(db,_)|db.find_track(form.id)).is_some_and(|t|t.version.restored());
     let heading = if restored {format!("{} · {}",settings_label(lang),crate::restoration::badge(lang))} else {settings_label(lang).into()};
-    let compact_tabs = window_size.is_some_and(|[width, _]| width < 560.0);
+    let compact_tabs = cx.layout_size("app-page").is_some_and(|[width, _]| width < 560.0);
     Dialog::new("music-track-edit", heading)
         .open(true)
         .width(DIALOG_WIDTH)
@@ -1148,7 +1146,7 @@ fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) 
             .into_iter()
             .chain(form.orchestras.iter().map(|(_, name)| name.clone()))
             .collect();
-        ui::select(
+        ui::search_select(
             app,
             ORCHESTRA_SELECT,
             orchestra_label,
@@ -1166,7 +1164,6 @@ fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) 
                 }
             },
         )
-        .appearance(SelectAppearance::Field)
         .fill()
         .menu_width(WIDE_MENU_WIDTH)
         .build(kit, select_layers)
