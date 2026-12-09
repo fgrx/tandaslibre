@@ -7,11 +7,10 @@ use crate::{
     music_ui::{self, ADD_ICON, EDIT_ICON},
     ui::{self, App, DragViewport},
 };
-use rune::{
-    col, el, icon, row, text, Cursor, Drag, El, Icon, Phase, Pick, ScrollSpec, TextEdit, Tx,
-};
+use rune::{col, el, row, text, Drag, El, HasPopup, Phase, Pick, ScrollSpec, TextEdit, Tx};
 use rune_kit::{
-    ButtonVariant, Checkbox, Dialog, IconButtonVariant, Kit, SelectAppearance, TextInput,
+    ButtonVariant, Checkbox, Dialog, IconButtonVariant, Kit, Menu, MenuItem, Placement,
+    SelectAppearance, TextInput,
 };
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::collections::{HashMap, HashSet};
@@ -21,10 +20,6 @@ const SCROLL: &str = "tanda-folder-scroll";
 const PARENT_SELECT: &str = "tanda-folder-parent";
 const EDIT_WIDTH: f32 = 420.0;
 const ROW_HEIGHT: f32 = 28.0;
-const HANDLE_ICON: Icon = Icon::svg(
-    "tanda-folder-drag-handle",
-    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M3 12h18M9 6l3-3 3 3m-6 12 3 3 3-3M6 9l-3 3 3 3m12-6 3 3-3 3"/></svg>"#,
-);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Scope {
@@ -154,13 +149,21 @@ struct EditMemberships {
     selected: HashSet<i64>,
 }
 
+struct MoveTanda {
+    tanda: i64,
+    from: Option<i64>,
+    destination: Option<i64>,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     library: Library,
     scope: Scope,
     expanded: HashSet<i64>,
     edit: Option<EditFolder>,
+    actions: Option<i64>,
     memberships: Option<EditMemberships>,
+    moving: Option<MoveTanda>,
     viewport: DragViewport,
     drag: Option<CardDrag>,
 }
@@ -168,7 +171,9 @@ pub(crate) struct State {
 impl State {
     pub(crate) fn close_overlays(&mut self) {
         self.edit = None;
+        self.actions = None;
         self.memberships = None;
+        self.moving = None;
         self.drag = None;
     }
 
@@ -276,6 +281,28 @@ fn remove_from_folder(db: &Connection, tanda: i64, folder: i64) -> rusqlite::Res
     Ok(())
 }
 
+fn move_tanda(app: &mut App, tanda: i64, from: Option<i64>, to: i64) -> bool {
+    if from == Some(to) {
+        return false;
+    }
+    let saved = write(app, |db| {
+        add_to_folder(db, tanda, to)?;
+        if let Some(from) = from {
+            remove_from_folder(db, tanda, from)?;
+        }
+        Ok(())
+    })
+    .is_some();
+    if saved {
+        app.notify(app.language().tr(
+            "Tanda filing saved",
+            "Classement enregistré",
+            "Clasificación guardada",
+        ));
+    }
+    saved
+}
+
 fn save_folder(app: &mut App, tx: &mut Tx) {
     let Some(edit) = &app.music.tanda_folders.edit else {
         return;
@@ -317,6 +344,10 @@ fn save_folder(app: &mut App, tx: &mut Tx) {
         select_scope(app, Scope::Folder(saved), tx);
     }
     close_edit(app);
+    app.notify(
+        app.language()
+            .tr("Folder saved", "Dossier enregistré", "Carpeta guardada"),
+    );
 }
 
 fn delete_folder(app: &mut App, id: i64, tx: &mut Tx) {
@@ -331,6 +362,11 @@ fn delete_folder(app: &mut App, id: i64, tx: &mut Tx) {
             reset_scroll(app, tx);
         }
         close_edit(app);
+        app.notify(app.language().tr(
+            "Folder deleted. Tandas kept.",
+            "Dossier supprimé. Tandas conservées.",
+            "Carpeta eliminada. Tandas conservadas.",
+        ));
     }
 }
 
@@ -353,6 +389,11 @@ fn save_memberships(app: &mut App) {
     .is_some()
     {
         app.music.tanda_folders.memberships = None;
+        app.notify(app.language().tr(
+            "Tanda filing saved",
+            "Classement enregistré",
+            "Clasificación guardada",
+        ));
     }
 }
 
@@ -470,9 +511,7 @@ fn folder_row(app: &App, kit: &Kit, folder: &Folder, depth: usize) -> El {
     if state.drag.as_ref().and_then(|drag| drag.target) == Some(id) {
         target = target.border(2.0, kit.c.border_focus);
     }
-    let expand = if state.library.children(Some(id)).is_empty() {
-        el().w(20.0)
-    } else {
+    let expand = (!state.library.children(Some(id)).is_empty()).then(|| {
         let label = if open {
             lang.tr("Collapse folder", "Replier le dossier", "Contraer carpeta")
         } else {
@@ -500,14 +539,15 @@ fn folder_row(app: &App, kit: &Kit, folder: &Folder, depth: usize) -> El {
             .expanded(open)
             .w(20.0)
             .h(ROW_HEIGHT)
-    };
+    });
     row()
         .w_full()
         .pl(depth.min(5) as f32 * 9.0)
         .center_y()
+        .hit()
         .data(DropFolder(id))
-        .child(expand)
         .child(target)
+        .children(expand)
         .children(active.then(|| {
             let label = lang.tr("Edit folder", "Modifier le dossier", "Editar carpeta");
             IconButton::new(&EDIT_ICON)
@@ -534,42 +574,10 @@ fn folder_row(app: &App, kit: &Kit, folder: &Folder, depth: usize) -> El {
 
 struct DropFolder(i64);
 
-pub(super) struct CardHandle;
-
 struct CardDrag {
     tanda: i64,
     from: Option<i64>,
     target: Option<i64>,
-}
-
-pub(super) fn handle(app: &App, kit: &Kit, tanda: i64) -> El {
-    let moving = app
-        .music
-        .tanda_folders
-        .drag
-        .as_ref()
-        .is_some_and(|drag| drag.tanda == tanda);
-    el().w(22.0)
-        .h(28.0)
-        .key("tanda-folder-drag")
-        .center()
-        .hit()
-        .data(CardHandle)
-        .cursor(if moving {
-            Cursor::Grabbing
-        } else {
-            Cursor::Grab
-        })
-        .help(app.language().tr(
-            "Drag the tanda to a folder",
-            "Faire glisser la tanda vers un dossier",
-            "Arrastra la tanda a una carpeta",
-        ))
-        .child(
-            icon(&HANDLE_ICON, 15.0)
-                .color(kit.c.text_muted)
-                .a11y_hidden(),
-        )
 }
 
 pub(super) fn start_drag(app: &mut App, tanda: Option<i64>) {
@@ -583,46 +591,45 @@ pub(super) fn start_drag(app: &mut App, tanda: Option<i64>) {
 
 pub(super) fn drag(app: &mut App, drag: &Drag, tx: &mut Tx) -> bool {
     let state = &mut app.music.tanda_folders;
-    let Some(source) = &state.drag else {
+    let Some(source) = &mut state.drag else {
         return false;
     };
     let from = source.from;
     let dropping = drag.phase == Phase::Up;
-    if drag.cancelled() || (dropping && drag.dx.hypot(drag.dy) <= 4.0) {
+    let [x, y] = drag.window_point();
+    let [left, top, width, height] = state.viewport.rect.get();
+    let over_folders = (left..left + width).contains(&x) && (top..top + height).contains(&y);
+    let moved = drag.dx.hypot(drag.dy) > 4.0;
+    if drag.cancelled() || (dropping && (!moved || !over_folders)) {
         state.drag = None;
-    } else if drag.dx.hypot(drag.dy) <= 4.0 {
-        state.drag.as_mut().unwrap().target = None;
-    } else {
-        let [x, y] = drag.window_point();
-        if !dropping {
-            state.viewport.scroll_near_edge(SCROLL, [x, y], tx);
-        }
-        tx.element_at_in_with(
-            SIDEBAR,
-            x,
-            y,
-            Pick::new().interactive(true),
-            move |s: &mut App, hit, _| {
-                let target = hit
-                    .and_then(|hit| Some(hit.data::<DropFolder>()?.0))
-                    .filter(|&id| Some(id) != from);
-                let state = &mut s.music.tanda_folders;
-                if dropping {
-                    if let (Some(source), Some(target)) = (state.drag.take(), target) {
-                        let _ = write(s, |db| {
-                            add_to_folder(db, source.tanda, target)?;
-                            if let Some(from) = source.from {
-                                remove_from_folder(db, source.tanda, from)?;
-                            }
-                            Ok(())
-                        });
-                    }
-                } else if let Some(source) = &mut state.drag {
-                    source.target = target;
-                }
-            },
-        );
+        return false;
     }
+    if !moved || !over_folders {
+        source.target = None;
+        return false;
+    }
+    if !dropping {
+        state.viewport.scroll_near_edge(SCROLL, [x, y], tx);
+    }
+    tx.element_at_in_with(
+        SIDEBAR,
+        x,
+        y,
+        Pick::new().interactive(true),
+        move |s: &mut App, hit, _| {
+            let target = hit
+                .and_then(|hit| Some(hit.data::<DropFolder>()?.0))
+                .filter(|&id| Some(id) != from);
+            let state = &mut s.music.tanda_folders;
+            if dropping {
+                if let (Some(source), Some(target)) = (state.drag.take(), target) {
+                    move_tanda(s, source.tanda, source.from, target);
+                }
+            } else if let Some(source) = &mut state.drag {
+                source.target = target;
+            }
+        },
+    );
     true
 }
 
@@ -634,28 +641,269 @@ fn membership_label(lang: Language) -> &'static str {
     )
 }
 
-pub(super) fn membership_button(app: &App, kit: &Kit, tanda: i64) -> El {
+pub(super) fn folder_actions(app: &App, kit: &Kit, tanda: i64) -> El {
     let label = membership_label(app.language());
+    let open = app.music.tanda_folders.actions == Some(tanda);
     IconButton::new(&FOLDER_ICON)
         .variant(IconButtonVariant::Ghost)
         .label(label)
         .help(label)
         .on_press(move |s: &mut App| {
-            let state = &mut s.music.tanda_folders;
-            let original = state
-                .library
-                .memberships
-                .get(&tanda)
-                .cloned()
-                .unwrap_or_default();
-            state.memberships = Some(EditMemberships {
-                tanda,
-                selected: original.clone(),
-                original,
-            });
+            s.music.tanda_folders.actions = (!open).then_some(tanda);
+            s.open_select = None;
         })
         .build(kit)
-        .key("tanda-folder-memberships")
+        .key(format!("tanda-folder-actions-{tanda}-trigger"))
+        .has_popup(HasPopup::Menu)
+        .expanded(open)
+}
+
+fn folder_menu(app: &App, tanda: i64, layers: &mut Vec<El>) {
+    let lang = app.language();
+    Menu::new(format!("tanda-folder-actions-{tanda}"))
+        .label(membership_label(lang))
+        .open(true)
+        .placement(Placement::BottomEnd)
+        .on_close(|s: &mut App| s.music.tanda_folders.actions = None)
+        .item(
+            MenuItem::new(lang.tr(
+                "Move or add to a folder",
+                "Déplacer ou ajouter à un dossier",
+                "Mover o añadir a una carpeta",
+            ))
+            .key("tanda-choose-destination")
+            .on_select(move |s: &mut App| {
+                let state = &mut s.music.tanda_folders;
+                let from = state.selected_folder().or_else(|| {
+                    let folders = state.library.memberships.get(&tanda)?;
+                    folders
+                        .iter()
+                        .copied()
+                        .next()
+                        .filter(|_| folders.len() == 1)
+                });
+                state.actions = None;
+                state.moving = Some(MoveTanda {
+                    tanda,
+                    from,
+                    destination: None,
+                });
+            }),
+        )
+        .item(
+            MenuItem::new(lang.tr("Manage folders", "Gérer les dossiers", "Gestionar carpetas"))
+                .key("tanda-manage-folders")
+                .on_select(move |s: &mut App| {
+                    let state = &mut s.music.tanda_folders;
+                    let original = state
+                        .library
+                        .memberships
+                        .get(&tanda)
+                        .cloned()
+                        .unwrap_or_default();
+                    state.actions = None;
+                    state.memberships = Some(EditMemberships {
+                        tanda,
+                        selected: original.clone(),
+                        original,
+                    });
+                }),
+        )
+        .build(&app.menu_kit(), layers);
+}
+
+fn folder_select(
+    app: &App,
+    key: &'static str,
+    label: &str,
+    options: Vec<(Option<i64>, String)>,
+    current: Option<i64>,
+    choose: impl Fn(&mut App, Option<i64>) + Clone + 'static,
+    layers: &mut Vec<El>,
+) -> El {
+    let kit = &app.dialog_kit();
+    let selected = options.iter().position(|(id, _)| *id == current);
+    let (ids, labels): (Vec<_>, Vec<_>) = options.into_iter().unzip();
+    let placeholder = app.language().tr(
+        "Choose a folder",
+        "Choisir un dossier",
+        "Elegir una carpeta",
+    );
+    let select = ui::select(
+        app,
+        key,
+        label,
+        labels,
+        selected,
+        placeholder,
+        move |s, index| {
+            choose(s, ids[index]);
+        },
+    )
+    .appearance(SelectAppearance::Field)
+    .fill()
+    .menu_width(EDIT_WIDTH - 24.0)
+    .build(kit, layers);
+    ui::filter_field(kit, label, select)
+}
+
+fn destination_label(lang: Language) -> &'static str {
+    lang.tr(
+        "Destination folder",
+        "Dossier de destination",
+        "Carpeta de destino",
+    )
+}
+
+pub(super) fn creation_folder_field(
+    app: &App,
+    current: Option<i64>,
+    layers: &mut Vec<El>,
+) -> Option<El> {
+    let library = &app.music.tanda_folders.library;
+    if library.folders.is_empty() {
+        return None;
+    }
+    let lang = app.language();
+    let mut options = vec![(None, Scope::Unfiled.label(lang).to_owned())];
+    options.extend(
+        library
+            .tree(|_| true)
+            .map(|(folder, _)| (Some(folder.id), library.path(folder.id))),
+    );
+    Some(folder_select(
+        app,
+        "tanda-creation-folder",
+        destination_label(lang),
+        options,
+        current,
+        |s, folder| {
+            if let Some(form) = &mut s.music.tanda_form {
+                form.folder = folder;
+            }
+        },
+        layers,
+    ))
+}
+
+fn close_move(app: &mut App) {
+    app.music.tanda_folders.moving = None;
+    app.open_select = None;
+}
+
+fn move_dialog(app: &App, form: &MoveTanda, layers: &mut Vec<El>) {
+    let lang = app.language();
+    let kit = &app.dialog_kit();
+    let library = &app.music.tanda_folders.library;
+    let mut popups = Vec::new();
+    let mut body = col().w_full().padding(12.0).gap(12.0);
+    if library.folders.is_empty() {
+        body = body.child(empty_folders(lang, kit));
+    } else {
+        if let Some(memberships) = library.memberships.get(&form.tanda) {
+            let mut options = vec![(
+                None,
+                lang.tr(
+                    "Keep current folders",
+                    "Conserver les dossiers actuels",
+                    "Conservar las carpetas actuales",
+                )
+                .to_owned(),
+            )];
+            options.extend(
+                library
+                    .tree(|_| true)
+                    .filter(|(folder, _)| memberships.contains(&folder.id))
+                    .map(|(folder, _)| (Some(folder.id), library.path(folder.id))),
+            );
+            body = body.child(folder_select(
+                app,
+                "tanda-move-source",
+                lang.tr("Source folder", "Dossier de départ", "Carpeta de origen"),
+                options,
+                form.from,
+                |s, from| {
+                    if let Some(form) = &mut s.music.tanda_folders.moving {
+                        form.from = from;
+                        if form.destination == from {
+                            form.destination = None;
+                        }
+                    }
+                },
+                &mut popups,
+            ));
+        }
+        let options: Vec<_> = library
+            .tree(|_| true)
+            .filter(|(folder, _)| Some(folder.id) != form.from)
+            .map(|(folder, _)| (Some(folder.id), library.path(folder.id)))
+            .collect();
+        body = if options.is_empty() {
+            body.child(ui::copy(
+                lang.tr(
+                    "There are no other folders.",
+                    "Il n’y a pas d’autre dossier.",
+                    "No hay otras carpetas.",
+                ),
+                kit,
+            ))
+        } else {
+            body.child(folder_select(
+                app,
+                "tanda-move-destination",
+                destination_label(lang),
+                options,
+                form.destination,
+                |s, destination| {
+                    if let Some(form) = &mut s.music.tanda_folders.moving {
+                        form.destination = destination;
+                    }
+                },
+                &mut popups,
+            ))
+        };
+    }
+    let mut actions = row()
+        .w_full()
+        .justify_end()
+        .gap(8.0)
+        .child(ui::action(lang.cancel()).on_press(close_move).build(kit));
+    if !library.folders.is_empty() {
+        let label = if form.from.is_some() {
+            lang.tr("Move", "Déplacer", "Mover")
+        } else {
+            lang.tr("Add", "Ajouter", "Añadir")
+        };
+        let (tanda, from, to) = (form.tanda, form.from, form.destination);
+        actions = actions.child(
+            ui::action(label)
+                .variant(ButtonVariant::Submit)
+                .disabled(to.is_none())
+                .on_press(move |s| {
+                    if to.is_some_and(|to| move_tanda(s, tanda, from, to)) {
+                        close_move(s);
+                    }
+                })
+                .build(kit)
+                .key("tanda-move-confirm"),
+        );
+    }
+    Dialog::new(
+        "tanda-move-dialog",
+        lang.tr(
+            "Move or add to a folder",
+            "Déplacer ou ajouter à un dossier",
+            "Mover o añadir a una carpeta",
+        ),
+    )
+    .open(true)
+    .fit()
+    .width(EDIT_WIDTH)
+    .close_label(lang.close())
+    .on_close(close_move)
+    .child(body.child(actions))
+    .build(kit, layers);
+    layers.extend(popups);
 }
 
 fn close_edit(app: &mut App) {
@@ -667,11 +915,17 @@ fn close_edit(app: &mut App) {
 
 pub(super) fn overlays(app: &App, layers: &mut Vec<El>) {
     let state = &app.music.tanda_folders;
+    if let Some(tanda) = state.actions {
+        folder_menu(app, tanda, layers);
+    }
     if let Some(edit) = &state.edit {
         folder_dialog(app, edit, layers);
     }
     if let Some(edit) = &state.memberships {
         membership_dialog(app, edit, layers);
+    }
+    if let Some(form) = &state.moving {
+        move_dialog(app, form, layers);
     }
 }
 
@@ -698,9 +952,9 @@ fn folder_dialog(app: &App, edit: &EditFolder, layers: &mut Vec<El>) {
     let mut body = col().w_full().padding(12.0).gap(12.0);
     if let (true, Some(id)) = (edit.deleting, edit.id) {
         let message = lang.tr(
-            "The folder and its subfolders will be deleted. Their tandas will still be available in All tandas.",
-            "Le dossier et ses sous-dossiers seront supprimés. Leurs tandas resteront accessibles dans Toutes les tandas.",
-            "Se eliminarán la carpeta y sus subcarpetas. Sus tandas seguirán disponibles en Todas las tandas.",
+            "The folder and its subfolders will be deleted. Tandas stay in the library and appear in No folder if they have no other folder.",
+            "Le dossier et ses sous-dossiers seront supprimés. Les tandas restent dans la bibliothèque et apparaissent dans Sans dossier si elles ne sont rangées nulle part ailleurs.",
+            "Se eliminarán la carpeta y sus subcarpetas. Las tandas siguen en la biblioteca y aparecen en Sin carpeta si no están guardadas en otra carpeta.",
         );
         body = body.child(ui::copy(message, kit)).child(
             row()
@@ -814,6 +1068,17 @@ fn folder_dialog(app: &App, edit: &EditFolder, layers: &mut Vec<El>) {
     dialog.child(body).build(kit, layers);
 }
 
+fn empty_folders(lang: Language, kit: &Kit) -> El {
+    ui::copy(
+        lang.tr(
+            "Create a folder in the sidebar to file this tanda.",
+            "Créez un dossier dans le panneau de gauche pour y ranger cette tanda.",
+            "Crea una carpeta en la barra lateral para guardar esta tanda.",
+        ),
+        kit,
+    )
+}
+
 fn membership_dialog(app: &App, edit: &EditMemberships, layers: &mut Vec<El>) {
     let lang = app.language();
     let kit = &app.dialog_kit();
@@ -821,14 +1086,7 @@ fn membership_dialog(app: &App, edit: &EditMemberships, layers: &mut Vec<El>) {
     let close = |s: &mut App| s.music.tanda_folders.memberships = None;
     let mut body = col().w_full().padding(12.0).gap(12.0);
     if library.folders.is_empty() {
-        body = body.child(ui::copy(
-            lang.tr(
-                "Create a folder in the sidebar to file this tanda.",
-                "Créez un dossier dans le panneau de gauche pour y ranger cette tanda.",
-                "Crea una carpeta en la barra lateral para guardar esta tanda.",
-            ),
-            kit,
-        ));
+        body = body.child(empty_folders(lang, kit));
     } else {
         let list = col()
             .w_full()
@@ -905,9 +1163,10 @@ mod tests {
         let db = &settings.db;
         db.execute_batch(
             "BEGIN;
-             INSERT INTO tandas (id, title, musical_type_id)
-             SELECT 41, 'Example tanda', min(id) FROM musical_types;
-             INSERT INTO tanda_tracks (tanda_id, position, track_id) VALUES (41, 1, 1);
+             UPDATE tracks SET is_user_track = 1, is_local = 1 WHERE id = 2;
+              INSERT INTO tandas (id, title, musical_type_id, description)
+              SELECT 41, 'Example tanda', min(id), 'Tanda note' FROM musical_types;
+              INSERT INTO tanda_tracks (tanda_id, position, track_id) VALUES (41, 1, 1), (41, 2, 3);
              COMMIT;",
         )
         .unwrap();
@@ -934,29 +1193,48 @@ mod tests {
             click(rt, "tanda-folder-save");
             rt.state.music.tanda_folders.selected_folder().unwrap()
         };
-        let drag = |rt: &mut Runtime<App>, folder| {
-            let (x, y) = rt.find("tanda-41/tanda-folder-drag").unwrap();
+        let drag = |rt: &mut Runtime<App>, source: &str, folder| {
+            let (x, y) = rt
+                .find(source)
+                .unwrap_or_else(|| panic!("missing {source}"));
             let (target_x, target_y) = rt.find(&format!("tanda-folder-{folder}")).unwrap();
             rt.pointer_move(x, y);
             rt.pointer_down(x, y);
             rt.pointer_move(target_x, target_y);
             rt.frame(0.1);
             assert_eq!(
-                rt.state.music.tanda_folders.drag.as_ref().unwrap().target,
-                Some(folder)
+                rt.state
+                    .music
+                    .tanda_folders
+                    .drag
+                    .as_ref()
+                    .and_then(|drag| drag.target),
+                Some(folder),
+                "drag from {source} at ({x}, {y})",
             );
             rt.pointer_up(target_x, target_y);
             rt.frame(0.3);
         };
         let stored = || Library::read(db).unwrap();
+        let shows_saved = |rt: &Runtime<App>| {
+            rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some("Classement enregistré"))
+        };
         click(&mut runtime, "t-tandas");
         let parent = create(&mut runtime, "Archives");
         let child = create(&mut runtime, "Soirées");
+        let (root, _) = runtime.presented("tanda-folder-all").unwrap();
+        let (folder, _) = runtime
+            .presented(&format!("tanda-folder-{parent}"))
+            .unwrap();
+        assert_eq!(root[0], folder[0]);
         assert_eq!(stored().folders[&child].parent, Some(parent));
         assert_eq!(stored().folders[&child].icon.as_deref(), Some("star"));
         assert!(runtime.find("tanda-41").is_none());
         click(&mut runtime, "tanda-folder-unfiled");
-        drag(&mut runtime, child);
+        drag(&mut runtime, "tanda-41", child);
+        assert!(shows_saved(&runtime));
         assert!(runtime.find("tanda-41").is_none());
         click(&mut runtime, "tanda-folder-all");
         let other = create(&mut runtime, "Favoris");
@@ -972,26 +1250,80 @@ mod tests {
         click(&mut runtime, "tanda-folder-save");
         assert_eq!(stored().folders[&child].parent, Some(parent));
         click(&mut runtime, "tanda-folder-all");
-        drag(&mut runtime, other);
+        drag(&mut runtime, "tanda-track-description-41-0", other);
         assert_eq!(stored().memberships[&41], HashSet::from([child, other]));
 
         click(&mut runtime, &format!("tanda-folder-{child}"));
-        drag(&mut runtime, parent);
+        drag(&mut runtime, "tanda-41/tanda-details", parent);
         assert_eq!(stored().memberships[&41], HashSet::from([parent, other]));
         assert!(runtime.find("tanda-41").is_none());
-        click(&mut runtime, &format!("tanda-folder-{parent}"));
-        click(&mut runtime, "tanda-41/tanda-folder-memberships");
-        click(&mut runtime, &format!("tanda-membership-{child}"));
+        click(&mut runtime, "tanda-folder-all");
+        let actions = "tanda-folder-actions-41-trigger";
+        click(&mut runtime, actions);
+        click(&mut runtime, "tanda-choose-destination");
+        click(&mut runtime, "tanda-move-source-trigger");
+        click(&mut runtime, "option1"); // Archives
+        click(&mut runtime, "tanda-move-destination-trigger");
+        click(&mut runtime, "option0"); // Archives / Soirées
+        click(&mut runtime, "tanda-move-confirm");
+        assert_eq!(stored().memberships[&41], HashSet::from([child, other]));
+
+        click(&mut runtime, actions);
+        click(&mut runtime, "tanda-manage-folders");
+        click(&mut runtime, &format!("tanda-membership-{parent}"));
         click(&mut runtime, "tanda-membership-save");
         assert_eq!(
             stored().memberships[&41],
             HashSet::from([parent, child, other])
         );
+        click(&mut runtime, &format!("tanda-folder-{parent}"));
         click(&mut runtime, "tanda-folder-edit");
         click(&mut runtime, "tanda-folder-delete");
         click(&mut runtime, "tanda-folder-delete-confirm");
         assert_eq!(stored().memberships[&41], HashSet::from([other]));
         assert!(!stored().folders.contains_key(&child));
         assert!(runtime.find("tanda-41").is_some());
+
+        let new_parent = create(&mut runtime, "Atelier");
+        runtime.update(|app, _| {
+            super::super::open(app, vec![2]);
+            let form = app.music.tanda_form.as_mut().unwrap();
+            assert_eq!(form.folder, Some(new_parent));
+            form.name = TextEdit::new("Nouvelle tanda");
+            form.orchestra = Some(0);
+            form.musical_type = Some(0);
+        });
+        runtime.frame(0.3);
+        click(&mut runtime, "tanda-creation-folder-trigger");
+        click(&mut runtime, "option2"); // Favoris
+        assert_eq!(
+            runtime.state.music.tanda_form.as_ref().unwrap().folder,
+            Some(other)
+        );
+        click(&mut runtime, "tanda-create");
+        assert!(
+            runtime.state.music.tanda_form.is_none(),
+            "{:?}",
+            runtime.state.error
+        );
+        let created: i64 = db
+            .query_row(
+                "SELECT id FROM tandas WHERE title = 'Nouvelle tanda'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored().memberships[&created], HashSet::from([other]));
+
+        click(&mut runtime, &format!("tanda-folder-{other}"));
+        click(&mut runtime, "tanda-folder-edit");
+        click(&mut runtime, "tanda-folder-delete");
+        click(&mut runtime, "tanda-folder-delete-confirm");
+        assert!(stored().memberships.is_empty());
+        assert!(runtime.state.music.tanda_folders.scope == Scope::All);
+        click(&mut runtime, "tanda-folder-unfiled");
+        assert!(runtime.find("tanda-41").is_some());
+        assert!(runtime.find(&format!("tanda-{created}")).is_some());
+        assert_eq!(super::super::read(db, Some(41)).unwrap()[0].tracks, [1, 3]);
     }
 }

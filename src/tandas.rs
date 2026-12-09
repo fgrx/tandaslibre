@@ -388,6 +388,9 @@ pub(crate) fn open_broadcast(app: &mut App, tanda: BroadcastTanda) {
 }
 
 fn open_create(app: &mut App, tracks: Vec<i64>, broadcast: Option<BroadcastTanda>) {
+    if app.active_tab != Tab::Tandas {
+        folders::load(app);
+    }
     let Ok((catalog, settings)) = &app.catalog else {
         return;
     };
@@ -1626,6 +1629,12 @@ pub(crate) fn dialog(app: &App, form: &TandaForm, layers: &mut Vec<El>) {
                 .children(has_editor.then(|| {
                     el().w_full().h(1.0).fill(kit.c.border_base).a11y_hidden()
                 }))
+                .children(
+                    (!editing)
+                        .then(|| folders::creation_folder_field(app, form.folder, &mut popups))
+                        .flatten()
+                        .map(|field| field.max_w(396.0)),
+                )
                 .child(
                     row()
                         .flex_wrap()
@@ -3341,7 +3350,7 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
                 .virtual_overscan(0.75, 0.5),
         );
     // Keep pointer capture when the source card scrolls out of the virtual list.
-    let items = app.music.tanda_viewport.bind(items).on_drag(drag_card_track);
+    let items = app.music.tanda_viewport.bind(items).on_drag(drag_card);
     let items = app.tab_scroll(TANDAS_SCROLL, items);
     content = content.child(kit.scroll_bar(items).grow(1.0).min_h(0.0));
     content
@@ -3385,6 +3394,7 @@ fn card<'a>(
         .or(orchestra)
         .unwrap_or_else(|| untitled(lang));
     let title_text = text(heading_label)
+        .key("tanda-title")
         .font(TextStyle::new(20.0, 670.0))
         .color(kit.c.text_base)
         .wrap()
@@ -3413,6 +3423,7 @@ fn card<'a>(
             .label(format!("{action} : {heading_label}"))
             .help(action)
             .expanded(expanded)
+            .on_drag(drag_card)
             .on_press(move |app: &mut App| {
                 let expanded = &mut app.music.expanded_tanda_details;
                 if !expanded.remove(&id) {
@@ -3483,6 +3494,7 @@ fn card<'a>(
         .key(format!("tanda-{id}"))
         .hit()
         .data(TandaCardHit(id))
+        .cursor(Cursor::Grab)
         .w(width)
         .padding(12.0)
         .gap(6.0)
@@ -3500,14 +3512,7 @@ fn card<'a>(
                         .min_w(0.0)
                         .shrink()
                         .gap(2.0)
-                        .child(
-                            row()
-                                .w_full()
-                                .center_y()
-                                .gap(4.0)
-                                .child(folders::handle(app, kit, id))
-                                .child(heading.shrink()),
-                        )
+                        .child(heading)
                         .children(
                             orchestra
                                 .filter(|name| *name != heading_label)
@@ -3525,7 +3530,7 @@ fn card<'a>(
                         row()
                             .center_y()
                             .gap(4.0)
-                            .child(folders::membership_button(app, kit, id))
+                            .child(folders::folder_actions(app, kit, id))
                             .child(music_ui::rating_stars(app, kit, tanda.rating, move |app, rating| {
                                 rate_tanda(app, id, rating);
                             })),
@@ -3696,7 +3701,7 @@ fn card_track_focus_key(id: i64, index: usize) -> String {
     format!("tanda-track-focus-{id}-{index}")
 }
 
-fn drag_card_track(app: &mut App, drag: &mut Drag, tx: &mut Tx) {
+fn drag_card(app: &mut App, drag: &mut Drag, tx: &mut Tx) {
     let [x, y] = drag.window_point();
     if drag.phase == Phase::Down {
         tx.element_at_in_with(
@@ -3707,10 +3712,9 @@ fn drag_card_track(app: &mut App, drag: &mut Drag, tx: &mut Tx) {
             |app: &mut App, hit, tx| {
                 folders::start_drag(
                     app,
-                    hit.as_ref().and_then(|hit| {
-                        hit.data::<folders::CardHandle>()?;
-                        Some(hit.data::<TandaCardHit>()?.0)
-                    }),
+                    hit.as_ref()
+                        .and_then(|hit| hit.data::<TandaCardHit>())
+                        .map(|hit| hit.0),
                 );
                 app.music.tanda_drag = hit.and_then(|hit| {
                     let &TandaCardHit(tanda) = hit.data::<TandaCardHit>()?;
@@ -3727,7 +3731,13 @@ fn drag_card_track(app: &mut App, drag: &mut Drag, tx: &mut Tx) {
         );
         return;
     }
+    // Dropping on a folder files the whole tanda, even when the drag started on a track.
     if folders::drag(app, drag, tx) {
+        if drag.phase == Phase::Up {
+            app.music.tanda_drag = None;
+        } else if let Some(track_drag) = &mut app.music.tanda_drag {
+            track_drag.target = None;
+        }
         return;
     }
     let Some(state) = &mut app.music.tanda_drag else {
