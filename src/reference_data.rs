@@ -260,6 +260,7 @@ const MODERN_ORCHESTRAS: &[(&str, &[&str])] = &[
     ("Astillero", &[]),
     ("Bandonegro", &[]),
     ("Color Tango", &[]),
+    ("Conjunto Berretín", &["Tango Berretín"]),
     ("Cuarteto SolTango", &["Sol Tango"]),
     ("El Cachivache Quinteto", &["El Cachivache"]),
     ("Hyperion Ensemble", &[]),
@@ -287,6 +288,9 @@ const MODERN_ORCHESTRAS: &[(&str, &[&str])] = &[
             "Típica Misterios Buenos Aires",
             "Típica Misteriosa Buenos Aires",
             "Misteriosa Buenos Aires",
+            "La Típica Misteriosa",
+            "Típica Misteriosa",
+            "Orquesta Típica Misteriosa",
         ],
     ),
     ("Orquesta Típica Sans Souci", &["Sans Souci"]),
@@ -328,7 +332,33 @@ const MODERN_ORCHESTRAS: &[(&str, &[&str])] = &[
     ("Tanghetto", &[]),
     ("Tosca Tango Orchestra", &["Tosca Tango"]),
 ];
-const ADDITIONAL_CLASSIC_ORCHESTRAS: &[&str] = &["Julio Pollero", "Juan Cambareri"];
+const ADDITIONAL_CLASSIC_ORCHESTRAS: &[&str] = &[
+    "Julio Pollero",
+    "Juan Cambareri",
+    "Hugo Díaz",
+    "Rafael Canaro",
+    "Miguel Villasboas",
+];
+
+pub(crate) fn orchestra_credit_aliases(name: &str) -> Vec<String> {
+    let name_key = key(name);
+    if let Some((_, aliases)) = MODERN_ORCHESTRAS
+        .iter()
+        .find(|(canonical, _)| key(canonical) == name_key)
+    {
+        return aliases.iter().map(|alias| key(alias)).collect();
+    }
+    // Historical bandleaders commonly appear under their surname alone.
+    // A word in an ensemble's name is not an alias (e.g. "Aires").
+    ORCHESTRAS
+        .iter()
+        .chain(ADDITIONAL_CLASSIC_ORCHESTRAS)
+        .find(|canonical| key(canonical) == name_key)
+        .and_then(|canonical| canonical.split_once(char::is_whitespace))
+        .map(|(_, short)| vec![key(short)])
+        .unwrap_or_default()
+}
+
 const TAGS: &[&str] = &[
     "romantic",
     "energetic",
@@ -650,6 +680,12 @@ mod tests {
         db.execute_batch(
             "ALTER TABLE orchestras ADD COLUMN is_builtin INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE orchestras ADD COLUMN is_modern INTEGER NOT NULL DEFAULT 0;
+             DELETE FROM tracks WHERE primary_orchestra_id IN (
+                 SELECT id FROM orchestras WHERE name IN
+                    ('Rafael Canaro', 'Juan Cambareri', 'Miguel Villasboas', 'Julio Pollero')
+             );
+             DELETE FROM orchestras WHERE name IN
+                 ('Rafael Canaro', 'Juan Cambareri', 'Miguel Villasboas', 'Julio Pollero');
              INSERT INTO orchestras (id, name) VALUES (9000, 'juan cambareri');
              UPDATE orchestras SET is_builtin = 1, is_modern = 1 WHERE name = 'Bandonegro';
              UPDATE orchestras SET name = 'El Arranque' WHERE name = 'Orquesta El Arranque';
@@ -692,11 +728,10 @@ mod tests {
             assert_eq!(flags("Orquesta El Arranque"), (arranque, true, true));
             let (_, builtin, modern) = flags("Sexteto Cristal");
             assert!(builtin && modern);
-            assert_eq!(Kind::Orchestra.usage(db, 9000).unwrap().tracks, 1);
             assert!(db
                 .query_row(
-                    "SELECT EXISTS (SELECT 1 FROM track_orchestras
-                         WHERE track_id = 1 AND orchestra_id = ?1)",
+                    "SELECT count(*) = 2 FROM track_orchestras
+                     WHERE track_id = 1 AND orchestra_id IN (?1, 9000)",
                     [arranque],
                     |row| row.get::<_, bool>(0),
                 )

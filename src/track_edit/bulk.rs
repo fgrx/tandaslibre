@@ -1,6 +1,7 @@
 use super::{
     names_field, optional, parse_bpm, read_names, same_name, settings_tabs, update_orchestra_link,
-    validate_date, Names, SettingsTab, DIALOG_WIDTH, FIELDS_HEIGHT, FIELDS_PADDING, WIDE_MENU_WIDTH,
+    validate_date, voice_field, Names, SettingsTab, DIALOG_WIDTH, FIELDS_HEIGHT, FIELDS_PADDING,
+    WIDE_MENU_WIDTH,
 };
 use crate::{
     catalog::{self, Settings, Tab, Track, TrackAudio},
@@ -19,6 +20,7 @@ use std::{collections::HashSet, error::Error};
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Field {
     Orchestra,
+    Voice,
     Singers,
     Date,
     Type,
@@ -50,6 +52,7 @@ pub(crate) struct BulkForm {
     cortinas: bool,
     enabled: HashSet<Field>,
     orchestra: NameChoice,
+    instrumental: bool,
     singers: Names,
     replace_singers: bool,
     date: TextEdit,
@@ -75,6 +78,8 @@ impl BulkForm {
             read_names(db, "orchestras")?
         };
         orchestras.retain(|name| !same_name(name, UNKNOWN_ORCHESTRA));
+        let mut singers = Names::new(db, "singers", Vec::new())?;
+        singers.retain_singer_names();
         Ok(Self {
             ids,
             cortinas,
@@ -83,7 +88,8 @@ impl BulkForm {
                 choices: orchestras,
                 ..NameChoice::default()
             },
-            singers: Names::new(db, "singers", Vec::new())?,
+            instrumental: false,
+            singers,
             replace_singers: false,
             date: TextEdit::default(),
             track_type: NameChoice {
@@ -104,11 +110,15 @@ impl BulkForm {
         })
     }
 
+    fn voice_change(&self) -> Option<bool> {
+        self.enabled.contains(&Field::Voice).then_some(self.instrumental)
+    }
+
     fn has_changes(&self) -> bool {
         self.apply_equalizer
             || self.apply_speed
             || self.enabled.iter().any(|field| match field {
-                Field::Singers => self.replace_singers || has_names(&self.singers),
+                Field::Singers => self.replace_singers || self.singers.has_singer_names(),
                 Field::Tags => self.replace_tags || has_names(&self.tags),
                 _ => true,
             })
@@ -136,12 +146,18 @@ impl BulkForm {
         };
         let mut columns = Vec::new();
         let mut values = Vec::new();
+        let voice = self.voice_change();
+        let edit_singers = self.enabled.contains(&Field::Singers) && voice != Some(true);
+        let add_singers = edit_singers && self.singers.has_singer_names();
         let mut set = |column, value| {
             columns.push(column);
             values.push(value);
         };
         if let Some(primary) = primary {
             set("primary_orchestra_id = ?", Value::from(primary));
+        }
+        if let Some(instrumental) = voice {
+            set("instrumental_override = ?", Value::from(i64::from(instrumental)));
         }
         if self.enabled.contains(&Field::Type) {
             let name = self.track_type.value().ok_or_else(|| {
@@ -209,30 +225,23 @@ impl BulkForm {
                 if let Some(primary) = primary {
                     update_orchestra_link(&tx, id, previous_primary, primary)?;
                 }
-                for (field, names, replace, table, links, key) in [
-                    (
-                        Field::Singers,
-                        &self.singers,
-                        self.replace_singers,
-                        "singers",
-                        "track_singers",
-                        "singer_id",
-                    ),
-                    (
-                        Field::Tags,
-                        &self.tags,
-                        self.replace_tags,
-                        "tags",
-                        "track_tags",
-                        "tag_id",
-                    ),
-                ] {
-                    if self.enabled.contains(&field) {
-                        if replace {
-                            names.write(&tx, id, table, links, "track_id", key)?;
-                        } else if has_names(names) {
-                            names.add_links(&tx, id, table, links, "track_id", key)?;
-                        }
+                if voice == Some(true) || (edit_singers && self.replace_singers) {
+                    tx.prepare_cached("DELETE FROM track_singers WHERE track_id = ?1")?
+                        .execute([id])?;
+                }
+                if add_singers {
+                    tx.prepare_cached(
+                        "UPDATE tracks SET instrumental_override = NULL
+                         WHERE id = ?1 AND instrumental_override = 1",
+                    )?
+                    .execute([id])?;
+                    self.singers.add_links(&tx, id, "singers", "track_singers", "track_id", "singer_id")?;
+                }
+                if self.enabled.contains(&Field::Tags) {
+                    if self.replace_tags {
+                        self.tags.write(&tx, id, "tags", "track_tags", "track_id", "tag_id")?;
+                    } else if has_names(&self.tags) {
+                        self.tags.add_links(&tx, id, "tags", "track_tags", "track_id", "tag_id")?;
                     }
                 }
                 if self.apply_equalizer || self.apply_speed {
@@ -348,6 +357,11 @@ pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
             lang.tr("Orchestra", "Orchestre", "Orquesta"),
         ),
         (
+            Field::Voice,
+            "voice",
+            lang.tr("Voice", "Voix", "Voz"),
+        ),
+        (
             Field::Singers,
             "singers",
             lang.tr("Singers", "Chanteurs", "Cantantes"),
@@ -379,6 +393,7 @@ pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
         let fields = fields
             .into_iter()
             .filter(|(field, _, _)| *field != Field::Orchestra || !form.cortinas)
+            .filter(|(field, _, _)| *field != Field::Singers || form.voice_change() != Some(true))
             .map(|(field, key, label)| {
                 let enabled = form.enabled.contains(&field);
                 col()
@@ -549,6 +564,14 @@ fn editor(app: &App, form: &BulkForm, field: Field, label: &str, layers: &mut Ve
             Some(lang.tr("No orchestra", "Aucun orchestre", "Sin orquesta")),
             &form.orchestra,
             |form| &mut form.orchestra,
+            layers,
+        ),
+        Field::Voice => voice_field(
+            app,
+            "bulk-voice",
+            Some(form.instrumental),
+            false,
+            |app, instrumental| form_mut(app).instrumental = instrumental,
             layers,
         ),
         Field::Singers | Field::Tags => names_editor(app, form, field, layers),
@@ -811,5 +834,41 @@ mod tests {
             .unwrap(),
             0,
         );
+    }
+
+    #[test]
+    fn instrumental_bulk_edit_clears_credits_and_adding_a_singer_reclassifies() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("music.sqlite");
+        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        let (_, mut settings) = catalog::open(&path).unwrap();
+        let db = &mut settings.db;
+        db.execute(
+            "UPDATE tracks SET is_user_track = 1, is_local = 1 WHERE id IN (1, 2)",
+            [],
+        )
+        .unwrap();
+        let mut form = BulkForm::read(db, vec![1, 2], false).unwrap();
+        form.enabled.extend([Field::Voice, Field::Singers]);
+        form.instrumental = true;
+        form.singers.add("Bulk test singer".into());
+        let tracks = form.save(db, Language::default()).unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert!(tracks.iter().all(Track::is_instrumental));
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM track_singers WHERE track_id IN (1, 2)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            0,
+        );
+
+        form.enabled.remove(&Field::Voice);
+        let tracks = form.save(db, Language::default()).unwrap();
+        assert!(tracks.iter().all(|track| {
+            !track.is_instrumental() && track.singers == ["Bulk test singer"]
+        }));
     }
 }

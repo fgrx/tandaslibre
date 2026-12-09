@@ -27,6 +27,12 @@ pub struct Analysis {
     pub music_recommended: Strength,
     pub used_models: bool,
     pub model_error: Option<String>,
+    pub equalizer: [Option<EqualizerCorrection>; 3],
+}
+
+pub struct EqualizerCorrection {
+    pub gain: i8,
+    pub reason: &'static str,
 }
 
 const CLIP_SECONDS: f64 = 10.0;
@@ -96,9 +102,11 @@ pub fn analyze(
 
 struct Spectrum {
     resonances: [f32; super::spectral::RESONANCES.len()],
+    mid_resonance: f32,
     rms: f32,
     sub_power: f32,
     bass_power: f32,
+    treble_power: f32,
     total_power: f32,
     hum: [bool; 2],
     cutoff: f32,
@@ -464,12 +472,62 @@ impl Measurements {
         } else {
             recommend([declip, noise, clicks, rumble, leveling / 2, 0])
         };
+        let mut equalizer = [None, None, None];
+        if indices.is_some() {
+            // These are broad playback filters. Only suggest small cuts for
+            // persistent evidence in their passbands; don't try to restore
+            // missing frequencies or correct isolated clicks with EQ.
+            equalizer[0] = if rumble > 0 {
+                Some(EqualizerCorrection {
+                    gain: if rumble >= 70 { -3 } else { -2 },
+                    reason: lang.tr(
+                        "Persistent rumble",
+                        "Grondement persistant",
+                        "Retumbo persistente",
+                    ),
+                })
+            } else if hum != 0 && evidence(|i| i.hum) >= 0.45 {
+                Some(EqualizerCorrection {
+                    gain: -2,
+                    reason: lang.tr("Electrical hum", "Ronflement électrique", "Zumbido eléctrico"),
+                })
+            } else {
+                None
+            };
+            equalizer[1] = (active.len() >= 8 && share(active, |f| f.mid_resonance > 0.6) >= 0.7)
+                .then(|| EqualizerCorrection {
+                    gain: -2,
+                    reason: lang.tr(
+                        "Recurring resonance around 1 kHz",
+                        "Résonance récurrente autour de 1 kHz",
+                        "Resonancia recurrente alrededor de 1 kHz",
+                    ),
+                });
+            let mean_treble = |frames: &[Spectrum]| {
+                frames.iter().map(|f| f.treble_power).sum::<f32>() / frames.len().max(1) as f32
+            };
+            equalizer[2] = (noise_evidence >= 0.45
+                && noise >= 28
+                && cutoff >= 8000.0
+                && quiet.len() >= 6
+                && share(quiet, |f| f.treble_power > 0.18 * f.total_power) >= 0.6
+                && mean_treble(quiet) >= 0.25 * mean_treble(active))
+                .then(|| EqualizerCorrection {
+                    gain: -2,
+                    reason: lang.tr(
+                        "Persistent high-frequency noise",
+                        "Bruit persistant dans les aigus",
+                        "Ruido persistente en los agudos",
+                    ),
+                });
+        }
         Analysis {
             findings,
             music,
             music_recommended,
             used_models: indices.is_some(),
             model_error,
+            equalizer,
         }
     }
 }
@@ -641,11 +699,50 @@ fn spectrum(powers: &[f32], hz_per_bin: f32, rms: f32) -> Spectrum {
         .map_or(0.0, |index| 400.0 * (index + 1) as f32);
     Spectrum {
         resonances: super::spectral::resonance_scores(powers, hz_per_bin),
+        mid_resonance: super::spectral::resonance_score(powers, total, hz_per_bin, 1000.0),
         rms,
         hum,
         cutoff,
         sub_power: energy(12.0, 40.0),
         bass_power: energy(40.0, 200.0),
+        treble_power: energy(4500.0, f32::INFINITY),
         total_power: total,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equalizer_cuts_electrical_hum_when_signal_and_model_agree() {
+        let rate = 8000;
+        let samples: Vec<_> = (0..rate * 8)
+            .map(|index| {
+                let phase = std::f32::consts::TAU * index as f32 / rate as f32;
+                let hum = 0.02 * (50.0 * phase).sin();
+                if index < rate * 2 {
+                    hum
+                } else {
+                    hum + 0.12 * (440.0 * phase).sin()
+                }
+            })
+            .collect();
+        let report = |indices: Option<&[models::Indices]>| {
+            let mut measurements = Measurements::new(rate, 1);
+            measurements.add(&samples, Vec::new());
+            measurements.report(indices, None, Language::English)
+        };
+        assert!(report(None).equalizer.iter().all(Option::is_none));
+        assert!(report(Some(&[models::Indices::default()]))
+            .equalizer
+            .iter()
+            .all(Option::is_none));
+        let with_hum = report(Some(&[models::Indices {
+            hum: 0.6,
+            ..Default::default()
+        }]));
+        assert_eq!(with_hum.equalizer[0].as_ref().unwrap().gain, -2);
+        assert!(with_hum.equalizer[1..].iter().all(Option::is_none));
     }
 }

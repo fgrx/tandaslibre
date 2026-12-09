@@ -66,12 +66,16 @@ const PLAYLIST_ICON: Icon = Icon::svg(
     "tangodb-playlist",
     r#"<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>"#,
 );
+const PLAYLIST_PREVIEW_ICON: Icon = Icon::svg(
+    "tangodb-playlist-preview-pointer",
+    r#"<svg viewBox="0 0 24 24"><path d="M6 17c-2-1.2-3-3-3-5.3V10a3 3 0 0 1 3-3h14a1.5 1.5 0 0 1 0 3h-7l2 1.5a1.5 1.5 0 0 1-1 2.5 1.5 1.5 0 0 1-.7 2.8 1.5 1.5 0 0 1-1.3 2.2h-1c-1.8 0-3.1-.8-5-2Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
+);
 const ORPHAN_TRACKS_ICON: Icon = Icon::svg(
     "tangodb-orphan-tracks",
     r#"<svg viewBox="0 0 24 24"><path d="M9 17V5l11-2v6M9 8l11-2m-5 7 5 5m0-5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><ellipse cx="6" cy="17.5" rx="4" ry="2.5" fill="currentColor"/></svg>"#,
 );
-const DUPLICATE_TRACKS_ICON: Icon = Icon::svg(
-    "tangodb-duplicate-tracks",
+pub(crate) const DUPLICATE_ICON: Icon = Icon::svg(
+    "tangodb-duplicate",
     r#"<svg viewBox="0 0 24 24"><path d="M8 6V4a1 1 0 0 1 1-1h11a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><rect x="3" y="8" width="13" height="13" rx="1" fill="none" stroke="currentColor" stroke-width="2"/></svg>"#,
 );
 pub(crate) const ADD_ICON: Icon = Icon::svg(
@@ -115,6 +119,267 @@ const STAR_OUTLINE: Icon = Icon::svg(
     r#"<svg viewBox="-2 -2 28 28"><path d="m12 2 3 6.3 7 .9-5.2 4.8 1.4 7-6.2-3.4-6.2 3.4 1.4-7L2 9.2l7-.9Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>"#,
 );
 
+struct PlaylistIcon {
+    id: Option<&'static str>,
+    glyph: &'static Icon,
+    labels: [&'static str; 3],
+}
+
+impl PlaylistIcon {
+    fn label(&self, lang: Language) -> &'static str {
+        let [en, fr, es] = self.labels;
+        lang.tr(en, fr, es)
+    }
+}
+
+macro_rules! playlist_glyph {
+    ($id:literal, $path:literal, $labels:expr) => {
+        PlaylistIcon {
+            id: Some($id),
+            glyph: &Icon::svg(
+                concat!("tangodb-playlist-", $id),
+                concat!(
+                    r#"<svg viewBox="0 0 24 24"><path d=""#,
+                    $path,
+                    r#"" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
+                ),
+            ),
+            labels: $labels,
+        }
+    };
+}
+
+const PLAYLIST_ICONS: [PlaylistIcon; 40] = [
+    PlaylistIcon {
+        id: None,
+        glyph: &PLAYLIST_ICON,
+        labels: ["Default", "Par défaut", "Predeterminado"],
+    },
+    PlaylistIcon {
+        id: Some("music"),
+        glyph: &LIBRARY_ICON,
+        labels: ["Music notes", "Notes de musique", "Notas musicales"],
+    },
+    PlaylistIcon {
+        id: Some("record"),
+        glyph: &Icon::svg(
+            "tangodb-playlist-record",
+            r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2"/><path d="M6.5 12a5.5 5.5 0 0 1 5.5-5.5m5.5 5.5a5.5 5.5 0 0 1-5.5 5.5"/></svg>"#,
+        ),
+        labels: ["Record", "Disque", "Disco"],
+    },
+    PlaylistIcon {
+        id: Some("headphones"),
+        glyph: &ui::HEADPHONES_ICON,
+        labels: ["Headphones", "Casque", "Auriculares"],
+    },
+    PlaylistIcon {
+        id: Some("microphone"),
+        glyph: &Icon::svg(
+            "tangodb-playlist-microphone",
+            r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></svg>"#,
+        ),
+        labels: ["Microphone", "Micro", "Micrófono"],
+    },
+    PlaylistIcon {
+        id: Some("star"),
+        glyph: &STAR_OUTLINE,
+        labels: ["Star", "Étoile", "Estrella"],
+    },
+    PlaylistIcon {
+        id: Some("heart"),
+        glyph: &Icon::svg(
+            "tangodb-playlist-heart",
+            r#"<svg viewBox="0 0 24 24"><path d="M12 20 4.5 12.5a4.7 4.7 0 0 1 6.7-6.7l.8.8.8-.8a4.7 4.7 0 0 1 6.7 6.7Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>"#,
+        ),
+        labels: ["Heart", "Cœur", "Corazón"],
+    },
+    PlaylistIcon {
+        id: Some("sun"),
+        glyph: &Icon::svg(
+            "tangodb-playlist-sun",
+            r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>"#,
+        ),
+        labels: ["Sun", "Soleil", "Sol"],
+    },
+    PlaylistIcon {
+        id: Some("moon"),
+        glyph: &Icon::svg(
+            "tangodb-playlist-moon",
+            r#"<svg viewBox="0 0 24 24"><path d="M20.5 14.5A9 9 0 1 1 9.5 3.5a8 8 0 0 0 11 11Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>"#,
+        ),
+        labels: ["Moon", "Lune", "Luna"],
+    },
+    PlaylistIcon {
+        id: Some("lightning"),
+        glyph: &Icon::svg(
+            "tangodb-playlist-lightning",
+            r#"<svg viewBox="0 0 24 24"><path d="m13 2-8 12h6l-1 8 9-12h-6Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>"#,
+        ),
+        labels: ["Lightning", "Éclair", "Rayo"],
+    },
+    PlaylistIcon {
+        id: Some("flag"),
+        glyph: &CORTINA_MARKER_ICON,
+        labels: ["Flag", "Drapeau", "Bandera"],
+    },
+    PlaylistIcon {
+        id: Some("clock"),
+        glyph: &Icon::svg(
+            "tangodb-playlist-clock",
+            r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>"#,
+        ),
+        labels: ["Clock", "Horloge", "Reloj"],
+    },
+    playlist_glyph!(
+        "piano",
+        "M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm4 0v8m6-8v8M9 16v3m6-3v3",
+        ["Piano", "Piano", "Piano"]
+    ),
+    playlist_glyph!(
+        "guitar",
+        "m13 8 5-5 3 3-5 5c1 2 0 4-2 4-1.6 0-1.8 1.8-2 2.5a4.8 4.8 0 1 1-5.7-5.7c.8-.2 2.5-.4 2.5-2C9 8 11 7 13 8Zm-1.1 5.5a1.4 1.4 0 1 1-2.8 0 1.4 1.4 0 0 1 2.8 0Z",
+        ["Guitar", "Guitare", "Guitarra"]
+    ),
+    playlist_glyph!(
+        "violin",
+        "m12 9 5-5m0-2 2 2-1 1m-6 4c-2-2-5 0-4 3l-1 1c-3-1-5 3-3 5s6 0 5-3l1-1c3 1 5-2 3-4L7 16m3 5L22 9",
+        ["Violin", "Violon", "Violín"]
+    ),
+    playlist_glyph!(
+        "bandoneon",
+        "M3 5h4v13H3Zm14-1h4v16h-4ZM7 6l10-1M7 17l10 2M10.5 6v11.5m3-12V18M5 10h.01M5 14h.01M19 9h.01M19 12h.01M19 15h.01",
+        ["Bandoneon", "Bandonéon", "Bandoneón"]
+    ),
+    playlist_glyph!(
+        "drum",
+        "M21 10c0 1.7-4 3-9 3s-9-1.3-9-3 4-3 9-3 9 1.3 9 3ZM3 10v7c0 4 18 4 18 0v-7M6 4l5 4m7-5-4 5m-8 5 3 6 3-5 3 5 3-6",
+        ["Drum", "Tambour", "Tambor"]
+    ),
+    playlist_glyph!(
+        "trumpet",
+        "M3 8v3m0-1h11l6-4v9l-6-4M7 11v3a3 3 0 0 0 3 3h3a2 2 0 0 0 0-4h-3m0-3V6m3 4V6",
+        ["Trumpet", "Trompette", "Trompeta"]
+    ),
+    playlist_glyph!(
+        "saxophone",
+        "m10 3 5 1a3 3 0 0 1 2 3l-1 4-2 6a5.5 5.5 0 0 1-10.5-3l1.5-4 4 1.5-1.5 4a1.4 1.4 0 1 0 2.7.9L13 7l-4-1m6 5 2 .6m-3 2 2 .6",
+        ["Saxophone", "Saxophone", "Saxofón"]
+    ),
+    playlist_glyph!(
+        "speaker",
+        "M7 3h10a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm8.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0ZM12 7h.01",
+        ["Speaker", "Enceinte", "Altavoz"]
+    ),
+    playlist_glyph!(
+        "cassette",
+        "M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm3.5 3h7a2.5 2.5 0 0 1 0 5h-7a2.5 2.5 0 0 1 0-5ZM6 19l2-3h8l2 3",
+        ["Cassette", "Cassette", "Casete"]
+    ),
+    playlist_glyph!(
+        "radio",
+        "M5 8h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Zm6.5 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0ZM6 8l11-5m-3 10h4m-4 3h4",
+        ["Radio", "Radio", "Radio"]
+    ),
+    playlist_glyph!(
+        "waveform",
+        "M3 10v4m4-7v10m5-14v18m5-14v10m4-7v4",
+        ["Waveform", "Forme d’onde", "Forma de onda"]
+    ),
+    playlist_glyph!(
+        "metronome",
+        "M9 4h6l4 16H5L9 4Zm3 12 8-11m-5 7 2 1.5",
+        ["Metronome", "Métronome", "Metrónomo"]
+    ),
+    playlist_glyph!(
+        "cocktail",
+        "M3 5h18l-9 10L3 5Zm9 10v5m-4 0h8M6 8h12",
+        ["Cocktail", "Cocktail", "Cóctel"]
+    ),
+    playlist_glyph!(
+        "coffee",
+        "M4 9h12v5a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4V9Zm12 1h2a2 2 0 0 1 0 4h-2M3 21h15M8 3v3m4-3v3",
+        ["Coffee", "Café", "Café"]
+    ),
+    playlist_glyph!(
+        "wine",
+        "M8 3h8l1 7a5 5 0 1 1-10 0l1-7Zm4 12v6m-4 0h8M7.5 8h9",
+        ["Wine glass", "Verre à vin", "Copa de vino"]
+    ),
+    playlist_glyph!(
+        "disco-ball",
+        "M19 14a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-4 0a3 7 0 1 1-6 0 3 7 0 0 1 6 0ZM5 14h14M12 3v4M3 7l2 1m16-1-2 1",
+        ["Disco ball", "Boule à facettes", "Bola de espejos"]
+    ),
+    playlist_glyph!(
+        "candle",
+        "M9 21V12h6v9m-9 0h12M12 3c1 2 3 3 3 5a3 3 0 0 1-6 0c0-2 2-3 3-5Z",
+        ["Candle", "Bougie", "Vela"]
+    ),
+    playlist_glyph!(
+        "rose",
+        "M12 21V11m0 8c-1-3-3-4-6-4 0 3 2 5 6 5m0-2c1-3 3-4 6-4 0 3-2 5-6 5m0-8c-3 0-5-2-5-5V4c2 0 3 1 5 3 2-2 3-3 5-3v2c0 3-2 5-5 5Z",
+        ["Rose", "Rose", "Rosa"]
+    ),
+    playlist_glyph!(
+        "sparkles",
+        "m10 5 2 5 5 2-5 2-2 5-2-5-5-2 5-2Zm8-3v6m-3-3h6m-2 11v5m-2.5-2.5h5",
+        ["Sparkles", "Étincelles", "Destellos"]
+    ),
+    playlist_glyph!(
+        "flame",
+        "M12 2c1 5 7 7 7 13a7 7 0 0 1-14 0c0-3 2-6 4-7 0 2 1 3 2 3 1-2 2-5 1-9Zm0 11c-2 2-3 3-3 5a3 3 0 0 0 6 0c0-1.5-1-3-3-5Z",
+        ["Flame", "Flamme", "Llama"]
+    ),
+    playlist_glyph!(
+        "snowflake",
+        "M12 2v20M3.3 7l17.4 10M3.3 17 20.7 7M9 4l3 3 3-3m-6 16 3-3 3 3M5 4l1 4-4 1m17 11-1-4 4-1M2 15l4 1-1 4M22 9l-4-1 1-4",
+        ["Snowflake", "Flocon", "Copo de nieve"]
+    ),
+    playlist_glyph!(
+        "cloud",
+        "M6 18a4 4 0 0 1-.2-8A6 6 0 0 1 17 8.5a4.8 4.8 0 0 1 1 9.5Z",
+        ["Cloud", "Nuage", "Nube"]
+    ),
+    playlist_glyph!(
+        "umbrella",
+        "M3 12a9 9 0 0 1 18 0H3Zm9 0v7a2 2 0 0 0 4 0M12 3V2",
+        ["Umbrella", "Parapluie", "Paraguas"]
+    ),
+    playlist_glyph!(
+        "mountain",
+        "m2 19 8-14 5 9 2-4 5 9H2Zm5-9 3 2 3-2",
+        ["Mountain", "Montagne", "Montaña"]
+    ),
+    playlist_glyph!(
+        "globe",
+        "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-5 0a4 9 0 1 1-8 0 4 9 0 0 1 8 0ZM3 12h18",
+        ["Globe", "Globe", "Globo terráqueo"]
+    ),
+    playlist_glyph!(
+        "pin",
+        "M19 10c0 5-7 11-7 11S5 15 5 10a7 7 0 0 1 14 0Zm-4.5 0a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Z",
+        ["Map pin", "Repère", "Marcador de mapa"]
+    ),
+    playlist_glyph!(
+        "calendar",
+        "M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm2-2v4m10-4v4M3 10h18m-13 5h.01m4 0h.01m4 0h.01",
+        ["Calendar", "Calendrier", "Calendario"]
+    ),
+    playlist_glyph!(
+        "bookmark",
+        "M6 4h12v16l-6-4-6 4V4Z",
+        ["Bookmark", "Marque-page", "Marcador"]
+    ),
+];
+
+fn playlist_icon(id: Option<&str>) -> &'static PlaylistIcon {
+    PLAYLIST_ICONS
+        .iter()
+        .find(|option| option.id == id)
+        .unwrap_or(&PLAYLIST_ICONS[0])
+}
+
 #[derive(Default)]
 pub(crate) struct MusicUi {
     searches: [LibrarySearch; 2],
@@ -130,6 +395,7 @@ pub(crate) struct MusicUi {
     pending_import: Option<PendingImport>,
     name: TextEdit,
     description: TextEdit,
+    playlist_icon: Option<String>,
     playlist_folder: Option<FolderChoice>,
     playlist_folder_name: TextEdit,
     dialog: Option<MusicDialog>,
@@ -139,6 +405,7 @@ pub(crate) struct MusicUi {
     pub(crate) tanda_generation: Option<tandas::GenerationForm>,
     pub(crate) add_to_tanda: Option<tandas::AddTrackForm>,
     pub(crate) tandas: Vec<Tanda>,
+    pub(crate) tanda_folders: tandas::folders::State,
     pub(crate) tanda_filters: TandaFilters,
     pub(crate) expanded_tanda_details: HashSet<i64>,
     pub(crate) tanda_viewport: ui::DragViewport,
@@ -308,6 +575,7 @@ enum ImportDialog {
         groups: Vec<tandas::ImportTandaGroup>,
         unchecked: HashSet<(usize, usize)>,
         missing_files: Vec<String>,
+        similar: Vec<(String, tandas::SimilarTanda)>,
     },
     Mixxx {
         source: mixxx::Source,
@@ -348,6 +616,10 @@ struct TrackDrag {
 }
 
 impl MusicUi {
+    pub(crate) fn playlists(&self) -> impl Iterator<Item = &Playlist> {
+        self.playlists.items.iter()
+    }
+
     fn track_details_for(&mut self, anchor: &str) -> Option<&mut TrackDetails> {
         self.track_details
             .as_mut()
@@ -400,6 +672,7 @@ impl MusicUi {
         self.tanda_form = None;
         self.tanda_create_menu = false;
         self.tanda_generation = None;
+        self.tanda_folders.close_overlays();
         self.add_to_tanda = None;
         self.selection_menu = false;
         self.track_form = None;
@@ -474,6 +747,7 @@ impl MusicUi {
         self.folder_create_menu = None;
         self.name.clear();
         self.description.clear();
+        self.playlist_icon = None;
         self.dialog = Some(dialog);
     }
 
@@ -488,6 +762,7 @@ impl MusicUi {
         if let Some(playlist) = self.playlists.items.iter().find(|p| p.id == id) {
             self.name = TextEdit::new(&playlist.name);
             self.description = TextEdit::new(playlist.description.as_deref().unwrap_or(""));
+            self.playlist_icon.clone_from(&playlist.icon);
             self.playlist_folder = None;
             self.playlist_folder_name.clear();
             self.dialog = Some(MusicDialog::EditPlaylist(id));
@@ -745,13 +1020,13 @@ impl MusicUi {
             }
             TrackSort::Singer => self.results.sort_by_cached_key(|result| {
                 // Use the first singer alphabetically for tracks with several singers.
-                let singer = tracks[result.index]
+                let track = &tracks[result.index];
+                let singer = track
                     .singers
                     .iter()
-                    .filter(|name| !catalog::instrumental_label(name))
                     .map(|name| catalog::key(name))
                     .min();
-                (singer.is_none(), singer)
+                (track.is_instrumental(), singer.is_none(), singer)
             }),
         }
         self.last = Some(search.filters.values.clone());
@@ -1255,6 +1530,7 @@ fn finish_import(
                     groups,
                     unchecked: HashSet::new(),
                     missing_files,
+                    similar: Vec::new(),
                 })
             };
             let count = imported.len();
@@ -1279,14 +1555,20 @@ fn close_import_tandas(app: &mut App) {
     }
 }
 
-fn save_import_tandas(app: &mut App) {
+fn save_import_tandas(app: &mut App, confirmed: bool) {
     let (
-        Some(ImportDialog::Tandas { groups, unchecked, .. }),
+        Some(ImportDialog::Tandas {
+            groups,
+            unchecked,
+            similar,
+            ..
+        }),
         Ok((_, settings)),
-    ) = (&app.music.import_dialog, &mut app.catalog)
+    ) = (&mut app.music.import_dialog, &mut app.catalog)
     else {
         return;
     };
+    let unchecked = &*unchecked;
     let mut selected = groups
         .iter()
         .enumerate()
@@ -1299,11 +1581,13 @@ fn save_import_tandas(app: &mut App) {
                 })
         })
         .peekable();
-    if selected.peek().is_none() {
+    if selected.peek().is_none() || (confirmed && similar.is_empty()) {
         return;
     }
-    match tandas::save_import(settings, selected) {
-        Ok(()) => {
+    let accepted = if confirmed { similar.as_slice() } else { &[] };
+    match tandas::save_import(settings, selected, accepted) {
+        Ok(warnings) if !warnings.is_empty() => *similar = warnings,
+        Ok(_) => {
             close_import_tandas(app);
             tandas::load(app);
             let lang = app.language();
@@ -1814,6 +2098,12 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                                     .build(kit)
                                 .key("playlist-preview")
                             }))
+                            .children(playlist.map(|playlist| {
+                                icon(playlist_icon(playlist.icon.as_deref()).glyph, 22.0)
+                                    .key("playlist-title-icon")
+                                    .color(app.main_title_color())
+                                    .a11y_hidden()
+                            }))
                             .child(
                                 text(title)
                                     .key("music-list-title")
@@ -1987,7 +2277,7 @@ fn library_toggles(app: &App) -> El {
         .child(
             toggle(
                 lang.tr("Show duplicates", "Voir les doublons", "Ver duplicados"),
-                &DUPLICATE_TRACKS_ICON,
+                &DUPLICATE_ICON,
                 show_duplicates,
             )
             .on_press(move |s: &mut App| s.music.select_scope(None, show_orphans, !show_duplicates))
@@ -2497,7 +2787,12 @@ impl<'a> PlaylistTree<'a> {
     }
 }
 
-fn sidebar_button(label: &str, icon: &'static Icon, active: bool, bold: bool) -> Button {
+pub(crate) fn sidebar_button(
+    label: &str,
+    glyph: &'static Icon,
+    active: bool,
+    previewing: bool,
+) -> Button {
     let name = label.to_owned();
     Button::new(label)
         .variant(if active {
@@ -2505,17 +2800,28 @@ fn sidebar_button(label: &str, icon: &'static Icon, active: bool, bold: bool) ->
         } else {
             ButtonVariant::Ghost
         })
-        .icon(icon)
+        .icon(glyph)
         .label_with(move |mut font, color| {
-            if bold {
+            if previewing {
                 font.weight = 700.0;
             }
-            text(name)
+            let label = text(name)
                 .font(font)
                 .color(color)
                 .truncate()
                 .shrink()
-                .min_w(0.0)
+                .min_w(0.0);
+            if previewing {
+                row().min_w(0.0).shrink().gap(6.0).center_y()
+                    .child(label)
+                    .child(
+                        icon(&PLAYLIST_PREVIEW_ICON, 16.0)
+                            .key("playlist-preview-indicator")
+                            .color(color),
+                    )
+            } else {
+                label
+            }
         })
         .help(label)
 }
@@ -2539,6 +2845,17 @@ fn playlist_group(app: &App, items: &[&Playlist], folder: Option<i64>) -> El {
                 .iter()
                 .any(|entry| entry.track == track || Some(entry.track) == preview_music_id)
         });
+        let glyph = playlist_icon(playlist.icon.as_deref()).glyph;
+        let description = if contains_preview {
+            let status = app.language().tr(
+                "Contains the track in preview",
+                "Contient le morceau en préécoute",
+                "Contiene la pista en preescucha",
+            );
+            format!("{} · {status}", playlist.name)
+        } else {
+            playlist.name.clone()
+        };
         let dragging = app
             .music
             .drag
@@ -2558,12 +2875,8 @@ fn playlist_group(app: &App, items: &[&Playlist], folder: Option<i64>) -> El {
             .opacity(if dragging { 0.55 } else { 1.0 })
             .data(DropZone::Playlist { id, folder })
             .child(
-                sidebar_button(
-                    &playlist.name,
-                    &PLAYLIST_ICON,
-                    app.music.active == Some(id),
-                    contains_preview,
-                )
+                sidebar_button(&playlist.name, glyph, app.music.active == Some(id), contains_preview)
+                    .help(description)
                     .on_press(move |s: &mut App| s.music.select(Some(id)))
                     .build(kit)
                     .key("select-playlist")
@@ -3506,19 +3819,21 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
         menu = menu.separator();
     }
     if is_local {
-        if app.active_tab == Tab::Music && matches!(target, TrackMenu::Music { .. }) {
-            if let Some(track) = recording.filter(|track| !track.is_cortina) {
-                let id = track.id;
+        let tango_row = app.active_tab == Tab::Music && matches!(target, TrackMenu::Music { .. });
+        let tanda_track = if tango_row { recording } else { preview_music };
+        if let Some(track) = tanda_track.filter(|track| !track.is_cortina) {
+            let id = track.id;
+            menu = menu.item(
+                MenuItem::new(tandas::add_track_label(lang))
+                    .key("music-menu-add-tanda")
+                    .icon(&PLAYLIST_ICON)
+                    .on_select(move |app: &mut App| {
+                        app.music.track_menu = None;
+                        tandas::open_add_track(app, id);
+                    }),
+            );
+            if tango_row {
                 menu = menu
-                    .item(
-                        MenuItem::new(tandas::add_track_label(lang))
-                            .key("music-menu-add-tanda")
-                            .icon(&PLAYLIST_ICON)
-                            .on_select(move |app: &mut App| {
-                                app.music.track_menu = None;
-                                tandas::open_add_track(app, id);
-                            }),
-                    )
                     .item(
                         MenuItem::new(tandas::create_label(lang))
                             .key("music-menu-create-tanda")
@@ -4098,8 +4413,32 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
             )
             .build(kit, layers);
         }
-        ImportDialog::Tandas { groups, unchecked, .. } => {
-            import_tandas_dialog(app, groups, unchecked, layers);
+        ImportDialog::Tandas {
+            groups,
+            unchecked,
+            similar,
+            ..
+        } => {
+            if similar.is_empty() {
+                import_tandas_dialog(app, groups, unchecked, layers);
+            } else {
+                tandas::confirm_similar(
+                    app,
+                    true,
+                    similar
+                        .iter()
+                        .map(|(draft, tanda)| format!("{draft}\n{}", tanda.description(lang))),
+                    |app| {
+                        if let Some(ImportDialog::Tandas { similar, .. }) =
+                            &mut app.music.import_dialog
+                        {
+                            similar.clear();
+                        }
+                    },
+                    |app| save_import_tandas(app, true),
+                    layers,
+                );
+            }
         }
         ImportDialog::Source => {
             Dialog::new("music-import-source", import_label(lang))
@@ -4366,7 +4705,7 @@ fn import_tandas_dialog(
                 ui::action(&action)
                     .variant(ButtonVariant::Submit)
                     .disabled(selected == 0)
-                    .on_press(save_import_tandas)
+                    .on_press(|app| save_import_tandas(app, false))
                     .build(kit)
                     .key("music-import-tandas-confirm"),
             ),
@@ -4509,6 +4848,69 @@ fn add_playlist_options(app: &App, playlists: &[&Playlist], kind: MusicDialog, t
     }))
 }
 
+fn playlist_icon_field(app: &App, kit: &Kit) -> El {
+    icon_field(
+        kit,
+        app.language(),
+        app.music.playlist_icon.as_deref(),
+        &PLAYLIST_ICON,
+        "playlist-icon",
+        |s, id| s.music.playlist_icon = id,
+    )
+}
+
+pub(crate) fn custom_icon(id: Option<&str>, default: &'static Icon) -> &'static Icon {
+    let option = playlist_icon(id);
+    option.id.map_or(default, |_| option.glyph)
+}
+
+pub(crate) fn icon_field(
+    kit: &Kit,
+    lang: Language,
+    value: Option<&str>,
+    default: &'static Icon,
+    key: &'static str,
+    choose: impl Fn(&mut App, Option<String>) + Copy + 'static,
+) -> El {
+    let label = lang.tr("Icon", "Icône", "Icono");
+    let current = playlist_icon(value);
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(format!("{label} · {}", current.label(lang)))
+                .font(kit.ty.ui)
+                .color(kit.c.text_base)
+                .a11y_hidden(),
+        )
+        .child(
+            row()
+                .w_full()
+                .max_w(388.0)
+                .gap(4.0)
+                .flex_wrap()
+                .role("group")
+                .label(label)
+                .children(PLAYLIST_ICONS.iter().map(|option| {
+                    let id = option.id;
+                    let selected = id == current.id;
+                    IconButton::new(id.map_or(default, |_| option.glyph))
+                        .control_size(ControlSize::Regular)
+                        .variant(if selected {
+                            IconButtonVariant::Submit
+                        } else {
+                            IconButtonVariant::Neutral
+                        })
+                        .help(option.label(lang))
+                        .on_press(move |s: &mut App| choose(s, id.map(str::to_owned)))
+                        .build(kit)
+                        .role("toggle")
+                        .checked(selected)
+                        .key(format!("{key}-{}", id.unwrap_or("default")))
+                })),
+        )
+}
+
 fn dialog(app: &App, layers: &mut Vec<El>) {
     let Some(kind) = app.music.dialog else { return };
     let kit = &app.dialog_kit();
@@ -4518,6 +4920,7 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
         .width(match kind {
             MusicDialog::EditPlaylist(_) => PLAYLIST_EDIT_WIDTH,
             MusicDialog::AddTrack(_) | MusicDialog::AddSelection => 600.0,
+            MusicDialog::NewPlaylist { .. } | MusicDialog::SaveBroadcast => 420.0,
             _ => 400.0,
         })
         .close_label(lang.close())
@@ -4606,13 +5009,15 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
             }
             let description = s.music.description.text.trim().to_owned();
             let description = (!description.is_empty()).then_some(description.as_str());
+            let icon = s.music.playlist_icon.clone();
+            let icon = icon.as_deref();
             let folder_name = s.music.playlist_folder_name.text.trim().to_owned();
             let edit = match kind {
                 MusicDialog::SaveBroadcast => {
                     let Ok((catalog, settings)) = &mut s.catalog else {
                         return;
                     };
-                    match settings.save_broadcast_playlist(&name, description) {
+                    match settings.save_broadcast_playlist(&name, description, icon) {
                         Ok((playlists, id, tracks)) => {
                             catalog.music_tracks = tracks;
                             s.music.playlists = playlists;
@@ -4647,6 +5052,7 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
                 MusicDialog::NewPlaylist { track, folder } => Edit::CreatePlaylist {
                     name: &name,
                     description,
+                    icon,
                     track,
                     is_cortina: playlist_kind(s, track),
                     folder,
@@ -4655,6 +5061,7 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
                     playlist,
                     name: &name,
                     description,
+                    icon,
                     folder: match s.music.playlist_folder {
                         None => None,
                         Some(FolderChoice::Root) => Some(FolderEdit::Root),
@@ -4725,6 +5132,15 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
                             .on_submit(move |s, _| submit(s))
                             .build(&app.field_kit(kit, Role::Form))
                             .key("music-edit-name"),
+                    )
+                    .children(
+                        matches!(
+                            kind,
+                            MusicDialog::NewPlaylist { .. }
+                                | MusicDialog::EditPlaylist(_)
+                                | MusicDialog::SaveBroadcast
+                        )
+                        .then(|| playlist_icon_field(app, kit)),
                     )
                     .children(
                         (!matches!(kind, MusicDialog::NewFolder(_) | MusicDialog::EditFolder(_)))
@@ -4876,6 +5292,8 @@ mod tests {
 
         click(&mut rt, "t-cortinas");
         click(&mut rt, "music-playlist-root-10/edit-playlist");
+        click(&mut rt, "playlist-icon-bookmark");
+        assert_eq!(rt.state.music.playlist_icon.as_deref(), Some("bookmark"));
         choose(&mut rt, "option3"); // Archives / Soirées
         assert!(memberships().is_empty());
         click(&mut rt, "music-edit-create");
@@ -6296,14 +6714,35 @@ mod tests {
         assert_eq!(groups[0].tandas[0].title, "Tango · Unknown");
         assert!(rt.state.music.tandas.is_empty());
 
+        let (_, settings) = rt.state.catalog.as_mut().unwrap();
+        let tx = settings.db.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO tandas (id, title, musical_type_id) VALUES (10, 'Saved tanda', 1)",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tanda_tracks (tanda_id, position, track_id)
+             VALUES (10, 1, ?1), (10, 2, ?2), (10, 3, ?3)",
+            rusqlite::params_from_iter(&order[..3]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
         click(&mut rt, "music-import-tanda-0-1");
         click(&mut rt, "music-import-tandas-confirm");
+        assert!(rt.elements().iter().any(|element| {
+            element.text.as_deref().is_some_and(|text| text.contains("Saved tanda"))
+        }));
+        click(&mut rt, "tanda-similarity-cancel");
+        click(&mut rt, "music-import-tandas-confirm");
+        click(&mut rt, "tanda-similarity-confirm");
         assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
         assert!(matches!(rt.state.music.import_dialog, Some(ImportDialog::MissingFiles(_))));
-        assert_eq!(rt.state.music.tandas.len(), 2);
+        assert_eq!(rt.state.music.tandas.len(), 3);
         let (_, settings) = rt.state.catalog.as_ref().unwrap();
         let saved = settings.db.prepare(
-            "SELECT track_id FROM tanda_tracks ORDER BY tanda_id, position"
+            "SELECT track_id FROM tanda_tracks WHERE tanda_id != 10 ORDER BY tanda_id, position"
         ).unwrap().query_map([], |row| row.get::<_, i64>(0)).unwrap()
             .collect::<rusqlite::Result<Vec<_>>>().unwrap();
         assert_eq!(saved, [&order[..3], &order[9..]].concat());
@@ -6601,6 +7040,7 @@ mod tests {
         click(&mut rt, "music-new-playlist");
         click(&mut rt, "music-edit-name");
         type_text(&mut rt, "Soirée");
+        click(&mut rt, "playlist-icon-record");
         click(&mut rt, "music-edit-description");
         type_text(&mut rt, "Première description");
         click(&mut rt, "music-edit-create");
@@ -6609,6 +7049,15 @@ mod tests {
         assert!(rt.state.music.results.is_empty());
         let root_playlist = format!("music-playlist-root-{new_playlist}");
         let root_source = format!("{root_playlist}/select-playlist");
+        let saved_icon = || {
+            db.query_row("SELECT icon FROM playlists WHERE id = ?1", [new_playlist], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(saved_icon().as_deref(), Some("record"));
+        assert!(rt.find(&format!("{root_source}/icon")).is_some());
+        assert!(rt.find("playlist-title-icon").unwrap().0 < rt.find("music-list-title").unwrap().0);
         drag(
             &mut rt,
             &root_source,
@@ -6616,7 +7065,9 @@ mod tests {
             -8.0,
         );
         assert_eq!(rt.state.music.playlists.items[0].id, new_playlist);
-        click(&mut rt, &format!("{root_playlist}/edit-playlist"));
+        let edit_playlist = format!("{root_playlist}/edit-playlist");
+        click(&mut rt, &edit_playlist);
+        assert_eq!(rt.state.music.playlist_icon.as_deref(), Some("record"));
         click(&mut rt, "music-edit-name");
         select_all(&mut rt);
         type_text(&mut rt, "Soirée Tango");
@@ -6624,6 +7075,12 @@ mod tests {
         select_all(&mut rt);
         type_text(&mut rt, "Playlist du samedi");
         click(&mut rt, "music-edit-create");
+        assert_eq!(saved_icon().as_deref(), Some("record"));
+
+        click(&mut rt, &edit_playlist);
+        click(&mut rt, "playlist-icon-default");
+        click(&mut rt, "music-edit-create");
+        assert_eq!(saved_icon(), None);
 
         click(&mut rt, "music-new-folder");
         click(&mut rt, "music-edit-name");

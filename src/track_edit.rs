@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) mod bulk;
 mod database;
+pub(crate) mod eq_diagnostic;
 pub(crate) mod restore;
 
 const ORCHESTRA_SELECT: &str = "music-track-orchestra";
@@ -129,6 +130,25 @@ pub(crate) struct Names {
 }
 
 impl Names {
+    fn retain_singer_names(&mut self) {
+        self.available.retain(|name| !catalog::instrumental_label(name));
+        self.selected.retain(|name| !catalog::instrumental_label(name));
+    }
+
+    fn has_singer_names(&self) -> bool {
+        self.selected
+            .iter()
+            .map(String::as_str)
+            .chain(self.draft.as_ref().and_then(optional))
+            .any(|name| !catalog::instrumental_label(name))
+    }
+
+    pub(crate) fn has_changes(&self, original: &[String]) -> bool {
+        self.selected.len() != original.len()
+            || self.selected.iter().any(|name| !original.contains(name))
+            || self.draft.as_ref().and_then(optional).is_some()
+    }
+
     fn read(
         db: &Connection,
         id: i64,
@@ -215,6 +235,9 @@ impl Names {
         ))?;
         let names = self.selected.iter().map(|name| name.trim());
         for name in names.chain(self.draft.as_ref().and_then(optional)) {
+            if table == "singers" && catalog::instrumental_label(name) {
+                continue;
+            }
             insert.execute([id, named_id(db, table, name)?])?;
         }
         Ok(())
@@ -246,6 +269,7 @@ pub(crate) struct TrackForm {
     orchestras: Vec<(Option<i64>, String)>,
     orchestra_draft: Option<TextEdit>,
     singers: Names,
+    instrumental_override: Option<bool>,
     tags: Names,
     bpm: TextEdit,
     original_bpm: Option<f64>,
@@ -256,6 +280,7 @@ pub(crate) struct TrackForm {
     tab: SettingsTab,
     database_selection: Option<i64>,
     restoration: restore::State,
+    eq_diagnostic: eq_diagnostic::State,
     pub(crate) playback: PlaybackForm,
     error: Option<String>,
 }
@@ -266,6 +291,7 @@ struct TrackInformation {
     track_type: String,
     orchestra: Option<usize>,
     singers: Vec<String>,
+    instrumental_override: Option<bool>,
     tags: Vec<String>,
     is_cortina: bool,
     rating: Option<u8>,
@@ -278,7 +304,8 @@ impl TrackForm {
         let playback = PlaybackForm::read(settings, id)?;
         let (mut form, orchestra_id) = db.query_row(
             "SELECT t.title, t.date, ty.name, o.id, t.bpm, t.rating, t.artist, t.is_cortina,
-                    t.genre, t.comments, t.file_path, t.display_color,t.restored_file_path,t.prefer_restored,t.original_restored
+                    t.genre, t.comments, t.file_path, t.display_color,t.restored_file_path,t.prefer_restored,t.original_restored,
+                    t.instrumental_override
              FROM tracks t JOIN musical_types ty ON ty.id = t.musical_type_id
              LEFT JOIN orchestras o ON o.id = t.primary_orchestra_id
                 AND trim(o.name) != ?2 COLLATE NOCASE
@@ -310,7 +337,8 @@ impl TrackForm {
                     orchestra: None,
                     orchestras: Vec::new(),
                     orchestra_draft: None,
-                    singers: Names::default(),
+                     singers: Names::default(),
+                    instrumental_override: row.get(15)?,
                     tags: Names::default(),
                     bpm: TextEdit::new(&bpm.map(ui::format_bpm).unwrap_or_default()),
                     original_bpm: bpm,
@@ -321,6 +349,7 @@ impl TrackForm {
                     tab: SettingsTab::default(),
                     database_selection: None,
                     restoration: restore::State::read(row)?,
+                    eq_diagnostic: eq_diagnostic::State::default(),
                     playback,
                     error: None,
                 };
@@ -344,6 +373,7 @@ impl TrackForm {
         }
         form.types = read_names(db, "musical_types")?;
         form.singers = Names::read(db, id, "singers", "track_singers", "singer_id")?;
+        form.singers.retain_singer_names();
         form.tags = Names::read(db, id, "tags", "track_tags", "tag_id")?;
         form.original = Some(form.information());
         Ok(form)
@@ -356,11 +386,17 @@ impl TrackForm {
             track_type: self.track_type.clone(),
             orchestra: self.orchestra,
             singers: self.singers.selected.clone(),
+            instrumental_override: self.instrumental_override,
             tags: self.tags.selected.clone(),
             is_cortina: self.is_cortina,
             rating: self.rating,
             color: self.color,
         }
+    }
+
+    fn is_instrumental(&self) -> bool {
+        self.instrumental_override
+            .unwrap_or_else(|| !self.singers.has_singer_names())
     }
 
     fn information_changed(&self) -> bool {
@@ -425,7 +461,8 @@ impl TrackForm {
             "UPDATE tracks SET title = ?2, date = ?3, musical_type_id = ?4,
                 primary_orchestra_id = ?5, bpm = ?6, rating = ?7, artist = ?8, is_cortina = ?9,
                  genre = ?10, comments = ?11,
-                  display_color = CASE WHEN ?12 THEN ?13 ELSE display_color END
+                   display_color = CASE WHEN ?12 THEN ?13 ELSE display_color END,
+                   instrumental_override = ?14
              WHERE id = ?1 AND is_user_track = 1 AND is_local = 1",
             params![
                 id,
@@ -440,18 +477,116 @@ impl TrackForm {
                 optional(&self.genre),
                 optional(&self.comments),
                 self.color != self.original_color,
-                self.color.map(|color| color.id),
+                 self.color.map(|color| color.id),
+                self.instrumental_override,
             ],
         )? == 0
         {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
         update_orchestra_link(db, id, previous_primary, primary)?;
-        self.singers
-            .write(db, id, "singers", "track_singers", "track_id", "singer_id")?;
+        if self.is_instrumental() {
+            db.execute("DELETE FROM track_singers WHERE track_id = ?1", [id])?;
+        } else {
+            self.singers
+                .write(db, id, "singers", "track_singers", "track_id", "singer_id")?;
+        }
         self.tags
             .write(db, id, "tags", "track_tags", "track_id", "tag_id")?;
         Ok(())
+    }
+}
+
+pub(crate) fn voice_field(
+    app: &App,
+    key: &'static str,
+    instrumental: Option<bool>,
+    disabled: bool,
+    choose: impl Fn(&mut App, bool) + Clone + 'static,
+    layers: &mut Vec<El>,
+) -> El {
+    let lang = app.language();
+    let kit = &app.dialog_kit();
+    let label = lang.tr("Voice", "Voix", "Voz");
+    let placeholder = if disabled {
+        lang.tr("Select tracks", "Sélectionner des morceaux", "Seleccionar temas")
+    } else {
+        lang.tr("Mixed values", "Valeurs différentes", "Valores distintos")
+    };
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .child(ui::copy(label, kit))
+        .child(
+            ui::select(
+                app,
+                key,
+                label,
+                [true, false]
+                    .map(|value| catalog::voice_label(lang, value).to_owned())
+                    .into(),
+                instrumental.map(|value| usize::from(!value)),
+                placeholder,
+                move |app, index| choose(app, index == 0),
+            )
+            .appearance(SelectAppearance::Field)
+            .fill()
+            .disabled(disabled)
+            .build(kit, layers),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn saves_instrumental_and_uncredited_vocal_tracks_from_the_form() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("music.sqlite");
+        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        settings.db.execute_batch(
+            "UPDATE tracks SET is_user_track = 1, is_local = 1 WHERE id = 1;
+             INSERT INTO singers (name) VALUES ('Voice form test singer');
+             INSERT INTO track_singers (track_id, singer_id) VALUES (1, last_insert_rowid());",
+        ).unwrap();
+        let library = catalog::read(&settings.db).unwrap();
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || App::new(Ok((library, settings))))
+            .headless_runtime((1100.0, 900.0), Env::default());
+        let click = |rt: &mut Runtime<App>, key| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing control: {key}"));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+        };
+
+        rt.frame(0.3);
+        click(&mut rt, "music-track-actions-0-trigger");
+        click(&mut rt, "music-menu-edit-track");
+        assert!(rt.find("music-track-singers-trigger").is_some());
+        click(&mut rt, "music-track-voice-trigger");
+        click(&mut rt, "option0");
+        assert!(rt.find("music-track-singers-trigger").is_none());
+        click(&mut rt, "music-track-save");
+        let (library, _) = rt.state.catalog.as_ref().unwrap();
+        assert!(library.find_track(1).unwrap().is_instrumental());
+
+        click(&mut rt, "music-track-actions-0-trigger");
+        click(&mut rt, "music-menu-edit-track");
+        click(&mut rt, "music-track-voice-trigger");
+        click(&mut rt, "option1");
+        assert!(rt.find("music-track-singers-trigger").is_some());
+        click(&mut rt, "music-track-save");
+        let (library, _) = catalog::open(&path).unwrap();
+        let track = library.find_track(1).unwrap();
+        assert!(track.singers.is_empty());
+        assert!(!track.is_instrumental());
+        assert!(!track.matches_search(&catalog::search_words("instrumental")));
     }
 }
 
@@ -1056,6 +1191,7 @@ pub(crate) fn dialog(
 ) {
     let kit = &app.dialog_kit();
     let lang = app.language();
+    let compact = cx.layout_size("app-page").is_some_and(|[width, _]| width < 560.0);
     let mut select_layers = Vec::new();
     let (scroll_key, fields) = match form.tab {
         SettingsTab::Restoration => ("music-restoration-scroll", restore::fields(app, form, cx)),
@@ -1069,6 +1205,7 @@ pub(crate) fn dialog(
             };
             ("music-track-playback-scroll", track_audio_ui::track_fields(
                 app, &form.playback, optional(&form.title), bpm, restore::version_field(app,form),
+                eq_diagnostic::controls(app, form), compact,
             ))
         }
     };
@@ -1084,14 +1221,13 @@ pub(crate) fn dialog(
         .child(fields);
     let restored = app.catalog.as_ref().ok().and_then(|(db,_)|db.find_track(form.id)).is_some_and(|t|t.version.restored());
     let heading = if restored {format!("{} · {}",settings_label(lang),crate::restoration::badge(lang))} else {settings_label(lang).into()};
-    let compact_tabs = cx.layout_size("app-page").is_some_and(|[width, _]| width < 560.0);
     Dialog::new("music-track-edit", heading)
         .open(true)
         .width(DIALOG_WIDTH)
         .fit()
         .close_label(lang.close())
         .on_close(close)
-        .child(settings_tabs(app, form.tab, true, compact_tabs, |app, tab| {
+        .child(settings_tabs(app, form.tab, true, compact, |app, tab| {
             if let Some(form) = &mut app.music.track_form {
                 if form.tab != tab {
                     form.database_selection = None;
@@ -1443,27 +1579,41 @@ fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) 
                                 }
                             },
                         )),
-                ),
+                )
+                .child(voice_field(
+                    app,
+                    "music-track-voice",
+                    Some(form.is_instrumental()),
+                    false,
+                    |app, instrumental| {
+                        if let Some(form) = &mut app.music.track_form {
+                            form.instrumental_override = Some(instrumental);
+                        }
+                    },
+                    select_layers,
+                )),
         )
-        .child(names_field(
-            app,
-            kit,
-            SINGER_SELECT,
-            lang.tr(
-                "Traditional singers",
-                "Chanteurs traditionnels",
-                "Cantantes tradicionales",
-            ),
-            lang.tr(
-                "Create new singer",
-                "Créer un nouveau chanteur",
-                "Crear un nuevo cantante",
-            ),
-            &form.singers,
-            None,
-            |s| Some(&mut s.music.track_form.as_mut()?.singers),
-            select_layers,
-        ))
+        .children((form.instrumental_override != Some(true)).then(|| {
+            names_field(
+                app,
+                kit,
+                SINGER_SELECT,
+                lang.tr(
+                    "Traditional singers",
+                    "Chanteurs traditionnels",
+                    "Cantantes tradicionales",
+                ),
+                lang.tr(
+                    "Create new singer",
+                    "Créer un nouveau chanteur",
+                    "Crear un nuevo cantante",
+                ),
+                &form.singers,
+                None,
+                |s| Some(&mut s.music.track_form.as_mut()?.singers),
+                select_layers,
+            )
+        }))
         .child(tags_field(
             app,
             kit,

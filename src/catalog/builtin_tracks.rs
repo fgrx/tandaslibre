@@ -2,7 +2,7 @@ use super::SHIPPED_DATABASE;
 use rusqlite::{params, Connection, OptionalExtension, MAIN_DB};
 
 const REVISION_KEY: &str = "builtin_tracks_revision";
-const REVISION: u32 = 5;
+const REVISION: u32 = 7;
 pub(super) const TRACK_ID_OFFSET: i64 = -1_000_000;
 
 pub(super) fn insert(
@@ -14,13 +14,13 @@ pub(super) fn insert(
     orchestra: &str,
 ) -> rusqlite::Result<()> {
     let orchestra_id: i64 = db.query_row(
-        "SELECT id FROM orchestras WHERE is_builtin AND is_modern AND name = ?1",
+        "SELECT id FROM orchestras WHERE is_builtin AND name = ?1",
         [orchestra],
         |row| row.get(0),
     )?;
     db.execute(
         "INSERT INTO tracks (id, title, date, musical_type_id, primary_orchestra_id, is_user_track, is_local)
-         VALUES (?1, ?2, ?3, (SELECT id FROM musical_types WHERE is_builtin AND name = ?4), ?5, 0, 0)",
+         VALUES (?1, ?2, NULLIF(?3, ''), (SELECT id FROM musical_types WHERE is_builtin AND name = ?4), ?5, 0, 0)",
         params![id, title, date, style, orchestra_id],
     )?;
     db.execute(
@@ -70,7 +70,7 @@ pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
 
     // Reserve a range for shipped recordings so their IDs stay stable across installations.
     let mut tracks = shipped.prepare(
-        "SELECT t.id, t.title, t.date, m.name, o.name FROM tracks t
+        "SELECT t.id, t.title, coalesce(t.date, ''), m.name, o.name FROM tracks t
          JOIN musical_types m ON m.id = t.musical_type_id
          JOIN orchestras o ON o.id = t.primary_orchestra_id WHERE t.id < ?1",
     )?;
@@ -206,7 +206,47 @@ mod tests {
             .unwrap()
         };
         let mut shipped = Connection::open_in_memory().unwrap();
-        shipped.deserialize_bytes(MAIN_DB, SHIPPED_DATABASE).unwrap();
+        shipped
+            .deserialize_bytes(MAIN_DB, SHIPPED_DATABASE)
+            .unwrap();
         assert_eq!(count(&db), count(&shipped));
+        let berretin_count: usize = db
+            .query_row(
+                "SELECT count(*) FROM tracks t
+                 JOIN orchestras o ON o.id = t.primary_orchestra_id
+                 WHERE o.name = 'Conjunto Berretín' AND o.is_builtin AND o.is_modern
+                   AND NOT t.is_user_track AND NOT t.is_local",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(berretin_count, 40);
+        let classic_counts = db
+            .prepare(
+                "SELECT o.name, count(*) FROM orchestras o
+                 JOIN tracks t ON t.primary_orchestra_id = o.id
+                 WHERE o.name IN ('Rafael Canaro', 'Juan Cambareri', 'Miguel Villasboas', 'Julio Pollero')
+                   AND o.is_builtin AND NOT o.is_modern AND NOT t.is_user_track AND NOT t.is_local
+                 GROUP BY o.name ORDER BY o.name",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            classic_counts,
+            [
+                ("Juan Cambareri".into(), 70),
+                ("Julio Pollero".into(), 23),
+                ("Miguel Villasboas".into(), 216),
+                ("Rafael Canaro".into(), 94),
+            ]
+        );
+        assert!(db
+            .prepare("SELECT 1 FROM tracks WHERE id = -1053001 AND date IS NULL")
+            .unwrap()
+            .exists([])
+            .unwrap());
     }
 }

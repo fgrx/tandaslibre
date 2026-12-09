@@ -76,6 +76,7 @@ fn play(app: &mut App, index: usize, at: Duration) {
             start_ms,
             ..Default::default()
         },
+        crate::audio::VolumeNormalization::Off,
     ) {
         Ok(()) => {
             state.selected = index;
@@ -291,6 +292,7 @@ mod tests {
                 PlaybackMode::Preview,
                 None,
                 TrackPlayback::default(),
+                crate::audio::VolumeNormalization::Off,
             )
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         let start_preview = |app: &mut App| {

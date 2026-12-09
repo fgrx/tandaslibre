@@ -2,6 +2,7 @@ use crate::{
     audio::{self, CreditName, Name, Tempo, TempoStyle, TrackTags},
     catalog::{self, Catalog, Settings},
     i18n::Language,
+    reference_data,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
@@ -87,6 +88,7 @@ pub fn scan(
     let mut db = catalog::connect(database)?;
     // Keep decoding outside the transaction; resolve and write every association atomically.
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    catalog::migrate_track_voice(&tx)?;
     crate::library_repair::migrate(&tx)?;
     let credits = FileCredits::load(&tx)?;
     let mut writer = TrackWriter::default();
@@ -205,23 +207,26 @@ pub(crate) fn guess_track_metadata(
         })
         .collect::<Vec<_>>();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    catalog::migrate_track_voice(&tx)?;
     let credits = FileCredits::load(&tx)?;
     let mut updated = 0;
     for (id, file, tags) in files {
         let current = tx
             .prepare_cached(
-                "SELECT title, primary_orchestra_id, date FROM tracks WHERE id = ?1 AND file_path = ?2
-                   AND is_user_track = 1 AND is_local = 1 AND is_cortina = 0",
+                "SELECT title, primary_orchestra_id, date, instrumental_override
+                 FROM tracks WHERE id = ?1 AND file_path = ?2
+                    AND is_user_track = 1 AND is_local = 1 AND is_cortina = 0",
             )?
             .query_row(params![id, file], |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<bool>>(3)?,
                 ))
             })
             .optional()?;
-        let Some((old_title, old_orchestra, old_date)) = current else {
+        let Some((old_title, old_orchestra, old_date, saved_voice)) = current else {
             continue;
         };
         let (stem, mut classification) = credits.classify(
@@ -236,6 +241,10 @@ pub(crate) fn guess_track_metadata(
             .chain(old_title.as_deref())
             .find_map(recording_date::in_text)
             .or_else(|| tags.date.as_deref().and_then(recording_date::from_tag));
+        classification.instrumental_override = saved_voice.or(classification.instrumental_override);
+        if classification.instrumental_override == Some(true) {
+            classification.singers.clear();
+        }
         let recording =
             credits
                 .recordings
@@ -263,7 +272,9 @@ pub(crate) fn guess_track_metadata(
                 let hints = TrackClassification {
                     orchestra: Some(orchestra)
                         .filter(|id| credits.orchestras.iter().any(|(known, _)| id == known)),
-                    singers: if classification.singers.is_empty() && !classification.instrumental {
+                    singers: if classification.singers.is_empty()
+                        && classification.instrumental_override != Some(true)
+                    {
                         old_singers.clone()
                     } else {
                         classification.singers.clone()
@@ -271,7 +282,7 @@ pub(crate) fn guess_track_metadata(
                     track_type: classification.track_type,
                     date: None,
                     is_cortina: false,
-                    instrumental: classification.instrumental,
+                    instrumental_override: classification.instrumental_override,
                 };
                 credits
                     .recordings
@@ -297,8 +308,16 @@ pub(crate) fn guess_track_metadata(
             .execute(params![id, title, orchestra, date])?;
             update_orchestra_link(&tx, id, old_orchestra, orchestra)?;
         }
+        let voice = classification
+            .instrumental_override
+            .or_else(|| recording.and_then(|recording| recording.instrumental_override));
+        if voice != saved_voice {
+            tx.prepare_cached("UPDATE tracks SET instrumental_override = ?2 WHERE id = ?1")?
+                .execute(params![id, voice])?;
+            changed = true;
+        }
         let found_singers =
-            classification.instrumental || recording.is_some() || !classification.singers.is_empty();
+            voice == Some(true) || recording.is_some() || !classification.singers.is_empty();
         if found_singers && old_singers != classification.singers {
             tx.prepare_cached("DELETE FROM track_singers WHERE track_id = ?1")?
                 .execute([id])?;
@@ -479,6 +498,7 @@ pub(crate) fn matching_music_versions<'a>(
 
 pub(crate) struct FileCredits {
     orchestras: Vec<(i64, CreditName)>,
+    orchestra_aliases: HashMap<i64, Vec<String>>,
     singers: Vec<(i64, CreditName)>,
     tango: Option<i64>,
     vals: Option<i64>,
@@ -492,11 +512,16 @@ pub(crate) struct TrackClassification {
     pub(crate) track_type: Option<i64>,
     pub(crate) date: Option<String>,
     pub(crate) is_cortina: bool,
-    pub(crate) instrumental: bool,
+    pub(crate) instrumental_override: Option<bool>,
 }
 
 impl FileCredits {
     pub(crate) fn load(db: &Connection) -> rusqlite::Result<Self> {
+        let orchestras = named_ids(
+            db,
+            "SELECT id, name FROM orchestras WHERE trim(name) != ?1 COLLATE NOCASE",
+            [UNKNOWN_ORCHESTRA],
+        )?;
         let types = named_ids(db, "SELECT id, name FROM musical_types", [])?;
         let type_id = |key| {
             unique(
@@ -506,16 +531,18 @@ impl FileCredits {
             )
         };
         Ok(Self {
-            orchestras: named_ids(
-                db,
-                "SELECT id, name FROM orchestras WHERE trim(name) != ?1 COLLATE NOCASE",
-                [UNKNOWN_ORCHESTRA],
-            )?
-            .into_iter()
-            .map(|(id, name)| (id, CreditName::new(&name)))
-            .collect(),
+            orchestra_aliases: orchestras
+                .iter()
+                .map(|(id, name)| (*id, reference_data::orchestra_credit_aliases(name)))
+                .filter(|(_, aliases)| !aliases.is_empty())
+                .collect(),
+            orchestras: orchestras
+                .into_iter()
+                .map(|(id, name)| (id, CreditName::new(&name)))
+                .collect(),
             singers: named_ids(db, "SELECT id, name FROM singers", [])?
                 .into_iter()
+                .filter(|(_, name)| !catalog::instrumental_label(name))
                 .map(|(id, name)| (id, CreditName::new(&name)))
                 .collect(),
             tango: type_id("tango"),
@@ -570,6 +597,8 @@ impl FileCredits {
         if let Some(recording) = recording {
             classification.orchestra = Some(recording.orchestra);
             classification.singers.clone_from(&recording.singers);
+            classification.instrumental_override =
+                classification.instrumental_override.or(recording.instrumental_override);
             classification.track_type = Some(recording.track_type);
             if recording.date.is_some() {
                 classification.date.clone_from(&recording.date);
@@ -602,19 +631,25 @@ impl FileCredits {
         };
         let titles = || tags.iter().filter_map(|tags| tags.title.as_deref());
         let genres = || tags.iter().filter_map(|tags| tags.genre.as_deref());
-        let singers = || tags.iter().filter_map(|tags| tags.artist.as_deref());
+        let artists = || tags.iter().filter_map(|tags| tags.artist.as_deref());
         let album_artists = || tags.iter().filter_map(|tags| tags.album_artist.as_deref());
         let is_cortina = std::iter::once(stem).chain(folders()).any(|text| {
             let name = Name::new(text);
             contains_word(&name, "cortina") || name.key == "cortinas"
         });
-        let orchestra = match_credit(self.orchestras.iter(), stem, false)
+        let orchestra = artists()
+            .find_map(|text| self.match_orchestra(text, false))
+            .or_else(|| self.match_orchestra(stem, false))
             .or_else(|| {
+                // A compilation can credit an unrelated album artist or folder. A known
+                // vocalist alone in the artist tag still leaves room for an orchestra.
+                if artists().any(|text| match_credit(self.singers.iter(), text).is_none()) {
+                    return None;
+                }
                 album_artists()
-                    .chain(singers())
-                    .find_map(|text| match_credit(self.orchestras.iter(), text, false))
-            })
-            .or_else(|| folders().find_map(|text| match_credit(self.orchestras.iter(), text, true)));
+                    .find_map(|text| self.match_orchestra(text, false))
+                    .or_else(|| folders().find_map(|text| self.match_orchestra(text, true)))
+            });
         let track_type = genres()
             .find_map(|text| self.dance_type(text))
             .or_else(|| {
@@ -638,7 +673,7 @@ impl FileCredits {
             .chain(titles())
             .chain(genres())
             .chain(album_artists())
-            .chain(singers())
+            .chain(artists())
             .chain(tags.iter().filter_map(|tags| tags.comment.as_deref()))
             .any(is_instrumental);
         let singer = if marked_instrumental {
@@ -651,7 +686,7 @@ impl FileCredits {
                 std::iter::once(stem)
                     .chain(titles())
                     .chain(saved_title)
-                    .chain(singers())
+                    .chain(artists())
             };
             sources().find_map(|text| self.explicit_singer_credit(text)).or_else(|| {
                 sources().find_map(|text| {
@@ -660,7 +695,7 @@ impl FileCredits {
                         .singers
                         .iter()
                         .filter(|(_, name)| Some(name) != orchestra_name);
-                    match_credit(names, text, false)
+                    match_credit(names, text)
                 })
             })
         };
@@ -672,9 +707,27 @@ impl FileCredits {
             track_type,
             date: tags.iter().find_map(|tag| tag.date.clone()),
             is_cortina: force_cortina || is_cortina,
-            instrumental,
+            instrumental_override: instrumental.then_some(true),
         };
         (stem, classification)
+    }
+
+    fn match_orchestra(&self, text: &str, folder: bool) -> Option<i64> {
+        let name = Name::new(text);
+        let mut full = self
+            .orchestras
+            .iter()
+            .filter(|(_, artist)| artist.matches(&name, None, &[]));
+        if let Some((id, _)) = full.next() {
+            return full.next().is_none().then_some(*id);
+        }
+        let parts = credit_alias_candidates(text, name.key.clone());
+        unique(self.orchestra_aliases.iter().filter_map(|(id, aliases)| {
+            aliases
+                .iter()
+                .any(|alias| parts.contains(alias) || (folder && contains_word(&name, alias)))
+                .then_some(*id)
+        }))
     }
 
     fn explicit_singer_credit(&self, text: &str) -> Option<i64> {
@@ -690,7 +743,7 @@ impl FileCredits {
                 .find_map(|(word, offset)| {
                     matches!(word, "canta" | "con" | "avec" | "feat" | "ft").then_some(offset)
                 })?;
-            match_credit(self.singers.iter(), part[offset..].trim(), false)
+            match_credit(self.singers.iter(), part[offset..].trim())
         });
         singer
     }
@@ -707,7 +760,6 @@ fn credit_parts(text: &str) -> impl Iterator<Item = &str> {
 fn match_credit<'a>(
     names: impl Iterator<Item = &'a (i64, CreditName)> + Clone,
     text: &str,
-    folder: bool,
 ) -> Option<i64> {
     let name = Name::new(text);
     let mut full = names
@@ -716,19 +768,22 @@ fn match_credit<'a>(
     if let Some((id, _)) = full.next() {
         return full.next().is_none().then_some(*id);
     }
+    let aliases = credit_alias_candidates(text, name.key.clone());
+    unique(
+        names.filter_map(|(id, artist)| artist.matches(&name, None, &aliases).then_some(*id)),
+    )
+}
+
+fn credit_alias_candidates(text: &str, full: String) -> Vec<String> {
     let separated = text
         .to_lowercase()
         .replace(" con ", " - ")
         .replace(" canta ", " - ")
         .replace(" avec ", " - ");
     // Include the entire credit for hyphenated surnames.
-    let aliases: Vec<_> = std::iter::once(name.key.clone())
+    std::iter::once(full)
         .chain(credit_parts(&separated).map(catalog::key))
-        .collect();
-    unique(names.filter_map(|(id, artist)| {
-        (artist.matches(&name, None, &aliases) || (folder && artist.surname_in(&name)))
-            .then_some(*id)
-    }))
+        .collect()
 }
 
 #[derive(Default)]
@@ -753,7 +808,7 @@ impl TrackWriter {
             track_type,
             date,
             is_cortina,
-            instrumental,
+            instrumental_override,
         } = classification;
         let orchestra = match orchestra.filter(|_| !is_cortina) {
             Some(id) => id,
@@ -782,18 +837,20 @@ impl TrackWriter {
         let title = Some(stem.trim()).filter(|title| !title.is_empty());
         db.prepare_cached(
             "INSERT INTO tracks (title, musical_type_id, primary_orchestra_id, bpm, file_path, date,
-                                  is_local, is_user_track, is_cortina)
+                                  is_local, is_user_track, is_cortina, instrumental_override)
              VALUES (?1, ?2, ?3, ?4, ?5, CASE
                  WHEN ?6 GLOB '[0-9][0-9][0-9][0-9]'
                    OR (length(?6) = 7 AND date(?6 || '-01', '+0 days') IS (?6 || '-01'))
                    OR (length(?6) = 10 AND date(?6, '+0 days') IS ?6)
-                 THEN ?6 END, 1, 1, ?7)",
+                  THEN ?6 END, 1, 1, ?7, ?8)",
         )?
-        .execute(params![title, track_type, orchestra, bpm, file, date, is_cortina])?;
+        .execute(params![
+            title, track_type, orchestra, bpm, file, date, is_cortina, instrumental_override,
+        ])?;
         let track = db.last_insert_rowid();
         db.prepare_cached("INSERT INTO track_orchestras (track_id, orchestra_id) VALUES (?1, ?2)")?
             .execute(params![track, orchestra])?;
-        if !instrumental && !singers.is_empty() {
+        if instrumental_override != Some(true) && !singers.is_empty() {
             let mut insert = db.prepare_cached(
                 "INSERT INTO track_singers (track_id, singer_id) VALUES (?1, ?2)",
             )?;
@@ -863,6 +920,7 @@ struct Recording {
     track_type: i64,
     date: Option<String>,
     singers: Vec<i64>,
+    instrumental_override: Option<bool>,
 }
 
 #[derive(Default)]
@@ -876,7 +934,8 @@ impl CatalogMatches {
     fn load(db: &Connection) -> rusqlite::Result<Self> {
         let mut matches = Self::default();
         let mut statement = db.prepare(
-            "SELECT id, title, primary_orchestra_id, musical_type_id, date, file_path
+            "SELECT id, title, primary_orchestra_id, musical_type_id, date, file_path,
+                    instrumental_override
              FROM tracks WHERE is_user_track = 0 AND is_cortina = 0",
         )?;
         let mut rows = statement.query([])?;
@@ -888,6 +947,7 @@ impl CatalogMatches {
                 track_type: row.get(3)?,
                 date: row.get(4)?,
                 singers: Vec::new(),
+                instrumental_override: row.get(6)?,
             };
             let file: Option<String> = row.get(5)?;
             // A file can use the main title alone, without the catalog's parenthetical suffix.
@@ -910,15 +970,20 @@ impl CatalogMatches {
             matches.recordings.insert(recording.id, recording);
         }
         let mut statement = db.prepare(
-            "SELECT ts.track_id, ts.singer_id FROM track_singers ts
-             JOIN tracks t ON t.id = ts.track_id
+            "SELECT ts.track_id, ts.singer_id, s.name FROM track_singers ts
+             JOIN tracks t ON t.id = ts.track_id JOIN singers s ON s.id = ts.singer_id
              WHERE t.is_user_track = 0 AND t.is_cortina = 0
              ORDER BY ts.track_id, ts.singer_id",
         )?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             if let Some(recording) = matches.recordings.get_mut(&row.get::<_, i64>(0)?) {
-                recording.singers.push(row.get(1)?);
+                let name: String = row.get(2)?;
+                if recording.instrumental_override != Some(true)
+                    && !catalog::instrumental_label(&name)
+                {
+                    recording.singers.push(row.get(1)?);
+                }
             }
         }
         Ok(matches)
@@ -966,7 +1031,10 @@ impl CatalogMatches {
                     .iter()
                     .any(|id| recording.singers.contains(id));
                 if hints.orchestra.is_some_and(|id| id != recording.orchestra)
-                    || (hints.instrumental && !recording.singers.is_empty())
+                    || hints.instrumental_override.is_some_and(|instrumental| {
+                        instrumental
+                            != recording.instrumental_override.unwrap_or(recording.singers.is_empty())
+                    })
                     || (!hints.singers.is_empty() && !singer_matches)
                 {
                     continue;
@@ -999,21 +1067,21 @@ impl CatalogMatches {
         if let Some(candidates) = self.filenames.get(&name.key) {
             consider(&name.key, candidates, true, true);
         }
+        // A catalog filename can identify a recording. A title alone can also belong
+        // to an interpretation that the catalog does not list.
+        if hints.orchestra.is_none() {
+            return best;
+        }
         for title in titles {
             let key = catalog::key(title);
             if let Some(candidates) = self.titles.get(&key) {
                 consider(&key, candidates, true, false);
             }
         }
-        // Require the entire title when no orchestra is known. With an orchestra, allow
-        // extra text such as an artist, a recording year, or a track number in the filename.
+        // Allow extra text such as an artist, a recording year, or a track number.
         for title in name.phrases() {
             let exact = title == name.key || Some(title) == numbered_title.as_deref();
-            if let Some(candidates) = self
-                .titles
-                .get(title)
-                .filter(|_| exact || hints.orchestra.is_some())
-            {
+            if let Some(candidates) = self.titles.get(title) {
                 consider(title, candidates, exact, false);
             }
         }
@@ -1069,11 +1137,125 @@ pub(crate) mod tests {
         let root = temp.path();
         let path = root.join("instrumental").join("Piste 01.wav");
         let (_, classified, _) = credits.identify(&path, Some(root), &[&tags], false);
-        assert!(!classified.instrumental);
+        assert_eq!(classified.instrumental_override, None);
         assert!(!classified.singers.is_empty());
         let (_, classified, _) = credits.identify(&path, Some(root), &[], false);
-        assert!(classified.instrumental);
+        assert_eq!(classified.instrumental_override, Some(true));
         assert!(classified.singers.is_empty());
+    }
+
+    #[test]
+    fn guessing_repairs_orchestra_credits_without_attributing_titles_or_city_names() {
+        use lofty::tag::{ItemKey, Tag, TagExt, TagType};
+
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("catalog.sqlite");
+        fs::write(&database, catalog::SHIPPED_DATABASE).unwrap();
+        catalog::open(&database).unwrap();
+        let mut db = catalog::connect(&database).unwrap();
+        let orchestra = |name| {
+            db.query_row("SELECT id FROM orchestras WHERE name = ?1", [name], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        let otros = orchestra("Otros Aires");
+        let unknown = orchestra(UNKNOWN_ORCHESTRA);
+        let folder = temp.path().join("Tangos de Buenos Aires");
+        fs::create_dir_all(folder.join("La Típica Misteriosa")).unwrap();
+        let mut writer = TrackWriter::default();
+        let mut tracks = Vec::new();
+        let cases = [
+            (
+                "La Típica Misteriosa/Una grabación.mp3",
+                None,
+                None,
+                otros,
+                orchestra("Orquesta Típica Misteriosa Buenos Aires"),
+            ),
+            (
+                "Otra grabación.mp3",
+                Some("Donato Racciatti"),
+                Some("Otros Aires"),
+                otros,
+                orchestra("Donato RACCIATTI"),
+            ),
+            (
+                "Hugo Diaz - grabación.mp3",
+                None,
+                None,
+                otros,
+                orchestra("Hugo Díaz"),
+            ),
+            ("Todo Era Liebe.mp3", None, None, unknown, unknown),
+            (
+                "Compilación.mp3",
+                Some("Artista fuera del catálogo"),
+                Some("Otros Aires"),
+                unknown,
+                unknown,
+            ),
+            (
+                "Otro tango.mp3",
+                Some("Otros Aires"),
+                None,
+                unknown,
+                otros,
+            ),
+        ];
+        let tx = db.transaction().unwrap();
+        for (filename, artist, album_artist, before, expected) in cases {
+            let path = folder.join(filename);
+            fs::write(&path, include_bytes!("test_audio/tone.mp3")).unwrap();
+            if let Some(artist) = artist {
+                let mut tag = Tag::new(TagType::Id3v2);
+                tag.insert_text(ItemKey::TrackArtist, artist.into());
+                if let Some(album_artist) = album_artist {
+                    tag.insert_text(ItemKey::AlbumArtist, album_artist.into());
+                }
+                tag.save_to_path(&path, Default::default()).unwrap();
+                let tags = audio::track_tags(&path);
+                assert_eq!(tags.artist.as_deref(), Some(artist));
+                assert_eq!(tags.album_artist.as_deref(), album_artist);
+            }
+            let id = writer
+                .insert(
+                    &tx,
+                    path.to_str().unwrap(),
+                    path.file_stem().unwrap().to_str().unwrap(),
+                    TrackClassification {
+                        orchestra: Some(before),
+                        singers: Vec::new(),
+                        track_type: None,
+                        date: None,
+                        is_cortina: false,
+                        instrumental_override: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            tracks.push((id, filename, expected));
+        }
+        tx.commit().unwrap();
+        assert_eq!(
+            guess_track_metadata(&database, Some(temp.path())).unwrap(),
+            (4, 6)
+        );
+        for (id, filename, expected) in tracks {
+            let saved = db
+                .query_row(
+                    "SELECT t.primary_orchestra_id, o.orchestra_id FROM tracks t
+                     JOIN track_orchestras o ON o.track_id = t.id WHERE t.id = ?1",
+                    [id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .unwrap();
+            assert_eq!(saved, (expected, expected), "{filename}");
+        }
+        assert_eq!(
+            guess_track_metadata(&database, Some(temp.path())).unwrap(),
+            (0, 6)
+        );
     }
 
     pub(crate) fn write_click_track(mut wave: impl Write) {
@@ -1192,7 +1374,7 @@ pub(crate) mod tests {
                         track_type: Some(track_type),
                         date: date.map(str::to_owned),
                         is_cortina: false,
-                        instrumental: true,
+                        instrumental_override: Some(true),
                     },
                     None,
                 )

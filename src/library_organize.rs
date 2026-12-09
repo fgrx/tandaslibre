@@ -51,6 +51,7 @@ struct Track {
     artist: String,
     genre: String,
     singers: String,
+    instrumental: bool,
     date: Option<String>,
     bpm: Option<f64>,
     rating: Option<u8>,
@@ -68,30 +69,47 @@ fn plan(db: &Connection, root: &Path) -> Result<Plan> {
     if !root.is_dir() {
         return Err(format!("Not a directory: {}", root.display()).into());
     }
-    let mut statement = db.prepare(
+    let voice = if catalog::has_track_column(db, "instrumental_override")? {
+        "t.instrumental_override"
+    } else {
+        "NULL"
+    };
+    let mut statement = db.prepare(&format!(
         "SELECT t.id, t.file_path, coalesce(t.title, ''),
                 CASE WHEN t.is_cortina THEN coalesce(nullif(trim(t.artist), ''), o.name)
                      ELSE o.name END,
                 CASE WHEN t.is_cortina THEN coalesce(nullif(trim(t.genre), ''), m.name)
                      ELSE m.name END,
-                coalesce((SELECT group_concat(name, ' & ') FROM
+                 coalesce((SELECT group_concat(name, char(0)) FROM
                     (SELECT s.name FROM track_singers ts JOIN singers s ON s.id = ts.singer_id
                      WHERE ts.track_id = t.id ORDER BY s.name COLLATE NOCASE, s.id)), ''),
-                t.date, t.bpm, t.rating, t.comments, t.is_cortina, t.is_user_track
+                 t.date, t.bpm, t.rating, t.comments, t.is_cortina, t.is_user_track,
+                 {voice}
          FROM tracks t JOIN orchestras o ON o.id = t.primary_orchestra_id
          JOIN musical_types m ON m.id = t.musical_type_id
          WHERE trim(t.file_path) != ''
          ORDER BY t.added_at, t.id",
-    )?;
+    ))?;
     let tracks = statement
         .query_map([], |row| {
+            let names: String = row.get(5)?;
+            let mut singers = names
+                .split('\0')
+                .filter(|name| !name.trim().is_empty() && !catalog::instrumental_label(name))
+                .collect::<Vec<_>>()
+                .join(" & ");
+            let instrumental = row.get::<_, Option<bool>>(12)?.unwrap_or(singers.is_empty());
+            if instrumental {
+                singers.clear();
+            }
             Ok(Track {
                 id: row.get(0)?,
                 path: row.get(1)?,
                 title: row.get(2)?,
                 artist: row.get(3)?,
                 genre: row.get(4)?,
-                singers: row.get(5)?,
+                singers,
+                instrumental,
                 date: row.get(6)?,
                 bpm: row.get(7)?,
                 rating: row.get(8)?,
@@ -260,8 +278,10 @@ fn destination(root: &Path, track: &Track) -> (PathBuf, String) {
     if track.cortina {
         return (root.join("Cortinas"), format!("{artist} - {title}"));
     }
-    let singers = if track.singers.is_empty() {
+    let singers = if track.instrumental {
         "Instrumental".into()
+    } else if track.singers.is_empty() {
+        "Unknown singer".into()
     } else {
         component(&track.singers, 68)
     };
@@ -661,6 +681,7 @@ mod tests {
                         artist: "Artist".into(),
                         genre: "Tango".into(),
                         singers: String::new(),
+                        instrumental: true,
                         date: None,
                         bpm: None,
                         rating: None,

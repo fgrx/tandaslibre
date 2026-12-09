@@ -1,4 +1,6 @@
-# Discographies modernes du catalogue intégré
+# Discographies du catalogue intégré
+
+## Orchestres modernes
 
 1. Relever les albums, singles, compilations avec inédits et versions live officiellement publiées. Croiser la discographie de l’artiste ou du label avec les listes de pistes de Spotify, Apple Music ou Deezer, et chercher aussi dans les compilations. Les vidéos de danse ou de spectateurs ne sont pas des éditions discographiques.
 2. Garder une ligne par **enregistrement**, sur sa première parution. Comparer les ISRC quand ils sont disponibles ; sinon recouper les titres, durées, crédits et éditions. Une réédition à l’identique n’ajoute pas de ligne ; une autre prise ou un live publié peut en ajouter une, même si le titre est identique. Pour la date, retenir la meilleure précision documentée de la première sortie de cette édition (`AAAA`, `AAAA-MM` ou `AAAA-MM-JJ`).
@@ -16,7 +18,20 @@
 
 ## Extension aux autres orchestres modernes
 
-- Les manifestes couvrent les 50 autres orchestres déclarés dans le catalogue. Chaque piste renvoie à sa parution dans la colonne `note`, principalement via Apple Music ou la page Bandcamp de l’orchestre. Quand une autre source permet de confirmer ou de préciser la date, le répertoire ou les crédits, elle est liée à la même ligne. Des parutions physiques, en particulier les inédits de compilations, peuvent manquer.
+- Chaque piste renvoie à sa parution dans la colonne `note`, principalement via Apple Music ou la page Bandcamp de l’orchestre. Quand une autre source permet de confirmer ou de préciser la date, le répertoire ou les crédits, elle est liée à la même ligne. Des parutions physiques, en particulier les inédits de compilations, peuvent manquer.
 - Les concordances de titre avec le répertoire classique et les indications de forme servent au classement lorsque l’édition ne fournit pas le type par piste. Les homonymes douteux, les formes hors périmètre et les rééditions impossibles à distinguer restent en `review`. Le classement d’un album entier ne suffit pas pour classer un titre de fusion.
 - Les rééditions correspondantes ont été rapprochées par titre, durée et position quand la liste de pistes correspond. Les prises distinctes identifiables, dont les deux concerts de *Gotan Project Live*, sont séparées. La date est celle de la première parution repérée ; pour une réédition numérique dont la sortie d’origine a été vérifiée, la date d’origine prime.
 - Le champ `singers` est réservé aux voix identifiées sur la piste. Un crédit vocal général pour un album ne permet pas de renseigner tous ses enregistrements.
+
+## Conjunto Berretín
+
+- Orthographe retenue : [site officiel du groupe](https://www.conjuntoberretin.com/). *La Mariposa* est crédité à Tango Berretin sur [Bandcamp](https://tangoberretin.bandcamp.com/album/la-mariposa) et à Conjunto Berretin sur [Apple Music](https://music.apple.com/us/album/1789788716). Megan Yvonne et Megan Vorster désignent la même chanteuse.
+- Les dates de première parution numérique et les singles repris sur les albums ont été vérifiés dans le catalogue [Apple Music](https://music.apple.com/us/artist/conjunto-berretin/46728618). La prise live de *La Cumparsita* est celle du CD de *Tangamente* ; la piste numérique enchaîne cette version avec un remix. Les exemples d’*Argentine Tango Musicality* et les arrangements de fusion d’[*Exceso de Joda*](https://tangoberretin.bandcamp.com/album/exceso-de-joda-otros-ritmos) restent documentés dans le manifeste en `review`.
+
+## Orchestres classiques
+
+- Les orchestres sont déclarés dans `ADDITIONAL_CLASSIC_ORCHESTRAS` dans `src/reference_data.rs`. Les manifestes utilisent les mêmes IDs stables et le même import que les orchestres modernes. La date est celle de l’enregistrement ; la cellule reste vide si la date n’est pas connue. Les matrices et références de disque sont indiquées quand elles ont pu être identifiées.
+- **Rafael Canaro** : [El Recodo](https://www.el-recodo.com/music?O=Rafael+CANARO&lang=fr), complété par les matrices et catalogues de [BibleTango](https://www.bibletango.com/tangopersonnages/perso_disco/persodisco_c/canaro_rafael_disco/canaro_rafael_11_disco.htm). Les dates plus précises sont retenues quand une autre source les documente, par exemple le registre Columbia pour *Rien que nous deux*. Le catalogue Regal confirme le genre de *Oración* (vals).
+- **Juan Cambareri** : [tango.info](https://tango.info/performance/JuanaCamba), avec les éditions [CTA-421](https://tango.info/02480002004219) et [CTA-422](https://tango.info/02480002004226) notamment. Les différences mineures de durée d’une même prise ne justifient pas une seconde entrée.
+- **Miguel Villasboas** : [tango.info](https://tango.info/performance/MigueVilla), recoupé avec El Recodo pour des prises de 2001. Les « tango milonga » sont classés en Tango. L’orchestre reste classique, y compris pour ses enregistrements tardifs.
+- **Julio Pollero** : [tango.info](https://tango.info/performance/JulioFavaa) pour les dates et les voix, [DAHR](https://adp.library.ucsb.edu/index.php/mastertalent/detail/335609/Orquesta_Tpica_Julio_Pollero) pour les matrices Victor, et Héctor Palazzo pour les compléments et les quatre voix du *Tiburón*. Les titres crédités à d’autres orchestres, dont ceux où Pollero est seulement compositeur, sont écartés.

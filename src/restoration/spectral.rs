@@ -15,21 +15,23 @@ pub const RESONANCES: [f32; 6] = [2000., 2500., 3150., 4000., 5000., 6300.];
 /// outside the band too: a lone high note is insufficient evidence.
 pub fn resonance_scores(power: &[f32], bin_hz: f32) -> [f32; RESONANCES.len()] {
     let total = power.iter().sum::<f32>();
-    RESONANCES.map(|hz| {
-        let [a, b, c, d] =
-            [0.7071, 0.8909, 1.1225, 1.4142].map(|edge| (hz * edge / bin_hz).ceil() as usize);
-        if d > power.len() || a >= b || b >= c || c >= d {
-            return 0.0;
-        }
-        let middle = power[b..c].iter().sum::<f32>();
-        if middle < 0.06 * total || middle > 0.9 * total || total <= 1e-12 {
-            return 0.0;
-        }
-        let flank = (power[a..b].iter().sum::<f32>() / (b - a) as f32)
-            .max(power[c..d].iter().sum::<f32>() / (d - c) as f32);
-        let ratio = middle / ((c - b) as f32 * flank + total * 1e-10);
-        ((ratio.log10() - 0.48) / 0.72).clamp(0.0, 1.0)
-    })
+    RESONANCES.map(|hz| resonance_score(power, total, bin_hz, hz))
+}
+
+pub(super) fn resonance_score(power: &[f32], total: f32, bin_hz: f32, hz: f32) -> f32 {
+    let [a, b, c, d] =
+        [0.7071, 0.8909, 1.1225, 1.4142].map(|edge| (hz * edge / bin_hz).ceil() as usize);
+    if d > power.len() || a >= b || b >= c || c >= d {
+        return 0.0;
+    }
+    let middle = power[b..c].iter().sum::<f32>();
+    if middle < 0.06 * total || middle > 0.9 * total || total <= 1e-12 {
+        return 0.0;
+    }
+    let flank = (power[a..b].iter().sum::<f32>() / (b - a) as f32)
+        .max(power[c..d].iter().sum::<f32>() / (d - c) as f32);
+    let ratio = middle / ((c - b) as f32 * flank + total * 1e-10);
+    ((ratio.log10() - 0.48) / 0.72).clamp(0.0, 1.0)
 }
 
 struct Spectrum {

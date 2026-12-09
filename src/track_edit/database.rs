@@ -150,7 +150,7 @@ pub(super) fn fields(app: &App, form: &TrackForm) -> El {
                     let id = track.id;
                     let is_selected = Some(id) == form.database_selection;
                     let date = date(track, lang).to_owned();
-                    let details = format!("{} · {}", track.track_type, singers(track, lang));
+                    let details = format!("{} · {}", track.track_type, track.singer_credit(lang));
                     row()
                         .w_full()
                         .flex_wrap()
@@ -227,19 +227,6 @@ fn date(track: &Track, lang: Language) -> &str {
     }
 }
 
-fn singers(track: &Track, lang: Language) -> String {
-    if track.singers.is_empty() {
-        lang.tr(
-            "No singers listed",
-            "Aucun chanteur indiqué",
-            "Sin cantantes indicados",
-        )
-        .into()
-    } else {
-        track.singers.join(", ")
-    }
-}
-
 fn recording_fields(track: &Track, lang: Language, kit: &Kit) -> El {
     col().w_full().gap(8.0).children(
         [
@@ -261,8 +248,8 @@ fn recording_fields(track: &Track, lang: Language, kit: &Kit) -> El {
                 track.track_type.clone(),
             ),
             (
-                lang.tr("Singers", "Chanteurs", "Cantantes"),
-                singers(track, lang),
+                lang.tr("Voice", "Voix", "Voz"),
+                track.singer_credit(lang),
             ),
         ]
         .into_iter()
@@ -302,6 +289,7 @@ fn apply(app: &mut App, track_id: i64, recording_id: i64) {
     form.orchestra_draft = None;
     form.singers.selected.clone_from(&recording.singers);
     form.singers.draft = None;
+    form.instrumental_override = recording.singers.is_empty().then_some(recording.is_instrumental());
     form.database_selection = None;
     form.tab = SettingsTab::Information;
 }

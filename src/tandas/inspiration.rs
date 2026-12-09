@@ -1,12 +1,12 @@
 use super::{
-    add_to_draft, track_audio_button,
+    add_to_draft, track_preview_button,
     track_matching::{same_era, TrackFit, TrackProfile},
     track_text, track_title, TandaForm,
 };
 use crate::{
     appearance::IconButton,
     audio,
-    catalog::{self, Catalog, PlaybackMode, Track},
+    catalog::{self, Catalog, Track},
     library::UNKNOWN_ORCHESTRA,
     music_ui::{self, ADD_ICON},
     ui::{self, App},
@@ -108,12 +108,10 @@ impl Profile<'_> {
         let instrumental = candidate.is_instrumental();
         let vocals = references()
             .filter(|track| {
-                if instrumental {
-                    track.is_instrumental()
+                if instrumental || candidate.singers.is_empty() {
+                    track.is_instrumental() == instrumental && track.singers.is_empty()
                 } else {
-                    candidate.singers.iter().any(|singer| {
-                        !catalog::instrumental_label(singer) && track.singers.contains(singer)
-                    })
+                    candidate.singers.iter().any(|singer| track.singers.contains(singer))
                 }
             })
             .count();
@@ -273,12 +271,11 @@ pub(super) fn view(app: &App, form: &TandaForm) -> El {
                 .center_y()
                 .gap(6.0)
                 .child(track_text(app, kit, Some(track), false))
-                .child(track_audio_button(
+                .child(track_preview_button(
                     app,
                     kit,
                     id,
                     Some(track),
-                    PlaybackMode::Preview,
                     ControlSize::Regular,
                 ))
                 .child(
@@ -473,8 +470,8 @@ mod tests {
         assert!(runtime.find("tanda-inspiration-local-4").is_none());
         assert!(runtime.find("tanda-inspiration-local-9").is_none());
         assert!(runtime.find("tanda-inspiration-discovery-6").is_some());
-        assert_eq!(tandas::read(db, Some(10)).unwrap()[0].tracks, [1]);
-        click(&mut runtime, "tanda-save");
+        assert_eq!(tandas::read(db, Some(10)).unwrap()[0].tracks, [1, 4]);
+        click(&mut runtime, "tanda-cancel");
         assert_eq!(tandas::read(db, Some(10)).unwrap()[0].tracks, [1, 4]);
     }
 

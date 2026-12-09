@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     appearance::Role,
-    catalog::{instrumental_label, search_words, Catalog, Track},
+    catalog::{self, search_words, Catalog, Track},
     i18n::Language,
     library::UNKNOWN_ORCHESTRA,
     ui::{self, App},
@@ -33,6 +33,7 @@ enum GenerationMode {
 enum Voice<S> {
     Instrumental,
     Singer(S),
+    UnknownSinger,
 }
 
 pub(crate) struct GenerationForm {
@@ -89,6 +90,7 @@ impl GenerationForm {
                 let voice = match self.voice.as_ref()? {
                     Voice::Instrumental => Voice::Instrumental,
                     Voice::Singer(singer) => Voice::Singer(singer.as_str()),
+                    Voice::UnknownSinger => Voice::UnknownSinger,
                 };
                 Some(Source::Criteria(self.year().ok()?, voice))
             }
@@ -131,15 +133,17 @@ fn library_tracks(catalog: &Catalog) -> impl Iterator<Item = &Track> {
 }
 
 fn voices(track: &Track) -> impl Iterator<Item = Voice<&str>> {
-    track
-        .is_instrumental()
-        .then_some(Voice::Instrumental)
+    let uncredited = if track.is_instrumental() {
+        Some(Voice::Instrumental)
+    } else {
+        track.singers.is_empty().then_some(Voice::UnknownSinger)
+    };
+    uncredited
         .into_iter()
         .chain(
             track
                 .singers
                 .iter()
-                .filter(|singer| !instrumental_label(singer))
                 .map(|singer| Voice::Singer(singer.as_str())),
         )
 }
@@ -358,6 +362,7 @@ fn submit(app: &mut App, tracks: Vec<i64>) {
     }
     match TandaForm::new(&settings.db, tracks, None) {
         Ok(mut draft) => {
+            draft.folder = app.music.tanda_folders.selected_folder();
             draft.editor = Some(TandaEditor::default());
             draft.suggest_from_selection(catalog);
             close(app);
@@ -400,6 +405,7 @@ fn criteria_fields(
         .map(|voice| match voice {
             Voice::Instrumental => Voice::Instrumental,
             Voice::Singer(singer) => Voice::Singer(singer.to_owned()),
+            Voice::UnknownSinger => Voice::UnknownSinger,
         })
         .collect();
     let type_label = lang.tr("Type", "Type", "Tipo");
@@ -483,6 +489,7 @@ fn criteria_fields(
                         .tr("Instrumental", "Instrumental", "Instrumental")
                         .into(),
                     Voice::Singer(singer) => singer.clone(),
+                    Voice::UnknownSinger => catalog::unknown_singer(lang).into(),
                 })
                 .collect(),
             profiles
@@ -535,18 +542,7 @@ fn criteria_fields(
 }
 
 fn track_details(track: &Track, lang: Language) -> String {
-    let voice = if track.is_instrumental() {
-        lang.tr("Instrumental", "Instrumental", "Instrumental")
-            .to_owned()
-    } else {
-        track
-            .singers
-            .iter()
-            .filter(|singer| !instrumental_label(singer))
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    let voice = track.singer_credit(lang);
     let mut details = format!("{} · {} · {voice}", track.primary, track.track_type);
     if let Some(year) = track.year {
         details.push_str(&format!(" · {year}"));
@@ -1091,6 +1087,7 @@ mod tests {
             track.year = Some(year);
             track.bpm = bpm;
             track.singers = singer.into_iter().map(str::to_owned).collect();
+            track.instrumental = singer.is_none();
         }
         let selection = |count, source| {
             generate(tracks.iter().collect(), 1, count, source, 0)

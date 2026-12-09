@@ -13,6 +13,7 @@ use rodio::{
     mixer::Mixer,
     Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source,
 };
+use rune::Tx;
 use std::{
     error::Error,
     fs::{self, File},
@@ -29,11 +30,13 @@ use std::{
 use std::time::Instant;
 use walkdir::WalkDir;
 
+mod normalization;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod output_volume;
 mod tempo;
 mod waveform;
 
+pub(crate) use normalization::{Analysis as LoudnessAnalysis, VolumeNormalization};
 pub(crate) use tempo::{analyze as analyze_tempo, Style as TempoStyle, Tempo};
 pub(crate) use waveform::{Waveform, WaveformWindow};
 
@@ -295,10 +298,6 @@ impl CreditName {
                     title.is_none_or(|title| range.end <= title.start || range.start >= title.end)
                 })
         }) || (!self.short.is_empty() && aliases.contains(&self.short))
-    }
-
-    pub fn surname_in(&self, source: &Name) -> bool {
-        !self.short.is_empty() && source.occurrences(&self.short).next().is_some()
     }
 
     pub(crate) fn similar_phrase(&self, phrase: &str) -> bool {
@@ -673,6 +672,8 @@ pub struct Playback {
     equalizer: Option<Equalizer>,
     output_volume: f32,
     track_gain_db: i8,
+    normalization_gain: Option<f32>,
+    pending_normalization: Option<(LoudnessAnalysis, bool)>,
     pub(crate) using_preview_output_fallback: bool,
 }
 
@@ -727,6 +728,56 @@ fn resolve_device(
 }
 
 impl Playback {
+    pub(crate) fn clear_playing(&mut self) {
+        self.playing = None;
+        self.pending_normalization = None;
+    }
+
+    pub(crate) fn is_normalizing(&self) -> bool {
+        self.pending_normalization.is_some()
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.pending_normalization.as_ref().map_or_else(
+            || {
+                self.playing
+                    .as_ref()
+                    .is_some_and(|playing| playing.player.is_paused())
+            },
+            |(_, paused)| *paused,
+        )
+    }
+
+    pub(crate) fn set_paused(&mut self, paused: bool) {
+        if let Some((_, requested_pause)) = &mut self.pending_normalization {
+            *requested_pause = paused;
+        } else if let Some(playing) = &self.playing {
+            if paused {
+                playing.player.pause();
+            } else {
+                playing.player.play();
+            }
+        }
+    }
+
+    pub(crate) fn poll_normalization(&mut self, tx: &mut Tx) -> bool {
+        let Some((analysis, paused)) = &self.pending_normalization else {
+            return false;
+        };
+        let Some(gain) = analysis.gain() else {
+            tx.wake_after(Duration::from_millis(25));
+            return false;
+        };
+        let paused = *paused;
+        self.pending_normalization = None;
+        self.normalization_gain = Some(gain);
+        self.apply_volume();
+        if !self.output_failed() {
+            self.set_paused(paused);
+        }
+        true
+    }
+
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn maintain_output_volume(
         &mut self,
@@ -770,7 +821,9 @@ impl Playback {
     }
 
     fn effective_volume(&self) -> f32 {
-        self.output_volume * 10.0_f32.powf(f32::from(self.track_gain_db) / 20.0)
+        self.output_volume
+            * self.normalization_gain.unwrap_or(1.0)
+            * 10.0_f32.powf(f32::from(self.track_gain_db) / 20.0)
     }
 
     pub(crate) fn set_track_equalizer(&self, gains: [i8; 3]) {
@@ -822,6 +875,7 @@ impl Playback {
         mode: PlaybackMode,
         range: Option<Range<Duration>>,
         playback: crate::catalog::TrackPlayback,
+        normalization: VolumeNormalization,
     ) -> Result<(), Box<dyn Error>> {
         let speed = playback.audio.speed;
         let component = match mode {
@@ -829,6 +883,8 @@ impl Playback {
             PlaybackMode::Broadcast => "audio.broadcast",
         };
         let lang = settings.language();
+        let mut analysis = None;
+        let range_for_analysis = range.clone();
         let PlaybackSource {
             decoder,
             duration,
@@ -872,20 +928,23 @@ impl Playback {
         );
         self.output_volume = f32::from(settings.audio_volume(mode)) / 100.0;
         self.track_gain_db = playback.audio.gain_db;
+        normalization.prepare(&mut analysis, &path, playback, range_for_analysis);
+        self.normalization_gain = analysis.as_ref().and_then(LoudnessAnalysis::gain);
+        self.pending_normalization = analysis
+            .filter(|_| self.normalization_gain.is_none())
+            .map(|analysis| (analysis, false));
         player.set_volume(self.effective_volume());
-        self.playing
-            .insert(Playing {
-                title,
-                path,
-                player,
-                duration,
-                speed,
-                initial_position: start,
-                start,
-                range,
-            })
-            .player
-            .play();
+        self.playing = Some(Playing {
+            title,
+            path,
+            player,
+            duration,
+            speed,
+            initial_position: start,
+            start,
+            range,
+        });
+        self.set_paused(false);
         Ok(())
     }
 }
@@ -908,6 +967,22 @@ impl PlaybackSource {
         let decoder = open_decoder(path)?;
         let file_duration = decoder_duration(path, &decoder);
         validate_playback_times(start_ms, end_ms, file_duration, lang)?;
+        let (absolute_start, range) = Self::bounds(start_ms, end_ms, range);
+        let offset = range.as_ref().map_or(Duration::ZERO, |range| range.start);
+        let trimmed_duration = range.as_ref().map(|range| range.end - range.start);
+        Ok(Self {
+            decoder: seek_decoder(decoder, path, absolute_start)?,
+            duration: trimmed_duration.or(file_duration),
+            range,
+            start: absolute_start - offset,
+        })
+    }
+
+    fn bounds(
+        start_ms: u32,
+        end_ms: Option<u32>,
+        range: Option<Range<Duration>>,
+    ) -> (Duration, Option<Range<Duration>>) {
         let cue = Duration::from_millis(u64::from(start_ms));
         // Honor an explicit cue even if silence trimming would remove it.
         let range = range.filter(|range| cue.is_zero() || range.contains(&cue));
@@ -921,14 +996,7 @@ impl PlaybackSource {
             range
         };
         let offset = range.as_ref().map_or(Duration::ZERO, |range| range.start);
-        let start = cue.saturating_sub(offset);
-        let trimmed_duration = range.as_ref().map(|range| range.end - range.start);
-        Ok(Self {
-            decoder: seek_decoder(decoder, path, offset + start)?,
-            duration: trimmed_duration.or(file_duration),
-            range,
-            start,
-        })
+        (cue.max(offset), range)
     }
 }
 
@@ -1407,8 +1475,8 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(0.3);
         assert!(runtime.find("preview-volume").is_none());
-        assert!(runtime.find("broadcast-eq-button").is_none());
-        let (x, y) = runtime.find("settings").unwrap();
+        assert!(runtime.find("broadcast-bass").is_none());
+        let (x, y) = runtime.find("broadcast-eq-button").unwrap();
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(0.3);
@@ -1431,10 +1499,23 @@ mod tests {
             settings.audio_volume(PlaybackMode::Broadcast),
             broadcast_volume
         );
+
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.3);
+        assert!(runtime.find("broadcast-bass").is_none());
+        let (x, y) = runtime.find("settings").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.3);
+        assert!(runtime.state.catalog.as_ref().unwrap().1.normalize_playback());
+        assert!(runtime.accessibility_action("normalize-playback", Action::Click, None));
+        runtime.frame(0.3);
+        assert!(!catalog::open(&db_path).unwrap().1.normalize_playback());
     }
 
     #[test]
-    fn preview_menu_adds_the_playing_version_to_a_playlist() {
+    fn preview_menu_adds_the_playing_version_to_a_playlist_and_tanda() {
         use crate::{audio_ui::PreviewTrack, ui};
         use rune::Env;
 
@@ -1443,13 +1524,17 @@ mod tests {
         fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
         let db = catalog::connect(&db_path).unwrap();
         db.execute_batch(
-            "UPDATE tracks SET title = 'Test preview', is_local = 1 WHERE id IN (1, 2, 3);
+            "BEGIN;
+             UPDATE tracks SET title = 'Test preview', is_local = 1 WHERE id IN (1, 2, 3);
              UPDATE tracks SET is_user_track = 1, file_path = '/music/first.wav' WHERE id = 2;
-             UPDATE tracks SET is_user_track = 1, file_path = '/music/second.wav' WHERE id = 3;
+             UPDATE tracks SET is_user_track = 1, is_cortina = 0, file_path = '/music/second.wav' WHERE id = 3;
              INSERT INTO playlists (id, name) VALUES
                  (10, 'Preview playlist'), (11, 'Same version'), (12, 'Other version');
              INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES
-                 (11, 3, 1), (12, 2, 1);",
+                 (11, 3, 1), (12, 2, 1);
+             INSERT INTO tandas (id, title, musical_type_id) VALUES (10, 'Preview tanda', 1);
+             INSERT INTO tanda_tracks (tanda_id, track_id, position) VALUES (10, 2, 1);
+             COMMIT;",
         )
         .unwrap();
 
@@ -1530,9 +1615,24 @@ mod tests {
 
         click(&mut runtime, "t-broadcast");
         click(&mut runtime, "preview-track-actions-trigger");
+        let (_, tanda_y) = runtime.find("music-menu-add-tanda").unwrap();
+        let (_, playlist_y) = runtime.find("music-menu-add-existing").unwrap();
+        assert!(tanda_y < playlist_y);
         assert!(runtime.find("music-menu-reveal").is_some());
         assert!(runtime.find("music-menu-delete-track").is_none());
-        click(&mut runtime, "preview-track-actions-trigger");
+        click(&mut runtime, "music-menu-add-tanda");
+        click(&mut runtime, "tanda-add-choice-10");
+        click(&mut runtime, "tanda-add-submit");
+        let (_, settings) = runtime.state.catalog.as_ref().unwrap();
+        let added_track: i64 = settings
+            .db
+            .query_row(
+                "SELECT track_id FROM tanda_tracks WHERE tanda_id = 10 AND position = 2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(added_track, 3);
         click(&mut runtime, "t-music");
         click(&mut runtime, "close-player");
         assert_eq!(weight(&runtime, "Same version"), normal_weight);
@@ -1628,9 +1728,10 @@ mod tests {
                  UPDATE tracks SET title = 'First in playlist' WHERE id = 2;
                  UPDATE tracks SET title = 'Second in playlist' WHERE id = 1;
                  UPDATE tracks SET title = 'Cortina in playlist', is_cortina = 1 WHERE id = 3;
-                 INSERT INTO playlists (id, name) VALUES (21, 'Preview test');
+                 INSERT INTO playlists (id, name, icon)
+                 VALUES (21, 'Preview test', 'headphones'), (22, 'Other playlist', NULL);
                  INSERT INTO playlist_tracks (rowid, playlist_id, position, track_id)
-                 VALUES (41, 21, 1, 2), (43, 21, 2, 3), (42, 21, 3, 1);",
+                 VALUES (41, 21, 1, 2), (43, 21, 2, 3), (42, 21, 3, 1), (44, 22, 1, 1);",
             )
             .unwrap();
         let mut runtime = rune::App::new(ui::spec())
@@ -1731,14 +1832,25 @@ mod tests {
         click(&mut runtime, "preview-next");
         assert!(has_notice(&runtime, "Second in playlist"));
 
+        let frame = "music-playlist-track-42/track-preview-frame";
+        assert!(runtime.find(frame).is_none());
         let _source = simulate_playback(&mut runtime, 1, 42, "Second in playlist");
+        assert!(has_button_label(&runtime, "In preview"));
+        assert!(runtime.find(frame).is_some());
+        let playlist_button = "music-playlist-root-21/select-playlist";
+        assert!(runtime.find(&format!("{playlist_button}/icon")).is_some());
+        assert!(runtime.find(&format!("{playlist_button}/playlist-preview-indicator")).is_some());
         assert!(!disabled(&runtime, "Previous track"));
         assert!(disabled(&runtime, "Next track"));
+        click(&mut runtime, "music-playlist-root-22/select-playlist");
+        assert!(runtime.find("music-playlist-track-44/track-preview-frame").is_some());
+        click(&mut runtime, "music-playlist-root-21/select-playlist");
         click(&mut runtime, "music-playlist-track-42/preview_output");
         assert!(has_button_label(&runtime, "Resume"));
         click(&mut runtime, "transport");
         assert!(has_button_label(&runtime, "Pause preview"));
         click(&mut runtime, "preview-previous");
+        assert!(!has_button_label(&runtime, "In preview"));
         assert!(has_notice(&runtime, "Cortina in playlist"));
 
         click(&mut runtime, "audio-notice-dialog/header/close");

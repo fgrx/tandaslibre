@@ -46,7 +46,7 @@ pub(super) fn write(path: &Path, track: &Track, rating: Option<u8>) -> Result<()
 
     // Mixxx has no singer column. Its Grouping field reads TIT1/GRP1, GROUPING or ©grp.
     if !track.cortina {
-        let singers = if track.singers.is_empty() {
+        let singers = if track.instrumental {
             "Instrumental"
         } else {
             &track.singers

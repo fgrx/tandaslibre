@@ -1,9 +1,11 @@
 use crate::{
     audio_ui::{
-        broadcast_slider_kit, timestamp, volume_control, waveform, PreviewSource,
-        PreviewTrack, NEXT_ICON, PAUSE_ICON, PLAY_ICON, PREVIOUS_ICON,
+        broadcast_equalizer_button, broadcast_slider_kit, timestamp, volume_control, waveform,
+        PreviewSource, PreviewTrack, NEXT_ICON, PAUSE_ICON, PLAY_ICON, PREVIOUS_ICON,
     },
-    broadcast::{graph_tandas, Edit, Entry, QueueDrag, Removal, Transport, MAX_SECONDS},
+    broadcast::{
+        graph_tandas, Edit, Entry, PlaylistPicker, QueueDrag, Removal, Transport, MAX_SECONDS,
+    },
     catalog::{self, PlaybackMode},
     music_ui,
     playlist_import::{self, PastOrchestras, PastSet, PastTrack},
@@ -102,15 +104,15 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
             &matches,
         )
     };
-    if !queue.pending_tandas.is_empty() {
-        graph::save_dialog(app, layers);
+    if let Some(picker) = &queue.playlist_picker {
+        load_playlist_dialog(app, picker, layers);
     }
     let content = if queue.entries.is_empty() {
         col().w_full().child(ui::copy(
             lang.tr(
-                "Use Add to Broadcast in Tangos or Discover to add tracks.",
-                "Utilisez Ajouter à la diffusion dans Tangos ou Découverte pour ajouter des morceaux.",
-                "Usa Añadir a la difusión en Tangos o Descubrir para añadir temas.",
+                "Load a playlist or use Add to Broadcast in Tangos or Discover.",
+                "Chargez une playlist ou utilisez Ajouter à la diffusion dans Tangos ou Découverte.",
+                "Carga una lista o usa Añadir a la difusión en Tangos o Descubrir.",
             ),
             kit,
         ))
@@ -148,7 +150,7 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
                 .min_w(0.0)
                 .min_h(0.0)
                 .gap(10.0)
-                .child(player(app, cx))
+                .child(player(app, cx, layers))
                 .children(
                     queue
                         .error
@@ -172,6 +174,11 @@ fn sidebar(app: &App) -> El {
     let close_icon = kit.glyph.close;
     let view_icon = kit.glyph.eye;
     let view_label = lang.tr("View playlist", "Voir la playlist", "Ver la lista");
+    let can_load = matches!(queue.transport, Transport::Idle);
+    let has_playlists = app
+        .music
+        .playlists()
+        .any(|playlist| !playlist.tracks.is_empty());
     let entries = history.sets.iter().enumerate().map(|(index, (path, set))| {
         let help = path.display().to_string();
         let path = path.clone();
@@ -255,7 +262,37 @@ fn sidebar(app: &App) -> El {
                     )
                     .key("broadcast-graph-view"),
                 )
-                .children(queue.graph_view.then(|| graph::save_controls(app, &button_kit)))
+                .child(
+                    Button::new(load_playlist_label(app))
+                        .icon(&music_ui::IMPORT_ICON)
+                        .help(if !can_load {
+                            lang.tr(
+                                "Stop playback before loading a playlist",
+                                "Arrêtez la lecture pour charger une playlist",
+                                "Detén la reproducción para cargar una lista",
+                            )
+                        } else if !has_playlists {
+                            lang.tr(
+                                "No playlists with tracks in the library",
+                                "Aucune playlist avec des morceaux dans la bibliothèque",
+                                "No hay listas con temas en la biblioteca",
+                            )
+                        } else {
+                            lang.tr(
+                                "Load a library playlist as a full set",
+                                "Charger une playlist de la bibliothèque comme bal complet",
+                                "Cargar una lista de la biblioteca como sesión completa",
+                            )
+                        })
+                        .disabled(!can_load || !has_playlists)
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|app: &mut App| {
+                            app.audio.broadcast.playlist_picker = Some(PlaylistPicker::default());
+                        })
+                        .build(&button_kit)
+                        .w_full()
+                        .key("broadcast-load-playlist"),
+                )
                 .child(music_ui::save_broadcast_button(app, &button_kit).w_full())
                 .child(music_ui::export_broadcast_button(app, &button_kit).w_full())
                 .child(
@@ -404,6 +441,139 @@ fn sidebar(app: &App) -> El {
         .child(kit.scroll_bar(viewport).grow(1.0).min_h(0.0))
 }
 
+fn load_playlist_label(app: &App) -> &'static str {
+    app.language()
+        .tr("Load a playlist", "Charger une playlist", "Cargar una lista")
+}
+
+fn load_playlist_dialog(app: &App, picker: &PlaylistPicker, layers: &mut Vec<El>) {
+    let lang = app.language();
+    let kit = &app.dialog_kit();
+    let playlists: Vec<_> = app
+        .music
+        .playlists()
+        .filter(|playlist| !playlist.tracks.is_empty())
+        .collect();
+    let selected = playlists.iter().position(|p| Some(p.id) == picker.selected);
+    let ids: Vec<_> = playlists.iter().map(|p| p.id).collect();
+    let label = lang.tr("Playlist", "Playlist", "Lista");
+    let mut popup_layers = Vec::new();
+    let select = ui::search_select(
+        app,
+        "broadcast-playlist-choice",
+        label,
+        playlists
+            .iter()
+            .map(|playlist| {
+                let count = playlist.tracks.len();
+                format!(
+                    "{} · {count} {}",
+                    playlist.name,
+                    ui::recording_unit(lang, count)
+                )
+            })
+            .collect(),
+        selected,
+        lang.tr("Choose a playlist", "Choisir une playlist", "Elegir una lista"),
+        move |app, index| {
+            if let Some(picker) = &mut app.audio.broadcast.playlist_picker {
+                picker.selected = ids.get(index).copied();
+                picker.error = None;
+            }
+        },
+    )
+    .fill()
+    .build(kit, &mut popup_layers);
+    let replacing = !app.audio.broadcast.entries.is_empty();
+    let close = |app: &mut App| {
+        app.open_select = None;
+        app.audio.broadcast.playlist_picker = None;
+    };
+    Dialog::new("broadcast-playlist-picker", load_playlist_label(app))
+        .open(true)
+        .width(440.0)
+        .fit()
+        .description(if replacing {
+            lang.tr(
+                "The selected playlist will replace the current Broadcast queue.",
+                "La playlist choisie remplacera la file de diffusion actuelle.",
+                "La lista elegida sustituirá la cola de difusión actual.",
+            )
+        } else {
+            lang.tr(
+                "Choose a playlist from your library to prepare a full set.",
+                "Choisissez une playlist de la bibliothèque pour préparer un bal complet.",
+                "Elige una lista de tu biblioteca para preparar una sesión completa.",
+            )
+        })
+        .close_label(lang.close())
+        .on_close(close)
+        .child(
+            col()
+                .padding(12.0)
+                .gap(12.0)
+                .child(select)
+                .children(
+                    picker
+                        .error
+                        .as_ref()
+                        .map(|error| ui::copy(error, kit).color(kit.c.danger.fg)),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .justify_end()
+                        .child(ui::action(lang.cancel()).on_press(close).build(kit))
+                        .child(
+                            ui::action(if replacing {
+                                lang.tr("Replace queue", "Remplacer la file", "Sustituir la cola")
+                            } else {
+                                lang.tr("Load", "Charger", "Cargar")
+                            })
+                            .variant(if replacing {
+                                ButtonVariant::Danger
+                            } else {
+                                ButtonVariant::Submit
+                            })
+                            .disabled(selected.is_none())
+                            .on_press_tx(load_playlist)
+                            .build(kit)
+                            .key("broadcast-confirm-load-playlist"),
+                        ),
+                ),
+        )
+        .build(kit, layers);
+    layers.extend(popup_layers);
+}
+
+fn load_playlist(app: &mut App, tx: &mut Tx) {
+    let lang = app.language();
+    let queue = &mut app.audio.broadcast;
+    let Some(playlist) = queue
+        .playlist_picker
+        .as_ref()
+        .and_then(|picker| picker.selected)
+    else {
+        return;
+    };
+    let Ok((_, settings)) = &mut app.catalog else {
+        return;
+    };
+    match queue.load_playlist(settings, playlist) {
+        Ok(()) => {
+            app.open_select = None;
+            app.audio.clear_broadcast_preview();
+            tx.scroll_to_instant(LIST, 0.0, 0.0);
+            app.notify(lang.tr("Playlist loaded", "Playlist chargée", "Lista cargada"));
+        }
+        Err(error) => {
+            if let Some(picker) = &mut queue.playlist_picker {
+                picker.error = Some(error.to_string());
+            }
+        }
+    }
+}
+
 fn history_dialog(app: &App, set: &PastSet, layers: &mut Vec<El>) {
     let kit = &app.dialog_kit();
     let lang = app.language();
@@ -524,7 +694,7 @@ fn pick_history(app: &mut App, tx: &mut Tx) {
     );
 }
 
-fn player(app: &App, cx: &Cx<App>) -> El {
+fn player(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     let queue = &app.audio.broadcast;
     let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
@@ -551,6 +721,9 @@ fn player(app: &App, cx: &Cx<App>) -> El {
     };
     let status = match queue.transport {
         _ if queue.is_paused() => lang.tr("Paused", "En pause", "En pausa"),
+        Transport::Playing { .. } if queue.playback.is_normalizing() => {
+            lang.tr("Analyzing volume", "Analyse du volume", "Analizando volumen")
+        }
         Transport::Playing { fade: Some(_), .. } => {
             lang.tr("Fading out", "Fondu en cours", "Fundido en curso")
         }
@@ -584,6 +757,14 @@ fn player(app: &App, cx: &Cx<App>) -> El {
                 .center_y()
                 .gap(10.0)
                 .child(icon(&BROADCAST_TAB_ICON, 20.0).color(kit.c.text_accent))
+                .children(current.and_then(|entry| {
+                    track_button(
+                        app,
+                        entry.track,
+                        "broadcast-player-track-audio",
+                        ControlSize::Regular,
+                    )
+                }))
                 .child(
                     col()
                         .grow(1.0)
@@ -601,15 +782,7 @@ fn player(app: &App, cx: &Cx<App>) -> El {
                                 .color(kit.c.text_muted)
                                 .truncate()
                         })),
-                )
-                .children(current.and_then(|entry| {
-                    track_button(
-                        app,
-                        entry.track,
-                        "broadcast-player-track-audio",
-                        ControlSize::Regular,
-                    )
-                })),
+                ),
         );
     if let (Some(id), Some(playing)) = (queue.current(), playing) {
         let position = queue.scrub_position.unwrap_or_else(|| playing.position());
@@ -671,21 +844,26 @@ fn player(app: &App, cx: &Cx<App>) -> El {
     } else {
         body = body.child(broadcast_waveform(app, None));
     }
-    let volume = volume_control(app, PlaybackMode::Broadcast);
+    let output_controls = row()
+        .center_y()
+        .gap(8.0)
+        .child(volume_control(app, PlaybackMode::Broadcast))
+        .child(broadcast_equalizer_button(app, layers));
     // Reserve room for both groups even when the player's artwork is visible.
-    let toolbar = if width >= 520.0 {
+    let toolbar = if body_width >= 460.0 {
         row()
             .w_full()
             .center_y()
             .gap(12.0)
-            .child(controls(app).w(0.0).grow(1.0))
-            .child(volume)
+            .justify_between()
+            .child(controls(app))
+            .child(output_controls)
     } else {
         col()
             .w_full()
             .gap(3.0)
             .child(controls(app))
-            .child(row().w_full().justify_center().child(volume))
+            .child(row().w_full().justify_end().child(output_controls))
     };
     row()
         .key(PLAYER_ROW)
@@ -789,8 +967,6 @@ fn controls(app: &App) -> El {
     };
     row()
         .key(TRANSPORT_CONTROLS)
-        .w_full()
-        .justify_center()
         .gap(8.0)
         .child(
             IconButton::new(&PREVIOUS_ICON)
@@ -1413,6 +1589,102 @@ mod tests {
     };
 
     #[test]
+    fn loading_a_library_playlist_replaces_the_broadcast_queue_after_confirmation() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("broadcast.sqlite");
+        fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
+        let (_, settings) = catalog::open(&db_path).unwrap();
+        let db = &settings.db;
+        let playlist: i64 = db
+            .query_row(
+                "INSERT INTO playlists (name) VALUES ('Bal de test') RETURNING id",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "INSERT INTO playlist_tracks
+                 (playlist_id, position, track_id, is_cortina, broadcast_tanda_start, broadcast_played)
+             VALUES (?1, 3, 1, 0, 0, 1), (?1, 1, 1, 0, 1, 0), (?1, 2, 2, 1, 0, 0)",
+            [playlist],
+        )
+        .unwrap();
+        db.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id =
+                 (SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO playlist_tracks (playlist_id, position, track_id, is_system, broadcast_played)
+             SELECT id, 1, 3, 1, 1 FROM playlists WHERE name = 'broadcast' AND is_system = 1",
+            [],
+        )
+        .unwrap();
+
+        let app_path = db_path.clone();
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&app_path)))
+            .headless_runtime((640.0, 600.0), Env::default());
+        runtime.frame(0.0);
+        let click = |runtime: &mut Runtime<App>, key: &str| {
+            let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.3);
+        };
+        click(&mut runtime, "t-broadcast");
+        click(&mut runtime, "broadcast-load-playlist");
+        click(&mut runtime, "broadcast-playlist-choice-value-trigger");
+        runtime.key(KeyEvent {
+            key: Key::Text("Bal de test".into()),
+            mods: Mods::default(),
+        });
+        runtime.frame(0.3);
+        let option = runtime
+            .elements()
+            .into_iter()
+            .find_map(|el| el.key.filter(|key| key.starts_with("broadcast-playlist-choice-option-")))
+            .unwrap();
+        click(&mut runtime, &option);
+        assert_eq!(runtime.state.audio.broadcast.entries[0].track, 3);
+        click(&mut runtime, "broadcast-confirm-load-playlist");
+
+        let queue = &runtime.state.audio.broadcast;
+        assert!(queue.playlist_picker.is_none());
+        assert!(matches!(queue.transport, Transport::Idle));
+        let summarize = |entries: &[Entry]| {
+            entries
+                .iter()
+                .map(|entry| (entry.track, entry.cortina, entry.played))
+                .collect::<Vec<_>>()
+        };
+        let expected = vec![(1, false, false), (2, true, false), (1, false, false)];
+        assert_eq!(summarize(&queue.entries), expected);
+        assert_eq!(
+            summarize(&crate::broadcast::read_entries(db).unwrap()),
+            expected
+        );
+        assert!(
+            db.query_row(
+                "SELECT broadcast_tanda_start FROM playlist_tracks WHERE rowid = ?1",
+                [queue.entries[0].id],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM playlist_tracks WHERE playlist_id = ?1",
+                [playlist],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            3,
+        );
+    }
+
+    #[test]
     fn broadcast_player_with_artwork_leaves_room_for_the_queue() {
         let directory = tempfile::tempdir().unwrap();
         let audio_file = directory.path().join("track.flac");
@@ -1448,6 +1720,21 @@ mod tests {
             assert!((artwork_width - PLAYER_ARTWORK_WIDTH).abs() <= 1.0);
             assert!((artwork_top - player_top).abs() <= 1.0);
             assert!((artwork_height - player_height).abs() <= 1.0);
+            let ([player_x, _, player_width, _], _) = runtime.presented(PLAYER).unwrap();
+            let ([controls_x, controls_y, controls_width, _], _) =
+                runtime.presented(TRANSPORT_CONTROLS).unwrap();
+            let ([volume_x, _, volume_width, _], _) = runtime.presented("broadcast-volume").unwrap();
+            let ([eq_x, eq_y, eq_width, _], _) = runtime.presented("broadcast-eq-button").unwrap();
+            assert!((controls_x - (player_x + PLAYER_HORIZONTAL_INSET)).abs() <= 1.0);
+            assert!(volume_x + volume_width <= eq_x);
+            let player_right = player_x + player_width - PLAYER_HORIZONTAL_INSET;
+            assert!((eq_x + eq_width - player_right).abs() <= 1.0);
+            if size.0 > 640.0 {
+                assert!((controls_y - eq_y).abs() <= 1.0);
+                assert!(controls_x + controls_width < volume_x);
+            } else {
+                assert!(controls_y < eq_y);
+            }
             let ([_, _, _, queue_height], _) = runtime.presented(LIST).unwrap();
             assert!(player_height <= 128.0, "player height: {player_height}");
             assert!(queue_height > player_height, "queue height: {queue_height}");
@@ -1620,18 +1907,7 @@ mod tests {
             std::path::Path::new(path).file_stem().unwrap().to_str().unwrap()
         }).eq(["1", "1", "2", "3", "3"]));
 
-        click(&mut rt, "broadcast-save-all-tandas");
-        assert_eq!(rt.state.audio.broadcast.pending_tandas.len(), 3);
-        assert_eq!(tanda_count(&rt.state), baseline + 1);
-        click(&mut rt, "broadcast-confirm-save-tandas");
-        assert_eq!(tanda_count(&rt.state), baseline + 3);
-        assert_eq!(
-            rt.state.audio.broadcast.tanda_notice.as_deref(),
-            Some("Enregistrées : 2 · Doublons ignorés : 1")
-        );
-        click(&mut rt, "broadcast-save-all-tandas");
-        click(&mut rt, "broadcast-confirm-save-tandas");
-        assert_eq!(tanda_count(&rt.state), baseline + 3);
+        assert!(rt.find("broadcast-save-all-tandas").is_none());
 
         click(
             &mut rt,
@@ -1645,7 +1921,7 @@ mod tests {
         click(&mut rt, &format!("{final_tanda}/broadcast-collapse-tanda"));
         click(&mut rt, &format!("{final_tanda}/broadcast-save-tanda"));
         click(&mut rt, "tanda-create");
-        assert_eq!(tanda_count(&rt.state), baseline + 4);
+        assert_eq!(tanda_count(&rt.state), baseline + 2);
 
         click(&mut rt, &format!("{final_tanda}/broadcast-remove-tanda"));
         assert!(rt.state.audio.broadcast.pending_removal == Some(Removal::Tanda(ids[11])));
@@ -1655,7 +1931,7 @@ mod tests {
             rt.state.audio.broadcast.entries.iter().map(|entry| entry.id).collect::<HashSet<_>>(),
             ids[..11].iter().copied().collect(),
         );
-        assert_eq!(tanda_count(&rt.state), baseline + 4);
+        assert_eq!(tanda_count(&rt.state), baseline + 2);
         let reopened = App::new(catalog::open(&path));
         assert!(reopened.audio.broadcast.graph_view);
         assert_eq!(reopened.audio.broadcast.entries.len(), 11);
@@ -1717,7 +1993,7 @@ mod tests {
             )
             .unwrap();
         assert!(!was_last_played);
-        assert_eq!(tanda_count(&rt.state), baseline + 4);
+        assert_eq!(tanda_count(&rt.state), baseline + 2);
     }
 
     fn tanda_count(app: &App) -> i64 {

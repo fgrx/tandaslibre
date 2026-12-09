@@ -120,12 +120,17 @@ struct TrackRow {
     tagged_bpm: Option<f64>,
     bpm: TextEdit,
     detected_type: Option<usize>,
-    instrumental: bool,
+    instrumental_override: Option<bool>,
     selected: bool,
     existing: Option<ExistingTrack>,
 }
 
 impl TrackRow {
+    fn is_instrumental(&self) -> bool {
+        self.instrumental_override
+            .unwrap_or_else(|| self.singers().next().is_none())
+    }
+
     fn can_import(&self, destination: Destination) -> bool {
         self.existing
             .is_none_or(|track| destination.accepts_existing(track))
@@ -777,6 +782,9 @@ impl Review {
             .map(|values| {
                 values
                     .into_iter()
+                    .filter(|(_, name)| {
+                        field != Field::Singer || !crate::catalog::instrumental_label(name)
+                    })
                     .map(|(id, name)| Choice { id: Some(id), name })
                     .collect::<Vec<_>>()
             })
@@ -816,7 +824,7 @@ impl Review {
                 tagged_bpm: tags.bpm,
                 bpm: TextEdit::new(tags.bpm.map(|value| value.to_string()).unwrap_or_default()),
                 detected_type: choice_index(Field::Type, suggestion.track_type),
-                instrumental: suggestion.instrumental,
+                instrumental_override: suggestion.instrumental_override,
                 selected: false,
                 existing: existing.get(&path).copied(),
                 path,
@@ -918,12 +926,25 @@ impl Review {
 
     fn assign(&mut self, field: Field, value: Option<usize>) {
         for row in self.rows.iter_mut().flatten().filter(|row| {
-            row.selected && row.existing.is_none() && !(field == Field::Singer && row.instrumental)
+            row.selected
+                && row.existing.is_none()
+                && !(field == Field::Singer && row.instrumental_override == Some(true))
         }) {
             row.credits[field as usize] = value;
             if field == Field::Singer {
                 row.additional_singers.clear();
             }
+        }
+    }
+
+    fn assign_voice(&mut self, instrumental: bool) {
+        for row in self
+            .rows
+            .iter_mut()
+            .flatten()
+            .filter(|row| row.selected && row.existing.is_none())
+        {
+            row.instrumental_override = Some(instrumental);
         }
     }
 
@@ -1097,8 +1118,10 @@ impl Review {
                 self.choice_id(&tx, Field::Orchestra, orchestra)?
             };
             let mut singers = Vec::new();
-            for index in row.singers() {
-                singers.extend(self.choice_id(&tx, Field::Singer, Some(index))?);
+            if !row.is_instrumental() {
+                for index in row.singers() {
+                    singers.extend(self.choice_id(&tx, Field::Singer, Some(index))?);
+                }
             }
             let id = writer.insert(
                 &tx,
@@ -1110,7 +1133,7 @@ impl Review {
                     track_type,
                     date: row.date.clone(),
                     is_cortina,
-                    instrumental: row.instrumental,
+                    instrumental_override: row.instrumental_override,
                 },
                 bpms.get(&row.path).copied(),
             )?;
@@ -1694,7 +1717,10 @@ fn metadata_select(app: &App, review: &Review, field: Field, layers: &mut Vec<El
     names.extend(options.iter().map(|choice| choice.name.clone()));
     let mut selected = review
         .selected()
-        .filter(|row| row.existing.is_none() && !(field == Field::Singer && row.instrumental))
+        .filter(|row| {
+            row.existing.is_none()
+                && !(field == Field::Singer && row.instrumental_override == Some(true))
+        })
         .map(|row| row.credits[field as usize]);
     let first = selected.next();
     let current = first
@@ -1915,8 +1941,28 @@ fn review_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El>)
         .child(
             row()
                 .gap(10.0)
+                .child(metadata_select(app, review, Field::Type, &mut select_layers))
+                .child(metadata_select(app, review, Field::Orchestra, &mut select_layers))
+                .child({
+                    let mut voices = review
+                        .selected()
+                        .filter(|row| row.existing.is_none())
+                        .map(TrackRow::is_instrumental);
+                    let first = voices.next();
+                    let current = first.filter(|first| voices.all(|voice| voice == *first));
+                    crate::track_edit::voice_field(
+                        app,
+                        "track-import-voice",
+                        current,
+                        first.is_none(),
+                        |app, instrumental| review_mut(app).assign_voice(instrumental),
+                        &mut select_layers,
+                    )
+                })
                 .children(
-                    Field::ALL.map(|field| metadata_select(app, review, field, &mut select_layers)),
+                    review.selected().any(|row| {
+                        row.existing.is_none() && row.instrumental_override != Some(true)
+                    }).then(|| metadata_select(app, review, Field::Singer, &mut select_layers)),
                 ),
         );
     let viewport = col()
@@ -2014,12 +2060,17 @@ fn track_row(app: &App, review: &Review, index: usize, track: &TrackRow) -> El {
             .map(|field| {
                 let name = match field {
                     Field::Type if cortinas_only => library::OTHER_TYPE.to_owned(),
-                    Field::Singer if track.instrumental => "Instrumental".into(),
+                    Field::Singer if track.is_instrumental() => {
+                        return crate::catalog::voice_label(lang, true).to_owned();
+                    }
                     Field::Singer if !track.additional_singers.is_empty() => track
                         .singers()
                         .map(|choice| review.choices[*field as usize][choice].name.as_str())
                         .collect::<Vec<_>>()
                         .join(", "),
+                    Field::Singer if track.singers().next().is_none() => {
+                        return crate::catalog::unknown_singer(lang).to_owned();
+                    }
                     _ => review
                         .credit(track, *field)
                         .map(|choice| review.choices[*field as usize][choice].name.as_str())
@@ -2141,6 +2192,9 @@ fn add_name(app: &mut App) {
     };
     let name = draft.input.text.trim();
     if name.is_empty() {
+        return;
+    }
+    if draft.field == Field::Singer && crate::catalog::instrumental_label(name) {
         return;
     }
     if draft.field == Field::Orchestra && name.eq_ignore_ascii_case(library::UNKNOWN_ORCHESTRA) {
@@ -2660,7 +2714,7 @@ mod tests {
         let mut review = Review::load(&settings.db, files, Some(library.clone())).unwrap();
         review.rows[2].as_mut().unwrap().title = TextEdit::new("Titre corrigé / prise 2");
         let instrumental = review.rows[1].as_mut().unwrap();
-        assert!(instrumental.instrumental);
+        assert_eq!(instrumental.instrumental_override, Some(true));
         instrumental.selected = true;
         let singer = review.choices[Field::Singer as usize]
             .iter()
@@ -2669,6 +2723,7 @@ mod tests {
         review.assign(Field::Singer, Some(singer));
         review.rows[2].as_mut().unwrap().selected = true;
         review.rows[1].as_mut().unwrap().selected = false;
+        review.assign_voice(false);
         let orchestra = &mut review.choices[Field::Orchestra as usize];
         let custom = orchestra.len();
         orchestra.push(Choice {
@@ -2711,10 +2766,13 @@ mod tests {
         assert_eq!(tracks[0].track_type, "Vals");
         assert_eq!(tracks[1].primary, "Rodolfo BIAGI");
         assert!(tracks[1].singers.is_empty());
+        assert!(tracks[1].is_instrumental());
         assert_eq!(tracks[1].track_type, "Milonga");
         assert_eq!(tracks[2].primary, "Orchestre / invité");
         assert_eq!(tracks[2].title, "Titre corrigé / prise 2");
         assert_eq!(tracks[2].track_type, "Tango");
+        assert!(tracks[2].singers.is_empty());
+        assert!(!tracks[2].is_instrumental());
         assert_eq!(tracks[3].primary, "Ricardo TANTURI");
         assert_eq!(tracks[3].track_type, "Vals");
         assert_eq!(tracks[3].date, "1948-06-25");

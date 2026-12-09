@@ -56,7 +56,7 @@ def reference_id(db, table, name):
 def seed_track(db, track_id, track, style):
     orchestra_id = reference_id(db, "orchestras", track["orchestra"])
     type_id = db.execute("SELECT id FROM musical_types WHERE name = ?", (style,)).fetchone()[0]
-    values = (track["title"], track["date"], type_id, orchestra_id)
+    values = (track["title"], track["date"] or None, type_id, orchestra_id)
     existing = db.execute(
         "SELECT title, date, musical_type_id, primary_orchestra_id FROM tracks WHERE id = ?",
         (track_id,),
@@ -78,7 +78,7 @@ def seed_track(db, track_id, track, style):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Review and seed sourced modern tango discographies.")
+    parser = argparse.ArgumentParser(description="Review and seed sourced tango discographies.")
     parser.add_argument("--database", type=Path, default=ROOT / "tangodb.sqlite")
     parser.add_argument("--apply", action="store_true", help="Update the shipped SQLite database")
     parser.add_argument("manifests", type=Path, nargs="*")

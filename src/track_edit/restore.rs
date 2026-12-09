@@ -29,6 +29,12 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn playback_copy(&self, always_restored: bool) -> Option<&Path> {
+        self.copy.as_deref().filter(|path| {
+            (self.prefer || always_restored) && crate::audio::local_file_available(path)
+        })
+    }
+
     pub(super) fn read(row: &rusqlite::Row) -> rusqlite::Result<Self> {
         let version = restoration::Version::from_row(row, 12)?;
         Ok(Self {

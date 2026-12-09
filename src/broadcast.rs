@@ -1,5 +1,5 @@
 use crate::{
-    audio::{Playback, Waveform, WaveformWindow},
+    audio::{LoudnessAnalysis, Playback, VolumeNormalization, Waveform, WaveformWindow},
     catalog::{PlaybackMode, Settings},
     diagnostics,
     i18n::Language,
@@ -249,14 +249,13 @@ pub(crate) struct Broadcast {
     pub playback: Playback,
     pub transport: Transport,
     pub pending_removal: Option<Removal>,
+    pub playlist_picker: Option<PlaylistPicker>,
     pub fields: [NumberFieldState; 3],
     pub seconds: [u32; 3],
     pub auto_cortina: bool,
     pub trim_silence: bool,
     pub graph_view: bool,
     pub collapsed_tandas: HashSet<i64>,
-    pub pending_tandas: Vec<BroadcastTanda>,
-    pub tanda_notice: Option<String>,
     pub scrub_position: Option<Duration>,
     pub error: Option<String>,
     pub history: History,
@@ -267,6 +266,13 @@ pub(crate) struct Broadcast {
     last_finished: Option<i64>,
     waveform: Option<Waveform>,
     next_waveform: Option<Waveform>,
+    next_loudness: Option<LoudnessAnalysis>,
+}
+
+#[derive(Default)]
+pub(crate) struct PlaylistPicker {
+    pub selected: Option<i64>,
+    pub error: Option<String>,
 }
 
 impl Default for Broadcast {
@@ -276,14 +282,13 @@ impl Default for Broadcast {
             playback: Playback::default(),
             transport: Transport::Idle,
             pending_removal: None,
+            playlist_picker: None,
             fields: DEFAULT_SECONDS.map(|value| NumberFieldState::new(Some(f64::from(value)))),
             seconds: DEFAULT_SECONDS,
             auto_cortina: false,
             trim_silence: true,
             graph_view: false,
             collapsed_tandas: HashSet::new(),
-            pending_tandas: Vec::new(),
-            tanda_notice: None,
             scrub_position: None,
             error: None,
             history: History::default(),
@@ -294,6 +299,7 @@ impl Default for Broadcast {
             last_finished: None,
             waveform: None,
             next_waveform: None,
+            next_loudness: None,
         }
     }
 }
@@ -352,6 +358,14 @@ impl Broadcast {
             self.next_waveform =
                 next_path.map(|path| Waveform::start(path, true, None, waker.cloned()));
         }
+        if settings.normalize_playback() && !matches!(self.transport, Transport::Idle) {
+            if let Some(waveform) = &mut self.next_waveform {
+                waveform.poll(tx);
+            }
+            self.prepare_next_loudness(settings);
+        } else {
+            self.next_loudness = None;
+        }
 
         let Some(playing) = &self.playback.playing else {
             return self.waveform.take().is_some();
@@ -370,6 +384,42 @@ impl Broadcast {
         }
         let completed = self.waveform.as_mut().is_some_and(|waveform| waveform.poll(tx));
         started || completed
+    }
+
+    fn prepare_next_loudness(&mut self, settings: &Settings) {
+        let next = self.next().and_then(|entry| {
+            let path = entry.path.clone()?;
+            let playback = settings.track_playback(entry.track).ok()?;
+            Some((path, playback, self.normalization(settings, entry)))
+        });
+        if let Some((path, playback, normalization)) = next {
+            if self.next_waveform.as_ref().is_some_and(Waveform::loading) {
+                self.next_loudness = None;
+                return;
+            }
+            let range = self
+                .next_waveform
+                .as_ref()
+                .and_then(|waveform| waveform.result.as_ref())
+                .and_then(|analysis| analysis.range.clone());
+            normalization.prepare(&mut self.next_loudness, &path, playback, range);
+        } else {
+            self.next_loudness = None;
+        }
+    }
+
+    fn normalization(&self, settings: &Settings, entry: &Entry) -> VolumeNormalization {
+        if !settings.normalize_playback() {
+            VolumeNormalization::Off
+        } else if self.auto_cortina && entry.cortina {
+            // The automatic fade starts in source time but runs in output time.
+            let before_fade = Duration::from_secs(u64::from(self.seconds[2]));
+            let fade = Duration::from_secs(u64::from(self.seconds[0]))
+                .mul_f64(f64::from(entry.speed) / f64::from(crate::audio::NORMAL_SPEED));
+            VolumeNormalization::Excerpt(before_fade + fade)
+        } else {
+            VolumeNormalization::Track
+        }
     }
 
     pub fn waveform(&self) -> Option<&Arc<[WaveformWindow]>> {
@@ -611,7 +661,7 @@ impl Broadcast {
 
     pub fn play_previous(&mut self, settings: &Settings, tx: &mut Tx) {
         if let Some(id) = self.previous() {
-            self.playback.playing = None;
+            self.playback.clear_playing();
             self.start_track(settings, id, tx);
         }
     }
@@ -643,17 +693,17 @@ impl Broadcast {
             Transport::Playing {
                 fade, paused_at, ..
             } => {
-                let Some(playing) = &self.playback.playing else {
+                if self.playback.playing.is_none() {
                     return;
-                };
+                }
                 if let Some(paused) = paused_at.take() {
                     if let Some(fade) = fade {
                         fade.start += now.saturating_duration_since(paused);
                     }
-                    playing.player.play();
+                    self.playback.set_paused(false);
                     tx.wake_after(Duration::from_millis(20));
                 } else {
-                    playing.player.pause();
+                    self.playback.set_paused(true);
                     *paused_at = Some(now);
                 }
             }
@@ -789,11 +839,64 @@ impl Broadcast {
         true
     }
 
+    pub(crate) fn load_playlist(
+        &mut self,
+        settings: &mut Settings,
+        playlist: i64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let lang = settings.language();
+        if !matches!(self.transport, Transport::Idle) {
+            return Err(lang
+                .tr(
+                    "Stop playback before loading a playlist.",
+                    "Arrêtez la lecture avant de charger une playlist.",
+                    "Detén la reproducción antes de cargar una lista.",
+                )
+                .into());
+        }
+        let tx = settings
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let queue: i64 = tx.query_row(
+            "SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        tx.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", [queue])?;
+        let inserted = tx.execute(
+            "INSERT INTO playlist_tracks
+                 (playlist_id, track_id, position, is_system, is_cortina,
+                  broadcast_tanda_start, broadcast_speed, has_broadcast_speed_override)
+             SELECT ?1, pt.track_id, pt.position, 1, pt.is_cortina OR t.is_cortina,
+                    pt.broadcast_tanda_start, pt.broadcast_speed, pt.has_broadcast_speed_override
+             FROM playlist_tracks pt
+             JOIN playlists p ON p.id = pt.playlist_id
+             JOIN tracks t ON t.id = pt.track_id
+             WHERE p.id = ?2 AND p.is_system = 0",
+            params![queue, playlist],
+        )?;
+        if inserted == 0 {
+            return Err(lang
+                .tr(
+                    "This playlist is empty or no longer exists.",
+                    "Cette playlist est vide ou n’existe plus.",
+                    "Esta lista está vacía o ya no existe.",
+                )
+                .into());
+        }
+        let entries = read_entries(&tx)?;
+        tx.commit()?;
+        self.reset_queue();
+        self.entries = entries;
+        Ok(())
+    }
+
     pub fn stop(&mut self) {
         self.transport = Transport::Idle;
         self.playback = Playback::default();
         self.waveform = None;
         self.next_waveform = None;
+        self.next_loudness = None;
         self.elapsed = 0;
         self.scrub_position = None;
     }
@@ -803,9 +906,8 @@ impl Broadcast {
         self.entries.clear();
         self.selected.clear();
         self.collapsed_tandas.clear();
-        self.pending_tandas.clear();
-        self.tanda_notice = None;
         self.pending_removal = None;
+        self.playlist_picker = None;
         self.drag = None;
         self.last_finished = None;
         self.error = None;
@@ -820,7 +922,7 @@ impl Broadcast {
                 fade: active,
                 paused_at: None,
                 ..
-            } if fade && self.seconds[0] > 0 => {
+            } if fade && self.seconds[0] > 0 && !self.playback.is_normalizing() => {
                 if active.is_none() {
                     *active = Some(Fade {
                         start: now,
@@ -878,6 +980,10 @@ impl Broadcast {
                     );
                     return true;
                 }
+                let normalization_changed = self.playback.poll_normalization(tx);
+                if self.playback.is_normalizing() {
+                    return false;
+                }
                 let Some(playing) = self.playback.playing.as_ref() else {
                     return false;
                 };
@@ -917,7 +1023,7 @@ impl Broadcast {
                 }
                 if paused_at.is_some() {
                     tx.wake_after(Duration::from_millis(600));
-                    return fade_changed;
+                    return fade_changed || normalization_changed;
                 }
                 let fading = fade.map(|fade| (fade, now.saturating_duration_since(fade.start)));
                 if player_empty
@@ -941,7 +1047,7 @@ impl Broadcast {
                 }
                 tx.wake_after(Duration::from_millis(if fade.is_some() { 20 } else { 100 }));
                 let elapsed = position.as_secs();
-                let changed = fade_changed || elapsed != self.elapsed;
+                let changed = fade_changed || normalization_changed || elapsed != self.elapsed;
                 self.elapsed = elapsed;
                 changed
             }
@@ -952,7 +1058,7 @@ impl Broadcast {
         let Some(id) = self.current() else {
             return false;
         };
-        self.playback.playing = None;
+        self.playback.clear_playing();
         self.transport = Transport::Idle;
         self.scrub_position = None;
         let result = settings.db.execute(
@@ -1030,6 +1136,7 @@ impl Broadcast {
         let track = entry.track;
         let path = entry.path.clone();
         let mode = PlaybackMode::Broadcast;
+        let normalization = self.normalization(settings, entry);
         self.error = None;
         let result = match path {
             Some(path) => settings
@@ -1044,6 +1151,7 @@ impl Broadcast {
                         mode,
                         range.clone(),
                         playback,
+                        normalization,
                     )
                 }),
             None => {

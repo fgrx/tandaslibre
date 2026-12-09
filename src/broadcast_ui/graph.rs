@@ -7,9 +7,9 @@ use crate::{
     track_color,
     ui::{self, App},
 };
-use rune::{col, el, icon, row, text, Cursor, El, Icon, Live, ScrollSpec, TextStyle};
-use crate::appearance::{Button, IconButton, Role};
-use rune_kit::{ButtonVariant, Dialog, IconButtonVariant, Kit};
+use crate::appearance::{IconButton, Role};
+use rune::{col, el, icon, row, text, Cursor, El, Icon, Live, TextStyle};
+use rune_kit::IconButtonVariant;
 
 const CONNECTOR: Icon = Icon::svg(
     "broadcast-graph-connector",
@@ -337,97 +337,4 @@ fn join_names<'a>(names: impl Iterator<Item = &'a str>, lang: Language) -> Strin
         Some((only, _)) => (*only).to_owned(),
         None => String::new(),
     }
-}
-
-pub(super) fn save_controls(app: &App, kit: &Kit) -> El {
-    let queue = &app.audio.broadcast;
-    let lang = app.language();
-    col()
-        .w_full()
-        .gap(4.0)
-        .child(
-            Button::new(lang.tr(
-                "Save all tandas",
-                "Enregistrer les tandas",
-                "Guardar las tandas",
-            ))
-            .icon(&SAVE_TANDA)
-            .variant(ButtonVariant::Outline)
-            .disabled(graph_tandas(&queue.entries).next().is_none())
-            .on_press(|app: &mut App| {
-                let lang = app.language();
-                let queue = &mut app.audio.broadcast;
-                queue.tanda_notice = None;
-                queue.pending_tandas = graph_tandas(&queue.entries)
-                    .map(|group| draft(group, lang))
-                    .collect();
-            })
-            .build(kit)
-            .w_full()
-            .key("broadcast-save-all-tandas"),
-        )
-        .children(
-            queue
-                .tanda_notice
-                .as_ref()
-                .map(|notice| ui::copy(notice, kit)),
-        )
-}
-
-pub(super) fn save_dialog(app: &App, layers: &mut Vec<El>) {
-    let kit = &app.dialog_kit();
-    let lang = app.language();
-    let close = |app: &mut App| app.audio.broadcast.pending_tandas.clear();
-    let drafts = &app.audio.broadcast.pending_tandas;
-    let summary = col().w_full().gap(6.0).children(
-        drafts
-            .iter()
-            .enumerate()
-            .map(|(index, draft)| ui::copy(format!("{}. {}", index + 1, draft.title), kit)),
-    );
-    Dialog::new(
-        "broadcast-save-tandas",
-        lang.tr(
-            "Save all tandas?",
-            "Enregistrer toutes les tandas ?",
-            "¿Guardar todas las tandas?",
-        ),
-    )
-    .open(true)
-    .fit()
-    .description(lang.tr(
-        "Tandas with the same tracks in the same order will be skipped.",
-        "Les tandas qui contiennent les mêmes morceaux dans le même ordre seront ignorées.",
-        "Se omitirán las tandas que contengan los mismos temas en el mismo orden.",
-    ))
-    .close_label(lang.close())
-    .on_close(close)
-    .child(
-        col()
-            .padding(12.0)
-            .gap(10.0)
-            .min_h(0.0)
-            .child(
-                kit.scroll_bar(
-                    col()
-                        .w_full()
-                        .max_h(180.0)
-                        .scroll(ScrollSpec::default())
-                        .child(summary),
-                ),
-            )
-            .child(
-                row()
-                    .justify_end()
-                    .gap(8.0)
-                    .child(ui::action(lang.cancel()).on_press(close).build(kit))
-                    .child(
-                        ui::action(lang.tr("Save", "Enregistrer", "Guardar"))
-                            .on_press(tandas::save_broadcast_batch)
-                            .build(kit)
-                            .key("broadcast-confirm-save-tandas"),
-                    ),
-            ),
-    )
-    .build(kit, layers);
 }

@@ -45,6 +45,7 @@ pub struct Track {
     pub orchestras: Vec<i64>,
     pub orchestra_names: Vec<String>,
     pub singers: Vec<String>,
+    pub(crate) instrumental: bool,
     pub tags: Vec<String>,
     pub search: String,
 }
@@ -85,7 +86,17 @@ impl TrackAudio {
 
 impl Track {
     pub(crate) fn is_instrumental(&self) -> bool {
-        self.singers.iter().all(|singer| instrumental_label(singer))
+        self.instrumental
+    }
+
+    pub(crate) fn singer_credit(&self, lang: Language) -> String {
+        if self.is_instrumental() {
+            voice_label(lang, true).to_owned()
+        } else if self.singers.is_empty() {
+            unknown_singer(lang).to_owned()
+        } else {
+            self.singers.join(", ")
+        }
     }
 
     pub(crate) fn matches_search(&self, words: &[String]) -> bool {
@@ -314,6 +325,7 @@ pub struct Settings {
     music_directory: Option<PathBuf>,
     audio_outputs: [Option<String>; 2],
     audio_volumes: [u8; 2],
+    normalize_playback: bool,
     broadcast_eq: [i8; 3],
     language: Language,
     listening_services: [bool; ListeningService::ALL.len()],
@@ -721,6 +733,16 @@ impl Settings {
         self.audio_volumes[mode as usize]
     }
 
+    pub(crate) fn normalize_playback(&self) -> bool {
+        self.normalize_playback
+    }
+
+    pub(crate) fn set_normalize_playback(&mut self, enabled: bool) -> rusqlite::Result<()> {
+        self.write("normalize_playback", if enabled { "true" } else { "false" })?;
+        self.normalize_playback = enabled;
+        Ok(())
+    }
+
     pub(crate) fn set_audio_volume(
         &mut self,
         mode: PlaybackMode,
@@ -819,6 +841,18 @@ pub(crate) fn instrumental_label(label: &str) -> bool {
     instrumental_search_word(&word) || word == "instr"
 }
 
+pub(crate) fn voice_label(lang: Language, instrumental: bool) -> &'static str {
+    if instrumental {
+        lang.tr("Instrumental", "Instrumental", "Instrumental")
+    } else {
+        lang.tr("Sung", "Chanté", "Cantado")
+    }
+}
+
+pub(crate) fn unknown_singer(lang: Language) -> &'static str {
+    lang.tr("Unknown singer", "Chanteur inconnu", "Cantante desconocido")
+}
+
 pub fn load(path: Option<PathBuf>) -> Result<(Catalog, Settings), Box<dyn Error>> {
     let path = match path {
         Some(path) => path,
@@ -913,6 +947,7 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
         .unwrap_or(Settings::DEFAULT_INTERFACE_ZOOM);
     let show_track_colors = read_setting("show_track_colors")?.as_deref() == Some("true");
     let always_restored = read_setting("always_restored")?.as_deref() == Some("true");
+    let normalize_playback = read_setting("normalize_playback")?.as_deref() != Some("false");
     let read_palette = |dark| -> rusqlite::Result<_> {
         Ok(read_setting(crate::appearance::settings_key(dark))?
             .as_deref()
@@ -939,6 +974,7 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
             music_directory,
             audio_outputs,
             audio_volumes,
+            normalize_playback,
             broadcast_eq,
             language,
             listening_services,
@@ -959,6 +995,18 @@ pub(crate) fn has_track_column(db: &Connection, column: &str) -> rusqlite::Resul
         [column],
         |row| row.get(0),
     )
+}
+
+pub(crate) fn migrate_track_voice(db: &Connection) -> rusqlite::Result<()> {
+    if !has_track_column(db, "instrumental_override")? {
+        // NULL keeps legacy tracks and uncorrected imports classified by their singer credits.
+        db.execute(
+            "ALTER TABLE tracks ADD COLUMN instrumental_override INTEGER
+                 CHECK (instrumental_override IN (0, 1))",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
@@ -1042,6 +1090,9 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     if has_tandas && !has_tanda_date {
         transaction.execute("ALTER TABLE tandas ADD COLUMN created_at TEXT", [])?;
     }
+    if has_tandas {
+        transaction.execute_batch(include_str!("tandas/folders.sql"))?;
+    }
     transaction.execute_batch(include_str!("playlists.sql"))?;
     let has_playlist_metadata = transaction.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlists') WHERE name = 'is_system')",
@@ -1052,17 +1103,22 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
         transaction.execute_batch(include_str!("playlist_metadata.sql"))?;
     }
     transaction.execute_batch(include_str!("playlist_folders.sql"))?;
-    let (has_playlist_order, has_playlist_description): (bool, bool) = transaction.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlists') WHERE name = 'sort_position'),
-                EXISTS (SELECT 1 FROM pragma_table_info('playlists') WHERE name = 'description')",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let (has_playlist_order, has_playlist_description, has_playlist_icon): (bool, bool, bool) =
+        transaction.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlists') WHERE name = 'sort_position'),
+                    EXISTS (SELECT 1 FROM pragma_table_info('playlists') WHERE name = 'description'),
+                    EXISTS (SELECT 1 FROM pragma_table_info('playlists') WHERE name = 'icon')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
     if !has_playlist_order {
         transaction.execute("ALTER TABLE playlists ADD COLUMN sort_position INTEGER", [])?;
     }
     if !has_playlist_description {
         transaction.execute("ALTER TABLE playlists ADD COLUMN description TEXT", [])?;
+    }
+    if !has_playlist_icon {
+        transaction.execute("ALTER TABLE playlists ADD COLUMN icon TEXT", [])?;
     }
     let has_playlist_cortina = transaction.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlists') WHERE name = 'is_cortina')",
@@ -1196,6 +1252,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
             ALTER TABLE tracks ADD COLUMN original_restored INTEGER NOT NULL DEFAULT 0;
             CREATE INDEX tracks_restored_path ON tracks(restored_file_path) WHERE restored_file_path IS NOT NULL")?;
     }
+    migrate_track_voice(&transaction)?;
     crate::reference_data::migrate(&transaction)?;
     builtin_tracks::migrate(&transaction)?;
     crate::library_repair::migrate(&transaction)?;
@@ -1250,8 +1307,10 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
          ORDER BY s.name",
     )?;
     for row in q.query_map([user_tracks], |r| Ok((r.get(0)?, r.get(1)?)))? {
-        let (track, name) = row?;
-        singers.entry(track).or_default().push(name);
+        let (track, name): (i64, String) = row?;
+        if !instrumental_label(&name) {
+            singers.entry(track).or_default().push(name);
+        }
     }
     let mut tags: HashMap<i64, Vec<String>> = HashMap::new();
     let mut q = db.prepare(
@@ -1283,10 +1342,15 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
     let version = if has_track_column(db,"restored_file_path")? {
         "t.restored_file_path, (t.prefer_restored OR EXISTS(SELECT 1 FROM settings WHERE key='always_restored' AND value='true')), t.original_restored"
     } else {"NULL,0,0"};
+    let voice = if has_track_column(db, "instrumental_override")? {
+        "t.instrumental_override"
+    } else {
+        "NULL"
+    };
     let mut q = db.prepare(&format!("SELECT t.id,t.title,t.date,ty.name,o.name,t.is_local,
             CASE WHEN ?1 THEN t.file_path END, t.rating, t.is_cortina, t.artist, t.genre,
              t.bpm, t.comments, datetime(t.added_at), t.eq_bass, t.eq_mid, t.eq_treble, t.playback_speed,
-               {gain_db}, o.id, {display_color}, {version}
+               {gain_db}, o.id, {display_color}, {version}, {voice}
          FROM tracks t
         JOIN musical_types ty ON ty.id=t.musical_type_id JOIN orchestras o ON o.id=t.primary_orchestra_id
         WHERE t.is_user_track = ?1 AND (NOT ?1 OR t.is_local = 1)
@@ -1301,7 +1365,11 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
         let year = date.get(..4).and_then(|v| v.parse().ok());
         let (ids, names): (Vec<_>, Vec<_>) =
             links.remove(&id).unwrap_or_default().into_iter().unzip();
-        let singers = singers.remove(&id).unwrap_or_default();
+        let mut singers = singers.remove(&id).unwrap_or_default();
+        let instrumental = row.get::<_, Option<bool>>(24)?.unwrap_or(singers.is_empty());
+        if instrumental {
+            singers.clear();
+        }
         let tags = tags.remove(&id).unwrap_or_default();
         let track_type = row.get::<_, String>(3)?;
         let search = names
@@ -1339,6 +1407,7 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
             orchestras: ids,
             orchestra_names: names,
             singers,
+            instrumental,
             tags,
             search,
         });

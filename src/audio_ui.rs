@@ -10,7 +10,7 @@ use crate::{
     library_repair_ui::Repair,
     music_ui,
     reference_ui::{self, SettingsSection},
-    track_audio_ui::equalizer_sliders,
+    track_audio_ui::{equalizer_sliders, EQUALIZER_ICON},
     ui::{self, action, copy, App, BROADCAST_TAB_ICON, HEADPHONES_ICON},
 };
 use rune::{
@@ -365,6 +365,7 @@ impl AudioUi {
     }
 
     pub fn poll(&mut self, catalog: &Catalog, settings: &Settings, tx: &mut Tx) -> bool {
+        let normalization_changed = self.preview.poll_normalization(tx);
         let advanced = self.dialog.is_none()
             && self.scrub_position.is_none()
             && self
@@ -391,6 +392,7 @@ impl AudioUi {
         }
         self.status = status;
         advanced
+            || normalization_changed
             || search_changed
             || models_changed
             || backup_changed
@@ -438,7 +440,7 @@ impl AudioUi {
         let playing = self.preview.playing.as_ref()?;
         let failed = self.preview.output_failed();
         let ended = playing.player.empty();
-        let paused = playing.player.is_paused();
+        let paused = self.preview.is_paused();
         let elapsed = if ended {
             playing.duration.unwrap_or_else(|| playing.position())
         } else {
@@ -692,17 +694,13 @@ impl AudioUi {
     fn toggle_candidate_preview(&mut self, path: &Path, settings: &Settings) {
         self.candidate_preview_error = None;
         if !self.preview.output_failed() && self.preview_track.is_none() {
-            if let Some(playing) = self
+            if self
                 .preview
                 .playing
                 .as_ref()
-                .filter(|playing| playing.path == path && !playing.player.empty())
+                .is_some_and(|playing| playing.path == path && !playing.player.empty())
             {
-                if playing.player.is_paused() {
-                    playing.player.play();
-                } else {
-                    playing.player.pause();
-                }
+                self.preview.set_paused(!self.preview.is_paused());
                 return;
             }
         }
@@ -718,6 +716,7 @@ impl AudioUi {
             PlaybackMode::Preview,
             None,
             Default::default(),
+            audio::VolumeNormalization::for_playback(settings.normalize_playback()),
         ) {
             Ok(()) => {
                 self.preview_track = None;
@@ -777,7 +776,7 @@ impl AudioUi {
             current: None,
             next: 0,
         });
-        self.preview.playing = None;
+        self.preview.clear_playing();
         self.preview_track = None;
         self.preview_source = None;
         self.scrub_position = None;
@@ -885,6 +884,7 @@ impl AudioUi {
                     PlaybackMode::Preview,
                     None,
                     playback,
+                    audio::VolumeNormalization::for_playback(settings.normalize_playback()),
                 )
             });
         if let Err(error) = result {
@@ -1201,6 +1201,36 @@ impl AudioUi {
                 );
                 body = body
                     .child(app.divider(kit, Divider::horizontal()))
+                    .child(
+                        Switch::new(settings.normalize_playback())
+                            .label(lang.tr(
+                                "Equalize track volume",
+                                "Égaliser le volume des morceaux",
+                                "Igualar el volumen de los temas",
+                            ))
+                            .standard()
+                            .on_toggle(move |app: &mut App| {
+                                let Ok((_, settings)) = &mut app.catalog else {
+                                    return;
+                                };
+                                if let Err(error) =
+                                    settings.set_normalize_playback(!settings.normalize_playback())
+                                {
+                                    app.error = Some((lang.settings(), error.to_string()));
+                                }
+                            })
+                            .build(kit)
+                            .key("normalize-playback"),
+                    )
+                    .child(copy(
+                        lang.tr(
+                            "Reduces volume differences between tracks in preview and broadcast. Takes effect with the next track.",
+                            "Réduit les écarts de volume entre les morceaux en préécoute et en diffusion. S’applique dès le prochain morceau.",
+                            "Reduce las diferencias de volumen entre temas en preescucha y emisión. Se aplica a partir del próximo tema.",
+                        ),
+                        kit,
+                    ))
+                    .child(app.divider(kit, Divider::horizontal()))
                     .child(Switch::new(settings.always_restored)
                         .label(lang.tr("Always use restored tracks","Toujours prendre les morceaux restaurés","Usar siempre los temas restaurados"))
                         .standard()
@@ -1222,6 +1252,9 @@ impl AudioUi {
                         }).build(kit))
                     .child(listening_service_settings(app, settings, custom_url_draft.as_ref(), kit))
                     .child(app.divider(kit, Divider::horizontal()))
+                    .child(text(broadcast_equalizer_label(lang))
+                        .font(kit.ty.body_medium)
+                        .color(kit.c.text_base))
                     .child(broadcast_equalizer(app, settings));
                 settings_window(
                     app,
@@ -1533,10 +1566,15 @@ impl AudioUi {
         let duration = playing.duration.filter(|d| !d.is_zero());
         let position = self.scrub_position.unwrap_or(status.elapsed);
         let elapsed = timestamp(position);
-        let clock = duration.map_or_else(
-            || elapsed.clone(),
-            |duration| format!("{elapsed} / {}", timestamp(duration)),
-        );
+        let clock = if self.preview.is_normalizing() {
+            lang.tr("Analyzing volume", "Analyse du volume", "Analizando volumen")
+                .to_owned()
+        } else {
+            duration.map_or_else(
+                || elapsed.clone(),
+                |duration| format!("{elapsed} / {}", timestamp(duration)),
+            )
+        };
         let mut body = col()
             .w(0.0)
             .grow(1.0)
@@ -1668,16 +1706,23 @@ impl AudioUi {
         }
     }
 
-    fn preview_source_player(&self, source: PreviewSource) -> Option<&rodio::Player> {
-        let current = self.preview_source?;
+    fn preview_source_matches(&self, source: PreviewSource) -> bool {
+        let Some(current) = self.preview_source else {
+            return false;
+        };
         let matches = match source {
             PreviewSource::Track(track) => {
                 !matches!(current, PreviewSource::Broadcast(_)) && self.preview_track == Some(track)
             }
             _ => current == source,
         };
-        let player = &self.preview.playing.as_ref()?.player;
-        (matches && !player.empty() && !self.preview.output_failed()).then_some(player)
+        matches
+            && !self.preview.output_failed()
+            && self
+                .preview
+                .playing
+                .as_ref()
+                .is_some_and(|playing| !playing.player.empty())
     }
 
     pub(crate) fn preview_action(
@@ -1687,8 +1732,8 @@ impl AudioUi {
         label: &'static str,
         help: &'static str,
     ) -> (&'static Icon, &'static str, &'static str) {
-        if let Some(player) = self.preview_source_player(source) {
-            if player.is_paused() {
+        if self.preview_source_matches(source) {
+            if self.preview.is_paused() {
                 let resume = lang.tr(
                     "Resume preview",
                     "Reprendre la préécoute",
@@ -1708,33 +1753,31 @@ impl AudioUi {
         }
     }
 
-    fn toggle_preview_source(&self, source: PreviewSource) -> bool {
-        let Some(player) = self.preview_source_player(source) else {
+    fn toggle_preview_source(&mut self, source: PreviewSource) -> bool {
+        if !self.preview_source_matches(source) {
             return false;
-        };
-        if player.is_paused() {
-            player.play();
-        } else {
-            player.pause();
         }
+        self.preview.set_paused(!self.preview.is_paused());
         true
     }
 
     pub(crate) fn toggle_preview(&mut self, settings: &Settings) -> bool {
-        let (Some(track), Some(source), Some(playing)) =
-            (self.preview_track, self.preview_source, &self.preview.playing)
-        else {
+        let (Some(track), Some(source)) = (self.preview_track, self.preview_source) else {
             return false;
         };
-        if !self.toggle_preview_source(source) {
-            self.start_preview(
-                track,
-                source,
-                playing.title.clone(),
-                playing.path.clone(),
-                settings,
-            );
+        if self.toggle_preview_source(source) {
+            return true;
         }
+        let Some(playing) = &self.preview.playing else {
+            return false;
+        };
+        self.start_preview(
+            track,
+            source,
+            playing.title.clone(),
+            playing.path.clone(),
+            settings,
+        );
         true
     }
 
@@ -1836,6 +1879,12 @@ impl AudioUi {
         Some(refreshed)
     }
 
+    pub(crate) fn clear_broadcast_preview(&mut self) {
+        if matches!(self.preview_source, Some(PreviewSource::Broadcast(_))) {
+            self.clear_preview();
+        }
+    }
+
     pub(crate) fn clear_preview(&mut self) {
         self.preview_sequence = None;
         self.clear_preview_playback();
@@ -1857,9 +1906,12 @@ pub(crate) fn candidate_preview_button(app: &App, path: &Path, index: usize) -> 
     let audio = &app.audio;
     let playing = audio.preview_track.is_none()
         && !audio.preview.output_failed()
-        && audio.preview.playing.as_ref().is_some_and(|playing| {
-            playing.path == path && !playing.player.empty() && !playing.player.is_paused()
-        });
+        && !audio.preview.is_paused()
+        && audio
+            .preview
+            .playing
+            .as_ref()
+            .is_some_and(|playing| playing.path == path && !playing.player.empty());
     let (icon, label) = if playing {
         (&PAUSE_ICON, lang.tr("Pause", "Pause", "Pausar"))
     } else {
@@ -1886,21 +1938,47 @@ pub(crate) fn candidate_preview_error(app: &App, path: &Path) -> Option<El> {
     (failed_path == path).then(|| copy(error, kit).color(kit.c.danger.fg).wrap_anywhere())
 }
 
+fn broadcast_equalizer_label(lang: Language) -> &'static str {
+    lang.tr(
+        "Broadcast output equalizer",
+        "Égaliseur de la sortie diffusion",
+        "Ecualizador de la salida de difusión",
+    )
+}
+
+pub(crate) fn broadcast_equalizer_button(app: &App, layers: &mut Vec<El>) -> El {
+    const KEY: &str = "broadcast-eq";
+    let label = broadcast_equalizer_label(app.language());
+    let open = app.open_select == Some(KEY);
+    let trigger = IconButton::new(&EQUALIZER_ICON)
+        .label(label)
+        .help(label)
+        .variant(IconButtonVariant::Ghost)
+        .disabled(app.catalog.is_err())
+        .on_press(|app: &mut App| {
+            app.open_select = (app.open_select != Some(KEY)).then_some(KEY);
+        })
+        .build(&app.panel_kit(Role::Surface))
+        .key("broadcast-eq-button")
+        .has_popup(HasPopup::Dialog);
+    let mut popover = Popover::new(KEY)
+        .title(label)
+        .trigger(trigger)
+        .placement(Placement::BottomEnd)
+        .open(open)
+        .on_close(|app: &mut App| app.open_select = None);
+    if let (true, Ok((_, settings))) = (open, &app.catalog) {
+        popover = popover.child(broadcast_equalizer(app, settings));
+    }
+    popover.build(&app.dialog_kit(), layers)
+}
+
 fn broadcast_equalizer(app: &App, settings: &Settings) -> El {
     let kit = &app.dialog_kit();
     let lang = app.language();
     let gains = settings.broadcast_eq();
     col()
         .gap(4.0)
-        .child(
-            text(lang.tr(
-                "Broadcast output equalizer",
-                "Égaliseur de la sortie diffusion",
-                "Ecualizador de la salida de difusión",
-            ))
-            .font(kit.ty.body_medium)
-            .color(kit.c.text_base),
-        )
         .child(equalizer_sliders(
             app,
             ["broadcast-bass", "broadcast-mid", "broadcast-treble"],

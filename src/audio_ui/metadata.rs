@@ -160,9 +160,9 @@ pub(super) fn confirmation(app: &App, kit: &Kit, lang: Language, layers: &mut Ve
     .on_close(cancel)
     .child(col().padding(16.0).gap(12.0)
         .child(copy(lang.tr(
-            "This will modify the database. Detected titles, credits and dates may replace existing values, including manual edits. If a track is identified as instrumental, its saved singers will be removed.",
-            "Cette opération modifiera la base de données. Les titres, crédits et dates détectés pourront écraser les valeurs existantes, y compris les corrections manuelles. Si un morceau est identifié comme instrumental, ses chanteurs enregistrés seront retirés.",
-            "Esta operación modificará la base de datos. Los títulos, créditos y fechas detectados pueden sustituir los valores existentes, incluidas las correcciones manuales. Si un tema se identifica como instrumental, se quitarán sus cantantes guardados.",
+            "This will modify the database. Detected titles, credits and dates may replace existing values, including manual edits. Saved voice choices are kept. Tracks identified as instrumental lose their singer credits.",
+            "Cette opération modifiera la base de données. Les titres, crédits et dates détectés pourront écraser les valeurs existantes, y compris les corrections manuelles. Les choix de voix enregistrés sont conservés. Les crédits de chant des morceaux identifiés comme instrumentaux seront retirés.",
+            "Esta operación modificará la base de datos. Los títulos, créditos y fechas detectados pueden sustituir los valores existentes, incluidas las correcciones manuales. Se conservan las opciones de voz guardadas. Se quitarán los créditos de cantantes de los temas identificados como instrumentales.",
         ), kit).wrap())
         .child(copy(lang.tr(
             "Before continuing, we recommend using “Back up database only” in Management. Only imported tracks with linked audio are affected, excluding cortinas. Audio files will stay unchanged.",
@@ -281,7 +281,7 @@ mod tests {
                         track_type: None,
                         date: None,
                         is_cortina,
-                        instrumental: false,
+                        instrumental_override: None,
                     },
                     Some(123.0),
                 )

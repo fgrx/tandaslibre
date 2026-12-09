@@ -7,7 +7,7 @@ use crate::{
     track_import,
 };
 use rune::{
-    col, el, row, text, Align, AppSpec, Color, ColorScheme, Cursor, Cx, El, GrowthSpec, Icon,
+    col, el, icon, row, text, Align, AppSpec, Color, ColorScheme, Cursor, Cx, El, GrowthSpec, Icon,
     Image, ImageCache, Key, KeyEvent, Live, Mods, ScrollPos, ScrollSpec, Span, SurfaceFit,
     TextEdit, TextStyle, Tx, Waker,
 };
@@ -34,6 +34,7 @@ const PORTRAITS: &[(i64, &[u8])] = include!("../assets/portraits.rs");
 const MODERN_PORTRAITS: &[(&str, &[u8])] = include!("../assets/modern-orchestras/portraits.rs");
 const BANDONEON: &[u8] = include_bytes!("../assets/modern-orchestras/bandoneon.jpg");
 const CREDITS: &str = include_str!("../assets/credits.tsv");
+const GALLERY: &str = "gallery-scroll";
 const RESULTS: &str = "results-scroll";
 pub(crate) const TAB_CONTENT_INSET: f32 = 16.0;
 pub(crate) const TRACK_ROW_HEIGHT: f32 = 72.0;
@@ -59,7 +60,7 @@ const MUSIC_TAB_ICON: Icon = Icon::svg(
         </g>
     </svg>"#,
 );
-const TANDAS_TAB_ICON: Icon = Icon::svg(
+pub(crate) const TANDAS_TAB_ICON: Icon = Icon::svg(
     "tangodb-tab-tandas",
     r#"<svg viewBox="0 0 24 24">
         <g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -227,9 +228,7 @@ impl TrackFilters {
         let mut bpm_defaults: [Option<f64>; 2] = [None; 2];
         for track in tracks.filter(|track| track.matches_search(words)) {
             types.insert(&track.track_type);
-            singers.extend(
-                track.singers.iter().filter(|name| !catalog::instrumental_label(name)),
-            );
+            singers.extend(track.singers.iter());
             tags.extend(&track.tags);
             if let Some(year) = track.year {
                 bounds = Some(bounds.map_or((year, year), |(lo, hi)| (lo.min(year), hi.max(year))));
@@ -309,6 +308,7 @@ pub struct App {
     pub(crate) active_tab: Tab,
     tab_drag: TabDragState,
     last_tab: Tab,
+    gallery_visible: bool,
     tab_offsets: Rc<RefCell<HashMap<(&'static str, &'static str), [f32; 2]>>>,
     pub(crate) kit: Kit,
     pub(crate) broadcast_colors: crate::appearance::BroadcastColors,
@@ -324,6 +324,7 @@ pub struct App {
     review: review::State,
     browsed_orchestra: Option<i64>,
     last: Option<Filters>,
+    results_dirty: bool,
     results: Vec<usize>,
     results_revision: u64,
     discovery_files: Option<HashMap<i64, bool>>,
@@ -537,6 +538,7 @@ impl App {
             active_tab: Tab::default(),
             tab_drag: TabDragState::default(),
             last_tab: Tab::default(),
+            gallery_visible: false,
             tab_offsets: Rc::default(),
             kit,
             broadcast_colors,
@@ -561,6 +563,7 @@ impl App {
             review: review::State::default(),
             browsed_orchestra: None,
             last: None,
+            results_dirty: false,
             results: Vec::new(),
             results_revision: 0,
             discovery_files: None,
@@ -809,7 +812,7 @@ impl App {
     pub(crate) fn catalog_rating_changed(&mut self) {
         self.results_revision += 1;
         if self.filters.values.stars.is_some() || !self.query.text.is_empty() {
-            self.last = None;
+            self.results_dirty = true;
         }
     }
 
@@ -831,6 +834,7 @@ impl App {
         let import_changed = track_import::poll(self);
         let playlist_import_changed = music_ui::poll_import(self);
         let restoration_changed = crate::track_edit::restore::poll(self,tx);
+        let eq_diagnostic_changed = crate::track_edit::eq_diagnostic::poll(self);
         let notices_changed = self.audio.operation_notices.poll(tx);
         let track_details_changed = self.music.poll_track_details(now, tx);
         let Ok((db, settings)) = &mut self.catalog else {
@@ -854,7 +858,7 @@ impl App {
         }
         if bpm_scan_changed == Some(true) {
             self.results_revision += 1;
-            self.last = None;
+            self.results_dirty = true;
             self.music.invalidate();
         }
         let music_changed = self.active_tab.is_music_library()
@@ -895,17 +899,22 @@ impl App {
         let discovery_changed = self.refresh_results(tx);
         let review_changed = review::sync_search(self, tx);
         let tab_changed = self.last_tab != self.active_tab;
-        if tab_changed {
+        let gallery_visible =
+            self.active_tab == Tab::Database && !self.review.open && self.gallery_active();
+        let gallery_shown = gallery_visible && !self.gallery_visible;
+        self.gallery_visible = gallery_visible;
+        if tab_changed || gallery_shown {
             self.last_tab = self.active_tab;
             // Restore after refreshing the destination's results, which may request a reset.
             for (&(tab, viewport), &[x, y]) in self.tab_offsets.borrow().iter() {
-                if tab == self.active_tab.id() {
+                if tab == self.active_tab.id() && (tab_changed || viewport == GALLERY) {
                     tx.scroll_to_instant(viewport, x, y);
                 }
             }
         }
         tab_changed
             || restoration_changed
+            || eq_diagnostic_changed
             || discovery_changed
             || review_changed
             || music_changed
@@ -939,8 +948,7 @@ impl App {
     }
 
     pub(crate) fn tracks_imported(&mut self) {
-        self.last = None;
-        self.scope = None;
+        self.results_dirty = true;
         self.results_revision += 1;
         self.discovery_files = None;
         self.music.invalidate();
@@ -1032,7 +1040,14 @@ impl App {
         let scope = self.browsed_orchestra;
         let scope_changed = self.scope != Some(scope);
         let query_changed = self.filters.values.query != self.query.text;
-        if scope_changed || query_changed || (self.last.is_none() && !self.gallery_active()) {
+        let criteria_changed =
+            scope_changed || query_changed || self.last.as_ref() != Some(&self.filters.values);
+        let results_dirty = std::mem::take(&mut self.results_dirty);
+        if scope_changed
+            || query_changed
+            || results_dirty
+            || (self.last.is_none() && !self.gallery_active())
+        {
             self.filters.values.query.clone_from(&self.query.text);
             let words = catalog::search_words(&self.query.text);
             self.filters.set_scope(
@@ -1050,9 +1065,9 @@ impl App {
                 self.music.close_catalog_menu();
                 return true;
             }
-            return scope_changed;
+            return scope_changed || results_dirty;
         }
-        if !scope_changed && self.last.as_ref() == Some(&self.filters.values) {
+        if !criteria_changed && !results_dirty {
             return false;
         }
         let words = catalog::search_words(&self.filters.values.query);
@@ -1066,7 +1081,9 @@ impl App {
         self.last = Some(self.filters.values.clone());
         self.music.close_catalog_menu();
         self.results_revision += 1;
-        tx.scroll_to_instant(RESULTS, 0.0, 0.0);
+        if criteria_changed {
+            tx.scroll_to_instant(RESULTS, 0.0, 0.0);
+        }
         true
     }
 }
@@ -1553,7 +1570,7 @@ fn gallery(app: &App, db: &Catalog, cx: &Cx<App>) -> El {
         lang.tr("orchestras", "orchestres", "orquestas")
     };
     let available = cx
-        .layout_size("gallery-scroll")
+        .layout_size("app-page")
         .map_or(1032.0, |[w, _]| w - 48.0);
     let columns = ((available + 12.0) / 194.0).floor().max(1.0);
     let width = ((available + 12.0) / columns - 12.0).floor();
@@ -1587,7 +1604,7 @@ fn gallery(app: &App, db: &Catalog, cx: &Cx<App>) -> El {
                     ),
                 ),
         );
-    let viewport = app.tab_scroll("gallery-scroll", viewport);
+    let viewport = app.tab_scroll(GALLERY, viewport);
     kit.scroll_bar(viewport).grow(1.0).min_h(0.0)
 }
 
@@ -2344,6 +2361,16 @@ pub(crate) fn missing_file_label(lang: Language) -> &'static str {
     lang.tr("Missing file", "Fichier manquant", "Archivo faltante")
 }
 
+pub(crate) fn track_preview_indicator(kit: &Kit, lang: Language) -> El {
+    let label = lang.tr("In preview", "En préécoute", "En preescucha");
+    icon(&HEADPHONES_ICON, 16.0)
+        .key("track-preview-indicator")
+        .color(kit.c.text_base)
+        .role("image")
+        .label(label)
+        .help(label)
+}
+
 pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El {
     let Ok((db, settings)) = &app.catalog else {
         return el();
@@ -2405,11 +2432,7 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
             })
             .collect::<Vec<_>>()
             .join(", ");
-            let singers = if t.singers.is_empty() {
-                "Instrumental".into()
-            } else {
-                t.singers.join(", ")
-            };
+            let singers = t.singer_credit(lang);
             let heading = [title, orchestras.as_str(), singers.as_str()]
                 .into_iter()
                 .filter(|value| !value.is_empty())
@@ -2442,11 +2465,7 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         (label, details)
     } else {
         let orchestras = t.orchestra_names.join(" · ");
-        let singers = if t.singers.is_empty() {
-            "Instrumental".into()
-        } else {
-            t.singers.join(", ")
-        };
+        let singers = t.singer_credit(lang);
         let mut details = format!("{date}  ·  {}  ·  {orchestras}  ·  {singers}", t.track_type);
         for value in t.artist.iter().chain(&t.genre) {
             details.push_str("  ·  ");
@@ -2540,6 +2559,7 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
                         .center_y()
                         .gap(6.0)
                         .min_w(0.0)
+                        .children(previewing.then(|| track_preview_indicator(kit, lang)))
                         .child(heading.max_lines(1).min_w(0.0).shrink())
                         .children(crate::track_audio_ui::modified_label(
                             app,
@@ -2622,6 +2642,15 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         .h(TRACK_ROW_HEIGHT)
         .child(content)
         .child(app.divider(kit, Divider::horizontal()))
+        .children((previewing && playlist_entry.is_some()).then(|| {
+            el().key("track-preview-frame")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .radius(4.0)
+                .border(2.0, app.kit.c.bg_icon_button_contrast)
+                .a11y_hidden()
+        }))
 }
 
 fn credits(kit: &Kit, lang: Language, layers: &mut Vec<El>) {
@@ -3146,17 +3175,37 @@ mod tests {
             .unwrap()
             .id;
         assert!(rt.find(&format!("orchestra-{empty_orchestra}")).is_none());
-        rt.update(|_, tx| tx.scroll_to_bottom_instant("gallery-scroll"));
+        rt.update(|_, tx| tx.scroll_to_bottom_instant(GALLERY));
         rt.frame(0.3);
         let gallery_offset = |rt: &rune::Runtime<App>| {
-            rt.state.tab_offsets.borrow()[&("database", "gallery-scroll")][1]
+            rt.state.tab_offsets.borrow()[&("database", GALLERY)][1]
         };
         let bottom = gallery_offset(&rt);
         assert!(bottom > 0.0);
         click(&mut rt, "t-music");
         click(&mut rt, "t-database");
         assert_eq!(gallery_offset(&rt), bottom);
-        rt.update(|_, tx| tx.scroll_to_instant("gallery-scroll", 0.0, 0.0));
+        let last_orchestra = rt
+            .state
+            .catalog
+            .as_ref()
+            .unwrap()
+            .0
+            .orchestras
+            .iter()
+            .rfind(|o| o.count > 0)
+            .unwrap()
+            .id;
+        let last_card = format!("orchestra-{last_orchestra}");
+        let card_position = rt.find(&last_card).unwrap();
+        click(&mut rt, &last_card);
+        assert_eq!(rt.state.browsed_orchestra, Some(last_orchestra));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        click(&mut rt, "back-to-orchestras");
+        assert_eq!(rt.find(&last_card), Some(card_position));
+        rt.update(|_, tx| tx.scroll_to_instant(GALLERY, 0.0, 0.0));
         rt.frame(0.3);
         let first_orchestra = rt.state.catalog.as_ref().unwrap().0.orchestras[0].id;
         click(&mut rt, &format!("orchestra-{first_orchestra}"));
@@ -3167,6 +3216,16 @@ mod tests {
             .results
             .iter()
             .all(|&index| db.tracks[index].orchestras.contains(&first_orchestra)));
+        let (x, y) = rt.find(RESULTS).unwrap();
+        rt.wheel(x, y, -300.0);
+        rt.frame(0.3);
+        let results_offset =
+            |rt: &rune::Runtime<App>| rt.state.tab_offsets.borrow()[&("database", RESULTS)][1];
+        let scrolled = results_offset(&rt);
+        assert!(scrolled > 0.0);
+        rt.update(|app, _| app.tracks_imported());
+        rt.frame(0.3);
+        assert_eq!(results_offset(&rt), scrolled);
         click(&mut rt, "discover-advanced-search");
         assert!(rt.find("orchestra-filter-trigger").is_none());
         click(&mut rt, "back-to-orchestras");
@@ -3918,6 +3977,7 @@ mod tests {
             bpm: None,
             comments: None,
             singers: vec!["Ana".into(), "José".into()],
+            instrumental: false,
             tags: Vec::new(),
             search: ["Juan D’ARIENZO", "Sueño & café", "Ana", "José"]
                 .map(catalog::key)

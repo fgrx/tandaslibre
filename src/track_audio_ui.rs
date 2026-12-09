@@ -59,6 +59,10 @@ impl PlaybackForm {
         self.draft
     }
 
+    pub(crate) fn set_eq_gains(&mut self, gains: [i8; 3]) {
+        self.draft.gains = gains;
+    }
+
     pub(crate) fn changed_speed(&self) -> Option<u8> {
         (self.draft.speed != self.original.speed).then_some(self.draft.speed)
     }
@@ -166,9 +170,31 @@ pub(crate) fn track_fields(
     title: Option<&str>,
     bpm: Option<f64>,
     version: Option<El>,
+    eq_diagnostic: El,
+    compact: bool,
 ) -> El {
     let lang = app.language();
     let kit = &app.dialog_kit();
+    let sliders = equalizer_sliders(
+        app,
+        ["track-eq-bass", "track-eq-mid", "track-eq-treble"],
+        form.draft.gains,
+        118.0,
+        track_edit::eq_diagnostic::edit_band,
+    );
+    let (equalizer, diagnostic_footer) = if compact {
+        (sliders, Some(eq_diagnostic))
+    } else {
+        (
+            row()
+                .w_full()
+                .gap(16.0)
+                .child(sliders.w(258.0))
+                .child(col().w(0.0).grow(1.0).min_w(0.0).child(eq_diagnostic))
+                .into(),
+            None,
+        )
+    };
     col()
         .w_full()
         .padding(12.0)
@@ -183,17 +209,7 @@ pub(crate) fn track_fields(
             "Estos ajustes se guardan para la preescucha y la difusión.",
         ), kit).wrap())
         .child(track_gain_slider(app, form.draft.gain_db))
-        .child(equalizer_sliders(
-            app,
-            ["track-eq-bass", "track-eq-mid", "track-eq-treble"],
-            form.draft.gains,
-            118.0,
-            |app, band, gain, _| {
-                if let Some(form) = &mut app.music.track_form {
-                    form.playback.draft.gains[band] = gain;
-                }
-            },
-        ))
+        .child(equalizer)
         .child(speed_slider(app, form.draft.speed, bpm, |app, speed| {
             if let Some(form) = &mut app.music.track_form {
                 form.playback.draft.speed = speed;
@@ -216,6 +232,7 @@ pub(crate) fn track_fields(
                         && (!form.replaces_speed_override || form.reset))
                     .on_press(|app: &mut App| {
                         if let Some(form) = &mut app.music.track_form {
+                            track_edit::eq_diagnostic::clear(form);
                             form.playback.draft = TrackAudio::default();
                             form.playback.times.draft = std::array::from_fn(|_| TextEdit::new("0"));
                             form.playback.reset = true;
@@ -225,6 +242,7 @@ pub(crate) fn track_fields(
                     .key("track-audio-reset"),
             ),
         )
+        .children(diagnostic_footer)
 }
 
 fn playback_fields(app: &App, times: &PlaybackTimes) -> El {
@@ -342,6 +360,14 @@ pub(crate) fn speed_slider(
         )
 }
 
+pub(crate) fn equalizer_labels(lang: Language) -> [&'static str; 3] {
+    [
+        lang.tr("Bass", "Graves", "Graves"),
+        lang.tr("Midrange", "Médiums", "Medios"),
+        lang.tr("Treble", "Aigus", "Agudos"),
+    ]
+}
+
 pub(crate) fn equalizer_sliders(
     app: &App,
     keys: [&'static str; 3],
@@ -350,12 +376,7 @@ pub(crate) fn equalizer_sliders(
     on_change: impl Fn(&mut App, usize, i8, bool) + Copy + 'static,
 ) -> El {
     let kit = &app.dialog_kit();
-    let lang = app.language();
-    let labels = [
-        lang.tr("Bass", "Graves", "Graves"),
-        lang.tr("Midrange", "Médiums", "Medios"),
-        lang.tr("Treble", "Aigus", "Agudos"),
-    ];
+    let labels = equalizer_labels(app.language());
     let max = f32::from(MAX_GAIN);
     col()
         .gap(3.0)

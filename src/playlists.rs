@@ -17,6 +17,7 @@ pub(crate) struct Playlist {
     pub id: i64,
     pub name: String,
     pub description: Option<String>,
+    pub icon: Option<String>,
     pub is_cortina: bool,
     pub folders: Vec<i64>,
     pub tracks: Vec<PlaylistTrack>,
@@ -54,6 +55,7 @@ pub(crate) enum Edit<'a> {
     CreatePlaylist {
         name: &'a str,
         description: Option<&'a str>,
+        icon: Option<&'a str>,
         track: Option<i64>,
         is_cortina: bool,
         folder: Option<i64>,
@@ -62,6 +64,7 @@ pub(crate) enum Edit<'a> {
         playlist: i64,
         name: &'a str,
         description: Option<&'a str>,
+        icon: Option<&'a str>,
         folder: Option<FolderEdit<'a>>,
     },
     CreateFolder {
@@ -185,7 +188,7 @@ impl Playlists {
         }
         let items = db
             .prepare(
-                "SELECT id, name, description, is_cortina FROM playlists WHERE is_system = 0
+                "SELECT id, name, description, is_cortina, icon FROM playlists WHERE is_system = 0
                  ORDER BY coalesce(sort_position, id), id",
             )?
             .query_map([], |row| {
@@ -195,6 +198,7 @@ impl Playlists {
                     name: row.get(1)?,
                     description: row.get(2)?,
                     is_cortina: row.get(3)?,
+                    icon: row.get(4)?,
                     folders: memberships.remove(&id).unwrap_or_default(),
                     tracks: tracks.remove(&id).unwrap_or_default(),
                 })
@@ -424,13 +428,14 @@ fn create_playlist(
     db: &Connection,
     name: &str,
     description: Option<&str>,
+    icon: Option<&str>,
     is_cortina: bool,
 ) -> rusqlite::Result<i64> {
     db.execute(
-        "INSERT INTO playlists (name, description, is_cortina, sort_position)
-         SELECT ?1, ?2, ?3, coalesce(max(coalesce(sort_position, id)), 0) + 1
+        "INSERT INTO playlists (name, description, icon, is_cortina, sort_position)
+         SELECT ?1, ?2, ?3, ?4, coalesce(max(coalesce(sort_position, id)), 0) + 1
          FROM playlists WHERE is_system = 0",
-        params![name, description, is_cortina],
+        params![name, description, icon, is_cortina],
     )?;
     Ok(db.last_insert_rowid())
 }
@@ -464,7 +469,7 @@ pub(crate) fn add_imported_tracks(
             params![id, is_cortina],
             |row| row.get(0),
         )?,
-        ImportTarget::New(name) => create_playlist(db, name, None, is_cortina)?,
+        ImportTarget::New(name) => create_playlist(db, name, None, None, is_cortina)?,
     };
     for &track in tracks {
         add_track(db, playlist, track)?;
@@ -537,10 +542,11 @@ pub(crate) fn save_broadcast_track(
     let id = db.query_row(
         "INSERT INTO tracks (title, date, musical_type_id, rating, primary_orchestra_id,
                              bpm, file_path, is_local, is_user_track, artist, is_cortina,
-                               genre, comments, display_color, playback_start_ms, playback_end_ms)
+                                genre, comments, display_color, playback_start_ms, playback_end_ms,
+                                instrumental_override)
          SELECT title, date, musical_type_id, rating, primary_orchestra_id,
                    bpm, ?2, 1, 1, artist, is_cortina, genre, comments, display_color,
-                   playback_start_ms, playback_end_ms
+                    playback_start_ms, playback_end_ms, instrumental_override
           FROM tracks WHERE id = ?1
          RETURNING id",
         params![entry.track, file],
@@ -702,11 +708,12 @@ impl Settings {
             Edit::CreatePlaylist {
                 name,
                 description,
+                icon,
                 track,
                 is_cortina,
                 folder,
             } => {
-                let playlist = create_playlist(&tx, name, description, is_cortina)?;
+                let playlist = create_playlist(&tx, name, description, icon, is_cortina)?;
                 if let Some(folder) = folder {
                     tx.execute(
                         "INSERT INTO playlist_folder_playlists (folder_id, playlist_id) VALUES (?1, ?2)",
@@ -724,13 +731,15 @@ impl Settings {
                 playlist,
                 name,
                 description,
+                icon,
                 folder,
             } => {
                 changed = tx.execute(
-                    "UPDATE playlists SET name = ?2, description = ?3, updated_at = CURRENT_TIMESTAMP
+                    "UPDATE playlists SET name = ?2, description = ?3, icon = ?4,
+                                          updated_at = CURRENT_TIMESTAMP
                      WHERE id = ?1 AND is_system = 0
-                       AND (name IS NOT ?2 OR description IS NOT ?3 OR ?4)",
-                    params![playlist, name, description, folder.is_some()],
+                       AND (name IS NOT ?2 OR description IS NOT ?3 OR icon IS NOT ?4 OR ?5)",
+                    params![playlist, name, description, icon, folder.is_some()],
                 )?;
                 if let Some(folder) = folder {
                     if changed == 0 {
@@ -991,7 +1000,7 @@ impl Settings {
                 "INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
             )?;
             for import in imports {
-                let playlist = create_playlist(&tx, &import.name, None, cortinas_only)?;
+                let playlist = create_playlist(&tx, &import.name, None, None, cortinas_only)?;
                 for (position, entry) in import.tracks.iter().enumerate() {
                     let key = file_key(&entry.file);
                     let track = match tracks_by_file.get_mut(&key) {
@@ -1087,6 +1096,7 @@ impl Settings {
         &mut self,
         name: &str,
         description: Option<&str>,
+        icon: Option<&str>,
     ) -> Result<(Playlists, i64, Vec<Track>), Box<dyn Error>> {
         let lang = self.language();
         let tx = self
@@ -1103,14 +1113,19 @@ impl Settings {
                 .into());
         }
         let mut tracks_by_file = music_files(&tx)?;
-        let playlist = create_playlist(&tx, name, description, false)?;
+        let playlist = create_playlist(&tx, name, description, icon, false)?;
         {
             let mut link = tx.prepare(
-                "INSERT INTO playlist_tracks (playlist_id, track_id, position, is_cortina) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO playlist_tracks
+                     (playlist_id, track_id, position, is_cortina, broadcast_tanda_start,
+                      broadcast_speed, has_broadcast_speed_override)
+                 SELECT ?1, ?2, ?3, is_cortina, broadcast_tanda_start,
+                        broadcast_speed, has_broadcast_speed_override
+                 FROM playlist_tracks WHERE rowid = ?4",
             )?;
             for (position, entry) in entries.iter().enumerate() {
                 let track = save_broadcast_track(&tx, &mut tracks_by_file, entry, lang)?;
-                link.execute(params![playlist, track, position as i64 + 1, entry.cortina])?;
+                link.execute(params![playlist, track, position as i64 + 1, entry.id])?;
             }
         }
         classify_cortina_playlist(&tx, playlist)?;
