@@ -5,7 +5,7 @@ use crate::{
     library::{self, FileBpm, FileCredits, TrackWriter},
     playlist_import::{Import, TrackReference},
 };
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
@@ -352,6 +352,30 @@ fn create_folder(
     )
 }
 
+fn import_folder_path(
+    db: &Connection,
+    folders: &[String],
+    is_cortina: bool,
+) -> rusqlite::Result<Option<i64>> {
+    let mut parent = None;
+    for name in folders {
+        let existing = db
+            .prepare_cached(
+                "SELECT id FROM playlist_folders
+                 WHERE parent_id IS ?1 AND name = ?2 AND is_cortina = ?3
+                 ORDER BY id LIMIT 1",
+            )?
+            .query_row(params![parent, name, is_cortina], |row| row.get::<_, i64>(0))
+            .optional()?;
+        let id = match existing {
+            Some(id) => id,
+            None => create_folder(db, name, is_cortina, parent)?,
+        };
+        parent = Some(id);
+    }
+    Ok(parent)
+}
+
 fn add_track(db: &Connection, playlist: i64, track: i64) -> rusqlite::Result<usize> {
     db.execute(
         "INSERT INTO playlist_tracks (playlist_id, track_id, position)
@@ -477,8 +501,8 @@ pub(crate) fn add_imported_tracks(
     Ok(playlist)
 }
 
-fn classify_cortina_playlist(db: &Connection, playlist: i64) -> rusqlite::Result<()> {
-    db.execute(
+fn classify_cortina_playlist(db: &Connection, playlist: i64) -> rusqlite::Result<bool> {
+    let updated = db.execute(
         "UPDATE playlists SET is_cortina = 1 WHERE id = ?1
          AND EXISTS (SELECT 1 FROM playlist_tracks WHERE playlist_id = ?1)
          AND NOT EXISTS (
@@ -487,7 +511,7 @@ fn classify_cortina_playlist(db: &Connection, playlist: i64) -> rusqlite::Result
          )",
         [playlist],
     )?;
-    Ok(())
+    Ok(updated > 0)
 }
 
 pub(crate) struct MusicFile {
@@ -1041,8 +1065,9 @@ impl Settings {
                     }
                     link.execute(params![playlist, track, position as i64 + 1])?;
                 }
-                if !cortinas_only {
-                    classify_cortina_playlist(&tx, playlist)?;
+                let is_cortina = cortinas_only || classify_cortina_playlist(&tx, playlist)?;
+                if let Some(folder) = import_folder_path(&tx, &import.folders, is_cortina)? {
+                    set_playlist_folder(&tx, playlist, Some(folder))?;
                 }
                 imported.push((playlist, import.skipped));
             }
@@ -1118,9 +1143,11 @@ impl Settings {
             let mut link = tx.prepare(
                 "INSERT INTO playlist_tracks
                      (playlist_id, track_id, position, is_cortina, broadcast_tanda_start,
-                      broadcast_speed, has_broadcast_speed_override)
+                      broadcast_speed, has_broadcast_speed_override,
+                      broadcast_eq_bass, broadcast_eq_mid, broadcast_eq_treble)
                  SELECT ?1, ?2, ?3, is_cortina, broadcast_tanda_start,
-                        broadcast_speed, has_broadcast_speed_override
+                         broadcast_speed, has_broadcast_speed_override,
+                         broadcast_eq_bass, broadcast_eq_mid, broadcast_eq_treble
                  FROM playlist_tracks WHERE rowid = ?4",
             )?;
             for (position, entry) in entries.iter().enumerate() {
@@ -1199,11 +1226,10 @@ mod tests {
             .unwrap();
         let import = Import {
             name: "Cortinas".into(),
+            folders: Vec::new(),
             tracks: [&tango, &cortina, &vals]
                 .into_iter()
-                .enumerate()
-                .map(|(position, file)| TrackReference {
-                    position,
+                .map(|file| TrackReference {
                     file: file.to_str().unwrap().into(),
                     tags: audio::TrackTags {
                         genre: Some("Vals".into()),

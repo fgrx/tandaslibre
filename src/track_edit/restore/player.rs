@@ -4,7 +4,7 @@ use crate::{
     audio_ui::waveform,
     catalog::{PlaybackMode, TrackPlayback},
 };
-use rune_kit::Slider;
+use rune_kit::{SegmentedControl, Slider};
 
 #[derive(Default)]
 pub(super) struct Comparison {
@@ -44,6 +44,52 @@ impl Comparison {
         false
     }
 }
+
+#[derive(Default)]
+pub(super) struct SavedPreview {
+    selected: usize,
+    durations: Option<[Option<Duration>; 2]>,
+}
+
+fn saved_paths(form: &TrackForm) -> Option<[&Path; 2]> {
+    let original = form.file_path.as_deref()?;
+    let restored = form.restoration.copy.as_deref()?;
+    let paths = [original, restored];
+    (original != restored && paths.into_iter().all(crate::audio::local_file_available))
+        .then_some(paths)
+}
+
+pub(super) fn prepare_saved(form: &mut TrackForm) {
+    let Some(paths) = saved_paths(form) else {
+        if form.restoration.saved_preview.durations.is_some() {
+            form.restoration.saved_preview = SavedPreview::default();
+            form.restoration.player.stop();
+        }
+        return;
+    };
+    if form.restoration.saved_preview.durations.is_none() {
+        form.restoration.saved_preview = SavedPreview {
+            selected: usize::from(form.restoration.prefer),
+            durations: Some(paths.map(crate::audio::track_duration)),
+        };
+    }
+}
+
+pub(super) fn saved_labels(l: Language) -> [&'static str; 2] {
+    [
+        l.tr("Original", "Originale", "Original"),
+        l.tr("Restored", "Restaurée", "Restaurada"),
+    ]
+}
+
+fn selection(state: &mut State) -> &mut usize {
+    if state.render.is_some() {
+        &mut state.selected
+    } else {
+        &mut state.saved_preview.selected
+    }
+}
+
 fn name(kind: media::VersionKind, l: Language) -> &'static str {
     use media::VersionKind::*;
     match kind {
@@ -57,18 +103,37 @@ fn play(app: &mut App, index: usize, at: Duration) {
     let (Some(f), Ok((_, settings))) = (&mut app.music.track_form, &app.catalog) else {
         return;
     };
-    let state = &mut f.restoration;
-    let Some(v) = state.render.as_ref().and_then(|r| r.versions.get(index)) else {
-        return;
+    let lang = settings.language();
+    let (label, path, duration) = if let Some(render) = &f.restoration.render {
+        let version = &render.versions[index];
+        (
+            name(version.kind, lang),
+            version.preview.as_path(),
+            Some(version.duration),
+        )
+    } else {
+        let Some(paths) = saved_paths(f) else { return };
+        let duration = f
+            .restoration
+            .saved_preview
+            .durations
+            .and_then(|lengths| lengths[index]);
+        (
+            saved_labels(lang)[index],
+            paths[index],
+            duration.map(|d| d.as_secs_f64()),
+        )
     };
-    let start_ms = if at.as_secs_f64() >= v.duration {
+    let path = path.to_owned();
+    let state = &mut f.restoration;
+    let start_ms = if duration.is_some_and(|duration| at.as_secs_f64() >= duration) {
         0
     } else {
         at.as_millis().min(u32::MAX as u128) as u32
     };
     match state.player.playback.play(
-        name(v.kind, settings.language()).into(),
-        v.preview.clone(),
+        label.into(),
+        path,
         settings,
         PlaybackMode::Preview,
         None,
@@ -79,7 +144,7 @@ fn play(app: &mut App, index: usize, at: Duration) {
         crate::audio::VolumeNormalization::Off,
     ) {
         Ok(()) => {
-            state.selected = index;
+            *selection(state) = index;
             state.confirm = false;
             f.error = None;
             app.audio.clear_preview();
@@ -93,7 +158,7 @@ fn select(app: &mut App, index: usize) {
         return;
     };
     let s = &mut f.restoration;
-    if s.selected == index {
+    if *selection(s) == index {
         return;
     }
     let pos = s.player.position();
@@ -102,7 +167,7 @@ fn select(app: &mut App, index: usize) {
     } else {
         s.player.stop();
         s.player.cursor = pos;
-        s.selected = index;
+        *selection(s) = index;
         s.confirm = false;
     }
 }
@@ -127,13 +192,113 @@ fn toggle(app: &mut App) {
         }
         return;
     }
-    let (index, at) = (s.selected, s.player.position());
+    let (index, at) = (*selection(s), s.player.position());
     play(app, index, at);
 }
 fn clock(seconds: f64) -> String {
     let s = seconds as u64;
     format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
 }
+
+fn transport_label(player: &Comparison, lang: Language) -> &'static str {
+    if player.active() {
+        lang.tr("Pause", "Pause", "Pausa")
+    } else {
+        lang.tr("Play", "Lire", "Reproducir")
+    }
+}
+
+fn position_slider(
+    key: &'static str,
+    time: f64,
+    duration: f64,
+    width: f32,
+    lang: Language,
+) -> Slider {
+    Slider::new(key, time.min(duration) as f32)
+        .range(0.0..=duration.max(0.001) as f32)
+        .width(width)
+        .label(lang.tr(
+            "Playback position",
+            "Position de lecture",
+            "Posición de reproducción",
+        ))
+        .hide_label()
+        .value_text(clock(time.min(duration)))
+        .on_change(|app: &mut App, value, done| {
+            if !done {
+                return;
+            }
+            if let Some(f) = &mut app.music.track_form {
+                let pos = Duration::from_secs_f32(value.max(0.));
+                if let Err(e) = f.restoration.player.playback.seek(pos) {
+                    f.error = Some(e.to_string());
+                } else {
+                    f.restoration.player.cursor = pos;
+                }
+            }
+        })
+}
+
+pub(super) fn saved_view(app: &App, form: &TrackForm, cx: &rune::Cx<App>) -> Option<El> {
+    const PLAYER: &str = "saved-restoration-player";
+    let saved = &form.restoration.saved_preview;
+    let durations = saved.durations?;
+    let player = &form.restoration.player;
+    let duration = durations[saved.selected].map(|d| d.as_secs_f64());
+    let time = player.position().as_secs_f64();
+    let kit = &app.dialog_kit();
+    let lang = app.language();
+    let label = lang.tr(
+        "Compare versions",
+        "Comparer les versions",
+        "Comparar versiones",
+    );
+    let seek_width = cx.layout_with(PLAYER, |rect| rect[2]).unwrap_or(180.0);
+    let timer = duration.map_or_else(
+        || clock(time),
+        |end| format!("{} / {}", clock(time.min(end)), clock(end)),
+    );
+    Some(
+        col()
+            .key(PLAYER)
+            .w_full()
+            .gap(6.)
+            .child(
+                text(label)
+                    .font(kit.ty.body_medium)
+                    .color(kit.c.text_base)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(8.)
+                    .center_y()
+                    .child(
+                        ui::action(transport_label(player, lang))
+                            .on_press(toggle)
+                            .build(kit)
+                            .key("saved-restoration-play"),
+                    )
+                    .child(
+                        SegmentedControl::new(&saved_labels(lang), Some(saved.selected))
+                            .label(label)
+                            .fit()
+                            .on_pick(|app, index, _| select(app, index))
+                            .build(kit)
+                            .key("saved-restoration-version"),
+                    )
+                    .child(ui::copy(timer, kit)),
+            )
+            .children(duration.map(|end| {
+                position_slider("saved-restoration-position", time, end, seek_width, lang)
+                    .build(kit)
+            }))
+            .into(),
+    )
+}
+
 pub(super) fn view(app: &App, state: &State, cx: &rune::Cx<App>) -> El {
     const PLAYER: &str = "restoration-player";
     let l = app.language();
@@ -154,51 +319,13 @@ pub(super) fn view(app: &App, state: &State, cx: &rune::Cx<App>) -> El {
         1.0,
     )
     .key("restoration-waveform");
-    let transport = if state.player.active() {
-        l.tr("Pause", "Pause", "Pausa")
-    } else {
-        l.tr("Play", "Lire", "Reproducir")
-    };
+    let transport = transport_label(&state.player, l);
     col()
         .key(PLAYER)
         .w_full()
         .gap(8.)
-        .child(
-            text(l.tr(
-                "Compare versions",
-                "Comparer les versions",
-                "Comparar versiones",
-            ))
-            .font(kit.ty.body_medium)
-            .color(kit.c.text_base),
-        )
         .child(wave)
-        .child(
-            Slider::new("restoration-position", time as f32)
-                .range(0.0..=duration.max(0.001) as f32)
-                .width(seek_width)
-                .label(l.tr(
-                    "Playback position",
-                    "Position de lecture",
-                    "Posición de reproducción",
-                ))
-                .hide_label()
-                .value_text(clock(time))
-                .on_change(|app: &mut App, value, done| {
-                    if !done {
-                        return;
-                    }
-                    if let Some(f) = &mut app.music.track_form {
-                        let pos = Duration::from_secs_f32(value.max(0.));
-                        if let Err(e) = f.restoration.player.playback.seek(pos) {
-                            f.error = Some(e.to_string());
-                        } else {
-                            f.restoration.player.cursor = pos;
-                        }
-                    }
-                })
-                .build(kit),
-        )
+        .child(position_slider("restoration-position", time, duration, seek_width, l).build(kit))
         .child(
             row()
                 .gap(12.)
@@ -345,6 +472,65 @@ mod tests {
         toggle(&mut app);
         assert!(state(&app).1);
         assert_playback_handoff(&app);
+
+        let restored = work.path().join("restored.wav");
+        let form = app.music.track_form.as_mut().unwrap();
+        let restoration = &mut form.restoration;
+        let render = restoration.render.take().unwrap();
+        fs::copy(render.versions[1].master.as_ref().unwrap(), &restored)?;
+        restoration.player.stop();
+        restoration.copy = Some(restored.clone());
+        restoration.prefer = true;
+
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || app)
+            .headless_runtime((640., 480.), rune::Env::default());
+        runtime.frame(0.);
+        runtime.frame(0.3);
+        let click = |runtime: &mut rune::Runtime<App>, key| {
+            let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("{key}"));
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.3);
+        };
+        let preview = |app: &App| {
+            let state = &app.music.track_form.as_ref().unwrap().restoration;
+            (
+                state.prefer,
+                state.player.playback.playing.as_ref().map(|p| p.path.clone()),
+                state.player.active(),
+                state.player.position(),
+            )
+        };
+        click(&mut runtime, "saved-restoration-position");
+        let (_, _, _, passage) = preview(&runtime.state);
+        assert!(passage.abs_diff(Duration::from_secs(3)) < Duration::from_millis(100));
+        click(&mut runtime, "saved-restoration-version/segment0");
+        assert_eq!(preview(&runtime.state), (true, None, false, passage));
+        click(&mut runtime, "saved-restoration-play");
+        let (_, path, active, original_at) = preview(&runtime.state);
+        assert!(active);
+        assert_eq!(path.as_deref(), Some(source.as_path()));
+        assert!(original_at.abs_diff(passage) < Duration::from_secs(1));
+        click(&mut runtime, "saved-restoration-version/segment1");
+        let (preferred, path, active, restored_at) = preview(&runtime.state);
+        assert!(preferred && active);
+        assert_eq!(path.as_deref(), Some(restored.as_path()));
+        assert!(restored_at.abs_diff(original_at) < Duration::from_secs(1));
+        click(&mut runtime, "saved-restoration-play");
+        let (_, _, active, paused_at) = preview(&runtime.state);
+        assert!(!active);
+        click(&mut runtime, "saved-restoration-version/segment0");
+        let (preferred, path, active, next_at) = preview(&runtime.state);
+        assert!(preferred && path.is_none() && !active);
+        assert!(next_at.abs_diff(paused_at) < Duration::from_millis(100));
+        click(&mut runtime, "saved-restoration-play");
+        assert!(preview(&runtime.state).2);
+        click(&mut runtime, "track-tab-playback");
+        assert_eq!(preview(&runtime.state), (true, None, false, Duration::ZERO));
+        fs::remove_file(restored)?;
+        click(&mut runtime, "track-tab-restoration");
+        assert!(runtime.find("saved-restoration-player").is_none());
         Ok(())
     }
 }

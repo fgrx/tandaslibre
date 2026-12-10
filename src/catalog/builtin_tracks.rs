@@ -2,7 +2,7 @@ use super::SHIPPED_DATABASE;
 use rusqlite::{params, Connection, OptionalExtension, MAIN_DB};
 
 const REVISION_KEY: &str = "builtin_tracks_revision";
-const REVISION: u32 = 7;
+const REVISION: u32 = 9;
 pub(super) const TRACK_ID_OFFSET: i64 = -1_000_000;
 
 pub(super) fn insert(
@@ -225,7 +225,8 @@ mod tests {
             .prepare(
                 "SELECT o.name, count(*) FROM orchestras o
                  JOIN tracks t ON t.primary_orchestra_id = o.id
-                 WHERE o.name IN ('Rafael Canaro', 'Juan Cambareri', 'Miguel Villasboas', 'Julio Pollero')
+                 WHERE o.name IN ('Fulvio Salamanca', 'Rafael Canaro', 'Juan Cambareri',
+                                  'Miguel Villasboas', 'Julio Pollero')
                    AND o.is_builtin AND NOT o.is_modern AND NOT t.is_user_track AND NOT t.is_local
                  GROUP BY o.name ORDER BY o.name",
             )
@@ -237,6 +238,7 @@ mod tests {
         assert_eq!(
             classic_counts,
             [
+                ("Fulvio Salamanca".into(), 194),
                 ("Juan Cambareri".into(), 70),
                 ("Julio Pollero".into(), 23),
                 ("Miguel Villasboas".into(), 216),

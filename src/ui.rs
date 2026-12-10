@@ -31,6 +31,10 @@ mod search_select;
 pub(crate) use search_select::{search_name_select, search_select};
 
 const PORTRAITS: &[(i64, &[u8])] = include!("../assets/portraits.rs");
+const CLASSIC_NAMED_PORTRAITS: &[(&str, &[u8])] = &[(
+    "Fulvio Salamanca",
+    include_bytes!("../assets/fulvio-salamanca.jpg"),
+)];
 const MODERN_PORTRAITS: &[(&str, &[u8])] = include!("../assets/modern-orchestras/portraits.rs");
 const BANDONEON: &[u8] = include_bytes!("../assets/modern-orchestras/bandoneon.jpg");
 const CREDITS: &str = include_str!("../assets/credits.tsv");
@@ -316,7 +320,7 @@ pub struct App {
     pub(crate) track_import: Option<track_import::State>,
     logo: Option<Image>,
     portraits: HashMap<i64, Image>,
-    modern_portraits: HashMap<&'static str, Image>,
+    named_portraits: HashMap<&'static str, Image>,
     bandoneon: Option<Image>,
     query: TextEdit,
     filters: TrackFilters,
@@ -546,7 +550,7 @@ impl App {
             track_import: None,
             logo: None,
             portraits: HashMap::new(),
-            modern_portraits: HashMap::new(),
+            named_portraits: HashMap::new(),
             bandoneon: None,
             query: TextEdit::default(),
             filters: TrackFilters {
@@ -599,8 +603,9 @@ impl App {
             .iter()
             .map(|&(id, bytes)| (id, cache.load(bytes)))
             .collect();
-        self.modern_portraits = MODERN_PORTRAITS
+        self.named_portraits = MODERN_PORTRAITS
             .iter()
+            .chain(CLASSIC_NAMED_PORTRAITS)
             .map(|&(name, bytes)| (name, cache.load(bytes)))
             .collect();
         self.bandoneon = Some(cache.load(BANDONEON));
@@ -617,7 +622,14 @@ impl App {
         let image = if cortina {
             self.logo.as_ref()
         } else {
-            self.portraits.get(&orchestra_id)
+            self.portraits.get(&orchestra_id).or_else(|| {
+                let (catalog, _) = self.catalog.as_ref().ok()?;
+                let orchestra = catalog
+                    .orchestras
+                    .iter()
+                    .find(|orchestra| orchestra.id == orchestra_id && !orchestra.is_modern)?;
+                self.named_portraits.get(orchestra.name.as_str())
+            })
         }
         .filter(|image| image.error().is_none())?;
         let (fit, vertical_anchor) = if cortina {
@@ -948,10 +960,19 @@ impl App {
     }
 
     pub(crate) fn tracks_imported(&mut self) {
+        self.invalidate_catalog_track_results();
+        self.music.invalidate();
+    }
+
+    pub(crate) fn tracks_updated(&mut self) {
+        self.invalidate_catalog_track_results();
+        self.music.invalidate_track_scope();
+    }
+
+    fn invalidate_catalog_track_results(&mut self) {
         self.results_dirty = true;
         self.results_revision += 1;
         self.discovery_files = None;
-        self.music.invalidate();
     }
 
     pub(crate) fn database_restored(&mut self, tx: &mut Tx) {
@@ -1307,6 +1328,11 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 .children(toasts),
         );
     }
+    if app.active_tab == Tab::Tandas {
+        layers.extend(cx.layout_size("app-page").and_then(|size| {
+            crate::tandas::folders::drag_preview(app, size)
+        }));
+    }
     rune_kit::root(base.fill(kit.c.page), layers)
         .on_drop_files(track_import::drop_files)
         .accepts_files(track_import::accepts)
@@ -1631,14 +1657,17 @@ fn orchestra_card(app: &App, orchestra: &Orchestra) -> El {
         .radius(PORTRAIT_SIZE / 2.0)
         .center()
         .a11y_hidden();
-    let image = if orchestra.is_modern {
-        app.modern_portraits
-            .get(orchestra.name.as_str())
-            .filter(|image| image.error().is_none())
-            .or(app.bandoneon.as_ref())
-    } else {
-        app.portraits.get(&id)
-    };
+    let image = app
+        .named_portraits
+        .get(orchestra.name.as_str())
+        .filter(|image| image.error().is_none())
+        .or_else(|| {
+            if orchestra.is_modern {
+                app.bandoneon.as_ref()
+            } else {
+                app.portraits.get(&id)
+            }
+        });
     let photo = if let Some(image) = image.filter(|image| image.error().is_none()) {
         let image_size = PORTRAIT_SIZE - 2.0 * PORTRAIT_BORDER;
         portrait.border(PORTRAIT_BORDER, kit.c.bg_accent).child(

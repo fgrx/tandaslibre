@@ -57,6 +57,16 @@ pub(crate) struct TrackAudio {
     pub(crate) gain_db: i8,
 }
 
+pub(crate) fn read_equalizer_override(
+    row: &rusqlite::Row<'_>,
+    offset: usize,
+) -> rusqlite::Result<Option<[i8; 3]>> {
+    let Some(bass) = row.get(offset)? else {
+        return Ok(None);
+    };
+    Ok(Some([bass, row.get(offset + 1)?, row.get(offset + 2)?]))
+}
+
 #[derive(Default)]
 pub(crate) struct TrackPlayback {
     pub(crate) audio: TrackAudio,
@@ -1201,6 +1211,31 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
             "ALTER TABLE playlist_tracks ADD COLUMN broadcast_tanda_start INTEGER NOT NULL DEFAULT 0
                  CHECK (broadcast_tanda_start IN (0, 1));",
         )?;
+    }
+    // NULL means use the track's equalizer. An explicit 0/0/0 overrides it.
+    for (table, prefix) in [("tandas", ""), ("playlist_tracks", "broadcast_")] {
+        if table == "tandas" && !has_tandas {
+            continue;
+        }
+        let bass = format!("{prefix}eq_bass");
+        let mid = format!("{prefix}eq_mid");
+        let treble = format!("{prefix}eq_treble");
+        let has_equalizer: bool = transaction.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            params![table, treble],
+            |row| row.get(0),
+        )?;
+        if !has_equalizer {
+            transaction.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {bass} INTEGER CHECK ({bass} BETWEEN -12 AND 12);
+                 ALTER TABLE {table} ADD COLUMN {mid} INTEGER CHECK ({mid} BETWEEN -12 AND 12);
+                 ALTER TABLE {table} ADD COLUMN {treble} INTEGER CHECK (
+                     {treble} BETWEEN -12 AND 12
+                     AND ({bass} IS NULL) = ({mid} IS NULL)
+                     AND ({bass} IS NULL) = ({treble} IS NULL)
+                 );"
+            ))?;
+        }
     }
     let has_track_audio = transaction.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('tracks') WHERE name = 'playback_speed')",

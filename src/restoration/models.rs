@@ -211,6 +211,7 @@ fn beats_code() -> Result<tempfile::TempDir> {
     let code = tempfile::tempdir()?;
     for (name, source) in [
         ("BEATs.py", include_str!("beats/BEATs.py")),
+        ("audio_events.py", include_str!("audio_events.py")),
         ("backbone.py", include_str!("beats/backbone.py")),
         ("modules.py", include_str!("beats/modules.py")),
     ] {
@@ -224,12 +225,16 @@ pub(crate) struct MusicTrack {
     pub path: PathBuf,
     pub detect_type: bool,
     pub detect_bpm: bool,
+    pub detect_voice: bool,
+    pub duration: Option<f64>,
 }
 
 #[derive(Default, Deserialize)]
 pub(crate) struct MusicAnalysis {
     pub kind: Option<String>,
     pub bpm: Option<f64>,
+    pub instrumental: Option<bool>,
+    pub poor_sound_quality: bool,
 }
 
 pub(crate) fn analyze_music(tracks: &[MusicTrack]) -> Result<Vec<MusicAnalysis>> {

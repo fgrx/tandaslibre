@@ -320,7 +320,7 @@ fn save(app: &mut App) {
                     }
                 }
                 for &id in &form.ids {
-                    app.audio.apply_preview_track_audio(id, gains, None, speed, lang);
+                    app.audio.apply_preview_track_audio(settings, id, gains, None, speed);
                 }
                 app.audio.broadcast.sync_track_audio(settings, &form.ids, gains, None, form.apply_speed);
             } else {

@@ -111,6 +111,38 @@ struct Choice {
     name: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportTag {
+    SlowTempo,
+    MediumTempo,
+    FastTempo,
+    PoorSoundQuality,
+}
+
+impl ImportTag {
+    fn name(self) -> &'static str {
+        match self {
+            Self::SlowTempo => "slow tempo",
+            Self::MediumTempo => "medium tempo",
+            Self::FastTempo => "fast tempo",
+            Self::PoorSoundQuality => "poor sound quality",
+        }
+    }
+
+    fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::SlowTempo => lang.tr("Slow tempo", "Tempo lent", "Tempo lento"),
+            Self::MediumTempo => lang.tr("Medium tempo", "Tempo moyen", "Tempo medio"),
+            Self::FastTempo => lang.tr("Fast tempo", "Tempo rapide", "Tempo rápido"),
+            Self::PoorSoundQuality => lang.tr(
+                "Poor sound quality",
+                "Son dégradé",
+                "Mala calidad de sonido",
+            ),
+        }
+    }
+}
+
 struct TrackRow {
     path: PathBuf,
     title: TextEdit,
@@ -121,14 +153,26 @@ struct TrackRow {
     bpm: TextEdit,
     detected_type: Option<usize>,
     instrumental_override: Option<bool>,
+    analyzed: bool,
+    accepted_tempo_tag: Option<ImportTag>,
+    sound_tag: Option<bool>,
     selected: bool,
     existing: Option<ExistingTrack>,
 }
 
 impl TrackRow {
+    fn voice(&self) -> Option<bool> {
+        self.instrumental_override.or_else(|| {
+            if self.singers().next().is_some() {
+                Some(false)
+            } else {
+                (!self.analyzed).then_some(true)
+            }
+        })
+    }
+
     fn is_instrumental(&self) -> bool {
-        self.instrumental_override
-            .unwrap_or_else(|| self.singers().next().is_none())
+        self.voice().unwrap_or(true)
     }
 
     fn can_import(&self, destination: Destination) -> bool {
@@ -807,7 +851,7 @@ impl Review {
         let mut rows = Vec::with_capacity(files.paths.len());
         for (path, tags) in files.paths {
             let (stem, suggestion, _) =
-                credits.identify(&path, Some(&files.directory), &[&tags], false);
+                credits.identify_known(&path, Some(&files.directory), &[&tags], false);
             let mut singers = suggestion
                 .singers
                 .into_iter()
@@ -825,6 +869,9 @@ impl Review {
                 bpm: TextEdit::new(tags.bpm.map(|value| value.to_string()).unwrap_or_default()),
                 detected_type: choice_index(Field::Type, suggestion.track_type),
                 instrumental_override: suggestion.instrumental_override,
+                analyzed: false,
+                accepted_tempo_tag: None,
+                sound_tag: None,
                 selected: false,
                 existing: existing.get(&path).copied(),
                 path,
@@ -856,15 +903,16 @@ impl Review {
     fn analysis_requests(&self) -> impl Iterator<Item = (usize, models::MusicTrack)> + '_ {
         self.rows.iter().enumerate().filter_map(|(index, row)| {
             let row = row.as_ref()?;
-            let detect_type = row.detected_type.is_none();
-            let detect_bpm = row.tagged_bpm.is_none();
-            (row.existing.is_none() && (detect_type || detect_bpm)).then(|| {
+            row.existing.is_none().then(|| {
                 (
                     index,
                     models::MusicTrack {
                         path: row.path.clone(),
-                        detect_type,
-                        detect_bpm,
+                        detect_type: row.detected_type.is_none(),
+                        detect_bpm: row.tagged_bpm.is_none(),
+                        detect_voice: row.instrumental_override.is_none()
+                            && row.singers().next().is_none(),
+                        duration: None,
                     },
                 )
             })
@@ -872,20 +920,40 @@ impl Review {
     }
 
     fn analyze(&mut self) -> anyhow::Result<()> {
-        let (indices, requests): (Vec<_>, Vec<_>) = self.analysis_requests().unzip();
+        let (indices, mut requests): (Vec<_>, Vec<_>) = self.analysis_requests().unzip();
+        for request in &mut requests {
+            request.duration = audio::track_duration(&request.path).map(|d| d.as_secs_f64());
+        }
         let results = models::analyze_music(&requests)?;
-        for (index, result) in indices.into_iter().zip(results) {
-            let row = self.rows[index].as_mut().expect("analyzed import row");
-            if let Some(bpm) = result.bpm.filter(|bpm| bpm.is_finite() && *bpm > 0.0) {
-                row.bpm = TextEdit::new(bpm.to_string());
-            }
-            if let Some(kind) = result.kind {
-                row.detected_type = self.choices[Field::Type as usize]
-                    .iter()
-                    .position(|choice| choice.name.eq_ignore_ascii_case(&kind));
-            }
+        for ((index, request), result) in indices.into_iter().zip(requests).zip(results) {
+            self.apply_analysis(index, &request, result);
         }
         Ok(())
+    }
+
+    fn apply_analysis(
+        &mut self,
+        index: usize,
+        request: &models::MusicTrack,
+        result: models::MusicAnalysis,
+    ) {
+        let row = self.rows[index].as_mut().expect("analyzed import row");
+        row.analyzed = true;
+        if let Some(bpm) = result
+            .bpm
+            .filter(|bpm| request.detect_bpm && bpm.is_finite() && *bpm > 0.0)
+        {
+            row.bpm = TextEdit::new(bpm.to_string());
+        }
+        if let Some(kind) = result.kind.filter(|_| request.detect_type) {
+            row.detected_type = self.choices[Field::Type as usize]
+                .iter()
+                .position(|choice| choice.name.eq_ignore_ascii_case(&kind));
+        }
+        if request.detect_voice {
+            row.instrumental_override = result.instrumental;
+        }
+        row.sound_tag = result.poor_sound_quality.then_some(false);
     }
 
     fn selected(&self) -> impl Iterator<Item = &TrackRow> {
@@ -899,11 +967,41 @@ impl Review {
     fn credit(&self, track: &TrackRow, field: Field) -> Option<usize> {
         track.credits[field as usize].or_else(|| {
             if field == Field::Type {
-                track.detected_type.or(self.default_type)
+                track
+                    .detected_type
+                    .or(self.default_type.filter(|_| !track.analyzed))
             } else {
                 None
             }
         })
+    }
+
+    fn needs_review(&self) -> bool {
+        self.rows.iter().flatten().any(|row| {
+            row.existing.is_none()
+                && row.analyzed
+                && (row.voice().is_none()
+                    || (!self.destination.is_cortina() && self.credit(row, Field::Type).is_none()))
+        })
+    }
+
+    fn tempo_tag(&self, row: &TrackRow, lang: Language) -> Option<ImportTag> {
+        if !row.analyzed || self.destination.is_cortina() {
+            return None;
+        }
+        let type_index = self.credit(row, Field::Type)?;
+        let name = &self.choices[Field::Type as usize][type_index].name;
+        let style = TempoStyle::from_type_name(name, false);
+        let relative = crate::track_edit::parse_bpm(&row.bpm, lang).ok()?? / style.reference_bpm();
+        if !(0.75..=1.4).contains(&relative) {
+            None
+        } else if relative < 0.9 {
+            Some(ImportTag::SlowTempo)
+        } else if relative > 1.1 {
+            Some(ImportTag::FastTempo)
+        } else {
+            Some(ImportTag::MediumTempo)
+        }
     }
 
     fn copy_subfolder(&self, track: &TrackRow) -> PathBuf {
@@ -931,8 +1029,10 @@ impl Review {
                 && !(field == Field::Singer && row.instrumental_override == Some(true))
         }) {
             row.credits[field as usize] = value;
-            if field == Field::Singer {
-                row.additional_singers.clear();
+            match field {
+                Field::Singer => row.additional_singers.clear(),
+                Field::Type => row.accepted_tempo_tag = None,
+                Field::Orchestra => {}
             }
         }
     }
@@ -978,6 +1078,9 @@ impl Review {
     }
 
     fn save(&self, db: &mut Connection, lang: Language) -> Result<Saved, Box<dyn Error>> {
+        if self.needs_review() {
+            return Err(analysis_review_label(lang).into());
+        }
         let playlist_name = self.playlist_name.text.trim();
         if self.destination.creates_playlist() && playlist_name.is_empty() {
             return Err(lang
@@ -1137,6 +1240,18 @@ impl Review {
                 },
                 bpms.get(&row.path).copied(),
             )?;
+            let tempo = self
+                .tempo_tag(row, lang)
+                .filter(|tag| Some(*tag) == row.accepted_tempo_tag);
+            let sound = (row.sound_tag == Some(true)).then_some(ImportTag::PoorSoundQuality);
+            for tag in tempo.into_iter().chain(sound) {
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO track_tags (track_id, tag_id)
+                     SELECT ?1, id FROM tags WHERE name = ?2 COLLATE NOCASE
+                     ORDER BY is_builtin DESC, id LIMIT 1",
+                )?
+                .execute(rusqlite::params![id, tag.name()])?;
+            }
             added.push(id);
         }
         let playlist = target
@@ -1193,6 +1308,63 @@ fn is_windows_device_name(name: &str) -> bool {
             })
 }
 
+fn import_folder_rank(name: &str, key: &str) -> Option<u32> {
+    if key.is_empty() {
+        return None;
+    }
+    if catalog::key(name) == key {
+        return Some(0);
+    }
+    let (stem, number) = name.trim_end().strip_suffix(')')?.rsplit_once(" (")?;
+    let number: u32 = number.parse().ok()?;
+    (number > 0 && catalog::key(stem) == key).then_some(number)
+}
+
+fn import_folder(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    let folder = parent.join(name);
+    match folder.symlink_metadata() {
+        Ok(entry) if entry.is_dir() => return Ok(folder),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let key = catalog::key(name);
+    let mut existing = None;
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let Some(rank) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| import_folder_rank(name, &key))
+        else {
+            continue;
+        };
+        let candidate = (rank, entry.path());
+        if existing.as_ref().is_none_or(|best| &candidate < best) && entry.file_type()?.is_dir() {
+            existing = Some(candidate);
+        }
+    }
+    if let Some((_, path)) = existing {
+        return Ok(path);
+    }
+
+    match fs::create_dir(&folder) {
+        Ok(()) => Ok(folder),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if folder.symlink_metadata()?.is_dir() {
+                Ok(folder)
+            } else {
+                Err(io::Error::other(format!(
+                    "{} is not a regular directory",
+                    folder.display()
+                )))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn copy_track(
     source: &Path,
     title: &str,
@@ -1201,20 +1373,19 @@ fn copy_track(
     existing: &HashMap<PathBuf, ExistingTrack>,
 ) -> io::Result<tempfile::TempPath> {
     let mut folder = base.to_owned();
-    for component in subfolder {
-        folder.push(component);
-        match fs::create_dir(&folder) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if !fs::symlink_metadata(&folder)?.is_dir() {
-                    return Err(io::Error::other(format!(
-                        "{} is not a regular directory",
-                        folder.display()
-                    )));
-                }
-            }
-            Err(error) => return Err(error),
+    for (depth, component) in subfolder.iter().enumerate() {
+        let name = component.to_str().expect("validated import folder name");
+        if depth == 0
+            && base
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|base_name| {
+                    import_folder_rank(base_name, &catalog::key(name)).is_some()
+                })
+        {
+            continue;
         }
+        folder = import_folder(&folder, name)?;
     }
     let mut temporary = tempfile::Builder::new()
         .prefix(".tangodb-import-")
@@ -1555,9 +1726,9 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
             let (description, activate) = if models::music_installed() {
                 (
                     lang.tr(
-                        "The local models are ready to detect musical types and BPM.",
-                        "Les modèles locaux sont prêts à détecter les types musicaux et les BPM.",
-                        "Los modelos locales están listos para detectar tipos musicales y BPM.",
+                        "The local models can detect musical type, singing and BPM, and suggest tags.",
+                        "Les modèles locaux peuvent détecter le type musical, le chant et le BPM, et suggérer des étiquettes.",
+                        "Los modelos locales pueden detectar el tipo musical, el canto y el BPM, y sugerir etiquetas.",
                     )
                     .to_owned(),
                     lang.tr("Use local AI", "Utiliser l’IA locale", "Usar IA local"),
@@ -1582,9 +1753,9 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
                     )
                 };
                 (format!("{}\n{details}", lang.tr(
-                    "Install the local models to detect musical types and BPM. Audio stays on this device.",
-                    "Installe les modèles locaux pour détecter les types musicaux et les BPM. Les fichiers audio restent sur cet appareil.",
-                    "Instala los modelos locales para detectar tipos musicales y BPM. El audio se queda en este dispositivo.",
+                    "Install the local models to classify tracks and suggest tags. Audio stays on this device.",
+                    "Installe les modèles locaux pour classer les morceaux et suggérer des étiquettes. L’audio reste sur cet appareil.",
+                    "Instala los modelos locales para clasificar los temas y sugerir etiquetas. El audio se queda en este dispositivo.",
                 )), lang.tr("Download models", "Télécharger les modèles", "Descargar modelos"))
             };
             dialog
@@ -1636,9 +1807,9 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
                 )
             } else {
                 lang.tr(
-                    "Analyzing musical types and BPM",
-                    "Analyse des types musicaux et des BPM",
-                    "Análisis de tipos musicales y BPM",
+                    "Analyzing musical type, singing and tempo",
+                    "Analyse du type musical, du chant et du tempo",
+                    "Análisis del tipo musical, el canto y el tempo",
                 )
             })
             .build(kit, layers),
@@ -1698,6 +1869,26 @@ fn unassigned(lang: Language) -> &'static str {
     lang.tr("Unassigned", "Non renseigné", "Sin asignar")
 }
 
+fn analysis_review_label(lang: Language) -> &'static str {
+    lang.tr(
+        "Select the tracks marked To review and choose their type or voice before importing.",
+        "Sélectionne les morceaux marqués À vérifier et choisis leur type ou leur voix avant de les importer.",
+        "Selecciona los temas marcados Por revisar y elige su tipo o voz antes de importarlos.",
+    )
+}
+
+fn to_review(lang: Language) -> &'static str {
+    lang.tr("To review", "À vérifier", "Por revisar")
+}
+
+fn type_label(lang: Language, name: &str) -> &str {
+    if name.eq_ignore_ascii_case(library::OTHER_TYPE) {
+        lang.tr("Other", "Autre", "Otro")
+    } else {
+        name
+    }
+}
+
 fn metadata_select(app: &App, review: &Review, field: Field, layers: &mut Vec<El>) -> El {
     let lang = app.language();
     let kit = &app.dialog_kit();
@@ -1714,14 +1905,27 @@ fn metadata_select(app: &App, review: &Review, field: Field, layers: &mut Vec<El
         names.push(field.create_label(lang).into());
     }
     let first_choice = names.len();
-    names.extend(options.iter().map(|choice| choice.name.clone()));
+    names.extend(options.iter().map(|choice| {
+        if field == Field::Type {
+            type_label(lang, &choice.name).to_owned()
+        } else {
+            choice.name.clone()
+        }
+    }));
     let mut selected = review
         .selected()
         .filter(|row| {
             row.existing.is_none()
                 && !(field == Field::Singer && row.instrumental_override == Some(true))
         })
-        .map(|row| row.credits[field as usize]);
+        .map(|row| {
+            let detected = if field == Field::Type {
+                row.detected_type
+            } else {
+                None
+            };
+            row.credits[field as usize].or(detected)
+        });
     let first = selected.next();
     let current = first
         .filter(|first| selected.all(|value| value == *first))
@@ -1862,6 +2066,7 @@ fn review_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El>)
         .count();
     let selected = review.selected().count();
     let all_selected = editable > 0 && editable == selected;
+    let needs_review = review.needs_review();
     let mut select_layers = Vec::new();
     let controls = col()
         .padding(12.0)
@@ -1947,9 +2152,11 @@ fn review_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El>)
                     let mut voices = review
                         .selected()
                         .filter(|row| row.existing.is_none())
-                        .map(TrackRow::is_instrumental);
+                        .map(TrackRow::voice);
                     let first = voices.next();
-                    let current = first.filter(|first| voices.all(|voice| voice == *first));
+                    let current = first
+                        .filter(|first| voices.all(|voice| voice == *first))
+                        .flatten();
                     crate::track_edit::voice_field(
                         app,
                         "track-import-voice",
@@ -1997,6 +2204,7 @@ fn review_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El>)
                             unreadable_label(lang, review.unreadable).map(|msg| ui::copy(msg, kit)),
                         )
                         .children(review.error.as_ref().map(|msg| ui::copy(msg, kit)))
+                        .children(needs_review.then(|| ui::copy(analysis_review_label(lang), kit)))
                         .child(
                             row()
                                 .justify_end()
@@ -2007,6 +2215,7 @@ fn review_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El>)
                                         .variant(ButtonVariant::Submit)
                                         .disabled(
                                             editable == 0
+                                                || needs_review
                                                 || (review.destination.creates_playlist()
                                                     && review.playlist_name.text.trim().is_empty())
                                                 || (review.destination.uses_existing_playlist()
@@ -2059,7 +2268,26 @@ fn track_row(app: &App, review: &Review, index: usize, track: &TrackRow) -> El {
             .filter(|&&field| !cortinas_only || field != Field::Orchestra)
             .map(|field| {
                 let name = match field {
-                    Field::Type if cortinas_only => library::OTHER_TYPE.to_owned(),
+                    Field::Type if cortinas_only => {
+                        type_label(lang, library::OTHER_TYPE).to_owned()
+                    }
+                    Field::Type => review
+                        .credit(track, Field::Type)
+                        .map(|choice| review.choices[Field::Type as usize][choice].name.as_str())
+                        .map_or_else(
+                            || {
+                                if track.analyzed {
+                                    to_review(lang)
+                                } else {
+                                    unassigned(lang)
+                                }
+                            },
+                            |name| type_label(lang, name),
+                        )
+                        .to_owned(),
+                    Field::Singer if track.voice().is_none() => {
+                        return format!("{}: {}", lang.tr("Voice", "Voix", "Voz"), to_review(lang));
+                    }
                     Field::Singer if track.is_instrumental() => {
                         return crate::catalog::voice_label(lang, true).to_owned();
                     }
@@ -2069,7 +2297,11 @@ fn track_row(app: &App, review: &Review, index: usize, track: &TrackRow) -> El {
                         .collect::<Vec<_>>()
                         .join(", "),
                     Field::Singer if track.singers().next().is_none() => {
-                        return crate::catalog::unknown_singer(lang).to_owned();
+                        return format!(
+                            "{} ({})",
+                            crate::catalog::voice_label(lang, false),
+                            crate::catalog::unknown_singer(lang),
+                        );
                     }
                     _ => review
                         .credit(track, *field)
@@ -2114,6 +2346,13 @@ fn track_row(app: &App, review: &Review, index: usize, track: &TrackRow) -> El {
                 .build(&app.field_kit(kit, Role::Form))
                 .key(format!("track-import-bpm-{index}"))
         }));
+    let tempo_tag = review.tempo_tag(track, lang);
+    let suggestions = [
+        tempo_tag.map(|tag| (tag, track.accepted_tempo_tag == Some(tag))),
+        track
+            .sound_tag
+            .map(|checked| (ImportTag::PoorSoundQuality, checked)),
+    ];
     row()
         .key(format!("track-import-row-{index}"))
         .w_full()
@@ -2138,6 +2377,38 @@ fn track_row(app: &App, review: &Review, index: usize, track: &TrackRow) -> El {
                 .gap(3.0)
                 .child(fields)
                 .child(ui::copy(details, kit))
+                .children(suggestions.iter().any(Option::is_some).then(|| {
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .flex_wrap()
+                        .child(ui::copy(
+                            lang.tr(
+                                "Suggested tags",
+                                "Étiquettes suggérées",
+                                "Etiquetas sugeridas",
+                            ),
+                            kit,
+                        ))
+                        .children(suggestions.into_iter().flatten().map(|(tag, checked)| {
+                            Checkbox::new(checked)
+                                .label(tag.label(lang))
+                                .on_toggle(move |app: &mut App| {
+                                    if let Some(track) = &mut review_mut(app).rows[index] {
+                                        match tag {
+                                            ImportTag::PoorSoundQuality => {
+                                                track.sound_tag = Some(!checked)
+                                            }
+                                            _ => {
+                                                track.accepted_tempo_tag = (!checked).then_some(tag)
+                                            }
+                                        }
+                                    }
+                                })
+                                .build(kit)
+                                .key(format!("track-import-tag-{index}-{}", tag.name()))
+                        }))
+                }))
                 .child(ui::copy(path.as_ref(), kit)),
         )
 }
@@ -2456,6 +2727,32 @@ mod tests {
     }
 
     #[test]
+    fn prefers_unnumbered_artist_folders_and_reuses_the_selected_artist_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let variant = root.join("jose-basso");
+        let exact = root.join("José BASSO");
+        fs::create_dir(root.join("José BASSO (1)")).unwrap();
+        fs::create_dir(&variant).unwrap();
+        assert_eq!(import_folder(root, "José BASSO").unwrap(), variant);
+        fs::create_dir(&exact).unwrap();
+        assert_eq!(import_folder(root, "José BASSO").unwrap(), exact);
+
+        let source = root.join("Source.mp3");
+        fs::write(&source, "audio").unwrap();
+        let copied = copy_track(
+            &source,
+            "Title",
+            &variant,
+            Path::new("José BASSO/Tango"),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(copied.to_path_buf(), variant.join("Tango/Title.mp3"));
+        assert!(!variant.join("José BASSO").exists());
+    }
+
+    #[test]
     fn copies_external_files_on_confirmation_and_rolls_back_if_a_source_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("catalog.sqlite");
@@ -2472,7 +2769,7 @@ mod tests {
             .path()
             .join("02_Second_(live (remaster))_take_(2024).AAC");
         let removed = dir.path().join("Removed.mp3");
-        let track_folder = destination.join("Unknown/Tango");
+        let track_folder = destination.join("jose-basso (1)/tan-go");
         let collision = track_folder.join("External.mp3");
         let copied = track_folder.join("External - 2.mp3");
         for (path, bytes) in [
@@ -2535,6 +2832,7 @@ mod tests {
 
         click(&mut rt, "track-import-change-folder");
         fs::create_dir_all(&track_folder).unwrap();
+        fs::create_dir(destination.join("José BASSO (2)")).unwrap();
         fs::write(&collision, "untouched").unwrap();
         rt.resolve_file_dialog(Some(destination.clone())).unwrap();
         wait_for(&mut rt, "track-import-confirm");
@@ -2542,6 +2840,13 @@ mod tests {
         assert!(review.error.is_none());
         assert_eq!(review.copy_to, Some(destination.canonicalize().unwrap()));
         assert!(review.rows[3].is_none());
+        let orchestra = review.choices[Field::Orchestra as usize]
+            .iter()
+            .position(|choice| choice.name == "José BASSO")
+            .unwrap();
+        for row in review.rows.iter_mut().flatten() {
+            row.credits[Field::Orchestra as usize] = Some(orchestra);
+        }
         assert!(!copied.exists());
 
         fs::remove_file(&second).unwrap();
@@ -2562,6 +2867,9 @@ mod tests {
         assert_eq!(fs::read_to_string(&first).unwrap(), "source");
         assert_eq!(fs::read_to_string(&collision).unwrap(), "untouched");
         assert_eq!(fs::read_to_string(&copied).unwrap(), "source");
+        assert!(!destination.join("José BASSO").exists());
+        assert!(!destination.join("José BASSO (2)/Tango").exists());
+        assert!(!destination.join("jose-basso (1)/Tango").exists());
         assert!(!library.join("External.mp3").exists());
         assert!(!track_folder.join("Inside.mp3").exists());
         assert!(!track_folder.join("Removed.mp3").exists());
@@ -2690,6 +2998,83 @@ mod tests {
         };
         assert!(review.rows[0].as_ref().unwrap().existing.is_some());
         assert_eq!(rt.state.catalog.as_ref().unwrap().0.music_tracks.len(), 2);
+    }
+
+    #[test]
+    fn reviews_unresolved_analysis_and_saves_only_accepted_tags() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("catalog.sqlite");
+        fs::write(&database, catalog::SHIPPED_DATABASE).unwrap();
+        let (catalog, mut settings) = catalog::open(&database).unwrap();
+        let paths = ["Test A.wav", "Test B.wav", "Test C (Instrumental).wav"]
+            .map(|name| temp.path().join(name));
+        for path in &paths {
+            fs::write(path, []).unwrap();
+        }
+        let files = Files {
+            directory: temp.path().into(),
+            paths: paths
+                .iter()
+                .map(|path| (path.clone(), audio::track_tags(path)))
+                .collect(),
+            unreadable: 0,
+            from_cortinas: false,
+        };
+        let mut review = Review::load(&settings.db, files, None).unwrap();
+        let requests: Vec<_> = review.analysis_requests().collect();
+        review.apply_analysis(
+            0,
+            &requests[0].1,
+            models::MusicAnalysis {
+                kind: Some(library::OTHER_TYPE.into()),
+                bpm: Some(132.0),
+                instrumental: Some(false),
+                poor_sound_quality: true,
+            },
+        );
+        review.apply_analysis(1, &requests[1].1, models::MusicAnalysis::default());
+        assert!(review.needs_review());
+        assert!(review.save(&mut settings.db, Language::French).is_err());
+        let row = review.rows[1].as_mut().unwrap();
+        assert!(row.voice().is_none());
+        row.selected = true;
+        review.assign(Field::Type, review.default_type);
+        review.assign_voice(true);
+        review.apply_analysis(
+            2,
+            &requests[2].1,
+            models::MusicAnalysis {
+                kind: Some("Vals".into()),
+                instrumental: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(!review.needs_review());
+        assert!(review.rows[2].as_ref().unwrap().is_instrumental());
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || {
+                let mut app = App::new(Ok((catalog, settings)));
+                app.track_import = Some(State::Review(review));
+                app
+            })
+            .headless_runtime((1100.0, 900.0), Env::default());
+        rt.frame(0.3);
+        assert!(rt.find("track-import-tag-0-poor sound quality").is_some());
+        click(&mut rt, "track-import-tag-0-medium tempo");
+        click(&mut rt, "track-import-confirm");
+        wait_until(&mut rt, "completed import", |rt| {
+            matches!(rt.state.track_import, Some(State::Complete { .. }))
+        });
+        let catalog = &rt.state.catalog.as_ref().unwrap().0;
+        let track = catalog
+            .music_tracks
+            .iter()
+            .find(|track| track.file_path.as_ref() == Some(&paths[0]))
+            .expect("Other remains in the music library");
+        assert_eq!(track.track_type, library::OTHER_TYPE);
+        assert!(!track.is_instrumental());
+        assert!(track.singers.is_empty());
+        assert_eq!(track.tags, ["medium tempo"]);
     }
 
     #[test]

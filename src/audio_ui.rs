@@ -192,6 +192,7 @@ pub(crate) enum PreviewSource {
     Broadcast(i64),
     Playlist(i64),
     Tanda(i64),
+    TandaTrack(i64, PreviewTrack),
 }
 
 struct PreviewSequence {
@@ -206,6 +207,7 @@ struct PreviewSequence {
 enum FileAction {
     Preview {
         track: PreviewTrack,
+        source: PreviewSource,
         sequence_index: Option<usize>,
     },
     Queue(i64),
@@ -273,12 +275,42 @@ impl AudioUi {
                 self.preview_sequence = None;
                 FileAction::Preview {
                     track,
+                    source: PreviewSource::Track(track),
                     sequence_index: None,
                 }
             }
             PlaybackMode::Broadcast => FileAction::Queue(track.id),
         };
         self.find_track(settings, db, track, action);
+    }
+
+    pub(crate) fn preview_tanda_track(
+        &mut self,
+        settings: &Settings,
+        catalog: &Catalog,
+        track: &Track,
+        tanda: i64,
+    ) {
+        let preview = PreviewTrack {
+            id: track.id,
+            playlist_entry: None,
+            as_cortina: false,
+        };
+        let source = PreviewSource::TandaTrack(tanda, preview);
+        if self.toggle_preview_source(source) {
+            return;
+        }
+        self.preview_sequence = None;
+        self.find_track(
+            settings,
+            catalog,
+            track,
+            FileAction::Preview {
+                track: preview,
+                source,
+                sequence_index: None,
+            },
+        );
     }
 
     pub(crate) fn reveal_track(&mut self, settings: &Settings, db: &Catalog, track: &Track) {
@@ -584,11 +616,9 @@ impl AudioUi {
         match action {
             FileAction::Preview {
                 track,
+                source,
                 sequence_index,
             } => {
-                let source = sequence_index
-                    .and(self.preview_sequence.as_ref())
-                    .map_or(PreviewSource::Track(track), |sequence| sequence.source);
                 if self.start_preview(track, source, title, path.to_owned(), settings) {
                     if let (Some(sequence), Some(index)) =
                         (&mut self.preview_sequence, sequence_index)
@@ -801,11 +831,12 @@ impl AudioUi {
     }
 
     fn play_sequence_track(&mut self, index: usize, catalog: &Catalog, settings: &Settings) {
-        let Some(track) = self
-            .preview_sequence
-            .as_ref()
-            .and_then(|sequence| sequence.tracks.get(index))
-            .copied()
+        let Some((track, source)) = self.preview_sequence.as_ref().and_then(|sequence| {
+            sequence
+                .tracks
+                .get(index)
+                .map(|&track| (track, sequence.source))
+        })
         else {
             return;
         };
@@ -821,6 +852,7 @@ impl AudioUi {
                     entry,
                     FileAction::Preview {
                         track,
+                        source,
                         sequence_index: Some(index),
                     },
                 );
@@ -876,7 +908,10 @@ impl AudioUi {
         let result = settings
             .track_playback(track.id)
             .map_err(Into::into)
-            .and_then(|playback| {
+            .and_then(|mut playback| {
+                if let Some(gains) = self.preview_equalizer_override(settings, source)? {
+                    playback.audio.gains = gains;
+                }
                 self.preview.play(
                     title.clone(),
                     path,
@@ -902,6 +937,25 @@ impl AudioUi {
             self.preview_source = Some(source);
             self.scrub_position = None;
             true
+        }
+    }
+
+    fn preview_equalizer_override(
+        &self,
+        settings: &Settings,
+        source: PreviewSource,
+    ) -> rusqlite::Result<Option<[i8; 3]>> {
+        match source {
+            PreviewSource::Tanda(id) | PreviewSource::TandaTrack(id, _) => {
+                crate::tandas::read_equalizer(&settings.db, id)
+            }
+            PreviewSource::Broadcast(id) => Ok(self
+                .broadcast
+                .entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| entry.equalizer)),
+            _ => Ok(None),
         }
     }
 
@@ -1712,7 +1766,12 @@ impl AudioUi {
         };
         let matches = match source {
             PreviewSource::Track(track) => {
-                !matches!(current, PreviewSource::Broadcast(_)) && self.preview_track == Some(track)
+                matches!(current, PreviewSource::Track(_) | PreviewSource::Playlist(_))
+                    && self.preview_track == Some(track)
+            }
+            PreviewSource::TandaTrack(id, track) => {
+                (current == source || current == PreviewSource::Tanda(id))
+                    && self.preview_track == Some(track)
             }
             _ => current == source,
         };
@@ -1803,21 +1862,47 @@ impl AudioUi {
 
     pub(crate) fn apply_preview_track_audio(
         &mut self,
+        settings: &Settings,
         id: i64,
         gains: Option<[i8; 3]>,
         gain_db: Option<i8>,
         speed: Option<u8>,
-        lang: Language,
     ) {
         if self.preview_track.is_some_and(|track| track.id == id) {
-            if let Some(gains) = gains {
+            if let Some(gains) = gains.filter(|_| {
+                self.preview_source.is_some_and(|source| {
+                    matches!(self.preview_equalizer_override(settings, source), Ok(None))
+                })
+            }) {
                 self.preview.set_track_equalizer(gains);
             }
             if let Some(gain_db) = gain_db {
                 self.preview.set_track_gain(gain_db);
             }
             if let Some(speed) = speed {
-                self.set_preview_speed(lang, speed);
+                self.set_preview_speed(settings.language(), speed);
+            }
+        }
+    }
+
+    pub(crate) fn sync_tanda_preview_equalizer(
+        &mut self,
+        settings: &Settings,
+        id: i64,
+        equalizer: Option<[i8; 3]>,
+    ) {
+        if matches!(
+            self.preview_source,
+            Some(PreviewSource::Tanda(tanda) | PreviewSource::TandaTrack(tanda, _)) if tanda == id
+        ) {
+            let gains = equalizer.or_else(|| {
+                settings
+                    .track_playback(self.preview_track?.id)
+                    .ok()
+                    .map(|playback| playback.audio.gains)
+            });
+            if let Some(gains) = gains {
+                self.preview.set_track_equalizer(gains);
             }
         }
     }

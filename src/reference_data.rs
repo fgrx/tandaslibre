@@ -282,6 +282,7 @@ const MODERN_ORCHESTRAS: &[(&str, &[&str])] = &[
     ("Orquesta Típica Andariega", &[]),
     ("Orquesta Típica Fernández Fierro", &[]),
     ("Orquesta Típica Julián Peralta", &[]),
+    ("Orquesta Típica La Vidú", &["La Vidú", "Típica La Vidú"]),
     (
         "Orquesta Típica Misteriosa Buenos Aires",
         &[
@@ -332,12 +333,13 @@ const MODERN_ORCHESTRAS: &[(&str, &[&str])] = &[
     ("Tanghetto", &[]),
     ("Tosca Tango Orchestra", &["Tosca Tango"]),
 ];
-const ADDITIONAL_CLASSIC_ORCHESTRAS: &[&str] = &[
-    "Julio Pollero",
-    "Juan Cambareri",
-    "Hugo Díaz",
-    "Rafael Canaro",
-    "Miguel Villasboas",
+const ADDITIONAL_CLASSIC_ORCHESTRAS: &[(&str, &[&str], Option<i64>)] = &[
+    ("Julio Pollero", &[], None),
+    ("Juan Cambareri", &[], None),
+    ("Hugo Díaz", &[], None),
+    ("Rafael Canaro", &[], None),
+    ("Miguel Villasboas", &[], None),
+    ("Fulvio Salamanca", &["Fluvio Salamanca"], Some(3)),
 ];
 
 pub(crate) fn orchestra_credit_aliases(name: &str) -> Vec<String> {
@@ -350,13 +352,21 @@ pub(crate) fn orchestra_credit_aliases(name: &str) -> Vec<String> {
     }
     // Historical bandleaders commonly appear under their surname alone.
     // A word in an ensemble's name is not an alias (e.g. "Aires").
-    ORCHESTRAS
+    let classic = ADDITIONAL_CLASSIC_ORCHESTRAS
         .iter()
-        .chain(ADDITIONAL_CLASSIC_ORCHESTRAS)
+        .find(|(canonical, _, _)| key(canonical) == name_key);
+    let canonical = ORCHESTRAS
+        .iter()
+        .copied()
         .find(|canonical| key(canonical) == name_key)
+        .or_else(|| classic.map(|&(canonical, _, _)| canonical));
+    let aliases = classic.map_or(&[][..], |&(_, aliases, _)| aliases);
+    canonical
         .and_then(|canonical| canonical.split_once(char::is_whitespace))
-        .map(|(_, short)| vec![key(short)])
-        .unwrap_or_default()
+        .map(|(_, short)| key(short))
+        .into_iter()
+        .chain(aliases.iter().map(|alias| key(alias)))
+        .collect()
 }
 
 const TAGS: &[&str] = &[
@@ -444,13 +454,13 @@ fn migrate_builtin_orchestras(db: &Connection) -> rusqlite::Result<()> {
         .collect::<Result<HashMap<_, _>, _>>()?;
     let mut seeds = MODERN_ORCHESTRAS
         .iter()
-        .map(|&(name, aliases)| (name, aliases, true))
+        .map(|&(name, aliases)| (name, aliases, true, None))
         .chain(
             ADDITIONAL_CLASSIC_ORCHESTRAS
                 .iter()
-                .map(|&name| (name, &[][..], false)),
+                .map(|&(name, aliases, ranking)| (name, aliases, false, ranking)),
         )
-        .filter(|&(name, _, modern)| builtins.get(name) != Some(&modern))
+        .filter(|&(name, _, modern, _)| builtins.get(name) != Some(&modern))
         .peekable();
     if seeds.peek().is_none() {
         return Ok(());
@@ -462,7 +472,7 @@ fn migrate_builtin_orchestras(db: &Connection) -> rusqlite::Result<()> {
          DROP TRIGGER orchestras_lock_delete;",
     )?;
     let existing = Kind::Orchestra.entries(db)?;
-    for (name, aliases, modern) in seeds {
+    for (name, aliases, modern, ranking) in seeds {
         let name_key = key(name);
         let alias_keys: Vec<_> = aliases.iter().map(|alias| key(alias)).collect();
         let matched = existing
@@ -476,13 +486,14 @@ fn migrate_builtin_orchestras(db: &Connection) -> rusqlite::Result<()> {
             });
         if let Some(entry) = matched {
             db.execute(
-                "UPDATE orchestras SET name = ?1, is_builtin = 1, is_modern = ?2 WHERE id = ?3",
-                params![name, modern, entry.id],
+                "UPDATE orchestras SET name = ?1, is_builtin = 1, is_modern = ?2,
+                 ranking = coalesce(?3, ranking) WHERE id = ?4",
+                params![name, modern, ranking, entry.id],
             )?;
         } else {
             db.execute(
-                "INSERT INTO orchestras (name, is_builtin, is_modern) VALUES (?1, 1, ?2)",
-                params![name, modern],
+                "INSERT INTO orchestras (name, is_builtin, is_modern, ranking) VALUES (?1, 1, ?2, ?3)",
+                params![name, modern, ranking],
             )?;
         }
     }
@@ -682,15 +693,16 @@ mod tests {
              ALTER TABLE orchestras ADD COLUMN is_modern INTEGER NOT NULL DEFAULT 0;
              DELETE FROM tracks WHERE primary_orchestra_id IN (
                  SELECT id FROM orchestras WHERE name IN
-                    ('Rafael Canaro', 'Juan Cambareri', 'Miguel Villasboas', 'Julio Pollero')
+                    ('Fulvio Salamanca', 'Rafael Canaro', 'Juan Cambareri', 'Miguel Villasboas', 'Julio Pollero')
              );
              DELETE FROM orchestras WHERE name IN
-                 ('Rafael Canaro', 'Juan Cambareri', 'Miguel Villasboas', 'Julio Pollero');
+                 ('Fulvio Salamanca', 'Rafael Canaro', 'Juan Cambareri', 'Miguel Villasboas', 'Julio Pollero');
              INSERT INTO orchestras (id, name) VALUES (9000, 'juan cambareri');
+             INSERT INTO orchestras (id, name, ranking) VALUES (9001, 'Fluvio Salamanca', 4);
              UPDATE orchestras SET is_builtin = 1, is_modern = 1 WHERE name = 'Bandonegro';
              UPDATE orchestras SET name = 'El Arranque' WHERE name = 'Orquesta El Arranque';
              INSERT INTO track_orchestras (track_id, orchestra_id)
-             SELECT 1, id FROM orchestras WHERE name IN ('El Arranque', 'juan cambareri');",
+             SELECT 1, id FROM orchestras WHERE name IN ('El Arranque', 'juan cambareri', 'Fluvio Salamanca');",
         )
         .unwrap();
         let id_for = |name| {
@@ -722,6 +734,14 @@ mod tests {
                 .unwrap()
             };
             assert_eq!(flags("Juan Cambareri"), (9000, true, false));
+            assert_eq!(flags("Fulvio Salamanca"), (9001, true, false));
+            assert_eq!(
+                db.query_row("SELECT ranking FROM orchestras WHERE id = 9001", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+                3
+            );
             let (_, builtin, modern) = flags("Julio Pollero");
             assert!(builtin && !modern);
             assert_eq!(flags("Bandonegro"), (bandonegro, true, true));
@@ -730,8 +750,8 @@ mod tests {
             assert!(builtin && modern);
             assert!(db
                 .query_row(
-                    "SELECT count(*) = 2 FROM track_orchestras
-                     WHERE track_id = 1 AND orchestra_id IN (?1, 9000)",
+                    "SELECT count(*) = 3 FROM track_orchestras
+                     WHERE track_id = 1 AND orchestra_id IN (?1, 9000, 9001)",
                     [arranque],
                     |row| row.get::<_, bool>(0),
                 )

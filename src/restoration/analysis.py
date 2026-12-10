@@ -11,20 +11,7 @@ import torchaudio
 code, beats_weights, squim_weights, rate, channels, *clips = sys.argv[1:]
 sys.path.insert(0, code)
 from BEATs import BEATs, BEATsConfig
-
-# The checkpoint uses its own label order. Select AudioSet classes by ID.
-LABELS = {
-    "speech": ("/m/09x0r", "/m/05zppz", "/m/02zsn", "/m/0ytgt"),
-    "singing": ("/m/015lz1", "/t/dd00003", "/t/dd00004"),
-    "music": ("/m/04rlf",),
-    "small_room": ("/t/dd00125",),
-    "echo": ("/m/01jnbd",),
-    "reverb": ("/m/01b9nn",),
-    "noise": ("/m/096m7z", "/m/07rgkc5", "/m/07rjwbb", "/m/0chx_", "/m/0cj0r"),
-    "hum": ("/m/07rcgpl", "/m/06xkwv"),
-    "crackle": ("/m/07pzfmf",),
-    "distortion": ("/m/0g12c5",),
-}
+from audio_events import LABELS, event_columns
 
 torch.set_num_threads(min(4, os.cpu_count() or 1))
 rate, channels = int(rate), int(channels)
@@ -47,8 +34,7 @@ def waveform(path):
 
 with torch.inference_mode():
     checkpoint = torch.load(beats_weights, map_location="cpu", weights_only=True)
-    by_id = {label: index for index, label in checkpoint["label_dict"].items()}
-    columns = {name: [by_id[label] for label in ids] for name, ids in LABELS.items()}
+    columns = event_columns(checkpoint["label_dict"])
     beats = BEATs(BEATsConfig(checkpoint["cfg"]))
     beats.load_state_dict(checkpoint["model"])
     beats.eval()

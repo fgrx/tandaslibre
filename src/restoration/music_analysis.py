@@ -16,25 +16,31 @@ if shutil.which(ffmpeg) is None:
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
 sys.path.insert(0, code)
 from BEATs import BEATs, BEATsConfig
+from audio_events import event_columns
 
 torch.set_num_threads(min(4, os.cpu_count() or 1))
 RATE = 16000
 SECONDS = 8
 
 
-def read_clip(path, offset):
-    output = subprocess.run(
-        [ffmpeg, "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
-         "-ss", str(offset), "-i", path, "-t", str(SECONDS), "-vn", "-ac", "1",
-         "-ar", str(RATE), "-f", "f32le", "-"],
-        capture_output=True, check=True, timeout=30,
-    )
+def read_clip(path, offset, minimum=SECONDS):
+    try:
+        output = subprocess.run(
+            [ffmpeg, "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
+             "-ss", str(offset), "-i", path, "-t", str(SECONDS), "-vn", "-ac", "1",
+             "-ar", str(RATE), "-f", "f32le", "-"],
+            capture_output=True, check=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
     samples = np.frombuffer(output.stdout, dtype="<f4").copy()
-    if samples.size < SECONDS * RATE:
+    if samples.size < minimum * RATE:
         return None
     samples = np.nan_to_num(samples, nan=0.0, posinf=0.0, neginf=0.0)
     if np.mean(samples ** 2) < 1e-8:
         return None
+    if samples.size < SECONDS * RATE:
+        samples = np.pad(samples, (0, SECONDS * RATE - samples.size))
     return torch.from_numpy(samples)
 
 
@@ -97,25 +103,69 @@ def estimate_type(clips, grids, encoder, head):
     # The fifth score represents audio outside the tango repertoire.
     # The margin is an abstention rule, not a calibrated probability.
     if np.isfinite(scores).all() and scores[best] - scores[second] >= head["margin"]:
-        return head["classes"][best]
+        return head["classes"][best] or "Other"
     return None
 
 
-def analyze(track, tracker, encoder, head):
-    result = {"kind": None, "bpm": None}
-    try:
+def event_offsets(duration):
+    if duration is None:
+        return (0, 12, 45, 80, 115)
+    if duration < 2 * SECONDS:
+        return (0,)
+    end = duration - SECONDS
+    count = min(8, int(duration / SECONDS))
+    return np.linspace(min(4, end / 8), end, count)
+
+
+def audio_events(track, encoder, predictor, columns):
+    offsets = event_offsets(track["duration"])
+    clips = [clip for offset in offsets if (clip := read_clip(track["path"], offset, 4)) is not None]
+    if not clips:
+        return None, False
+    probabilities = []
+    for batch in torch.stack(clips).split(4):
+        frames, _ = encoder.extract_features(batch)
+        probabilities.append(predictor(frames).mean(dim=1).sigmoid().numpy())
+    probabilities = np.concatenate(probabilities)
+    scores = {name: probabilities[:, indices].max(axis=1) for name, indices in columns.items()}
+    singing = scores["singing"]
+    speech = scores["speech"]
+    defects = np.maximum.reduce([scores[name] for name in ("crackle", "hum", "distortion")])
+    poor_sound_quality = bool(np.count_nonzero(defects >= 0.65) >= max(2, len(clips) / 2))
+    instrumental = None
+    if track["detect_voice"]:
+        # AudioSet singing scores on old orchestral transfers are often low,
+        # even in voiced clips. Leave a gap between the two decisions.
+        singing_evidence = (singing >= 0.03) & (singing >= 0.3 * speech)
+        if np.any((singing >= 0.08) & singing_evidence) or np.count_nonzero(singing_evidence) >= 2:
+            instrumental = False
+        elif (
+            track["duration"] is not None
+            and len(clips) == len(offsets) >= 4
+            and np.all(singing < 0.006)
+            and np.all(speech < 0.3)
+            and np.count_nonzero(scores["music"] >= 0.5) >= 0.75 * len(clips)
+        ):
+            instrumental = True
+    return instrumental, poor_sound_quality
+
+
+def analyze(track, tracker, encoder, predictor, columns, head):
+    instrumental, poor_sound_quality = audio_events(track, encoder, predictor, columns)
+    result = {
+        "kind": None, "bpm": None,
+        "instrumental": instrumental, "poor_sound_quality": poor_sound_quality,
+    }
+    if track["detect_bpm"] or track["detect_type"]:
         clips = [clip for offset in (12, 45) if (clip := read_clip(track["path"], offset)) is not None]
         if not clips and (clip := read_clip(track["path"], 0)) is not None:
             clips = [clip]
-    except (OSError, subprocess.SubprocessError):
-        return result
-    if not clips:
-        return result
-    grids = [tracker(clip.numpy(), RATE) for clip in clips]
-    if track["detect_bpm"]:
-        result["bpm"] = estimate_bpm(grids)
-    if track["detect_type"]:
-        result["kind"] = estimate_type(clips, grids, encoder, head)
+        if clips:
+            grids = [tracker(clip.numpy(), RATE) for clip in clips]
+            if track["detect_bpm"]:
+                result["bpm"] = estimate_bpm(grids)
+            if track["detect_type"]:
+                result["kind"] = estimate_type(clips, grids, encoder, head)
     return result
 
 
@@ -127,13 +177,18 @@ head["center"] = np.asarray(head["center"])
 head["coefficients"] = np.asarray(head["coefficients"])
 
 with torch.inference_mode():
-    tracker = Audio2Beats(checkpoint_path=beat_this_weights, device="cpu")
-    encoder = None
-    if any(track["detect_type"] for track in tracks):
-        checkpoint = torch.load(beats_weights, map_location="cpu", weights_only=True)
-        encoder = BEATs(BEATsConfig(checkpoint["cfg"]))
-        encoder.load_state_dict(checkpoint["model"])
-        encoder.predictor = None
-        encoder.eval()
-        del checkpoint
-    print(json.dumps([analyze(track, tracker, encoder, head) for track in tracks], allow_nan=False))
+    tracker = None
+    if any(track["detect_bpm"] or track["detect_type"] for track in tracks):
+        tracker = Audio2Beats(checkpoint_path=beat_this_weights, device="cpu")
+    checkpoint = torch.load(beats_weights, map_location="cpu", weights_only=True)
+    columns = event_columns(checkpoint["label_dict"])
+    encoder = BEATs(BEATsConfig(checkpoint["cfg"]))
+    encoder.load_state_dict(checkpoint["model"])
+    encoder.eval()
+    predictor = encoder.predictor
+    encoder.predictor = None
+    del checkpoint
+    print(json.dumps(
+        [analyze(track, tracker, encoder, predictor, columns, head) for track in tracks],
+        allow_nan=False,
+    ))

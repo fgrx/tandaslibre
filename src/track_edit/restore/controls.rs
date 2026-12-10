@@ -125,7 +125,13 @@ pub(super) fn apply_recommendation(
     current.cleanup.strength = proposal.cleanup.strength;
 }
 
-fn slider(app: &App, control: &'static Control, mut settings: Effects, mut preset: Effects) -> El {
+fn slider(
+    app: &App,
+    control: &'static Control,
+    mut settings: Effects,
+    mut preset: Effects,
+    width: f32,
+) -> El {
     let l = app.language();
     let kit = &app.dialog_kit();
     let [en, fr, es] = control.title;
@@ -146,14 +152,15 @@ fn slider(app: &App, control: &'static Control, mut settings: Effects, mut prese
         .child(
             text(caption)
                 .font(kit.ty.body_medium)
-                .color(kit.c.text_base),
+                .color(kit.c.text_base)
+                .wrap(),
         )
         .child(ui::copy(l.tr(en, fr, es), kit).wrap())
         .child(
             Slider::new(control.key, f32::from(value))
                 .range(0.0..=100.0)
                 .step(1.)
-                .width(440.)
+                .width(width)
                 .label(title)
                 .hide_label()
                 .value_text(format!("{value} %"))
@@ -181,13 +188,9 @@ fn selected(yes: bool) -> ButtonVariant {
     }
 }
 
-pub(super) fn settings(app: &App, state: &State) -> El {
+pub(super) fn diagnosis(app: &App, state: &State) -> El {
     let l = app.language();
     let kit = &app.dialog_kit();
-    let s = state.settings;
-    let level = s.cleanup.strength;
-    let preset = state.preset(level);
-    let header = |v: &str| text(v).font(kit.ty.body_medium).color(kit.c.text_base);
     let enabled = app
         .catalog
         .as_ref()
@@ -221,24 +224,28 @@ pub(super) fn settings(app: &App, state: &State) -> El {
         .analysis
         .as_ref()
         .is_some_and(|a| a.model_error.is_some());
-    let mut panel = col()
-        .gap(10.)
-        .child(header(l.tr(
-            "Track diagnosis",
-            "Diagnostic du morceau",
-            "Diagnóstico del tema",
-        )))
-        .child(ui::copy(availability, kit).wrap())
-        .child(
+    let can_diagnose = state.analysis.as_ref().is_none_or(|a| ai && !a.used_models);
+    let can_install = enabled && (!ai || repair);
+    let mut panel = col().gap(10.);
+    if state.analysis.is_none() {
+        panel = panel.child(ui::copy(l.tr(
+            "The diagnosis suggests a starting point. You can also set up the restoration manually.",
+            "Le diagnostic propose des réglages de départ. Vous pouvez aussi régler la restauration vous-même.",
+            "El diagnóstico sugiere unos ajustes iniciales. También puedes configurar la restauración manualmente.",
+        ), kit));
+    }
+    if can_diagnose || can_install {
+        panel = panel.child(ui::copy(availability, kit)).child(
             row()
                 .gap(8.)
                 .flex_wrap()
-                .child(
+                .children(can_diagnose.then(|| {
                     ui::action(diagnose)
                         .on_press(|a| start(a, Task::Diagnose))
-                        .build(kit),
-                )
-                .children((enabled && (!ai || repair)).then(|| {
+                        .build(kit)
+                        .key("restoration-diagnose")
+                }))
+                .children(can_install.then(|| {
                     ui::action(l.tr(
                         "Download and install AI models",
                         "Télécharger et installer les modèles IA",
@@ -248,6 +255,7 @@ pub(super) fn settings(app: &App, state: &State) -> El {
                     .build(kit)
                 })),
         );
+    }
     if let Some(a) = &state.analysis {
         let method = if a.used_models {
             l.tr(
@@ -281,23 +289,69 @@ pub(super) fn settings(app: &App, state: &State) -> El {
         }
         panel = panel.children(a.findings.iter().map(|f| ui::copy(f, kit).wrap()));
     }
-    panel
-        .child(header(l.tr(
-            "Music restoration",
-            "Restauration musicale",
-            "Restauración musical",
-        )))
-        .child(row().gap(6.).children(diagnostic::LEVELS.map(|v| {
-            ui::action(strength(v, l))
-                .variant(selected(v == level))
-                .on_press(move |a: &mut App| {
-                    if let Some(f) = &mut a.music.track_form {
-                        f.restoration.settings = f.restoration.preset(v);
-                    }
-                })
-                .build(kit)
-        })))
-        .children(CLEANUP.iter().map(|c| slider(app, c, s, preset)))
+    panel.into()
+}
+
+fn strength_picker(app: &App, state: &State) -> El {
+    let l = app.language();
+    let kit = &app.dialog_kit();
+    let level = state.settings.cleanup.strength;
+    col()
+        .key("restoration-strength")
+        .gap(8.)
+        .child(ui::copy(
+            l.tr(
+                "Choose a preset, then adjust the effects below.",
+                "Choisissez un préréglage, puis ajustez les effets ci-dessous.",
+                "Elige un preajuste y luego ajusta los efectos de abajo.",
+            ),
+            kit,
+        ))
+        .child(
+            row()
+                .gap(6.)
+                .flex_wrap()
+                .children(diagnostic::LEVELS.map(|v| {
+                    ui::action(strength(v, l))
+                        .variant(selected(v == level))
+                        .on_press(move |a: &mut App| {
+                            if let Some(f) = &mut a.music.track_form {
+                                let state = &mut f.restoration;
+                                if state.settings.cleanup.strength != v {
+                                    state.settings = state.preset(v);
+                                }
+                            }
+                        })
+                        .build(kit)
+                })),
+        )
+        .children(state.analysis.as_ref().map(|a| {
+            ui::copy(
+                format!(
+                    "{} : {}",
+                    l.tr("Recommended", "Recommandé", "Recomendado"),
+                    strength(a.music_recommended, l)
+                ),
+                kit,
+            )
+        }))
+        .into()
+}
+
+pub(super) fn settings(app: &App, state: &State, cx: &rune::Cx<App>) -> El {
+    const PANEL: &str = "restoration-effects";
+    let l = app.language();
+    let kit = &app.dialog_kit();
+    let s = state.settings;
+    let preset = state.preset(s.cleanup.strength);
+    let width = cx.layout_size(PANEL).map_or(180., |[w, _]| w.min(440.));
+    let header = |v: &str| text(v).font(kit.ty.body_medium).color(kit.c.text_base);
+    col()
+        .key(PANEL)
+        .w_full()
+        .gap(10.)
+        .child(strength_picker(app, state))
+        .children(CLEANUP.iter().map(|c| slider(app, c, s, preset, width)))
         .child(
             Switch::new(s.cleanup.auto_mono)
                 .standard()
@@ -314,7 +368,7 @@ pub(super) fn settings(app: &App, state: &State) -> El {
             "Ronflement électrique",
             "Zumbido eléctrico",
         )))
-        .child(row().gap(6.).children(
+        .child(row().gap(6.).flex_wrap().children(
             [(0, l.tr("Off", "Non", "No")), (50, "50 Hz"), (60, "60 Hz")].map(|(hz, label)| {
                 ui::action(label)
                     .variant(selected(s.cleanup.hum == hz))
@@ -331,7 +385,7 @@ pub(super) fn settings(app: &App, state: &State) -> El {
             "Rendu moderne",
             "Versión moderna",
         )))
-        .children(MODERN.iter().map(|c| slider(app, c, s, preset)))
+        .children(MODERN.iter().map(|c| slider(app, c, s, preset, width)))
         .child(
             Switch::new(s.stereo)
                 .standard()
@@ -359,16 +413,6 @@ pub(super) fn settings(app: &App, state: &State) -> El {
                     f.restoration.settings = preset;
                 }
             })
-            .build(kit),
-        )
-        .child(
-            ui::action(l.tr(
-                "Create Faithful and Modern versions",
-                "Créer les rendus Fidèle et Moderne",
-                "Crear versiones Fiel y Moderna",
-            ))
-            .variant(ButtonVariant::Submit)
-            .on_press(|a| start(a, Task::Render))
             .build(kit),
         )
         .into()

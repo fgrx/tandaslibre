@@ -1839,7 +1839,13 @@ mod tests {
         assert!(runtime.find(frame).is_some());
         let playlist_button = "music-playlist-root-21/select-playlist";
         assert!(runtime.find(&format!("{playlist_button}/icon")).is_some());
-        assert!(runtime.find(&format!("{playlist_button}/playlist-preview-indicator")).is_some());
+        let ([indicator_x, _, indicator_width, _], _) = runtime
+            .presented(&format!("{playlist_button}/playlist-preview-indicator"))
+            .unwrap();
+        let ([label_x, _, _, _], _) = runtime
+            .presented(&format!("{playlist_button}/playlist-preview-label"))
+            .unwrap();
+        assert!(indicator_x + indicator_width <= label_x);
         assert!(!disabled(&runtime, "Previous track"));
         assert!(disabled(&runtime, "Next track"));
         click(&mut runtime, "music-playlist-root-22/select-playlist");

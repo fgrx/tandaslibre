@@ -31,6 +31,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSAppleEventsUsageDescription</key><string>Tandas Libre reads playlists and local file paths from Music to import your playlists.</string>
 </dict></plist>
 PLIST
 codesign --force --sign - "$app"

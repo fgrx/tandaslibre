@@ -5,10 +5,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     error::Error,
     fs,
-    path::Path,
-    time::Duration,
+    path::{Path, PathBuf},
 };
 use url::Url;
+use walkdir::WalkDir;
 
 pub(crate) const EXTENSIONS: &[&str] = &["m3u", "m3u8", "pls", "xspf", "wpl"];
 const XSPF: &str = "http://xspf.org/ns/0/";
@@ -16,12 +16,12 @@ const XML: &str = "http://www.w3.org/XML/1998/namespace";
 
 pub(crate) struct Import {
     pub name: String,
+    pub folders: Vec<String>,
     pub tracks: Vec<TrackReference>,
     pub skipped: usize,
 }
 
 pub(crate) struct TrackReference {
-    pub position: usize, // zero-based position in the source, including skipped references
     pub file: String,
     pub tags: audio::TrackTags,
     pub mixxx: Option<MixxxMetadata>,
@@ -88,27 +88,8 @@ struct Parsed {
 }
 
 pub(crate) fn read(path: &Path, lang: Language) -> Result<Import, Box<dyn Error>> {
-    let Parsed { name, entries } = parse(path, lang)?;
-    let count = entries.len();
-    let tracks: Vec<_> = entries
-        .into_iter()
-        .enumerate()
-        .filter_map(|(position, entry)| {
-            let file = entry.file?;
-            let (artist, title) = display_parts(entry.display.as_deref());
-            Some(TrackReference {
-                position,
-                file,
-                tags: audio::TrackTags {
-                    title: entry.title.or_else(|| title.map(str::to_owned)),
-                    artist: entry.artist.or_else(|| artist.map(str::to_owned)),
-                    ..Default::default()
-                },
-                mixxx: None,
-            })
-        })
-        .collect();
-    if tracks.is_empty() {
+    let import = parse(path, lang)?.into_import();
+    if import.tracks.is_empty() {
         return Err(lang
             .tr(
                 "This playlist contains no supported local audio references.",
@@ -117,78 +98,115 @@ pub(crate) fn read(path: &Path, lang: Language) -> Result<Import, Box<dyn Error>
             )
             .into());
     }
-    let skipped = count - tracks.len();
-    Ok(Import {
-        name,
-        tracks,
-        skipped,
-    })
+    Ok(import)
 }
 
-pub(crate) fn detect_tandas(
-    tracks: &[(usize, i64)],
-    mut duration: impl FnMut(i64) -> Option<Duration>,
-) -> Vec<Vec<i64>> {
-    const MIN_TRACKS: usize = 3;
-    if tracks.len() < MIN_TRACKS + 2 {
-        return Vec::new();
-    }
-    let mut counts = HashMap::new();
-    for &(_, track) in tracks {
-        *counts.entry(track).or_insert(0) += 1;
-    }
-    if !counts.values().any(|&count| count > 1) {
-        return Vec::new();
-    }
-
-    let mut tandas = Vec::new();
-    // A reference discarded during import leaves a gap. Never join tracks across it.
-    for run in tracks.chunk_by(|a, b| a.0 + 1 == b.0) {
-        if run.len() < MIN_TRACKS + 1 || !run.iter().any(|(_, track)| counts[track] > 1) {
-            continue;
-        }
-        let durations: Vec<_> = run.iter().map(|&(_, track)| duration(track)).collect();
-        let separators: Vec<_> = run
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (_, track))| {
-                let length = durations[index]?;
-                if counts[track] < 2 {
-                    return None;
-                }
-                let before = index
-                    .checked_sub(MIN_TRACKS)
-                    .map(|start| &durations[start..index]);
-                let after = durations.get(index + 1..index + 1 + MIN_TRACKS);
-                [before, after]
-                    .into_iter()
-                    .flatten()
-                    .any(|group| group.iter().all(|track| track.is_some_and(|time| time > length)))
-                    .then_some((index, length))
+impl Parsed {
+    fn into_import(self) -> Import {
+        let Self { name, entries } = self;
+        let count = entries.len();
+        let tracks: Vec<_> = entries
+            .into_iter()
+            .filter_map(|entry| {
+                let file = entry.file?;
+                let (artist, title) = display_parts(entry.display.as_deref());
+                Some(TrackReference {
+                    file,
+                    tags: audio::TrackTags {
+                        title: entry.title.or_else(|| title.map(str::to_owned)),
+                        artist: entry.artist.or_else(|| artist.map(str::to_owned)),
+                        ..Default::default()
+                    },
+                    mixxx: None,
+                })
             })
             .collect();
-        let mut start = 0;
-        let mut previous = None;
-        for (end, next) in separators
-            .into_iter()
-            .map(|(index, length)| (index, Some(length)))
-            .chain(std::iter::once((run.len(), None)))
-        {
-            let boundary = previous.max(next);
-            if end - start >= MIN_TRACKS
-                && boundary.is_some_and(|length| {
-                    durations[start..end]
-                        .iter()
-                        .all(|track| track.is_some_and(|time| time > length))
-                })
-            {
-                tandas.push(run[start..end].iter().map(|&(_, track)| track).collect());
-            }
-            start = end + 1;
-            previous = next;
+        let skipped = count - tracks.len();
+        Import {
+            name,
+            folders: Vec::new(),
+            tracks,
+            skipped,
         }
     }
-    tandas
+}
+
+#[derive(Clone)]
+pub(crate) struct VirtualDjPlaylist {
+    path: PathBuf,
+    folders: Vec<String>,
+    pub label: String,
+}
+
+impl VirtualDjPlaylist {
+    pub(crate) fn read(self, lang: Language) -> anyhow::Result<Import> {
+        let mut import = parse(&self.path, lang)
+            .map(Parsed::into_import)
+            .map_err(|error| anyhow::anyhow!("{}: {error}", self.path.display()))?;
+        import.folders = self.folders;
+        Ok(import)
+    }
+}
+
+pub(crate) fn list_virtual_dj(directory: &Path) -> anyhow::Result<Vec<VirtualDjPlaylist>> {
+    let mut roots: Vec<_> = ["MyLists", "My Lists", "Playlists"]
+        .map(|name| directory.join(name))
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .collect();
+    let is_virtual_dj_home = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("VirtualDJ"));
+    if roots.is_empty() && !is_virtual_dj_home {
+        roots.push(directory.to_owned());
+    }
+    let multiple_sources = roots.len() > 1;
+    let mut playlists = Vec::new();
+    for root in roots {
+        let source = root
+            .file_name()
+            .filter(|_| multiple_sources)
+            .map(|name| name.to_string_lossy());
+        for entry in WalkDir::new(&root).min_depth(1).sort_by_file_name() {
+            let entry = entry?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let extension = entry.path().extension().and_then(|ext| ext.to_str());
+            if !extension.is_some_and(|ext| {
+                ["vdjfolder", "m3u", "m3u8"]
+                    .iter()
+                    .any(|kind| ext.eq_ignore_ascii_case(kind))
+            }) {
+                continue;
+            }
+            let relative = entry.path().strip_prefix(&root)?;
+            let folders: Vec<_> = relative
+                .parent()
+                .unwrap_or(Path::new(""))
+                .components()
+                .map(|component| {
+                    let name = component.as_os_str().to_string_lossy();
+                    name.strip_suffix(".subfolders").unwrap_or(&name).to_owned()
+                })
+                .collect();
+            let name = relative.file_stem().unwrap_or_default().to_string_lossy();
+            let label = source
+                .as_deref()
+                .into_iter()
+                .chain(folders.iter().map(String::as_str))
+                .chain(std::iter::once(name.as_ref()))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            playlists.push(VirtualDjPlaylist {
+                path: entry.into_path(),
+                folders,
+                label,
+            });
+        }
+    }
+    Ok(playlists)
 }
 
 #[derive(Default)]
@@ -373,7 +391,7 @@ pub(crate) fn without_track_number(title: &str) -> &str {
 fn parse(path: &Path, lang: Language) -> Result<Parsed, Box<dyn Error>> {
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
     let extension = extension.to_ascii_lowercase();
-    if !EXTENSIONS.contains(&extension.as_str()) {
+    if !EXTENSIONS.contains(&extension.as_str()) && extension != "vdjfolder" {
         return Err(lang
             .tr(
                 "Supported playlist formats: M3U, M3U8, PLS, XSPF and WPL.",
@@ -480,6 +498,34 @@ fn parse(path: &Path, lang: Language) -> Result<Parsed, Box<dyn Error>> {
                 playlist
                     .entries
                     .push(Reference::local(directory, entry, labels.remove(&index)));
+            }
+        }
+        "vdjfolder" => {
+            let document = Document::parse(&text)?;
+            let root = document.root_element();
+            if !root.has_tag_name("VirtualFolder") {
+                return Err(invalid_format().into());
+            }
+            let mut songs: Vec<_> = root
+                .children()
+                .filter(|node| node.has_tag_name("song"))
+                .map(|node| {
+                    let index = node
+                        .attribute("idx")
+                        .and_then(|value| value.parse::<usize>().ok());
+                    (index, node)
+                })
+                .collect();
+            if songs.iter().all(|(index, _)| index.is_some()) {
+                songs.sort_by_key(|(index, _)| *index);
+            }
+            for (_, song) in songs {
+                let mut entry = song.attribute("path").map_or_else(Reference::default, |file| {
+                    Reference::local(directory, file, None)
+                });
+                entry.title = song.attribute("title").and_then(nonempty).map(str::to_owned);
+                entry.artist = song.attribute("artist").and_then(nonempty).map(str::to_owned);
+                playlist.entries.push(entry);
             }
         }
         "xspf" | "wpl" => {
@@ -643,7 +689,7 @@ fn url_file(url: &Url) -> Option<String> {
     local_file(&url.to_file_path().ok()?)
 }
 
-fn local_file(path: &Path) -> Option<String> {
+pub(crate) fn local_file(path: &Path) -> Option<String> {
     if !audio::is_audio(path) {
         return None;
     }
@@ -695,29 +741,6 @@ mod tests {
                 ("Tema ambiguo", None),
             ]
         );
-    }
-
-    #[test]
-    fn detects_multiple_cortinas_without_proposing_short_or_incomplete_groups() {
-        let tracks: Vec<_> = [1, 2, 3, 90, 4, 5, 6, 91, 7, 8, 90, 9, 10, 11, 91, 12, 13, 14]
-            .into_iter()
-            .enumerate()
-            .map(|(index, track)| {
-                // An unsupported reference was skipped between tracks 12 and 13.
-                (index + usize::from(track == 13 || track == 14), track)
-            })
-            .collect();
-        let duration = |track| Some(Duration::from_secs(match track {
-            90 => 20,
-            91 => 35,
-            _ => 120,
-        }));
-        assert_eq!(
-            detect_tandas(&tracks, duration),
-            [vec![1, 2, 3], vec![4, 5, 6], vec![9, 10, 11]],
-        );
-        assert!(detect_tandas(&tracks, |_| Some(Duration::from_secs(120))).is_empty());
-        assert!(detect_tandas(&tracks, |track| (track < 90).then(|| Duration::from_secs(120))).is_empty());
     }
 
     #[test]

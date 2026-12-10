@@ -586,6 +586,21 @@ impl FileCredits {
         tags: &[&TrackTags],
         force_cortina: bool,
     ) -> (&'a str, TrackClassification, Option<i64>) {
+        let (stem, mut classification, recording) =
+            self.identify_known(path, directory, tags, force_cortina);
+        if !force_cortina {
+            classification.track_type = classification.track_type.or(self.tango);
+        }
+        (stem, classification, recording)
+    }
+
+    pub(crate) fn identify_known<'a>(
+        &self,
+        path: &'a Path,
+        directory: Option<&Path>,
+        tags: &[&TrackTags],
+        force_cortina: bool,
+    ) -> (&'a str, TrackClassification, Option<i64>) {
         let (stem, mut classification) =
             self.classify(path, directory, tags, force_cortina, None);
         if force_cortina {
@@ -603,8 +618,6 @@ impl FileCredits {
             if recording.date.is_some() {
                 classification.date.clone_from(&recording.date);
             }
-        } else {
-            classification.track_type = classification.track_type.or(self.tango);
         }
         (stem, classification, recording.map(|r| r.id))
     }

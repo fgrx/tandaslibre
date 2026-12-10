@@ -26,6 +26,10 @@ pub(crate) enum Style {
 }
 
 impl Style {
+    pub(crate) fn reference_bpm(self) -> f64 {
+        self.prior().0
+    }
+
     pub(crate) fn from_type_name(name: &str, is_cortina: bool) -> Self {
         if is_cortina {
             return Self::Other;

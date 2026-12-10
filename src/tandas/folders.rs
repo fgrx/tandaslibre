@@ -7,7 +7,9 @@ use crate::{
     music_ui::{self, ADD_ICON, EDIT_ICON},
     ui::{self, App, DragViewport},
 };
-use rune::{col, el, row, text, Drag, El, HasPopup, Phase, Pick, ScrollSpec, TextEdit, Tx};
+use rune::{
+    col, el, icon, row, text, Anim, Drag, El, HasPopup, Phase, Pick, ScrollSpec, TextEdit, Tx,
+};
 use rune_kit::{
     ButtonVariant, Checkbox, Dialog, IconButtonVariant, Kit, Menu, MenuItem, Placement,
     SelectAppearance, TextInput,
@@ -155,6 +157,13 @@ struct MoveTanda {
     destination: Option<i64>,
 }
 
+#[derive(Clone, Copy)]
+struct DropTanda {
+    tanda: i64,
+    from: i64,
+    to: i64,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     library: Library,
@@ -164,6 +173,7 @@ pub(crate) struct State {
     actions: Option<i64>,
     memberships: Option<EditMemberships>,
     moving: Option<MoveTanda>,
+    pending_drop: Option<DropTanda>,
     viewport: DragViewport,
     drag: Option<CardDrag>,
 }
@@ -174,11 +184,18 @@ impl State {
         self.actions = None;
         self.memberships = None;
         self.moving = None;
+        self.pending_drop = None;
         self.drag = None;
     }
 
     pub(super) fn selected_folder(&self) -> Option<i64> {
         self.scope.folder()
+    }
+
+    pub(super) fn is_dragging(&self, tanda: i64) -> bool {
+        self.drag
+            .as_ref()
+            .is_some_and(|drag| drag.tanda == tanda && drag.preview_at.is_some())
     }
 
     pub(super) fn title(&self, lang: Language) -> &str {
@@ -492,12 +509,13 @@ fn folder_row(app: &App, kit: &Kit, folder: &Folder, depth: usize) -> El {
     let id = folder.id;
     let state = &app.music.tanda_folders;
     let active = state.scope == Scope::Folder(id);
+    let receiving = state.drag.as_ref().and_then(|drag| drag.target) == Some(id);
     let open = state.expanded.contains(&id);
     let lang = app.language();
     let mut target = music_ui::sidebar_button(
         &folder.name,
         music_ui::custom_icon(folder.icon.as_deref(), &FOLDER_ICON),
-        active,
+        active || receiving,
         false,
     )
     .on_press_tx(move |s, tx| select_scope(s, Scope::Folder(id), tx))
@@ -508,7 +526,7 @@ fn folder_row(app: &App, kit: &Kit, folder: &Folder, depth: usize) -> El {
     .shrink()
     .h(ROW_HEIGHT)
     .justify_start();
-    if state.drag.as_ref().and_then(|drag| drag.target) == Some(id) {
+    if receiving {
         target = target.border(2.0, kit.c.border_focus);
     }
     let expand = (!state.library.children(Some(id)).is_empty()).then(|| {
@@ -578,18 +596,23 @@ struct CardDrag {
     tanda: i64,
     from: Option<i64>,
     target: Option<i64>,
+    preview_at: Option<[f32; 2]>,
 }
 
 pub(super) fn start_drag(app: &mut App, tanda: Option<i64>) {
     let state = &mut app.music.tanda_folders;
-    state.drag = tanda.map(|tanda| CardDrag {
-        tanda,
-        from: state.selected_folder(),
-        target: None,
-    });
+    state.drag = tanda
+        .filter(|_| !state.library.folders.is_empty())
+        .map(|tanda| CardDrag {
+            tanda,
+            from: state.selected_folder(),
+            target: None,
+            preview_at: None,
+        });
 }
 
 pub(super) fn drag(app: &mut App, drag: &Drag, tx: &mut Tx) -> bool {
+    let dragging_track = app.music.tanda_drag.is_some();
     let state = &mut app.music.tanda_folders;
     let Some(source) = &mut state.drag else {
         return false;
@@ -604,6 +627,7 @@ pub(super) fn drag(app: &mut App, drag: &Drag, tx: &mut Tx) -> bool {
         state.drag = None;
         return false;
     }
+    source.preview_at = (moved && (!dragging_track || over_folders)).then_some([x, y]);
     if !moved || !over_folders {
         source.target = None;
         return false;
@@ -623,7 +647,15 @@ pub(super) fn drag(app: &mut App, drag: &Drag, tx: &mut Tx) -> bool {
             let state = &mut s.music.tanda_folders;
             if dropping {
                 if let (Some(source), Some(target)) = (state.drag.take(), target) {
-                    move_tanda(s, source.tanda, source.from, target);
+                    if let Some(from) = source.from {
+                        state.pending_drop = Some(DropTanda {
+                            tanda: source.tanda,
+                            from,
+                            to: target,
+                        });
+                    } else {
+                        move_tanda(s, source.tanda, None, target);
+                    }
                 }
             } else if let Some(source) = &mut state.drag {
                 source.target = target;
@@ -631,6 +663,83 @@ pub(super) fn drag(app: &mut App, drag: &Drag, tx: &mut Tx) -> bool {
         },
     );
     true
+}
+
+pub(crate) fn drag_preview(app: &App, [width, height]: [f32; 2]) -> Option<El> {
+    let state = &app.music.tanda_folders;
+    let drag = state.drag.as_ref()?;
+    let [x, y] = drag.preview_at?;
+    let tanda = app
+        .music
+        .tandas
+        .iter()
+        .find(|tanda| tanda.id == drag.tanda)?;
+    let lang = app.language();
+    let title = tanda
+        .title
+        .as_deref()
+        .or(tanda.orchestra.as_deref())
+        .unwrap_or_else(|| super::untitled(lang));
+    let target = drag.target.and_then(|id| state.library.folders.get(&id));
+    let subtitle = target.map_or_else(
+        || {
+            lang.tr(
+                "Drag to a folder",
+                "Glisser vers un dossier",
+                "Arrastrar a una carpeta",
+            )
+            .to_owned()
+        },
+        |folder| lang.tr("Drop in", "Déposer dans", "Soltar en").to_owned() + " " + &folder.name,
+    );
+    let kit = &app.panel_kit(Role::Cards);
+    let preview_width = 232.0_f32.min((width - 16.0).max(1.0));
+    let preview_height = 54.0;
+    let left = if x + 14.0 + preview_width > width {
+        x - 14.0 - preview_width
+    } else {
+        x + 14.0
+    };
+    let top = if y + 14.0 + preview_height > height {
+        y - 14.0 - preview_height
+    } else {
+        y + 14.0
+    };
+    let preview = row()
+        .key("tanda-drag-preview")
+        .transition_motion(Anim::INSTANT, Anim::INSTANT)
+        .instant_changes()
+        .pin(Some(left.max(8.0)), Some(top.max(8.0)), None, None)
+        .a11y_hidden()
+        .w(preview_width)
+        .h(preview_height)
+        .center_y()
+        .px(10.0)
+        .gap(9.0)
+        .radius(8.0)
+        .fill(kit.c.layer_01)
+        .border(1.0, kit.c.border_focus)
+        .child(icon(&FOLDER_ICON, 18.0).color(kit.c.text_accent))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .shrink()
+                .gap(2.0)
+                .child(
+                    text(title)
+                        .font(kit.ty.body_medium)
+                        .color(kit.c.text_base)
+                        .truncate(),
+                )
+                .child(
+                    text(subtitle)
+                        .font(kit.ty.ui)
+                        .color(kit.c.text_muted)
+                        .truncate(),
+                ),
+        );
+    Some(kit.elevate(preview, &kit.elevation.floating))
 }
 
 fn membership_label(lang: Language) -> &'static str {
@@ -906,6 +1015,82 @@ fn move_dialog(app: &App, form: &MoveTanda, layers: &mut Vec<El>) {
     layers.extend(popups);
 }
 
+fn drop_dialog(app: &App, drop: DropTanda, layers: &mut Vec<El>) {
+    let lang = app.language();
+    let kit = &app.dialog_kit();
+    let library = &app.music.tanda_folders.library;
+    let source = lang.tr("Source folder", "Dossier de départ", "Carpeta de origen");
+    let destination = destination_label(lang);
+    let separator = lang.tr(": ", "\u{a0}: ", ": ");
+    let close = |s: &mut App| s.music.tanda_folders.pending_drop = None;
+    let save = move |s: &mut App, from| {
+        if move_tanda(s, drop.tanda, from, drop.to) {
+            close(s);
+        }
+    };
+    let actions = row()
+        .w_full()
+        .justify_end()
+        .gap(8.0)
+        .child(
+            ui::action(lang.cancel())
+                .on_press(close)
+                .build(kit)
+                .key("tanda-drop-cancel"),
+        )
+        .child(
+            ui::action(lang.tr("Move", "Déplacer", "Mover"))
+                .on_press(move |s| save(s, Some(drop.from)))
+                .build(kit)
+                .key("tanda-drop-move"),
+        )
+        .child(
+            ui::action(lang.tr(
+                "Add without moving",
+                "Ajouter sans déplacer",
+                "Añadir sin mover",
+            ))
+            .variant(ButtonVariant::Submit)
+            .on_press(move |s| save(s, None))
+            .build(kit)
+            .key("tanda-drop-add"),
+        );
+    Dialog::new(
+        "tanda-drop-dialog",
+        lang.tr(
+            "Move or add the tanda",
+            "Déplacer ou ajouter la tanda",
+            "Mover o añadir la tanda",
+        ),
+    )
+    .open(true)
+    .fit()
+    .width(EDIT_WIDTH)
+    .close_label(lang.close())
+    .on_close(close)
+    .child(
+        col()
+            .w_full()
+            .padding(12.0)
+            .gap(12.0)
+            .child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(ui::copy(
+                        format!("{source}{separator}{}", library.path(drop.from)),
+                        kit,
+                    ))
+                    .child(ui::copy(
+                        format!("{destination}{separator}{}", library.path(drop.to)),
+                        kit,
+                    )),
+            )
+            .child(actions),
+    )
+    .build(kit, layers);
+}
+
 fn close_edit(app: &mut App) {
     app.music.tanda_folders.edit = None;
     if app.open_select == Some(PARENT_SELECT) {
@@ -926,6 +1111,9 @@ pub(super) fn overlays(app: &App, layers: &mut Vec<El>) {
     }
     if let Some(form) = &state.moving {
         move_dialog(app, form, layers);
+    }
+    if let Some(drop) = state.pending_drop {
+        drop_dialog(app, drop, layers);
     }
 }
 
@@ -1212,8 +1400,12 @@ mod tests {
                 Some(folder),
                 "drag from {source} at ({x}, {y})",
             );
+            let ([preview_x, preview_y, _, _], _) = rt.presented("tanda-drag-preview").unwrap();
+            assert!((preview_x - (target_x + 14.0)).abs() <= 1.0);
+            assert!((preview_y - (target_y + 14.0)).abs() <= 1.0);
             rt.pointer_up(target_x, target_y);
             rt.frame(0.3);
+            assert!(rt.presented("tanda-drag-preview").is_none());
         };
         let stored = || Library::read(db).unwrap();
         let shows_saved = |rt: &Runtime<App>| {
@@ -1255,6 +1447,21 @@ mod tests {
 
         click(&mut runtime, &format!("tanda-folder-{child}"));
         drag(&mut runtime, "tanda-41/tanda-details", parent);
+        assert_eq!(stored().memberships[&41], HashSet::from([child, other]));
+        click(&mut runtime, "tanda-drop-cancel");
+        assert_eq!(stored().memberships[&41], HashSet::from([child, other]));
+        assert!(runtime.find("tanda-41").is_some());
+
+        drag(&mut runtime, "tanda-41/tanda-details", parent);
+        click(&mut runtime, "tanda-drop-add");
+        assert_eq!(
+            stored().memberships[&41],
+            HashSet::from([parent, child, other])
+        );
+        assert!(runtime.find("tanda-41").is_some());
+
+        drag(&mut runtime, "tanda-41/tanda-details", parent);
+        click(&mut runtime, "tanda-drop-move");
         assert_eq!(stored().memberships[&41], HashSet::from([parent, other]));
         assert!(runtime.find("tanda-41").is_none());
         click(&mut runtime, "tanda-folder-all");

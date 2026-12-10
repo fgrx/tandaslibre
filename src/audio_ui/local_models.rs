@@ -59,9 +59,9 @@ impl Panel {
                 .label(lang.tr("Use local AI", "Utiliser l’IA locale", "Usar IA local"))
                 .standard().on_toggle(toggle).build(kit).key("local-models-enable"))
             .child(ui::copy(lang.tr(
-                "Local AI can detect BPM and musical types and assist sound restoration. Audio stays on this device.",
-                "L’IA locale peut détecter les BPM et les types musicaux et aider à restaurer le son. L’audio reste sur cet appareil.",
-                "La IA local puede detectar BPM y tipos musicales y ayudar a restaurar el sonido. El audio se queda en este dispositivo.",
+                "Local AI can detect tempo, singing and musical type, suggest tags and assist sound restoration. Audio stays on this device.",
+                "L’IA locale peut détecter le tempo, le chant et le type musical, suggérer des étiquettes et aider à restaurer le son. L’audio reste sur cet appareil.",
+                "La IA local puede detectar el tempo, el canto y el tipo musical, sugerir etiquetas y ayudar a restaurar el sonido. El audio se queda en este dispositivo.",
             ), kit).wrap())
             .children(preference.is_none().then(|| ui::copy(lang.tr(
                 "Tandas Libre will ask at your first import that needs analysis.",
@@ -81,9 +81,9 @@ impl Panel {
             let installed = model.installed_bytes();
             let usage = match model {
                 Model::Beats => lang.tr(
-                    "Musical types and sound restoration",
-                    "Types musicaux et restauration du son",
-                    "Tipos musicales y restauración del sonido",
+                    "Singing, musical types and sound diagnosis",
+                    "Chant, types musicaux et diagnostic sonore",
+                    "Canto, tipos musicales y diagnóstico de sonido",
                 ),
                 Model::BeatThis => lang.tr(
                     "BPM and musical types",

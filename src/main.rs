@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod apple_music;
 mod appearance;
 mod appearance_ui;
 mod audio;

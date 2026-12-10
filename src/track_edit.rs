@@ -283,6 +283,13 @@ pub(crate) struct TrackForm {
     eq_diagnostic: eq_diagnostic::State,
     pub(crate) playback: PlaybackForm,
     error: Option<String>,
+    pending_exit: Option<TrackExit>,
+}
+
+#[derive(Clone, Copy)]
+enum TrackExit {
+    Close,
+    SaveSettings,
 }
 
 #[derive(PartialEq)]
@@ -350,8 +357,9 @@ impl TrackForm {
                     database_selection: None,
                     restoration: restore::State::read(row)?,
                     eq_diagnostic: eq_diagnostic::State::default(),
-                    playback,
-                    error: None,
+                     playback,
+                     error: None,
+                    pending_exit: None,
                 };
                 Ok((form, row.get::<_, Option<i64>>(3)?))
             },
@@ -871,6 +879,33 @@ fn close(app: &mut App) {
     app.music.track_form = None;
 }
 
+impl TrackExit {
+    fn request(self, app: &mut App) {
+        if let Some(form) = &mut app.music.track_form {
+            if form.restoration.has_unsaved_versions() {
+                app.open_select = None;
+                form.pending_exit = Some(self);
+                return;
+            }
+        }
+        self.finish(app);
+    }
+
+    fn finish(self, app: &mut App) {
+        dismiss_exit_confirmation(app);
+        match self {
+            Self::Close => close(app),
+            Self::SaveSettings => save(app),
+        }
+    }
+}
+
+fn dismiss_exit_confirmation(app: &mut App) {
+    if let Some(form) = &mut app.music.track_form {
+        form.pending_exit = None;
+    }
+}
+
 pub(crate) fn open_restoration(app: &mut App,id:i64) {
     open(app,id);
     if let Some(form)=&mut app.music.track_form { form.tab=SettingsTab::Restoration; }
@@ -1162,16 +1197,22 @@ fn save(app: &mut App) {
                         track.audio = saved.audio;
                     }
                 }
-                app.audio.apply_preview_track_audio(id, gains, gain_db, form.playback.changed_speed(), lang);
+                app.audio.apply_preview_track_audio(
+                    settings,
+                    id,
+                    gains,
+                    gain_db,
+                    form.playback.changed_speed(),
+                );
                 app.audio.broadcast.sync_track_audio(settings, &[id], gains, gain_db, true);
             } else {
                 app.audio.broadcast.refresh(settings);
             }
             close(app);
             if file_changed || form_version_changed {
-                app.tracks_imported();
+                app.tracks_updated();
             } else {
-                app.music.invalidate();
+                app.music.invalidate_track_scope();
             }
             app.notify_tracks_saved(1);
         }
@@ -1194,7 +1235,7 @@ pub(crate) fn dialog(
     let compact = cx.layout_size("app-page").is_some_and(|[width, _]| width < 560.0);
     let mut select_layers = Vec::new();
     let (scroll_key, fields) = match form.tab {
-        SettingsTab::Restoration => ("music-restoration-scroll", restore::fields(app, form, cx)),
+        SettingsTab::Restoration => (restore::SCROLL_KEY, restore::fields(app, form, cx)),
         SettingsTab::Information => ("music-track-form-scroll", information_fields(app, form, &mut select_layers)),
         SettingsTab::Database => ("music-track-database-scroll", database::fields(app, form)),
         SettingsTab::Playback => {
@@ -1226,7 +1267,7 @@ pub(crate) fn dialog(
         .width(DIALOG_WIDTH)
         .fit()
         .close_label(lang.close())
-        .on_close(close)
+        .on_close(|app| TrackExit::Close.request(app))
         .child(settings_tabs(app, form.tab, true, compact, |app, tab| {
             if let Some(form) = &mut app.music.track_form {
                 if form.tab != tab {
@@ -1248,11 +1289,16 @@ pub(crate) fn dialog(
                 .children(form.error.as_ref().map(|error| ui::copy(error, kit).wrap()))
                 .child(
                     row().justify_end().gap(8.0)
-                        .child(ui::action(lang.cancel()).on_press(close).build(kit).key("music-track-cancel"))
+                        .child(
+                            ui::action(lang.cancel())
+                                .on_press(|app| TrackExit::Close.request(app))
+                                .build(kit)
+                                .key("music-track-cancel"),
+                        )
                         .child(
                             ui::action(lang.tr("Save", "Enregistrer", "Guardar"))
                                 .variant(ButtonVariant::Submit)
-                                .on_press(save)
+                                .on_press(|app| TrackExit::SaveSettings.request(app))
                                 .build(kit)
                                 .key("music-track-save"),
                         ),
@@ -1260,6 +1306,71 @@ pub(crate) fn dialog(
         )
         .build(kit, layers);
     layers.extend(select_layers);
+    if let Some(exit) = form.pending_exit {
+        exit_confirmation(kit, lang, exit, layers);
+    }
+}
+
+fn exit_confirmation(kit: &Kit, lang: Language, exit: TrackExit, layers: &mut Vec<El>) {
+    let confirm = match exit {
+        TrackExit::Close => lang.tr(
+            "Close without saving",
+            "Fermer sans enregistrer",
+            "Cerrar sin guardar",
+        ),
+        TrackExit::SaveSettings => lang.tr(
+            "Save settings only",
+            "Enregistrer uniquement les réglages",
+            "Guardar solo los ajustes",
+        ),
+    };
+    Dialog::new(
+        "restoration-confirm-exit",
+        lang.tr(
+            "Unsaved restoration",
+            "Restauration non enregistrée",
+            "Restauración sin guardar",
+        ),
+    )
+    .open(true)
+    .width(440.)
+    .fit()
+    .close_label(lang.cancel())
+    .on_close(dismiss_exit_confirmation)
+    .child(
+        col()
+            .padding(FIELDS_PADDING)
+            .gap(12.)
+            .child(ui::copy(
+                lang.tr(
+                    "The restored versions will be lost if you close the track settings without saving one.",
+                    "Les versions restaurées seront perdues si vous fermez les réglages de la piste sans en enregistrer une.",
+                    "Las versiones restauradas se perderán si cierras los ajustes del tema sin guardar una.",
+                ),
+                kit,
+            ))
+            .child(
+                row()
+                    .justify_end()
+                    .gap(8.)
+                    .flex_wrap()
+                    .child(
+                        ui::action(lang.cancel())
+                            .variant(ButtonVariant::Outline)
+                            .on_press(dismiss_exit_confirmation)
+                            .build(kit)
+                            .key("restoration-keep-editing"),
+                    )
+                    .child(
+                        ui::action(confirm)
+                            .variant(ButtonVariant::Danger)
+                            .on_press(move |app| exit.finish(app))
+                            .build(kit)
+                            .key("restoration-confirm-close"),
+                    ),
+            ),
+    )
+    .build(kit, layers);
 }
 
 fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) -> El {

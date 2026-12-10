@@ -606,19 +606,53 @@ mod tests {
         click(&mut runtime, "t-tandas");
         assert!(runtime.find("tanda-41/tanda-equalizer").is_none());
         click(&mut runtime, "tanda-41/edit");
+        click(&mut runtime, "tanda-tab-information");
+        let assert_tanda_field_inset = |runtime: &Runtime<App>, scroll, field| {
+            let elements = runtime.elements();
+            let rect = |key| {
+                elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap()
+                    .rect
+            };
+            let [left, top, width, _] = rect(scroll);
+            let [x, y, w, _] = rect(field);
+            assert!(x > left && x + w < left + width && y > top, "{field}");
+        };
+        assert_tanda_field_inset(&runtime, "tanda-information-scroll", "tanda-name");
+        runtime.set_viewport((340.0, 400.0), 1.0);
+        runtime.frame(0.3);
+        assert_tanda_field_inset(&runtime, "tanda-information-scroll", "tanda-name");
+        let (x, y) = runtime.find("tanda-information-scroll").unwrap();
+        runtime.wheel(x, y, -1000.0);
+        runtime.frame(0.3);
+        let notes = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("tanda-comment"))
+            .unwrap();
+        assert!(notes.visible[3] >= notes.rect[3] - 0.5);
+        runtime.set_viewport((1080.0, 740.0), 1.0);
+        runtime.frame(0.3);
         click(&mut runtime, "tanda-tab-equalizer");
+        assert!(runtime.find("track-eq-bass").is_none());
+        click(&mut runtime, "tanda-equalizer-enabled");
+        assert_tanda_field_inset(&runtime, "tanda-equalizer-scroll", "track-eq-bass");
         assert!(runtime.find(start).is_none());
         band(&mut runtime, "track-eq-mid", -3.0);
         assert_eq!(settings.track_audio(1).unwrap().gains, [4, 0, 0]);
+        assert_eq!(crate::tandas::read_equalizer(&settings.db, 41).unwrap(), None);
         click(&mut runtime, "tanda-tab-tracks");
         click(&mut runtime, "tanda-save");
+        assert_eq!(crate::tandas::read_equalizer(&settings.db, 41).unwrap(), Some([0, -3, 0]));
         click(&mut runtime, "t-cortinas");
-        assert!(runtime.find("track-modified").is_some());
+        assert!(runtime.find("track-modified").is_none());
         click(&mut runtime, edit);
         click(&mut runtime, "track-tab-playback");
         assert_eq!(
             runtime.state.music.track_form.as_ref().unwrap().playback.audio().gains,
-            [0, -3, 0]
+            [0; 3]
         );
         band(&mut runtime, "track-audio-speed", 120.0);
         assert_speed_label(&runtime, "120 %");
@@ -629,33 +663,32 @@ mod tests {
         assert_eq!(
             catalog.find_track(1).unwrap().audio,
             TrackAudio {
-                gains: [0, -3, 0],
+                gains: [4, 0, 0],
                 speed: 130,
                 gain_db: 6,
             }
         );
-        assert_eq!(
-            settings.track_audio(2).unwrap(),
-            TrackAudio {
-                gains: [0, -3, 0],
-                speed: 100,
-                gain_db: 0,
-            }
-        );
+        assert_eq!(settings.track_audio(2).unwrap(), TrackAudio::default());
         click(&mut runtime, "t-tandas");
         click(&mut runtime, "tanda-41/edit");
         click(&mut runtime, "tanda-tab-equalizer");
         click(&mut runtime, "tanda-equalizer-reset");
         click(&mut runtime, "tanda-cancel");
-        assert_eq!(settings.track_audio(1).unwrap().gains, [0, -3, 0]);
+        assert_eq!(crate::tandas::read_equalizer(&settings.db, 41).unwrap(), Some([0, -3, 0]));
         click(&mut runtime, "tanda-41/edit");
         click(&mut runtime, "tanda-tab-equalizer");
         click(&mut runtime, "tanda-equalizer-reset");
         click(&mut runtime, "tanda-save");
+        assert_eq!(crate::tandas::read_equalizer(&settings.db, 41).unwrap(), Some([0; 3]));
+        click(&mut runtime, "tanda-41/edit");
+        click(&mut runtime, "tanda-tab-equalizer");
+        click(&mut runtime, "tanda-equalizer-enabled");
+        click(&mut runtime, "tanda-save");
+        assert_eq!(crate::tandas::read_equalizer(&settings.db, 41).unwrap(), None);
         assert_eq!(
             settings.track_audio(1).unwrap(),
             TrackAudio {
-                gains: [0; 3],
+                gains: [4, 0, 0],
                 speed: 130,
                 gain_db: 6,
             }

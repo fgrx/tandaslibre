@@ -1,6 +1,6 @@
 use crate::{
     audio::{LoudnessAnalysis, Playback, VolumeNormalization, Waveform, WaveformWindow},
-    catalog::{PlaybackMode, Settings},
+    catalog::{PlaybackMode, Settings, TrackPlayback},
     diagnostics,
     i18n::Language,
     playlist_import::{self, PastOrchestras, PastSet},
@@ -54,6 +54,7 @@ pub(crate) struct Entry {
     pub played: bool,
     pub speed: u8,
     pub audio_modified: bool,
+    pub(crate) equalizer: Option<[i8; 3]>,
 }
 
 pub(crate) fn graph_groups(entries: &[Entry]) -> impl Iterator<Item = &[Entry]> {
@@ -72,6 +73,15 @@ pub(crate) struct BroadcastTanda {
 }
 
 impl Entry {
+    pub(crate) fn playback(&self, settings: &Settings) -> rusqlite::Result<TrackPlayback> {
+        let mut playback = settings.track_playback(self.track)?;
+        playback.audio.speed = self.speed;
+        if let Some(gains) = self.equalizer {
+            playback.audio.gains = gains;
+        }
+        Ok(playback)
+    }
+
     pub fn title(&self, lang: Language) -> &str {
         if let Some(title) = &self.display_title {
             title
@@ -581,14 +591,32 @@ impl Broadcast {
         track: i64,
         path: &Path,
     ) -> Result<(), String> {
-        self.add_tracks(settings, &[(track, path)], false)
+        self.add_tracks(settings, &[(track, path)])
     }
 
     pub(crate) fn add_tracks(
         &mut self,
         settings: &Settings,
         tracks: &[(i64, &Path)],
+    ) -> Result<(), String> {
+        self.enqueue_tracks(settings, tracks, false, None)
+    }
+
+    pub(crate) fn add_tanda(
+        &mut self,
+        settings: &Settings,
+        tracks: &[(i64, &Path)],
+        equalizer: Option<[i8; 3]>,
+    ) -> Result<(), String> {
+        self.enqueue_tracks(settings, tracks, true, equalizer)
+    }
+
+    fn enqueue_tracks(
+        &mut self,
+        settings: &Settings,
+        tracks: &[(i64, &Path)],
         starts_tanda: bool,
+        equalizer: Option<[i8; 3]>,
     ) -> Result<(), String> {
         let fingerprints = tracks
             .iter()
@@ -599,14 +627,16 @@ impl Broadcast {
             .map_err(|error| error.to_string())?;
         let mut insert = tx.prepare(
             "INSERT INTO playlist_tracks
-                 (playlist_id, track_id, position, is_system, broadcast_path, is_cortina, broadcast_tanda_start)
+                 (playlist_id, track_id, position, is_system, broadcast_path, is_cortina,
+                  broadcast_tanda_start, broadcast_eq_bass, broadcast_eq_mid, broadcast_eq_treble)
              SELECT p.id, t.id, coalesce((
                  SELECT max(position) FROM playlist_tracks WHERE playlist_id = p.id
              ), 0) + 1, 1, coalesce((SELECT file_path FROM tracks
-                 WHERE restored_file_path=?2 ORDER BY id LIMIT 1), ?2), t.is_cortina, ?3
+                  WHERE restored_file_path=?2 ORDER BY id LIMIT 1), ?2), t.is_cortina, ?3, ?4, ?5, ?6
              FROM playlists p CROSS JOIN tracks t
              WHERE p.name = 'broadcast' AND p.is_system = 1 AND t.id = ?1"
         ).map_err(|error| error.to_string())?;
+        let [bass, mid, treble] = equalizer.map_or([None; 3], |gains| gains.map(Some));
         for (index, &(track, path)) in tracks.iter().enumerate() {
             let path = path.to_str().ok_or_else(|| {
                 settings.language().tr(
@@ -616,7 +646,7 @@ impl Broadcast {
                 )
             })?;
             let changed = insert
-                .execute(params![track, path, starts_tanda && index == 0])
+                .execute(params![track, path, starts_tanda && index == 0, bass, mid, treble])
                 .map_err(|error| error.to_string())?;
             if changed == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows.to_string());
@@ -794,7 +824,7 @@ impl Broadcast {
             .iter()
             .find(|entry| entry.id == id && changed.contains(&entry.track))
         {
-            if let Some(gains) = gains {
+            if let Some(gains) = gains.filter(|_| entry.equalizer.is_none()) {
                 self.playback.set_track_equalizer(gains);
             }
             if let Some(gain_db) = gain_db {
@@ -866,9 +896,11 @@ impl Broadcast {
         let inserted = tx.execute(
             "INSERT INTO playlist_tracks
                  (playlist_id, track_id, position, is_system, is_cortina,
-                  broadcast_tanda_start, broadcast_speed, has_broadcast_speed_override)
+                  broadcast_tanda_start, broadcast_speed, has_broadcast_speed_override,
+                  broadcast_eq_bass, broadcast_eq_mid, broadcast_eq_treble)
              SELECT ?1, pt.track_id, pt.position, 1, pt.is_cortina OR t.is_cortina,
-                    pt.broadcast_tanda_start, pt.broadcast_speed, pt.has_broadcast_speed_override
+                    pt.broadcast_tanda_start, pt.broadcast_speed, pt.has_broadcast_speed_override,
+                    pt.broadcast_eq_bass, pt.broadcast_eq_mid, pt.broadcast_eq_treble
              FROM playlist_tracks pt
              JOIN playlists p ON p.id = pt.playlist_id
              JOIN tracks t ON t.id = pt.track_id
@@ -1139,11 +1171,10 @@ impl Broadcast {
         let normalization = self.normalization(settings, entry);
         self.error = None;
         let result = match path {
-            Some(path) => settings
-                .track_playback(track)
+            Some(path) => entry
+                .playback(settings)
                 .map_err(Into::into)
-                .and_then(|mut playback| {
-                    playback.audio.speed = entry.speed;
+                .and_then(|playback| {
                     self.playback.play(
                         label.clone(),
                         path,
@@ -1234,11 +1265,14 @@ pub(crate) fn read_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
                 coalesce(nullif(v.file_path,''),pt.broadcast_path,nullif(t.file_path,'')), pt.is_cortina,
                  pt.broadcast_played, t.artist,
                  CASE WHEN pt.has_broadcast_speed_override THEN pt.broadcast_speed ELSE t.playback_speed END,
-                  t.rating, (t.eq_bass != 0 OR t.eq_mid != 0 OR t.eq_treble != 0
+                   t.rating, (coalesce(pt.broadcast_eq_bass, t.eq_bass) != 0
+                     OR coalesce(pt.broadcast_eq_mid, t.eq_mid) != 0
+                     OR coalesce(pt.broadcast_eq_treble, t.eq_treble) != 0
                      OR t.playback_speed != 100 OR t.playback_gain_db != 0),
                    o.id, o.name, ty.id, ty.name, pt.broadcast_tanda_start, t.display_color,
                    v.restored_file_path, (v.prefer_restored OR EXISTS(SELECT 1 FROM settings WHERE key='always_restored' AND value='true')), coalesce(v.original_restored,0),
-                   (SELECT value FROM settings WHERE key='language')
+                    (SELECT value FROM settings WHERE key='language'),
+                    pt.broadcast_eq_bass, pt.broadcast_eq_mid, pt.broadcast_eq_treble
          FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id
          JOIN tracks t ON t.id = pt.track_id JOIN orchestras o ON o.id = t.primary_orchestra_id
          JOIN musical_types ty ON ty.id = t.musical_type_id
@@ -1276,6 +1310,7 @@ pub(crate) fn read_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
             speed: row.get(8)?,
             rating: row.get(9)?,
             audio_modified: row.get(10)?,
+            equalizer: crate::catalog::read_equalizer_override(row, 21)?,
         })
     })?
     .collect()

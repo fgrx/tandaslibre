@@ -8,10 +8,13 @@ use std::time::Duration;
 mod controls;
 mod player;
 use crate::restoration::{self, Render};
+use rune_kit::{Loader, SegmentedControl};
 use std::{
     fs,
     sync::mpsc::{self, Receiver, TryRecvError},
 };
+
+pub(super) const SCROLL_KEY: &str = "music-restoration-scroll";
 
 #[derive(Default)]
 pub(super) struct State {
@@ -25,10 +28,76 @@ pub(super) struct State {
     render: Option<Render>,
     selected: usize,
     player: player::Comparison,
+    saved_preview: player::SavedPreview,
     confirm: bool,
+    step: Step,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Step {
+    #[default]
+    Diagnosis,
+    Settings,
+    Restore,
+    Versions,
+}
+
+impl Step {
+    const ALL: [Self; 4] = [
+        Self::Diagnosis,
+        Self::Settings,
+        Self::Restore,
+        Self::Versions,
+    ];
+
+    fn label(self, l: Language) -> &'static str {
+        match self {
+            Self::Diagnosis => l.tr("Diagnosis", "Diagnostic", "Diagnóstico"),
+            Self::Settings => l.tr("Settings", "Réglages", "Ajustes"),
+            Self::Restore => l.tr("Restoration", "Restauration", "Restauración"),
+            Self::Versions => l.tr("Versions", "Versions", "Versiones"),
+        }
+    }
+
+    fn title(self, l: Language) -> &'static str {
+        match self {
+            Self::Diagnosis => l.tr(
+                "Track diagnosis",
+                "Diagnostic du morceau",
+                "Diagnóstico del tema",
+            ),
+            Self::Settings => l.tr(
+                "Choose the strength and fine-tune the effects",
+                "Choisir l’intensité et ajuster les effets",
+                "Elige la intensidad y ajusta los efectos",
+            ),
+            Self::Restore => l.tr(
+                "Track restoration",
+                "Restauration du morceau",
+                "Restauración del tema",
+            ),
+            Self::Versions => l.tr(
+                "Choose your version",
+                "Choisir sa version",
+                "Elige tu versión",
+            ),
+        }
+    }
 }
 
 impl State {
+    pub(super) fn has_unsaved_versions(&self) -> bool {
+        self.render.is_some()
+    }
+
+    fn current_step(&self) -> Step {
+        if self.render.is_some() {
+            Step::Versions
+        } else {
+            self.step
+        }
+    }
+
     pub(super) fn playback_copy(&self, always_restored: bool) -> Option<&Path> {
         self.copy.as_deref().filter(|path| {
             (self.prefer || always_restored) && crate::audio::local_file_available(path)
@@ -72,9 +141,9 @@ impl Task {
                 "Instalando los modelos locales",
             ),
             Self::Render => l.tr(
-                "Preparing comparison tracks",
-                "Préparation des versions à comparer",
-                "Preparando versiones para comparar",
+                "Restoring the track and preparing versions for comparison.",
+                "Restauration du morceau et préparation des versions à comparer.",
+                "Restaurando el tema y preparando las versiones para comparar.",
             ),
         }
     }
@@ -92,10 +161,12 @@ pub(crate) fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let Some(f) = &mut app.music.track_form else {
         return false;
     };
-    let state = &mut f.restoration;
     if f.tab != SettingsTab::Restoration {
-        state.player.stop();
+        f.restoration.player.stop();
+    } else if f.restoration.render.is_none() {
+        player::prepare_saved(f);
     }
+    let state = &mut f.restoration;
     let ticking = state.player.tick(tx);
     let Some((_, rx)) = &state.job else {
         return ticking;
@@ -131,12 +202,14 @@ pub(crate) fn poll(app: &mut App, tx: &mut Tx) -> bool {
             state.analysis = Some(a);
         }
         Ok(Ok(Outcome::Render(render))) => {
+            state.player.stop();
             state.selected = render
                 .versions
                 .iter()
                 .position(|v| v.kind == media::VersionKind::Faithful)
                 .unwrap_or(0);
             state.render = Some(render);
+            tx.scroll_to_instant(SCROLL_KEY, 0., 0.);
         }
     }
     state.job = None;
@@ -163,6 +236,9 @@ fn start(app: &mut App, task: Task) {
     }
     state.player.stop();
     state.confirm = false;
+    if matches!(task, Task::Render) {
+        state.step = Step::Restore;
+    }
     let settings = state.settings;
     let (sender, receiver) = mpsc::channel();
     state.job = Some((task, receiver));
@@ -190,40 +266,56 @@ pub(super) fn version_field(app: &App, form: &TrackForm) -> Option<El> {
     let lang = app.language();
     let state = &form.restoration;
     let path = state.copy.as_ref()?;
-    let mut field = col().gap(6.).key("track-restored-version");
-    field = field.child(
-        Switch::new(state.prefer)
-            .label(lang.tr(
-                "Use restored version",
-                "Lire la version restaurée",
-                "Usar la versión restaurada",
-            ))
-            .standard()
-            .on_toggle(|app: &mut App| {
-                if let Some(form) = &mut app.music.track_form {
-                    form.restoration.prefer ^= true;
-                }
-            })
-            .build(kit),
+    let label = lang.tr(
+        "Playback version",
+        "Version à lire",
+        "Versión para reproducir",
     );
-    if !path.is_file() {
-        field = field.child(ui::copy(
-            lang.tr(
-                "Restored file unavailable. Playing the original.",
-                "Fichier restauré indisponible. Lecture de l’original.",
-                "Archivo restaurado no disponible. Se usará el original.",
-            ),
-            kit,
-        ));
+    let mut field = col()
+        .gap(6.)
+        .key("track-restored-version")
+        .child(
+            text(label)
+                .font(kit.ty.body_medium)
+                .color(kit.c.text_base)
+                .wrap(),
+        )
+        .child(
+            SegmentedControl::new(&player::saved_labels(lang), Some(usize::from(state.prefer)))
+                .label(label)
+                .fit()
+                .on_pick(|app: &mut App, index, _| {
+                    if let Some(form) = &mut app.music.track_form {
+                        form.restoration.prefer = index == 1;
+                    }
+                })
+                .build(kit)
+                .key("track-playback-version-picker"),
+        );
+    if !crate::audio::local_file_available(path) {
+        field = field.child(
+            ui::copy(
+                lang.tr(
+                    "Restored file unavailable. Playing the original.",
+                    "Fichier restauré indisponible. Lecture de l’original.",
+                    "Archivo restaurado no disponible. Se usará el original.",
+                ),
+                kit,
+            )
+            .wrap(),
+        );
     } else if app.catalog.as_ref().is_ok_and(|(_, s)| s.always_restored) {
-        field = field.child(ui::copy(
-            lang.tr(
-                "The global setting gives the restored version priority.",
-                "Le réglage global donne priorité à la version restaurée.",
-                "El ajuste global da prioridad a la versión restaurada.",
-            ),
-            kit,
-        ));
+        field = field.child(
+            ui::copy(
+                lang.tr(
+                    "The global setting gives the restored version priority.",
+                    "Le réglage global donne priorité à la version restaurée.",
+                    "El ajuste global da prioridad a la versión restaurada.",
+                ),
+                kit,
+            )
+            .wrap(),
+        );
     }
     Some(field.into())
 }
@@ -233,6 +325,11 @@ pub(super) fn fields(app: &App, form: &TrackForm, cx: &rune::Cx<App>) -> El {
     let lang = app.language();
     let state = &form.restoration;
     let mut fields = col().padding(FIELDS_PADDING).gap(12.);
+    if state.render.is_none() {
+        fields = fields
+            .children(version_field(app, form))
+            .children(player::saved_view(app, form, cx));
+    }
     let Some(source) = form.file_path.as_deref().filter(|p| p.is_file()) else {
         return fields
             .child(ui::copy(
@@ -245,28 +342,135 @@ pub(super) fn fields(app: &App, form: &TrackForm, cx: &rune::Cx<App>) -> El {
             ))
             .into();
     };
+    let step = state.current_step();
+    fields = fields
+        .child(
+            row()
+                .gap(10.)
+                .flex_wrap()
+                .children(Step::ALL.into_iter().enumerate().map(|(i, item)| {
+                    let active = item == step;
+                    text(format!("{}. {}", i + 1, item.label(lang)))
+                        .font(if active {
+                            kit.ty.body_medium
+                        } else {
+                            kit.ty.body
+                        })
+                        .color(if active {
+                            kit.c.text_base
+                        } else {
+                            kit.c.text_muted
+                        })
+                })),
+        )
+        .child(
+            text(step.title(lang))
+                .font(kit.ty.body_medium)
+                .color(kit.c.text_base)
+                .wrap(),
+        );
+
     if let Some((task, _)) = &state.job {
-        return fields.child(ui::copy(task.status(lang), kit)).into();
+        return fields
+            .child(
+                row()
+                    .gap(10.)
+                    .center_y()
+                    .key("restoration-loading")
+                    .child(Loader::new().color(kit.c.text_base).build(kit))
+                    .child(ui::copy(task.status(lang), kit).shrink()),
+            )
+            .into();
     }
+
     let Some(render) = &state.render else {
-        return fields.child(controls::settings(app, state)).into();
-    };
-    fields = fields.child(player::view(app, state, cx)).child(
-        ui::action(lang.tr(
-            "Back to settings",
-            "Retour aux réglages",
-            "Volver a los ajustes",
-        ))
-        .on_press(|app: &mut App| {
-            if let Some(f) = &mut app.music.track_form {
-                let s = &mut f.restoration;
-                s.player.stop();
-                s.render = None;
-                s.confirm = false;
+        let back = lang.tr("Back", "Retour", "Atrás");
+        let back_to =
+            |step| step_button(kit, back, step, ButtonVariant::Outline, "restoration-back");
+        let render_button = |label, key| {
+            ui::action(label)
+                .variant(ButtonVariant::Submit)
+                .on_press_tx(|app, tx| {
+                    start(app, Task::Render);
+                    tx.scroll_to_instant(SCROLL_KEY, 0., 0.);
+                })
+                .build(kit)
+                .key(key)
+        };
+        let (content, actions) = match step {
+            Step::Diagnosis => {
+                let action = if state.analysis.is_some() {
+                    step_button(
+                        kit,
+                        lang.tr("Continue", "Continuer", "Continuar"),
+                        Step::Settings,
+                        ButtonVariant::Neutral,
+                        "restoration-next",
+                    )
+                } else {
+                    step_button(
+                        kit,
+                        lang.tr(
+                            "Manual calibration",
+                            "Étalonnage manuel",
+                            "Calibración manual",
+                        ),
+                        Step::Settings,
+                        ButtonVariant::Outline,
+                        "restoration-manual",
+                    )
+                };
+                (Some(controls::diagnosis(app, state)), vec![action])
             }
-        })
-        .build(kit),
-    );
+            Step::Settings => (
+                Some(controls::settings(app, state, cx)),
+                vec![
+                    back_to(Step::Diagnosis),
+                    render_button(
+                        lang.tr(
+                            "Run restoration",
+                            "Lancer la restauration",
+                            "Iniciar la restauración",
+                        ),
+                        "restoration-run",
+                    ),
+                ],
+            ),
+            Step::Restore => (
+                None,
+                vec![
+                    back_to(Step::Settings),
+                    render_button(
+                        lang.tr(
+                            "Retry restoration",
+                            "Réessayer la restauration",
+                            "Reintentar la restauración",
+                        ),
+                        "restoration-retry",
+                    ),
+                ],
+            ),
+            Step::Versions => unreachable!("versions require a render"),
+        };
+        return fields
+            .children(content)
+            .child(row().gap(8.).flex_wrap().children(actions))
+            .into();
+    };
+
+    fields = fields
+        .child(player::view(app, state, cx))
+        .child(row().child(step_button(
+            kit,
+            lang.tr(
+                "Back to settings",
+                "Retour aux réglages",
+                "Volver a los ajustes",
+            ),
+            Step::Settings,
+            ButtonVariant::Outline,
+            "restoration-back",
+        )));
     let version = &render.versions[state.selected];
     if version.master.is_none() {
         return fields.into();
@@ -360,6 +564,30 @@ pub(super) fn fields(app: &App, form: &TrackForm, cx: &rune::Cx<App>) -> El {
             );
     }
     fields.into()
+}
+
+fn step_button(
+    kit: &rune_kit::Kit,
+    label: &str,
+    step: Step,
+    variant: ButtonVariant,
+    key: &'static str,
+) -> El {
+    ui::action(label)
+        .variant(variant)
+        .on_press_tx(move |app: &mut App, tx| {
+            if let Some(form) = &mut app.music.track_form {
+                let state = &mut form.restoration;
+                state.player.stop();
+                state.render = None;
+                state.confirm = false;
+                state.step = step;
+                form.error = None;
+                tx.scroll_to_instant(SCROLL_KEY, 0., 0.);
+            }
+        })
+        .build(kit)
+        .key(key)
 }
 
 fn pick_destination(app: &mut App, tx: &mut Tx, extension: &'static str) {
@@ -500,16 +728,18 @@ fn publish(app: &mut App, destination: Option<PathBuf>) {
     match result {
         Ok(tracks) => {
             catalog.music_tracks = tracks;
-            form.restoration.copy = destination;
-            form.restoration.prefer = !replace;
-            form.restoration.saved_prefer = !replace;
-            form.restoration.replaced |= replace;
             form.restoration.player.stop();
-            form.restoration.render = None;
-            form.restoration.confirm = false;
+            form.restoration = State {
+                copy: destination,
+                prefer: !replace,
+                saved_prefer: !replace,
+                replaced: form.restoration.replaced || replace,
+                ..State::default()
+            };
+            form.tab = SettingsTab::Information;
             form.error = None;
             app.audio.broadcast.refresh(settings);
-            app.tracks_imported();
+            app.tracks_updated();
             app.notify_tracks_saved(1);
         }
         Err(e) => form.error = Some(e.to_string()),
@@ -521,7 +751,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restoration_tab_and_selected_version_are_visible_in_all_languages() {
+    fn restoration_steps_and_selected_version_are_visible_in_all_languages() {
         let work = tempfile::tempdir().unwrap();
         let database = work.path().join("library.sqlite");
         let source = work.path().join("sample.wav");
@@ -530,10 +760,14 @@ mod tests {
         let (_, mut settings) = catalog::open(&database).unwrap();
         let restored = work.path().join("sample - restored.wav");
         fs::write(&restored, []).unwrap();
-        settings.db.execute("UPDATE tracks SET is_local=1,is_user_track=1,file_path=?1,restored_file_path=?2,prefer_restored=1 WHERE id=1",
+        settings.db.execute("UPDATE tracks SET is_local=1,is_user_track=1,file_path=?1,restored_file_path=?2 WHERE id=1",
             [source.to_str(), restored.to_str()]).unwrap();
         for lang in Language::ALL {
             settings.set_language(lang).unwrap();
+            settings
+                .db
+                .execute("UPDATE tracks SET prefer_restored=1 WHERE id=1", [])
+                .unwrap();
             let path = database.clone();
             let mut runtime = rune::App::new(ui::spec())
                 .init(move || App::new(catalog::open(&path)))
@@ -551,6 +785,8 @@ mod tests {
                     "Diagnostic du morceau",
                     "Diagnóstico del tema",
                 ),
+                lang.tr("Original", "Originale", "Original"),
+                lang.tr("Restored", "Restaurée", "Restaurada"),
             ] {
                 assert!(
                     runtime
@@ -565,6 +801,76 @@ mod tests {
                     .as_deref()
                     .is_some_and(|text| text.contains(work.path().to_str().unwrap()))
             }));
+
+            let click = |runtime: &mut rune::Runtime<App>, key| {
+                let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("{key}"));
+                runtime.pointer_down(x, y);
+                runtime.pointer_up(x, y);
+                runtime.frame(0.3);
+            };
+            assert!(runtime.find("restoration-diagnose").is_some());
+            click(&mut runtime, "restoration-manual");
+            assert_eq!(
+                runtime
+                    .state
+                    .music
+                    .track_form
+                    .as_ref()
+                    .unwrap()
+                    .restoration
+                    .current_step(),
+                Step::Settings
+            );
+            assert!(runtime.find("restoration-strength").is_some());
+            assert!(runtime.find("restore-declip").is_some());
+            let (x, y) = runtime.find(SCROLL_KEY).unwrap();
+            runtime.wheel(x, y, -2000.);
+            runtime.frame(0.3);
+            click(&mut runtime, "restoration-run");
+
+            let (sender, receiver) = mpsc::channel();
+            runtime.update(|app, _| {
+                let form = app.music.track_form.as_mut().unwrap();
+                let state = &mut form.restoration;
+                assert_eq!(state.current_step(), Step::Restore);
+                assert!(matches!(state.job, Some((Task::Render, _))) || form.error.is_some());
+                state.job = Some((Task::Render, receiver));
+                form.error = None;
+            });
+            runtime.frame(0.3);
+            assert!(runtime.find("restoration-loading").is_some());
+            assert!(runtime.find("restoration-run").is_none());
+            assert!(runtime.find("restoration-retry").is_none());
+            sender.send(Err("Render failed".into())).unwrap();
+            runtime.frame(0.3);
+            assert!(runtime.find("restoration-loading").is_none());
+            assert!(runtime.find("restoration-retry").is_some());
+            click(&mut runtime, "restoration-back");
+            assert!(runtime.find("restore-declip").is_some());
+            let (x, y) = runtime.find(SCROLL_KEY).unwrap();
+            runtime.wheel(x, y, -2000.);
+            runtime.frame(0.3);
+            click(&mut runtime, "restoration-back");
+
+            let (sender, receiver) = mpsc::channel();
+            runtime.update(|app, _| {
+                app.music.track_form.as_mut().unwrap().restoration.job =
+                    Some((Task::Diagnose, receiver));
+            });
+            sender
+                .send(Ok(Outcome::Analysis(diagnostic::Analysis {
+                    findings: Vec::new(),
+                    music: diagnostic::LEVELS.map(music::Settings::new),
+                    music_recommended: music::Strength::Medium,
+                    used_models: true,
+                    model_error: None,
+                    equalizer: [None, None, None],
+                })))
+                .unwrap();
+            runtime.frame(0.3);
+            assert!(runtime.find("restoration-diagnose").is_none());
+            assert!(runtime.find("restoration-next").is_some());
+
             let (x, y) = runtime.find("track-tab-playback").unwrap();
             runtime.pointer_down(x, y);
             runtime.pointer_up(x, y);
@@ -580,6 +886,21 @@ mod tests {
                 .unwrap();
             assert!(version.rect[0] >= tabs.rect[0] + FIELDS_PADDING - 0.5);
             assert!(version.rect[1] >= tabs.rect[1] + tabs.rect[3] + FIELDS_PADDING);
+
+            click(&mut runtime, "track-tab-restoration");
+            let prefer = |runtime: &rune::Runtime<App>| {
+                runtime.state.music.track_form.as_ref().unwrap().restoration.prefer
+            };
+            assert!(prefer(&runtime));
+            click(&mut runtime, "track-playback-version-picker/segment0");
+            assert!(!prefer(&runtime));
+            click(&mut runtime, "track-playback-version-picker/segment1");
+            assert!(prefer(&runtime));
+            click(&mut runtime, "track-playback-version-picker/segment0");
+            click(&mut runtime, "music-track-save");
+            assert!(runtime.state.music.track_form.is_none());
+            let (catalog, _) = catalog::open(&database).unwrap();
+            assert_eq!(catalog.find_track(1).unwrap().playback_path(), Some(source.as_path()));
         }
     }
 
@@ -617,12 +938,23 @@ mod tests {
             app.music.track_form.as_mut().unwrap().restoration.selected = 1;
             app.music.track_form.as_mut().unwrap().restoration.render = Some(render);
         };
-        prepare(&mut app);
+        let adjusted = music::Settings::new(music::Strength::Strong);
+        let render = restoration::render(&source, adjusted).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let state = &mut app.music.track_form.as_mut().unwrap().restoration;
+        state.settings = adjusted;
+        state.step = Step::Restore;
+        state.job = Some((Task::Render, receiver));
+        sender.send(Ok(Outcome::Render(render))).unwrap();
         let mut runtime = rune::App::new(ui::spec())
             .init(move || app)
             .headless_runtime((640., 480.), rune::Env::default());
         runtime.frame(0.);
         runtime.frame(0.3);
+        assert!(runtime.elements().iter().any(|e| {
+            e.text.as_deref() == Some(Step::Versions.title(runtime.state.language()))
+                && e.visible[3] > 0.
+        }));
         let ([viewport_x, _, viewport_width, _], _) =
             runtime.presented("music-restoration-scroll").unwrap();
         let ([wave_x, _, wave_width, _], _) = runtime.presented("restoration-waveform").unwrap();
@@ -631,8 +963,35 @@ mod tests {
         assert!((wave_width - (viewport_width - 2.0 * FIELDS_PADDING)).abs() <= 1.0);
         assert!((seek_x - wave_x).abs() <= 1.0 && (seek_width - wave_width).abs() <= 1.0);
 
+        let click = |runtime: &mut rune::Runtime<App>, key| {
+            let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("{key}"));
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.3);
+        };
+        click(&mut runtime, "music-track-edit-dialog/header/close");
+        assert!(runtime.find("restoration-confirm-exit-dialog").is_some());
+        click(&mut runtime, "restoration-keep-editing");
+        assert!(runtime.find("restoration-confirm-exit-dialog").is_none());
+        assert!(runtime.find("restoration-waveform").is_some());
+        click(&mut runtime, "music-track-save");
+        assert!(runtime.find("restoration-confirm-exit-dialog").is_some());
+        click(&mut runtime, "restoration-keep-editing");
+
         let app = &mut runtime.state;
+        publish(app, Some(source.clone()));
+        let form = app.music.track_form.as_ref().unwrap();
+        assert!(form.error.is_some());
+        assert!(form.tab == SettingsTab::Restoration);
+        assert_eq!(form.restoration.current_step(), Step::Versions);
+
         publish(app, Some(copy.clone()));
+        let form = app.music.track_form.as_ref().unwrap();
+        assert!(form.error.is_none());
+        assert!(form.tab == SettingsTab::Information);
+        assert_eq!(form.restoration.current_step(), Step::Diagnosis);
+        assert!(form.restoration.settings == music::Settings::default());
+        assert_eq!(form.restoration.copy.as_deref(), Some(copy.as_path()));
         assert_eq!(fs::read(&source).unwrap(), wav);
         assert!(crate::audio::track_duration(&copy).is_some());
         let track = app.catalog.as_ref().unwrap().0.find_track(1).unwrap();
@@ -676,5 +1035,13 @@ mod tests {
         assert!(track.version.replaced && track.version.copy.is_none());
         assert_ne!(fs::read(&source).unwrap(), wav);
         assert!(crate::audio::track_duration(&source).is_some());
+
+        runtime.update(|app, _| {
+            app.music.track_form.as_mut().unwrap().tab = SettingsTab::Restoration;
+            prepare(app);
+        });
+        click(&mut runtime, "music-track-cancel");
+        click(&mut runtime, "restoration-confirm-close");
+        assert!(runtime.state.music.track_form.is_none());
     }
 }

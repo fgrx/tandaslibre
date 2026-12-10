@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+use crate::apple_music;
 use crate::{
     audio_ui::{PreviewSource, PreviewTrack, FOLDER_ICON},
     catalog::{self, ListeningService, Tab, Track},
@@ -571,29 +573,65 @@ enum FolderChoice {
 enum ImportDialog {
     Source,
     MissingFiles(Vec<String>),
-    Tandas {
-        groups: Vec<tandas::ImportTandaGroup>,
-        unchecked: HashSet<(usize, usize)>,
-        missing_files: Vec<String>,
-        similar: Vec<(String, tandas::SimilarTanda)>,
-    },
-    Mixxx {
-        source: mixxx::Source,
-        selected: HashSet<i64>,
+    Playlists {
+        source: PlaylistSource,
+        selected: HashSet<String>,
         query: TextEdit,
         cortinas_only: bool,
     },
 }
 
-struct PendingImport {
-    receiver: mpsc::Receiver<PreparedImport>,
-    cortinas_only: bool,
-    from_mixxx: bool,
+enum PlaylistSource {
+    Mixxx(mixxx::Source),
+    VirtualDj(Vec<playlist_import::VirtualDjPlaylist>),
+    #[cfg(target_os = "macos")]
+    AppleMusic(Vec<apple_music::Playlist>),
 }
 
-struct PreparedImport {
-    imports: Vec<playlist_import::Import>,
-    audio: rusqlite::Result<HashMap<String, playlists::ImportAudio>>,
+impl PlaylistSource {
+    fn choices(&self) -> Vec<(String, &str)> {
+        match self {
+            Self::Mixxx(source) => source
+                .playlists
+                .iter()
+                .map(|playlist| (playlist.id.to_string(), playlist.name.as_str()))
+                .collect(),
+            Self::VirtualDj(playlists) => playlists
+                .iter()
+                .enumerate()
+                .map(|(index, playlist)| (index.to_string(), playlist.label.as_str()))
+                .collect(),
+            #[cfg(target_os = "macos")]
+            Self::AppleMusic(playlists) => playlists
+                .iter()
+                .map(|playlist| (playlist.id.clone(), playlist.name.as_str()))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ImportOrigin {
+    Files,
+    Mixxx,
+    VirtualDj,
+    #[cfg(target_os = "macos")]
+    AppleMusic,
+}
+
+struct PendingImport {
+    receiver: mpsc::Receiver<anyhow::Result<ImportResult>>,
+    cortinas_only: bool,
+    origin: ImportOrigin,
+    progress: &'static str,
+}
+
+enum ImportResult {
+    Tracks {
+        imports: Vec<playlist_import::Import>,
+        audio: HashMap<String, playlists::ImportAudio>,
+    },
+    Playlists(PlaylistSource),
 }
 
 #[derive(Clone, Copy)]
@@ -648,8 +686,12 @@ impl MusicUi {
     }
 
     pub fn invalidate(&mut self) {
-        self.scope = None;
         self.last = None;
+        self.invalidate_track_scope();
+    }
+
+    pub(crate) fn invalidate_track_scope(&mut self) {
+        self.scope = None;
         self.track_menu = None;
         self.track_details = None;
         self.selection_menu = false;
@@ -1332,8 +1374,8 @@ fn pick_playlist(app: &mut App, tx: &mut Tx) {
             };
             match imports() {
                 Ok(imports) if imports.is_empty() => {}
-                Ok(imports) => prepare_import(s, imports, cortinas_only, false),
-                Err(error) => import_error(s, error, false),
+                Ok(imports) => prepare_import(s, cortinas_only, ImportOrigin::Files, || Ok(imports)),
+                Err(error) => import_error(s, error, ImportOrigin::Files),
             }
         },
     );
@@ -1358,56 +1400,173 @@ fn pick_mixxx_database(app: &mut App, tx: &mut Tx) {
         move |s: &mut App, result, _| match result {
             Ok(Some(path)) => match mixxx::Source::open(&path) {
                 Ok(source) => {
-                    s.music.import_dialog = Some(ImportDialog::Mixxx {
-                        source,
+                    s.music.import_dialog = Some(ImportDialog::Playlists {
+                        source: PlaylistSource::Mixxx(source),
                         selected: HashSet::new(),
                         query: TextEdit::default(),
                         cortinas_only,
                     });
                 }
-                Err(error) => import_error(s, error, true),
+                Err(error) => import_error(s, error, ImportOrigin::Mixxx),
             },
             Ok(None) => {}
-            Err(error) => import_error(s, error, true),
+            Err(error) => import_error(s, error, ImportOrigin::Mixxx),
         },
     );
 }
 
-fn import_from_mixxx(app: &mut App) {
-    let Some(ImportDialog::Mixxx { source, selected, cortinas_only, .. }) = &app.music.import_dialog else {
+#[cfg(target_os = "macos")]
+fn pick_apple_music(app: &mut App) {
+    let lang = app.language();
+    start_import_job(
+        app,
+        app.active_tab == Tab::Cortinas,
+        ImportOrigin::AppleMusic,
+        lang.tr(
+            "Reading playlists from Music",
+            "Lecture des playlists de Musique",
+            "Leyendo las listas de Música",
+        ),
+        move || Ok(ImportResult::Playlists(PlaylistSource::AppleMusic(apple_music::list(lang)?))),
+    );
+}
+
+fn pick_virtual_dj_folder(app: &mut App, tx: &mut Tx) {
+    let lang = app.language();
+    let cortinas_only = app.active_tab == Tab::Cortinas;
+    let directory = directories::BaseDirs::new()
+        .map(|dirs| dirs.data_local_dir().join("VirtualDJ"))
+        .filter(|path| path.is_dir())
+        .or_else(|| {
+            let dirs = directories::UserDirs::new()?;
+            let path = dirs.document_dir()?.join("VirtualDJ");
+            path.is_dir().then_some(path)
+        });
+    app.music.import_dialog = None;
+    tx.open_folder(
+        FileDialogOptions {
+            title: lang
+                .tr(
+                    "Choose the VirtualDJ folder",
+                    "Choisir le dossier VirtualDJ",
+                    "Elegir la carpeta de VirtualDJ",
+                )
+                .into(),
+            directory,
+            ..Default::default()
+        },
+        move |app: &mut App, result, _| match result {
+            Ok(Some(path)) => start_import_job(
+                app,
+                cortinas_only,
+                ImportOrigin::VirtualDj,
+                lang.tr(
+                    "Reading VirtualDJ playlists",
+                    "Lecture des playlists VirtualDJ",
+                    "Leyendo las listas de VirtualDJ",
+                ),
+                move || {
+                    let playlists = playlist_import::list_virtual_dj(&path)?;
+                    Ok(ImportResult::Playlists(PlaylistSource::VirtualDj(playlists)))
+                },
+            ),
+            Ok(None) => app.music.import_dialog = Some(ImportDialog::Source),
+            Err(error) => import_error(app, error, ImportOrigin::VirtualDj),
+        },
+    );
+}
+
+fn import_selected_playlists(app: &mut App) {
+    let Some(ImportDialog::Playlists {
+        source,
+        selected,
+        cortinas_only,
+        ..
+    }) = &app.music.import_dialog else {
         return;
     };
     if selected.is_empty() {
         return;
     }
     let cortinas_only = *cortinas_only;
-    match source.read(selected) {
-        Ok(imports) => prepare_import(app, imports, cortinas_only, true),
-        Err(error) => import_error(app, error, true),
+    match source {
+        PlaylistSource::Mixxx(source) => {
+            let ids = source.playlists.iter().filter_map(|p| {
+                selected.contains(&p.id.to_string()).then_some(p.id)
+            }).collect();
+            match source.read(&ids) {
+                Ok(imports) => prepare_import(app, cortinas_only, ImportOrigin::Mixxx, || Ok(imports)),
+                Err(error) => import_error(app, error, ImportOrigin::Mixxx),
+            }
+        }
+        PlaylistSource::VirtualDj(playlists) => {
+            let playlists: Vec<_> = playlists
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| selected.contains(&index.to_string()))
+                .map(|(_, playlist)| playlist.clone())
+                .collect();
+            let lang = app.language();
+            prepare_import(app, cortinas_only, ImportOrigin::VirtualDj, move || {
+                playlists
+                    .into_iter()
+                    .map(|playlist| playlist.read(lang))
+                    .collect()
+            });
+        }
+        #[cfg(target_os = "macos")]
+        PlaylistSource::AppleMusic(playlists) => {
+            let ids: Vec<_> = playlists.iter()
+                .filter(|playlist| selected.contains(&playlist.id))
+                .map(|playlist| playlist.id.clone())
+                .collect();
+            let lang = app.language();
+            prepare_import(app, cortinas_only, ImportOrigin::AppleMusic, move || {
+                apple_music::read(&ids, lang)
+            });
+        }
     }
 }
 
 fn prepare_import(
     app: &mut App,
-    imports: Vec<playlist_import::Import>,
     cortinas_only: bool,
-    from_mixxx: bool,
+    origin: ImportOrigin,
+    read: impl FnOnce() -> anyhow::Result<Vec<playlist_import::Import>> + Send + 'static,
 ) {
     let Ok((_, settings)) = &app.catalog else {
         return;
     };
+    let database = settings.database_path().to_owned();
+    let progress = app.language().tr(
+        "Reading tracks and analyzing BPM",
+        "Lecture des morceaux et analyse des BPM",
+        "Lectura de temas y análisis de BPM",
+    );
+    start_import_job(app, cortinas_only, origin, progress, move || {
+        let imports = read()?;
+        let db = catalog::connect(&database)?;
+        let audio = playlists::analyze_import_audio(&db, &imports)?;
+        Ok(ImportResult::Tracks { imports, audio })
+    });
+}
+
+fn start_import_job(
+    app: &mut App,
+    cortinas_only: bool,
+    origin: ImportOrigin,
+    progress: &'static str,
+    work: impl FnOnce() -> anyhow::Result<ImportResult> + Send + 'static,
+) {
     if app.music.pending_import.is_some() {
         return;
     }
-    let database = settings.database_path().to_owned();
     let wake = app.audio.waker.clone();
     let (sender, receiver) = mpsc::channel();
     match thread::Builder::new()
-        .name("playlist-import-audio".into())
+        .name("playlist-import".into())
         .spawn(move || {
-            let audio = catalog::connect(&database)
-                .and_then(|db| playlists::analyze_import_audio(&db, &imports));
-            let _ = sender.send(PreparedImport { imports, audio });
+            let _ = sender.send(work());
             if let Some(wake) = wake {
                 wake();
             }
@@ -1417,10 +1576,11 @@ fn prepare_import(
             app.music.pending_import = Some(PendingImport {
                 receiver,
                 cortinas_only,
-                from_mixxx,
+                origin,
+                progress,
             });
         }
-        Err(error) => import_error(app, error, from_mixxx),
+        Err(error) => import_error(app, error, origin),
     }
 }
 
@@ -1434,17 +1594,22 @@ pub(crate) fn poll_import(app: &mut App) -> bool {
     }
     let PendingImport {
         cortinas_only,
-        from_mixxx,
+        origin,
         ..
     } = app.music.pending_import.take().unwrap();
     match result {
-        Ok(PreparedImport {
-            imports,
-            audio: Ok(audio),
-        }) => {
-            finish_import(app, &imports, cortinas_only, from_mixxx, &audio);
+        Ok(Ok(ImportResult::Tracks { imports, audio })) => {
+            finish_import(app, &imports, cortinas_only, origin, &audio);
         }
-        Ok(PreparedImport { audio: Err(error), .. }) => import_error(app, error, from_mixxx),
+        Ok(Ok(ImportResult::Playlists(source))) => {
+            app.music.import_dialog = Some(ImportDialog::Playlists {
+                source,
+                selected: HashSet::new(),
+                query: TextEdit::default(),
+                cortinas_only,
+            });
+        }
+        Ok(Err(error)) => import_error(app, error, origin),
         Err(_) => import_error(
             app,
             app.language().tr(
@@ -1452,7 +1617,7 @@ pub(crate) fn poll_import(app: &mut App) -> bool {
                 "Import interrompu.",
                 "Importación interrumpida.",
             ),
-            from_mixxx,
+            origin,
         ),
     }
     true
@@ -1462,7 +1627,7 @@ fn finish_import(
     app: &mut App,
     imports: &[playlist_import::Import],
     cortinas_only: bool,
-    from_mixxx: bool,
+    origin: ImportOrigin,
     audio: &HashMap<String, playlists::ImportAudio>,
 ) {
     let lang = app.language();
@@ -1494,45 +1659,25 @@ fn finish_import(
                 let active = imported.iter().find_map(|&(id, _)| {
                     app.music
                         .playlists_for(cortinas_only)
-                        .any(|playlist| playlist.id == id)
-                        .then_some(id)
+                        .find(|playlist| playlist.id == id)
                 });
+                let mut folder = active.and_then(|playlist| playlist.folders.first().copied());
+                let active = active.map(|playlist| playlist.id);
+                while let Some(id) = folder {
+                    app.music.expanded_folders.insert(id);
+                    folder = app
+                        .music
+                        .playlists
+                        .folders
+                        .iter()
+                        .find(|folder| folder.id == id)
+                        .and_then(|folder| folder.parent);
+                }
                 app.music.select(active);
             }
             app.music.invalidate();
-            let groups = if cortinas_only {
-                Vec::new()
-            } else {
-                let source = imported
-                    .iter()
-                    .zip(imports)
-                    .filter_map(|(&(id, _), source)| {
-                        let playlist = app.music.playlists.items.iter().find(|p| p.id == id)?;
-                        Some((playlist, source))
-                    });
-                match tandas::suggest_from_import(&settings.db, catalog, source) {
-                    Ok(groups) => groups,
-                    Err(error) => {
-                        let label = lang.tr(
-                            "Could not detect tandas",
-                            "Impossible de détecter les tandas",
-                            "No se pudieron detectar las tandas",
-                        );
-                        app.error = Some((label, error.to_string()));
-                        Vec::new()
-                    }
-                }
-            };
-            app.music.import_dialog = if groups.is_empty() {
-                (!missing_files.is_empty()).then_some(ImportDialog::MissingFiles(missing_files))
-            } else {
-                Some(ImportDialog::Tandas {
-                    groups,
-                    unchecked: HashSet::new(),
-                    missing_files,
-                    similar: Vec::new(),
-                })
-            };
+            app.music.import_dialog =
+                (!missing_files.is_empty()).then_some(ImportDialog::MissingFiles(missing_files));
             let count = imported.len();
             if count > 0 {
                 let label = if count == 1 {
@@ -1540,91 +1685,50 @@ fn finish_import(
                 } else {
                     lang.tr("playlists imported", "playlists importées", "listas importadas")
                 };
-                app.notify(format!("{count} {label}"));
+                let message = format!("{count} {label}");
+                #[cfg(target_os = "macos")]
+                let message = {
+                    let skipped: usize = imported.iter().map(|&(_, count)| count).sum();
+                    if matches!(origin, ImportOrigin::AppleMusic) && skipped > 0 {
+                        let label = lang.tr("Tracks skipped", "Morceaux ignorés", "Temas omitidos");
+                        format!("{message} · {label}: {skipped}")
+                    } else {
+                        message
+                    }
+                };
+                app.notify(message);
             }
         }
-        Err(error) => import_error(app, error, from_mixxx),
+        Err(error) => import_error(app, error, origin),
     }
 }
 
-fn close_import_tandas(app: &mut App) {
-    if let Some(ImportDialog::Tandas { missing_files, .. }) = &mut app.music.import_dialog {
-        let missing_files = std::mem::take(missing_files);
-        app.music.import_dialog =
-            (!missing_files.is_empty()).then_some(ImportDialog::MissingFiles(missing_files));
-    }
-}
-
-fn save_import_tandas(app: &mut App, confirmed: bool) {
-    let (
-        Some(ImportDialog::Tandas {
-            groups,
-            unchecked,
-            similar,
-            ..
-        }),
-        Ok((_, settings)),
-    ) = (&mut app.music.import_dialog, &mut app.catalog)
-    else {
-        return;
-    };
-    let unchecked = &*unchecked;
-    let mut selected = groups
-        .iter()
-        .enumerate()
-        .flat_map(|(group, item)| {
-            item.tandas
-                .iter()
-                .enumerate()
-                .filter_map(move |(index, tanda)| {
-                    (!unchecked.contains(&(group, index))).then_some(tanda)
-                })
-        })
-        .peekable();
-    if selected.peek().is_none() || (confirmed && similar.is_empty()) {
-        return;
-    }
-    let accepted = if confirmed { similar.as_slice() } else { &[] };
-    match tandas::save_import(settings, selected, accepted) {
-        Ok(warnings) if !warnings.is_empty() => *similar = warnings,
-        Ok(_) => {
-            close_import_tandas(app);
-            tandas::load(app);
-            let lang = app.language();
-            app.notify(lang.tr(
-                "Selected tandas saved",
-                "Tandas sélectionnées enregistrées",
-                "Tandas seleccionadas guardadas",
-            ));
-        }
-        Err(error) => {
-            let label = app.language().tr(
-                "Could not save the tandas",
-                "Impossible d’enregistrer les tandas",
-                "No se pudieron guardar las tandas",
-            );
-            app.error = Some((label, error.to_string()));
-        }
-    }
-}
-
-fn import_error(app: &mut App, error: impl std::fmt::Display, from_mixxx: bool) {
-    let event = if from_mixxx { "Mixxx import failed" } else { "Playlist import failed" };
-    diagnostics::error("import.playlists", event);
+fn import_error(app: &mut App, error: impl std::fmt::Display, origin: ImportOrigin) {
     let lang = app.language();
-    let label = if from_mixxx {
-        lang.tr(
+    let label = match origin {
+        ImportOrigin::Mixxx => lang.tr(
             "Could not import from Mixxx",
             "Impossible d’importer depuis Mixxx",
             "No se pudo importar desde Mixxx",
-        )
-    } else {
-        lang.tr(
+        ),
+        ImportOrigin::VirtualDj => lang.tr(
+            "Could not import from VirtualDJ",
+            "Impossible d’importer depuis VirtualDJ",
+            "No se pudo importar desde VirtualDJ",
+        ),
+        ImportOrigin::Files => lang.tr(
             "Could not import the playlist",
             "Impossible d’importer la playlist",
             "No se pudo importar la lista",
-        )
+        ),
+        #[cfg(target_os = "macos")]
+        ImportOrigin::AppleMusic => lang.tr(
+            "Could not import from Music",
+            "Impossible d’importer depuis Musique",
+            "No se pudo importar desde Música",
+        ),
     };
+    diagnostics::error("import.playlists", label);
     app.error = Some((label, error.to_string()));
 }
 
@@ -1943,7 +2047,7 @@ fn add_selection_to_broadcast(app: &mut App) {
         })
         .collect::<Result<Vec<_>, _>>();
     match files.and_then(|files| {
-        app.audio.broadcast.add_tracks(settings, &files, false)?;
+        app.audio.broadcast.add_tracks(settings, &files)?;
         Ok(files.len())
     }) {
         Ok(count) => {
@@ -2813,12 +2917,12 @@ pub(crate) fn sidebar_button(
                 .min_w(0.0);
             if previewing {
                 row().min_w(0.0).shrink().gap(6.0).center_y()
-                    .child(label)
                     .child(
                         icon(&PLAYLIST_PREVIEW_ICON, 16.0)
                             .key("playlist-preview-indicator")
                             .color(color),
                     )
+                    .child(label.key("playlist-preview-label"))
             } else {
                 label
             }
@@ -4331,18 +4435,14 @@ fn playlist_name_matches(name: &str, words: &[String]) -> bool {
 }
 
 fn import_dialog(app: &App, layers: &mut Vec<El>) {
-    if app.music.pending_import.is_some() {
+    if let Some(pending) = &app.music.pending_import {
         let lang = app.language();
         Dialog::new("music-import-working", import_label(lang))
             .open(true)
             .fit()
             .close_disabled(true)
             .click_outside(false)
-            .description(lang.tr(
-                "Analyzing BPM and importing tracks",
-                "Analyse des BPM et import des morceaux",
-                "Análisis de BPM e importación de temas",
-            ))
+            .description(pending.progress)
             .build(&app.dialog_kit(), layers);
         return;
     }
@@ -4413,36 +4513,64 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
             )
             .build(kit, layers);
         }
-        ImportDialog::Tandas {
-            groups,
-            unchecked,
-            similar,
-            ..
-        } => {
-            if similar.is_empty() {
-                import_tandas_dialog(app, groups, unchecked, layers);
-            } else {
-                tandas::confirm_similar(
-                    app,
-                    true,
-                    similar
-                        .iter()
-                        .map(|(draft, tanda)| format!("{draft}\n{}", tanda.description(lang))),
-                    |app| {
-                        if let Some(ImportDialog::Tandas { similar, .. }) =
-                            &mut app.music.import_dialog
-                        {
-                            similar.clear();
-                        }
-                    },
-                    |app| save_import_tandas(app, true),
-                    layers,
-                );
-            }
-        }
         ImportDialog::Source => {
+            let actions = col()
+                .w_full()
+                .px(16.0)
+                .pb(16.0)
+                .gap(8.0)
+                .child(
+                    ui::action(lang.tr(
+                        "Import a playlist file",
+                        "Importer un fichier de playlist",
+                        "Importar un archivo de lista",
+                    ))
+                    .on_press_tx(pick_playlist)
+                    .build(kit)
+                    .w_full()
+                    .justify_start()
+                    .key("music-import-file"),
+                )
+                .child(
+                    ui::action(lang.tr(
+                        "Import from Mixxx",
+                        "Importer depuis Mixxx",
+                        "Importar desde Mixxx",
+                    ))
+                    .on_press_tx(pick_mixxx_database)
+                    .build(kit)
+                    .w_full()
+                    .justify_start()
+                    .key("music-import-mixxx"),
+                )
+                .child(
+                    ui::action(lang.tr(
+                        "Import from VirtualDJ",
+                        "Importer depuis VirtualDJ",
+                        "Importar desde VirtualDJ",
+                    ))
+                    .on_press_tx(pick_virtual_dj_folder)
+                    .build(kit)
+                    .w_full()
+                    .justify_start()
+                    .key("music-import-virtual-dj"),
+                );
+            #[cfg(target_os = "macos")]
+            let actions = actions.child(
+                ui::action(lang.tr(
+                    "Import from Apple Music",
+                    "Importer depuis Apple Music",
+                    "Importar desde Apple Music",
+                ))
+                .on_press(pick_apple_music)
+                .build(kit)
+                .w_full()
+                .justify_start()
+                .key("music-import-apple-music"),
+            );
             Dialog::new("music-import-source", import_label(lang))
                 .open(true)
+                .width(360.0)
                 .fit()
                 .description(lang.tr(
                     "Where are the playlists you want to import?",
@@ -4451,61 +4579,76 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
                 ))
                 .close_label(lang.close())
                 .on_close(close)
-                .child(
-                    row()
-                        .padding(12.0)
-                        .gap(8.0)
-                        .justify_end()
-                        .child(
-                            ui::action(lang.tr(
-                                "Import files",
-                                "Importer des fichiers",
-                                "Importar archivos",
-                            ))
-                            .on_press_tx(pick_playlist)
-                            .build(kit)
-                            .key("music-import-file"),
-                        )
-                        .child(
-                            ui::action(lang.tr(
-                                "Import from Mixxx",
-                                "Importer depuis Mixxx",
-                                "Importar desde Mixxx",
-                            ))
-                            .on_press_tx(pick_mixxx_database)
-                            .build(kit)
-                            .key("music-import-mixxx"),
-                        ),
-                )
+                .child(actions)
                 .build(kit, layers);
         }
-        ImportDialog::Mixxx { source, selected, query, .. } => {
-            let dialog = Dialog::new(
-                "music-mixxx",
-                lang.tr("Mixxx playlists", "Playlists Mixxx", "Listas de Mixxx"),
-            )
-            .open(true)
-            .close_label(lang.close())
-            .on_close(close);
-            if source.playlists.is_empty() {
-                let message = lang.tr(
-                    "No playlists were found in this Mixxx database.",
-                    "Aucune playlist trouvée dans cette base Mixxx.",
-                    "No se encontraron listas en esta base de datos de Mixxx.",
-                );
+        ImportDialog::Playlists { source, selected, query, .. } => {
+            let (key, title, empty_message) = match source {
+                PlaylistSource::Mixxx(_) => (
+                    "music-mixxx",
+                    lang.tr("Mixxx playlists", "Playlists Mixxx", "Listas de Mixxx"),
+                    lang.tr(
+                        "No playlists were found in this Mixxx database.",
+                        "Aucune playlist trouvée dans cette base Mixxx.",
+                        "No se encontraron listas en esta base de datos de Mixxx.",
+                    ),
+                ),
+                PlaylistSource::VirtualDj(_) => (
+                    "music-virtual-dj",
+                    lang.tr("VirtualDJ playlists", "Playlists VirtualDJ", "Listas de VirtualDJ"),
+                    lang.tr(
+                        "No VirtualDJ playlists were found in this folder.",
+                        "Aucune playlist VirtualDJ trouvée dans ce dossier.",
+                        "No se encontraron listas de VirtualDJ en esta carpeta.",
+                    ),
+                ),
+                #[cfg(target_os = "macos")]
+                PlaylistSource::AppleMusic(_) => (
+                    "music-apple-music",
+                    lang.tr("Music playlists", "Playlists de Musique", "Listas de Música"),
+                    lang.tr(
+                        "No playlists were found in Music.",
+                        "Aucune playlist trouvée dans Musique.",
+                        "No se encontraron listas en Música.",
+                    ),
+                ),
+            };
+            let dialog = Dialog::new(key, title)
+                .open(true)
+                .close_label(lang.close())
+                .on_close(close);
+            let choices = source.choices();
+            if choices.is_empty() {
+                let retry = matches!(source, PlaylistSource::VirtualDj(_)).then(|| {
+                    row().justify_end().child(
+                        ui::action(lang.tr(
+                            "Choose another folder",
+                            "Choisir un autre dossier",
+                            "Elegir otra carpeta",
+                        ))
+                        .on_press_tx(pick_virtual_dj_folder)
+                        .build(kit)
+                        .key("music-virtual-dj-choose-folder"),
+                    )
+                });
                 dialog
                     .fit()
-                    .child(col().padding(12.0).child(ui::copy(message, kit)))
+                    .child(
+                        col()
+                            .padding(12.0)
+                            .gap(8.0)
+                            .child(ui::copy(empty_message, kit))
+                            .children(retry),
+                    )
                     .build(kit, layers);
                 return;
             }
             let search = playlist_search_label(lang);
-            let all_selected = selected.len() == source.playlists.len();
+            let all_selected = selected.len() == choices.len();
             let words = catalog::search_words(&query.text);
-            let mut matches = source
-                .playlists
-                .iter()
-                .filter(|playlist| playlist_name_matches(&playlist.name, &words))
+            let mut matches = choices
+                .into_iter()
+                .filter(|(_, name)| playlist_name_matches(name, &words))
                 .peekable();
             let empty = matches.peek().is_none();
             let options = col()
@@ -4517,39 +4660,48 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
                         "Aucune playlist ne correspond à la recherche.",
                         "No hay listas que coincidan con la búsqueda.",
                     ), kit)
-                    .key("music-mixxx-no-matches")
+                    .key(format!("{key}-no-matches"))
                 }))
-                .children(matches.map(|playlist| {
-                    let id = playlist.id;
+                .children(matches.map(|(id, name)| {
+                    let row_key = format!("{key}-playlist-{id}");
                     Checkbox::new(selected.contains(&id))
-                        .label(&playlist.name)
+                        .label(name)
                         .on_toggle(move |s: &mut App| {
-                            if let Some(ImportDialog::Mixxx { selected, .. }) =
+                            if let Some(ImportDialog::Playlists { selected, .. }) =
                                 &mut s.music.import_dialog
                             {
                                 if !selected.remove(&id) {
-                                    selected.insert(id);
+                                    selected.insert(id.clone());
                                 }
                             }
                         })
                         .build(kit)
-                        .key(format!("music-mixxx-playlist-{id}"))
+                        .key(row_key)
                         .w_full()
                 }));
             let viewport = col()
-                .key("music-mixxx-playlists")
+                .key(format!("{key}-playlists"))
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .padding(12.0)
                 .scroll(ScrollSpec::default())
                 .child(options);
-            dialog
-                .description(lang.tr(
+            let description = match source {
+                #[cfg(target_os = "macos")]
+                PlaylistSource::AppleMusic(_) => lang.tr(
+                    "Select playlists to import. Tracks without a supported local file are skipped.",
+                    "Sélectionnez les playlists à importer. Les morceaux sans fichier local pris en charge sont ignorés.",
+                    "Selecciona las listas que quieres importar. Se omiten los temas sin un archivo local compatible.",
+                ),
+                _ => lang.tr(
                     "Select the playlists to import.",
                     "Sélectionnez les playlists à importer.",
                     "Selecciona las listas que quieres importar.",
-                ))
+                ),
+            };
+            dialog
+                .description(description)
                 .child(
                     col().padding(12.0).gap(8.0).child(
                         TextInput::new(query)
@@ -4558,13 +4710,13 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
                             .leading_icon(kit.glyph.search)
                             .width(None)
                             .on_edit(|s: &mut App| {
-                                let Some(ImportDialog::Mixxx { query, .. }) = &mut s.music.import_dialog else {
+                                let Some(ImportDialog::Playlists { query, .. }) = &mut s.music.import_dialog else {
                                     unreachable!();
                                 };
                                 query
                             })
                             .build(&app.field_kit(kit, Role::Search))
-                            .key("music-mixxx-search"),
+                            .key(format!("{key}-search")),
                     ).child(
                         Checkbox::new(all_selected)
                             .label(lang.tr(
@@ -4573,18 +4725,18 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
                                 "Seleccionar todas las listas",
                             ))
                             .on_toggle(move |s: &mut App| {
-                                if let Some(ImportDialog::Mixxx { source, selected, .. }) =
+                                if let Some(ImportDialog::Playlists { source, selected, .. }) =
                                     &mut s.music.import_dialog
                                 {
                                     if all_selected {
                                         selected.clear();
                                     } else {
-                                        selected.extend(source.playlists.iter().map(|playlist| playlist.id));
+                                        selected.extend(source.choices().into_iter().map(|(id, _)| id));
                                     }
                                 }
                             })
                             .build(kit)
-                            .key("music-mixxx-select-all"),
+                            .key(format!("{key}-select-all")),
                     ),
                 )
                 .child(kit.scroll_bar(viewport).grow(1.0).min_h(0.0))
@@ -4598,119 +4750,14 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
                             ui::action(lang.tr("Import", "Importer", "Importar"))
                                 .variant(ButtonVariant::Submit)
                                 .disabled(selected.is_empty())
-                                .on_press(import_from_mixxx)
+                                .on_press(import_selected_playlists)
                                 .build(kit)
-                                .key("music-mixxx-confirm"),
+                                .key(format!("{key}-confirm")),
                         ),
                 )
                 .build(kit, layers);
         }
     }
-}
-
-fn import_tandas_dialog(
-    app: &App,
-    groups: &[tandas::ImportTandaGroup],
-    unchecked: &HashSet<(usize, usize)>,
-    layers: &mut Vec<El>,
-) {
-    let Ok((catalog, _)) = &app.catalog else {
-        return;
-    };
-    let kit = &app.dialog_kit();
-    let lang = app.language();
-    let titles: HashMap<_, _> = catalog
-        .music_tracks
-        .iter()
-        .map(|track| (track.id, track.display_title(lang)))
-        .collect();
-    let selected = groups.iter().map(|group| group.tandas.len()).sum::<usize>() - unchecked.len();
-    let action = match lang {
-        Language::English => format!("Create selected ({selected})"),
-        Language::French => format!("Créer la sélection ({selected})"),
-        Language::Spanish => format!("Crear selección ({selected})"),
-    };
-    let viewport = col()
-        .key("music-import-tandas-list")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .padding(12.0)
-        .gap(16.0)
-        .scroll(ScrollSpec::default())
-        .children(groups.iter().enumerate().map(|(group_index, group)| {
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    text(&group.playlist)
-                        .font(kit.ty.body_medium)
-                        .color(kit.c.text_base)
-                        .wrap_anywhere()
-                        .w_full(),
-                )
-                .children(group.tandas.iter().enumerate().map(|(index, tanda)| {
-                    let key = (group_index, index);
-                    let tracks = tanda
-                        .tracks
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(order, id)| Some(format!("{}. {}", order + 1, titles.get(id)?)))
-                        .collect::<Vec<_>>()
-                        .join("  ·  ");
-                    Checkbox::new(!unchecked.contains(&key))
-                        .label(&tanda.title)
-                        .description(tracks)
-                        .on_toggle(move |s: &mut App| {
-                            if let Some(ImportDialog::Tandas { unchecked, .. }) =
-                                &mut s.music.import_dialog
-                            {
-                                if !unchecked.remove(&key) {
-                                    unchecked.insert(key);
-                                }
-                            }
-                        })
-                        .build(kit)
-                        .key(format!("music-import-tanda-{group_index}-{index}"))
-                        .w_full()
-                }))
-        }));
-    Dialog::new(
-        "music-import-tandas",
-        lang.tr("Detected tandas", "Tandas détectées", "Tandas detectadas"),
-    )
-    .open(true)
-    .width(560.0)
-    .description(lang.tr(
-        "Check the tandas you want to create. Your playlists are already imported.",
-        "Cochez les tandas à créer. Vos playlists sont déjà importées.",
-        "Marca las tandas que quieres crear. Tus listas ya se importaron.",
-    ))
-    .close_label(lang.close())
-    .on_close(close_import_tandas)
-    .child(kit.scroll_bar(viewport).grow(1.0).min_h(0.0))
-    .child(
-        row()
-            .padding(12.0)
-            .gap(8.0)
-            .flex_wrap()
-            .justify_end()
-            .child(
-                ui::action(lang.tr("Skip", "Passer", "Omitir"))
-                    .on_press(close_import_tandas)
-                    .build(kit)
-                    .key("music-import-tandas-skip"),
-            )
-            .child(
-                ui::action(&action)
-                    .variant(ButtonVariant::Submit)
-                    .disabled(selected == 0)
-                    .on_press(|app| save_import_tandas(app, false))
-                    .build(kit)
-                    .key("music-import-tandas-confirm"),
-            ),
-    )
-    .build(kit, layers);
 }
 
 fn playlist_folder_field(app: &App, playlist: &Playlist, kit: &Kit, layers: &mut Vec<El>) -> El {
@@ -5881,6 +5928,9 @@ mod tests {
             rt.update(|_, tx| tx.scroll_to_instant(TRACK_SCROLL, 0.0, position));
             rt.frame(0.0);
             assert_eq!(offset(&rt), position);
+            rt.update(|app, _| app.tracks_updated());
+            rt.frame(0.3);
+            assert_eq!(offset(&rt), position);
         }
 
         click(&mut rt, "t-database");
@@ -6564,6 +6614,8 @@ mod tests {
         };
         click(&mut rt, "t-music");
         click(&mut rt, "music-import-playlist");
+        #[cfg(target_os = "macos")]
+        assert!(rt.find("music-import-apple-music").is_some());
         click(&mut rt, "music-import-mixxx");
         let (kind, options) = rt.file_dialog().unwrap();
         assert_eq!(kind, rune::FileDialogKind::Open);
@@ -6577,12 +6629,12 @@ mod tests {
         click(&mut rt, "music-mixxx-select-all");
         assert!(matches!(
             &rt.state.music.import_dialog,
-            Some(ImportDialog::Mixxx { selected, .. }) if *selected == [1, 2, 3].into()
+            Some(ImportDialog::Playlists { selected, .. }) if *selected == ["1", "2", "3"].map(str::to_owned).into()
         ));
         click(&mut rt, "music-mixxx-select-all");
         assert!(matches!(
             &rt.state.music.import_dialog,
-            Some(ImportDialog::Mixxx { selected, .. }) if selected.is_empty()
+            Some(ImportDialog::Playlists { selected, .. }) if selected.is_empty()
         ));
         click(&mut rt, "music-mixxx-playlist-3");
         click(&mut rt, "music-mixxx-search");
@@ -6656,7 +6708,7 @@ mod tests {
     }
 
     #[test]
-    fn previews_and_creates_only_selected_tandas_after_importing_multiple_files() {
+    fn imports_multiple_files_without_suggesting_or_creating_tandas() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
         std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
@@ -6702,50 +6754,113 @@ mod tests {
         let order: Vec<_> = playlist.tracks.iter().map(|entry| entry.track).collect();
         assert_eq!(order.len(), 12);
         assert_eq!(order[3], order[8]);
-        let Some(ImportDialog::Tandas { groups, .. }) = &rt.state.music.import_dialog else {
-            panic!("expected detected tandas");
-        };
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].playlist, "Set");
-        assert_eq!(
-            groups[0].tandas.iter().map(|tanda| tanda.tracks.as_slice()).collect::<Vec<_>>(),
-            [&order[..3], &order[4..8], &order[9..]],
-        );
-        assert_eq!(groups[0].tandas[0].title, "Tango · Unknown");
-        assert!(rt.state.music.tandas.is_empty());
-
-        let (_, settings) = rt.state.catalog.as_mut().unwrap();
-        let tx = settings.db.transaction().unwrap();
-        tx.execute(
-            "INSERT INTO tandas (id, title, musical_type_id) VALUES (10, 'Saved tanda', 1)",
-            [],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO tanda_tracks (tanda_id, position, track_id)
-             VALUES (10, 1, ?1), (10, 2, ?2), (10, 3, ?3)",
-            rusqlite::params_from_iter(&order[..3]),
-        )
-        .unwrap();
-        tx.commit().unwrap();
-
-        click(&mut rt, "music-import-tanda-0-1");
-        click(&mut rt, "music-import-tandas-confirm");
-        assert!(rt.elements().iter().any(|element| {
-            element.text.as_deref().is_some_and(|text| text.contains("Saved tanda"))
-        }));
-        click(&mut rt, "tanda-similarity-cancel");
-        click(&mut rt, "music-import-tandas-confirm");
-        click(&mut rt, "tanda-similarity-confirm");
-        assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
         assert!(matches!(rt.state.music.import_dialog, Some(ImportDialog::MissingFiles(_))));
-        assert_eq!(rt.state.music.tandas.len(), 3);
+        assert!(rt.state.music.tandas.is_empty());
         let (_, settings) = rt.state.catalog.as_ref().unwrap();
-        let saved = settings.db.prepare(
-            "SELECT track_id FROM tanda_tracks WHERE tanda_id != 10 ORDER BY tanda_id, position"
-        ).unwrap().query_map([], |row| row.get::<_, i64>(0)).unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
-        assert_eq!(saved, [&order[..3], &order[9..]].concat());
+        let saved: usize = settings.db.query_row("SELECT count(*) FROM tandas", [], |row| row.get(0)).unwrap();
+        assert_eq!(saved, 0);
+    }
+
+    #[test]
+    fn imports_only_selected_virtual_dj_playlists_into_nested_folders_in_track_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("music.sqlite");
+        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        let parent: i64 = settings.db
+            .query_row(
+                "INSERT INTO playlist_folders (name, is_cortina) VALUES ('Milongas', 0) RETURNING id",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(settings);
+        let virtual_dj = directory.path().join("VirtualDJ");
+        let modern = virtual_dj.join("MyLists");
+        let lists = modern.join("Milongas.subfolders").join("2026.subfolders");
+        let unused = modern.join("Other.subfolders");
+        let legacy = virtual_dj.join("Playlists");
+        let history = virtual_dj.join("History");
+        for folder in [&lists, &unused, &legacy, &history] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(
+            lists.join("Noche.vdjfolder"),
+            r#"<VirtualFolder ordered="yes">
+                <song idx="2" path="cafe.mp3"/>
+                <song idx="0" path="cafe.mp3" title="Café &amp; tango" artist="Biagi"/>
+                <song idx="1" path="vals.mp3" title="Vals"/>
+            </VirtualFolder>"#,
+        )
+        .unwrap();
+        std::fs::write(unused.join("Unused.vdjfolder"), "invalid XML").unwrap();
+        std::fs::write(legacy.join("Old.m3u8"), "#EXTM3U\nold.mp3\n").unwrap();
+        std::fs::write(history.join("Session.m3u"), "session.mp3\n").unwrap();
+
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((800.0, 640.0), Env::default());
+        rt.frame(0.0);
+        let click = |rt: &mut Runtime<App>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+        };
+        click(&mut rt, "t-music");
+        click(&mut rt, "music-import-playlist");
+        click(&mut rt, "music-import-virtual-dj");
+        assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Folder);
+        rt.resolve_file_dialog(Some(virtual_dj)).unwrap();
+        wait_for_playlist_import(&mut rt);
+        assert!(rt.find("music-virtual-dj-playlist-3").is_none());
+        click(&mut rt, "music-virtual-dj-confirm");
+        assert!(rt.state.music.playlists.items.is_empty());
+        click(&mut rt, "music-virtual-dj-playlist-2");
+        click(&mut rt, "music-virtual-dj-search");
+        rt.key(KeyEvent {
+            key: Key::Text("noche".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.3);
+        assert!(rt.find("music-virtual-dj-playlist-2").is_none());
+        click(&mut rt, "music-virtual-dj-playlist-0");
+        click(&mut rt, "music-virtual-dj-confirm");
+        wait_for_playlist_import(&mut rt);
+        assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
+
+        let playlists = &rt.state.music.playlists.items;
+        assert_eq!(
+            playlists.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["Noche", "Old"]
+        );
+        let folders = &rt.state.music.playlists.folders;
+        assert_eq!(folders.len(), 2);
+        let nested = folders.iter().find(|folder| folder.name == "2026").unwrap();
+        assert_eq!(nested.parent, Some(parent));
+        assert_eq!(playlists[0].folders, [nested.id]);
+        assert!(playlists[1].folders.is_empty());
+        assert!(rt.state.music.expanded_folders.contains(&parent));
+        assert!(rt.state.music.expanded_folders.contains(&nested.id));
+        let (catalog, settings) = rt.state.catalog.as_ref().unwrap();
+        let titles: Vec<_> = playlists[0]
+            .tracks
+            .iter()
+            .map(|entry| {
+                let track = catalog.music_tracks.iter().find(|t| t.id == entry.track).unwrap();
+                track.title.as_str()
+            })
+            .collect();
+        assert_eq!(titles, ["cafe", "vals", "cafe"]);
+        assert_eq!(playlists[1].tracks.len(), 1);
+        assert!(matches!(
+            &rt.state.music.import_dialog,
+            Some(ImportDialog::MissingFiles(files)) if files.len() == 3
+        ));
+        let tandas: i64 = settings.db
+            .query_row("SELECT count(*) FROM tandas", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tandas, 0);
     }
 
     #[test]

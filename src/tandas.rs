@@ -1,11 +1,10 @@
 use crate::{
-    audio,
     audio_ui::{PreviewSource, PreviewTrack},
     broadcast::{BroadcastTanda, Entry},
     catalog::{self, instrumental_label, Catalog, PlaybackMode, Settings, Tab, Track},
     i18n::Language,
     music_ui::{self, ADD_ICON, DUPLICATE_ICON, EDIT_ICON, INFO_ICON},
-    playlist_import, playlists,
+    playlists,
     track_audio_ui,
     track_color::{self, TrackColor},
     track_edit::{self, Names},
@@ -16,8 +15,8 @@ use rune::{
     Phase, Pick, ScrollSpec, TextEdit, TextStyle, Tx,
 };
 use rune_kit::{
-    ButtonVariant, ControlSize, Dialog, IconButtonVariant, Menu, MenuItem, Placement, ScrollBar,
-    ScrollBarStyle, SelectAppearance, State, TextArea, TextInput,
+    ButtonVariant, Checkbox, ControlSize, Dialog, IconButtonVariant, Menu, MenuItem, Placement,
+    ScrollBar, ScrollBarStyle, SelectAppearance, State, TextArea, TextInput,
 };
 use crate::appearance::{Button, IconButton, Role};
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -62,6 +61,7 @@ pub(crate) struct Tanda {
     comment: Option<String>,
     created_at: Option<String>,
     rating: Option<u8>,
+    equalizer: Option<[i8; 3]>,
     tags: Vec<String>,
     tracks: Vec<i64>,
 }
@@ -266,7 +266,14 @@ struct TandaEditor {
     custom_orchestra: bool,
     confirm_delete: bool,
     track_color: Option<Option<TrackColor>>,
-    gains: Option<[i8; 3]>,
+    use_equalizer: bool,
+    gains: [i8; 3],
+}
+
+impl TandaEditor {
+    fn equalizer(&self) -> Option<[i8; 3]> {
+        self.use_equalizer.then_some(self.gains)
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -432,7 +439,9 @@ impl TandaForm {
             || self
                 .editor
                 .as_ref()
-                .is_some_and(|edit| edit.track_color.is_some() || edit.gains.is_some())
+                .is_some_and(|edit| {
+                    edit.track_color.is_some() || edit.equalizer() != original.equalizer
+                })
     }
 
     fn suggest_from_selection(&mut self, catalog: &Catalog) {
@@ -505,7 +514,11 @@ impl TandaForm {
                     .map(|t| t.tags.clone())
                     .unwrap_or_default(),
             )?,
-            editor: original.as_ref().map(|_| TandaEditor::default()),
+            editor: original.as_ref().map(|tanda| TandaEditor {
+                use_equalizer: tanda.equalizer.is_some(),
+                gains: tanda.equalizer.unwrap_or_default(),
+                ..TandaEditor::default()
+            }),
             original,
             similar: None,
         })
@@ -558,102 +571,6 @@ fn suggest<'a>(
         orchestra: orchestras.first().map(|&(id, _, _)| id),
         musical_type: types.first().map(|&(id, _, _)| id),
     }
-}
-
-pub(crate) struct ImportTanda {
-    pub title: String,
-    pub tracks: Vec<i64>,
-    orchestra: i64,
-    musical_type: i64,
-}
-
-pub(crate) struct ImportTandaGroup {
-    pub playlist: String,
-    pub tandas: Vec<ImportTanda>,
-}
-
-pub(crate) fn suggest_from_import<'a>(
-    db: &Connection,
-    catalog: &Catalog,
-    playlists: impl Iterator<Item = (&'a playlists::Playlist, &'a playlist_import::Import)>,
-) -> rusqlite::Result<Vec<ImportTandaGroup>> {
-    let tracks_by_id: HashMap<_, _> = catalog
-        .music_tracks
-        .iter()
-        .map(|track| (track.id, track))
-        .collect();
-    let mut durations = HashMap::new();
-    let mut groups = Vec::new();
-    let types = choices(db, "musical_types")?;
-    let type_ids = type_ids(&types);
-    for (playlist, import) in playlists.filter(|(playlist, _)| !playlist.is_cortina) {
-        let entries: Vec<_> = playlist
-            .tracks
-            .iter()
-            .zip(&import.tracks)
-            .map(|(entry, source)| (source.position, entry.track))
-            .collect();
-        let tandas: Vec<_> = playlist_import::detect_tandas(&entries, |id| {
-            *durations.entry(id).or_insert_with(|| {
-                audio::track_duration(tracks_by_id.get(&id)?.file_path.as_deref()?)
-            })
-        })
-        .into_iter()
-        .filter_map(|tracks| {
-            let suggestion = suggest(
-                tracks.iter().filter_map(|id| tracks_by_id.get(id).copied()),
-                &type_ids,
-            );
-            Some(ImportTanda {
-                title: suggestion.title,
-                orchestra: suggestion.orchestra?,
-                musical_type: suggestion.musical_type?,
-                tracks,
-            })
-        })
-        .collect();
-        if !tandas.is_empty() {
-            groups.push(ImportTandaGroup {
-                playlist: playlist.name.clone(),
-                tandas,
-            });
-        }
-    }
-    Ok(groups)
-}
-
-pub(crate) fn save_import<'a>(
-    settings: &mut Settings,
-    drafts: impl Iterator<Item = &'a ImportTanda>,
-    confirmed: &[(String, SimilarTanda)],
-) -> rusqlite::Result<Vec<(String, SimilarTanda)>> {
-    let tx = settings
-        .db
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let existing = read(&tx, None)?;
-    let drafts: Vec<_> = drafts.collect();
-    let mut warnings = Vec::new();
-    for draft in &drafts {
-        if let Some(similar) = similar_tanda(&tx, &existing, &draft.tracks, draft.musical_type)? {
-            warnings.push((draft.title.clone(), similar));
-        }
-    }
-    if !warnings.is_empty() && warnings != confirmed {
-        return Ok(warnings);
-    }
-    for draft in drafts {
-        create(
-            &tx,
-            &draft.title,
-            draft.orchestra,
-            draft.musical_type,
-            "",
-            None,
-            &draft.tracks,
-        )?;
-    }
-    tx.commit()?;
-    Ok(Vec::new())
 }
 
 pub(crate) fn rank_choices<'a>(
@@ -764,6 +681,18 @@ fn insert(
         form.rating,
         &tracks,
     )?;
+    let equalizer = if let Some(entries) = &form.broadcast_entries {
+        entries.first().and_then(|first| {
+            first
+                .equalizer
+                .filter(|&gains| entries.iter().all(|entry| entry.equalizer == Some(gains)))
+        })
+    } else {
+        form.editor.as_ref().and_then(TandaEditor::equalizer)
+    };
+    if equalizer.is_some() {
+        write_equalizer(&tx, id, equalizer)?;
+    }
     form.tags.write(&tx, id, "tags", "tanda_tags", "tanda_id", "tag_id")?;
     if let Some(folder) = form.folder {
         folders::add_to_folder(&tx, id, folder)?;
@@ -978,9 +907,9 @@ fn duplicate(app: &mut App, id: i64) {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let copy: i64 = tx.query_row(
             "INSERT INTO tandas (title, primary_orchestra_id, musical_type_id, description,
-                                 created_at, rating, modern)
+                                 created_at, rating, modern, eq_bass, eq_mid, eq_treble)
              SELECT title, primary_orchestra_id, musical_type_id, description,
-                    date('now', 'localtime'), rating, modern
+                    date('now', 'localtime'), rating, modern, eq_bass, eq_mid, eq_treble
              FROM tandas WHERE id = ?1 RETURNING id",
             [id],
             |row| row.get(0),
@@ -1257,9 +1186,7 @@ fn save_edit(app: &mut App, delete: bool) {
     let result = update(settings, form, original, delete);
     match result {
         Ok(true) => {
-            let color = editor.track_color.filter(|_| !delete);
-            let gains = editor.gains.filter(|_| !delete);
-            if color.is_some() || gains.is_some() {
+            if let Some(color) = editor.track_color.filter(|_| !delete) {
                 let ids: HashSet<_> = form.tracks.iter().copied().collect();
                 for track in catalog
                     .music_tracks
@@ -1267,24 +1194,13 @@ fn save_edit(app: &mut App, delete: bool) {
                     .chain(&mut catalog.tracks)
                     .filter(|track| ids.contains(&track.id))
                 {
-                    if let Some(color) = color {
-                        track.color = color;
-                    }
-                    if let Some(gains) = gains {
-                        track.audio.gains = gains;
-                    }
+                    track.color = color;
                 }
                 app.music.revision += 1;
-                if let Some(gains) = gains {
-                    for &id in &ids {
-                        app.audio.apply_preview_track_audio(id, Some(gains), None, None, lang);
-                    }
-                    app.audio
-                        .broadcast
-                        .sync_track_audio(settings, &form.tracks, Some(gains), None, false);
-                } else {
-                    app.audio.broadcast.refresh(settings);
-                }
+                app.audio.broadcast.refresh(settings);
+            }
+            if !delete && editor.equalizer() != original.equalizer {
+                app.audio.sync_tanda_preview_equalizer(settings, original.id, editor.equalizer());
             }
             close(app);
             load(app);
@@ -1351,18 +1267,37 @@ fn update(
                 params![id, color.map(|color| color.id)],
             )?;
         }
-        if let Some([bass, mid, treble]) = form.editor.as_ref().and_then(|edit| edit.gains) {
-            tx.execute(
-                "UPDATE tracks SET eq_bass = ?2, eq_mid = ?3, eq_treble = ?4
-                 WHERE id IN (SELECT track_id FROM tanda_tracks WHERE tanda_id = ?1)",
-                params![id, bass, mid, treble],
-            )?;
+        if let Some(edit) = &form.editor {
+            let equalizer = edit.equalizer();
+            if equalizer != original.equalizer {
+                write_equalizer(&tx, id, equalizer)?;
+            }
         }
         form.tags
             .write(&tx, id, "tags", "tanda_tags", "tanda_id", "tag_id")?;
     }
     tx.commit()?;
     Ok(true)
+}
+
+fn write_equalizer(db: &Connection, id: i64, equalizer: Option<[i8; 3]>) -> rusqlite::Result<()> {
+    let [bass, mid, treble] = equalizer.map_or([None; 3], |gains| gains.map(Some));
+    db.execute(
+        "UPDATE tandas SET eq_bass = ?2, eq_mid = ?3, eq_treble = ?4 WHERE id = ?1",
+        params![id, bass, mid, treble],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_equalizer(db: &Connection, id: i64) -> rusqlite::Result<Option<[i8; 3]>> {
+    use rusqlite::OptionalExtension;
+    db.query_row(
+        "SELECT eq_bass, eq_mid, eq_treble FROM tandas WHERE id = ?1",
+        [id],
+        |row| catalog::read_equalizer_override(row, 0),
+    )
+    .optional()
+    .map(Option::flatten)
 }
 
 fn replace_tracks(
@@ -1569,7 +1504,14 @@ pub(crate) fn dialog(app: &App, form: &TandaForm, layers: &mut Vec<El>) {
                     .grow(1.0)
                     .min_h(0.0)
                     .scroll(ScrollSpec::default())
-                    .child(col().w_full().pr(16.0).child(details_fields(app, form, kit, &mut popups)))
+                    .child(
+                        col()
+                            .w_full()
+                            .pl(4.0)
+                            .pr(16.0)
+                            .py(4.0)
+                            .child(details_fields(app, form, kit, &mut popups)),
+                    )
                     .scroll_bar_styled(ScrollBarStyle::from_kit(kit).always_visible()),
                 EditTab::Equalizer => kit.scroll_bar(
                     col()
@@ -1578,7 +1520,12 @@ pub(crate) fn dialog(app: &App, form: &TandaForm, layers: &mut Vec<El>) {
                         .grow(1.0)
                         .min_h(0.0)
                         .scroll(ScrollSpec::default())
-                        .child(editor_equalizer(app, form, edit)),
+                        .child(
+                            col()
+                                .w_full()
+                                .padding(4.0)
+                                .child(editor_equalizer(app, edit)),
+                        ),
                 ),
             };
             col()
@@ -1689,9 +1636,7 @@ fn editor_tabs(app: &App, active: EditTab, heading: &str, editing: bool) -> El {
                 (EditTab::Equalizer, "tanda-tab-equalizer", &track_audio_ui::EQUALIZER_ICON),
             ]
             .into_iter()
-            .filter(|(tab, _, _)| {
-                editing || !matches!(tab, EditTab::Equalizer | EditTab::Inspiration)
-            })
+            .filter(|(tab, _, _)| editing || !matches!(tab, EditTab::Inspiration))
             .map(|(tab, key, icon)| {
                 let selected = active == tab;
                 let button = Button::new(tab.label(lang))
@@ -2119,7 +2064,7 @@ fn read(db: &Connection, id: Option<i64>) -> rusqlite::Result<Vec<Tanda>> {
          )
          SELECT t.id, t.title, o.name, t.primary_orchestra_id, ty.name, t.musical_type_id,
                 t.description, t.created_at, t.rating, contents.track_id, contents.tag_name,
-                o.ranking
+                 o.ranking, t.eq_bass, t.eq_mid, t.eq_treble
          FROM tandas t JOIN musical_types ty ON ty.id = t.musical_type_id
          LEFT JOIN orchestras o ON o.id = t.primary_orchestra_id
          LEFT JOIN contents ON contents.tanda_id = t.id
@@ -2142,6 +2087,7 @@ fn read(db: &Connection, id: Option<i64>) -> rusqlite::Result<Vec<Tanda>> {
                 comment: row.get(6)?,
                 created_at: row.get(7)?,
                 rating: row.get(8)?,
+                equalizer: catalog::read_equalizer_override(row, 12)?,
                 tags: Vec::new(),
                 tracks: Vec::new(),
             });
@@ -2277,6 +2223,7 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
                         &app.kit,
                         id,
                         track,
+                        form.original.as_ref().map(|tanda| tanda.id),
                         ControlSize::Regular,
                     ))
                     .child(
@@ -2362,68 +2309,61 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
         .child(search(app, catalog, form, edit, popups))
 }
 
-fn editor_equalizer(app: &App, form: &TandaForm, edit: &TandaEditor) -> El {
+fn editor_equalizer(app: &App, edit: &TandaEditor) -> El {
     let kit = &app.dialog_kit();
     let lang = app.language();
-    let panel = col().w_full().max_w(640.0).gap(16.0);
-    let Ok((catalog, _)) = &app.catalog else {
-        return panel;
-    };
-    let mut values = form
-        .tracks
-        .iter()
-        .filter_map(|&id| catalog.find_track(id).map(|track| track.audio.gains));
-    let Some(mut baseline) = values.next() else {
-        return panel.child(ui::copy(lang.tr(
-            "Add tracks to adjust the tanda equalizer.",
-            "Ajoutez des morceaux pour régler l’égaliseur de la tanda.",
-            "Añade temas para ajustar el ecualizador de la tanda.",
-        ), kit).wrap());
-    };
-    let mut mixed = false;
-    for gains in values {
-        for (reference, gain) in baseline.iter_mut().zip(gains) {
-            if *reference != gain {
-                mixed = true;
-                *reference = 0;
-            }
-        }
-    }
-    let gains = edit.gains.unwrap_or(baseline);
-    panel
-        .child(ui::copy(lang.tr(
-            "When you save an equalizer adjustment, it applies to every track in this tanda, wherever it is played.",
-            "À l’enregistrement, les réglages de l’égaliseur s’appliquent à chaque morceau de la tanda, partout où il est joué.",
-            "Al guardar, los ajustes del ecualizador se aplican a cada tema de la tanda, dondequiera que se reproduzca.",
-        ), kit).wrap())
-        .children(mixed.then(|| ui::copy(lang.tr(
-            "The tracks currently have different equalizer settings.",
-            "Les morceaux ont actuellement des réglages différents.",
-            "Los temas tienen ajustes distintos.",
-        ), kit).wrap()))
-        .child(track_audio_ui::equalizer_sliders(
-            app,
-            ["track-eq-bass", "track-eq-mid", "track-eq-treble"],
-            gains,
-            320.0,
-            move |app, band, gain, _| {
-                if let Some(edit) = app.music.tanda_form.as_mut().and_then(|form| form.editor.as_mut()) {
-                    edit.gains.get_or_insert(gains)[band] = gain;
-                }
-            },
-        ))
-        .child(row().child(
-            ui::action(lang.tr("Reset", "Réinitialiser", "Restablecer"))
-                .variant(ButtonVariant::Outline)
-                .disabled(gains == [0; 3] && (!mixed || edit.gains.is_some()))
-                .on_press(|app: &mut App| {
+    col()
+        .w_full()
+        .max_w(640.0)
+        .gap(12.0)
+        .child(
+            Checkbox::new(edit.use_equalizer)
+                .label(lang.tr(
+                    "Use the tanda equalizer",
+                    "Utiliser l’égaliseur de la tanda",
+                    "Usar el ecualizador de la tanda",
+                ))
+                .on_toggle(|app: &mut App| {
                     if let Some(edit) = app.music.tanda_form.as_mut().and_then(|form| form.editor.as_mut()) {
-                        edit.gains = Some([0; 3]);
+                        edit.use_equalizer = !edit.use_equalizer;
                     }
                 })
                 .build(kit)
-                .key("tanda-equalizer-reset"),
-        ))
+                .key("tanda-equalizer-enabled"),
+        )
+        .child(ui::copy(lang.tr(
+            "When enabled, this equalizer applies to every track played as part of this tanda. Otherwise, each track uses its own equalizer.",
+            "Une fois activé, cet égaliseur s’applique à tous les morceaux joués dans cette tanda. Sinon, chaque morceau utilise son propre égaliseur.",
+            "Al activarlo, este ecualizador se aplica a todos los temas que se reproducen en esta tanda. Si está desactivado, cada tema usa su propio ecualizador.",
+        ), kit).wrap())
+        .children(edit.use_equalizer.then(|| {
+            col()
+                .w_full()
+                .gap(12.0)
+                .child(track_audio_ui::equalizer_sliders(
+                    app,
+                    ["track-eq-bass", "track-eq-mid", "track-eq-treble"],
+                    edit.gains,
+                    320.0,
+                    |app, band, gain, _| {
+                        if let Some(edit) = app.music.tanda_form.as_mut().and_then(|form| form.editor.as_mut()) {
+                            edit.gains[band] = gain;
+                        }
+                    },
+                ))
+                .child(row().child(
+                    ui::action(lang.tr("Reset to 0 dB", "Remettre à 0 dB", "Restablecer a 0 dB"))
+                        .variant(ButtonVariant::Outline)
+                        .disabled(edit.gains == [0; 3])
+                        .on_press(|app: &mut App| {
+                            if let Some(edit) = app.music.tanda_form.as_mut().and_then(|form| form.editor.as_mut()) {
+                                edit.gains = [0; 3];
+                            }
+                        })
+                        .build(kit)
+                        .key("tanda-equalizer-reset"),
+                ))
+        }))
 }
 
 fn drag_track(app: &mut App, drag: &mut Drag, tx: &mut Tx) {
@@ -2685,6 +2625,7 @@ fn search(
                                 &app.kit,
                                 id,
                                 Some(track),
+                                None,
                                 ControlSize::Regular,
                             ))
                             .child(
@@ -2734,20 +2675,20 @@ fn track_preview_button(
     kit: &rune_kit::Kit,
     id: i64,
     track: Option<&Track>,
+    tanda: Option<i64>,
     size: ControlSize,
 ) -> El {
     let lang = app.language();
     let label = lang.tr("Preview", "Préécouter", "Preescuchar");
-    let (glyph, label, _) = app.audio.preview_action(
-        PreviewSource::Track(PreviewTrack {
-            id,
-            playlist_entry: None,
-            as_cortina: false,
-        }),
-        lang,
-        label,
-        label,
-    );
+    let preview = PreviewTrack {
+        id,
+        playlist_entry: None,
+        as_cortina: false,
+    };
+    let source = tanda.map_or(PreviewSource::Track(preview), |tanda| {
+        PreviewSource::TandaTrack(tanda, preview)
+    });
+    let (glyph, label, _) = app.audio.preview_action(source, lang, label, label);
     IconButton::new(glyph)
         .control_size(size)
         .variant(IconButtonVariant::Neutral)
@@ -2757,8 +2698,11 @@ fn track_preview_button(
         .on_press(move |app: &mut App| {
             if let Ok((catalog, settings)) = &app.catalog {
                 if let Some(track) = catalog.find_track(id) {
-                    app.audio
-                        .search(settings, catalog, track, PlaybackMode::Preview, None);
+                    if let Some(tanda) = tanda {
+                        app.audio.preview_tanda_track(settings, catalog, track, tanda);
+                    } else {
+                        app.audio.search(settings, catalog, track, PlaybackMode::Preview, None);
+                    }
                 }
             }
         })
@@ -3374,6 +3318,7 @@ fn card<'a>(
     let color = track_color::most_common(tracks.iter().filter_map(|&(_, _, color)| color));
     let kit = &color.map_or_else(|| app.panel_kit(Role::Cards), |color| app.surface_kit(color));
     let id = tanda.id;
+    let moving = app.music.tanda_folders.is_dragging(id);
     let receiving = app.music.tanda_drag.as_ref().is_some_and(|drag| {
         drag.tanda != id && drag.target.as_ref().is_some_and(|target| target.tanda == id)
     });
@@ -3491,7 +3436,8 @@ fn card<'a>(
         .key(format!("tanda-{id}"))
         .hit()
         .data(TandaCardHit(id))
-        .cursor(Cursor::Grab)
+        .cursor(if moving { Cursor::Grabbing } else { Cursor::Grab })
+        .opacity(if moving { 0.53 } else { 1.0 })
         .w(width)
         .padding(12.0)
         .gap(6.0)
@@ -3660,6 +3606,7 @@ fn card_tracks(
                     kit,
                     track_id,
                     track,
+                    Some(id),
                     ControlSize::Small,
                 ))
                 .child(
@@ -3886,7 +3833,7 @@ fn add_to_broadcast(app: &mut App, id: i64) {
             );
             return Err(format!("{label}\n{}", missing.join("\n")));
         }
-        app.audio.broadcast.add_tracks(settings, &files, true)?;
+        app.audio.broadcast.add_tanda(settings, &files, tanda.equalizer)?;
         Ok(files.len())
     })();
     match result {
@@ -3995,6 +3942,7 @@ mod tests {
                 row.get::<_, i64>(0)
             })
             .unwrap();
+        write_equalizer(db, original_id, Some([4, -2, 1])).unwrap();
         let original = read(db, Some(original_id)).unwrap().pop().unwrap();
 
         let mut runtime = rune::App::new(ui::spec())
@@ -5081,9 +5029,28 @@ mod tests {
         let broadcast = runtime.find("tanda-41/broadcast").unwrap();
         assert!(broadcast.0 > edit.0);
         assert_eq!(broadcast.1, edit.1);
+        db.execute(
+            "UPDATE tracks SET eq_bass = 4, playback_speed = 107, playback_gain_db = 3,
+                               playback_start_ms = 250, playback_end_ms = 22000 WHERE id = 1",
+            [],
+        ).unwrap();
         click(&mut runtime, "tanda-41/broadcast");
+        write_equalizer(db, 41, Some([0; 3])).unwrap();
         click(&mut runtime, "tanda-41/broadcast");
+        write_equalizer(db, 41, Some([-2, 1, 4])).unwrap();
         assert_eq!(queued(&runtime), [1, 3, 1, 3]);
+        let entries = crate::broadcast::read_entries(db).unwrap();
+        assert_eq!(
+            entries.iter().map(|entry| entry.equalizer).collect::<Vec<_>>(),
+            [None, None, Some([0; 3]), Some([0; 3])]
+        );
+        let individual = entries[0].playback(&settings).unwrap();
+        let tanda = entries[2].playback(&settings).unwrap();
+        assert_eq!(individual.audio.gains, [4, 0, 0]);
+        assert_eq!(tanda.audio.gains, [0; 3]);
+        assert_eq!(tanda.audio.speed, 107);
+        assert_eq!(tanda.audio.gain_db, 3);
+        assert_eq!((tanda.start_ms, tanda.end_ms), (250, Some(22000)));
         click(&mut runtime, "tanda-41/edit");
         click(&mut runtime, "tanda-tab-information");
         click(&mut runtime, "tanda-track-color-trigger");
