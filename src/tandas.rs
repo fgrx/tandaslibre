@@ -202,25 +202,23 @@ fn matches_query<'a>(
     if words.is_empty() {
         return true;
     }
-    if words
-        .iter()
-        .any(|word| catalog::instrumental_search_word(word))
-        && !tanda.has_only_instrumental_tracks(track_by_id)
-    {
-        return false;
-    }
+    let title = tanda.title.as_deref().map(catalog::key);
     let metadata = tanda
-        .title
+        .orchestra
         .iter()
-        .chain(&tanda.orchestra)
         .chain([&tanda.musical_type])
         .chain(&tanda.comment)
         .chain(&tanda.tags)
         .map(|value| catalog::key(value))
         .collect::<Vec<_>>();
     words.iter().all(|word| {
-        catalog::instrumental_search_word(word)
-            || metadata.iter().any(|value| value.contains(word))
+        if title.as_ref().is_some_and(|title| title.contains(word)) {
+            return true;
+        }
+        if catalog::instrumental_search_word(word) {
+            return tanda.has_only_instrumental_tracks(track_by_id);
+        }
+        metadata.iter().any(|value| value.contains(word))
             || tanda
                 .tracks
                 .iter()
@@ -1425,12 +1423,11 @@ pub(crate) fn add_track_dialog(app: &App, form: &AddTrackForm, layers: &mut Vec<
             let id = tanda.id;
             let added = tanda.tracks.contains(&form.track);
             let selected = form.selected == Some(id);
-            let name = tanda.title.as_deref().unwrap_or_else(|| untitled(lang));
-            let label = [Some(name), tanda.orchestra.as_deref(), Some(&tanda.musical_type)]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · ");
+            let title = tanda.title.as_deref().unwrap_or_else(|| untitled(lang));
+            let orchestra = tanda.orchestra.as_deref().unwrap_or_else(|| {
+                lang.tr("No orchestra", "Aucun orchestre", "Sin orquesta")
+            });
+            let label = format!("{} - {title} - {orchestra}", tanda.musical_type);
             let status = lang.tr("Already added", "Déjà ajouté", "Ya añadido");
             let accessible = if added { format!("{label} · {status}") } else { label.clone() };
             ui::action(&accessible)
@@ -3014,9 +3011,9 @@ fn sort_control(app: &App, layers: &mut Vec<El>) -> El {
 
 fn tanda_search_placeholder(lang: Language) -> &'static str {
     lang.tr(
-        "Search by tanda, track, orchestra, singer, or tag…",
-        "Rechercher par tanda, morceau, orchestre, chanteur ou tag…",
-        "Buscar por tanda, tema, orquesta, cantante o etiqueta…",
+        "Search by title, track, orchestra, singer, or tag",
+        "Rechercher par titre, morceau, orchestre, chanteur ou tag",
+        "Buscar por título, tema, orquesta, cantante o etiqueta",
     )
 }
 
@@ -4051,7 +4048,8 @@ mod tests {
              WHERE id IN (1, 2, 176);
              UPDATE tracks SET title = 'Morceau à classer' WHERE id = 1;
              UPDATE tracks SET title = 'Bal de minuit' WHERE id = 176;
-             INSERT INTO tandas (id, title, musical_type_id) VALUES (10, 'Soirée', 1);
+             INSERT INTO tandas (id, title, primary_orchestra_id, musical_type_id)
+             VALUES (10, 'Soirée instrumentale', 1, 1);
              INSERT INTO tanda_tracks (tanda_id, position, track_id) VALUES (10, 1, 3), (10, 4, 176);
              COMMIT;",
         )
@@ -4084,7 +4082,15 @@ mod tests {
 
         click(&mut runtime, actions);
         click(&mut runtime, "music-menu-add-tanda");
+        let label = "Tango - Soirée instrumentale - José BASSO";
+        assert!(runtime.elements().iter().any(|element| element.text.as_deref() == Some(label)));
+        click(&mut runtime, "tanda-add-search");
+        type_key(&mut runtime, Key::Text("soiree instrumentale".into()));
         assert!(runtime.find("tanda-add-choice-10").is_some());
+        type_key(&mut runtime, Key::Escape);
+
+        click(&mut runtime, actions);
+        click(&mut runtime, "music-menu-add-tanda");
         click(&mut runtime, "tanda-add-search");
         type_key(&mut runtime, Key::Text("aucun résultat".into()));
         assert!(runtime.find("tanda-add-empty").is_some());
@@ -4122,7 +4128,7 @@ mod tests {
         click(&mut runtime, "music-menu-add-tanda");
         let elements = runtime.elements();
         let choice = elements.iter().find(|el| el.path.ends_with("/tanda-add-choice-10")).unwrap();
-        assert!(choice.label.as_deref().unwrap().contains("Déjà ajouté"));
+        assert_eq!(choice.label.as_deref(), Some("Tango - Soirée instrumentale - José BASSO · Déjà ajouté"));
         click(&mut runtime, "tanda-add-choice-10");
         assert!(runtime.state.music.add_to_tanda.as_ref().unwrap().selected.is_none());
     }
