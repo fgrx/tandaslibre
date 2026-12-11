@@ -55,41 +55,82 @@ pub(crate) fn search_select<'a>(
     placeholder: &str,
     choose: impl Fn(&mut App, usize) + 'static,
 ) -> SearchSelect<'a> {
-    let lang = app.language();
-    let search = lang.tr("Search by name", "Rechercher par nom", "Buscar por nombre");
-    let search_label = format!("{search} — {label}");
-    let empty = lang.tr("No results", "Aucun résultat", "Sin resultados");
-    let options: Vec<_> = options
-        .into_iter()
-        .enumerate()
-        .map(|(index, name)| ComboboxOption::new(index.to_string(), name))
-        .collect();
-    let current = selected.and_then(|index| options.get(index));
     let closed = ComboboxState::default();
     let state = if app.open_select == Some(key) {
         &app.search_select
     } else {
         &closed
     };
-    // Share the existing popup lifecycle: closing a dialog or changing tabs clears open_select.
-    let inner = Combobox::new(key, state, &options, move |app: &mut App| {
-        if app.open_select != Some(key) {
-            app.search_select = ComboboxState::default();
-            app.open_select = Some(key);
-        }
-        &mut app.search_select
-    })
-    .label(label)
-    .current(current.map(|option| option.id.as_str()))
-    .search_placeholder(search)
-    .search_label(search_label)
-    .empty_message(empty)
-    .on_choose(move |app, id, _| {
-        app.open_select = None;
-        if let Ok(index) = id.parse() {
+    search_select_with_state(
+        app,
+        key,
+        label,
+        options,
+        selected,
+        placeholder,
+        state,
+        move |app| {
+            if app.open_select != Some(key) {
+                app.search_select = ComboboxState::default();
+                app.open_select = Some(key);
+            }
+            &mut app.search_select
+        },
+        move |app, index| {
+            app.open_select = None;
             choose(app, index);
-        }
-    });
+        },
+    )
+}
+
+pub(crate) fn search_select_with_state<'a>(
+    app: &'a App,
+    key: impl Into<String>,
+    label: &str,
+    options: impl IntoIterator<Item = String>,
+    selected: Option<usize>,
+    placeholder: &str,
+    state: &ComboboxState,
+    access: impl Fn(&mut App) -> &mut ComboboxState + 'static,
+    choose: impl Fn(&mut App, usize) + 'static,
+) -> SearchSelect<'a> {
+    let key = key.into();
+    let lang = app.language();
+    let search = lang.tr("Search by name", "Rechercher par nom", "Buscar por nombre");
+    let search_label = format!("{search} — {label}");
+    let empty = lang.tr("No results", "Aucun résultat", "Sin resultados");
+    let mut names = options.into_iter();
+    let options: Vec<_> = if state.is_open() {
+        names
+            .enumerate()
+            .map(|(index, name)| ComboboxOption::new(index.to_string(), name))
+            .collect()
+    } else {
+        // Inline forms can have many closed pickers; only their selected labels are rendered.
+        selected
+            .and_then(|index| {
+                names
+                    .nth(index)
+                    .map(|name| ComboboxOption::new(index.to_string(), name))
+            })
+            .into_iter()
+            .collect()
+    };
+    let current_id = selected.map(|index| index.to_string());
+    let current = options
+        .iter()
+        .find(|option| Some(option.id.as_str()) == current_id.as_deref());
+    let inner = Combobox::new(&key, state, &options, access)
+        .label(label)
+        .current(current.map(|option| option.id.as_str()))
+        .search_placeholder(search)
+        .search_label(search_label)
+        .empty_message(empty)
+        .on_choose(move |app, id, _| {
+            if let Ok(index) = id.parse() {
+                choose(app, index);
+            }
+        });
     let trigger = RuneSelect::new::<&str>(format!("{key}-value"), &[])
         .label(label)
         .placeholder(placeholder)

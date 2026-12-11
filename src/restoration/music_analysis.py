@@ -21,6 +21,14 @@ from audio_events import event_columns
 torch.set_num_threads(min(4, os.cpu_count() or 1))
 RATE = 16000
 SECONDS = 8
+GENRES = {
+    "Pop": "/m/064t9", "Hip-hop": "/m/0glt670", "Rock": "/m/06by7",
+    "R&B": "/m/06j6l", "Soul": "/m/0gywn", "Reggae": "/m/06cqb",
+    "Country": "/m/01lyv", "Swing": "/m/015y_n", "Funk": "/m/02x8m",
+    "Folk": "/m/02w4v", "Jazz": "/m/03_d0", "Disco": "/m/026z9",
+    "Classical": "/m/0ggq0m", "Electronic": "/m/02lkt", "Salsa": "/m/0ln16",
+    "Blues": "/m/0155w",
+}
 
 
 def read_clip(path, offset, minimum=SECONDS):
@@ -117,11 +125,11 @@ def event_offsets(duration):
     return np.linspace(min(4, end / 8), end, count)
 
 
-def audio_events(track, encoder, predictor, columns):
+def audio_events(track, encoder, predictor, columns, genre_columns, voice_columns):
     offsets = event_offsets(track["duration"])
     clips = [clip for offset in offsets if (clip := read_clip(track["path"], offset, 4)) is not None]
     if not clips:
-        return None, False
+        return {}
     probabilities = []
     for batch in torch.stack(clips).split(4):
         frames, _ = encoder.extract_features(batch)
@@ -130,13 +138,24 @@ def audio_events(track, encoder, predictor, columns):
     scores = {name: probabilities[:, indices].max(axis=1) for name, indices in columns.items()}
     singing = scores["singing"]
     speech = scores["speech"]
-    defects = np.maximum.reduce([scores[name] for name in ("crackle", "hum", "distortion")])
-    poor_sound_quality = bool(np.count_nonzero(defects >= 0.65) >= max(2, len(clips) / 2))
+    result = {}
+    singing_evidence = (singing >= 0.03) & (singing >= 0.3 * speech)
+    if singing_evidence.any() and voice_columns is not None:
+        male, female = probabilities[singing_evidence][:, voice_columns].mean(axis=0)
+        if max(male, female) >= 0.1 and abs(male - female) >= 0.07:
+            result["female_voice"] = bool(female > male)
+    if track["detect_genre"] and len(genre_columns) >= 2:
+        ranked = sorted(
+            ((float(np.median(probabilities[:, index])), genre)
+             for genre, index in genre_columns.items()),
+            reverse=True,
+        )
+        if ranked[0][0] >= 0.2 and ranked[0][0] - ranked[1][0] >= 0.08:
+            result["genre"] = ranked[0][1]
     instrumental = None
     if track["detect_voice"]:
         # AudioSet singing scores on old orchestral transfers are often low,
         # even in voiced clips. Leave a gap between the two decisions.
-        singing_evidence = (singing >= 0.03) & (singing >= 0.3 * speech)
         if np.any((singing >= 0.08) & singing_evidence) or np.count_nonzero(singing_evidence) >= 2:
             instrumental = False
         elif (
@@ -147,15 +166,12 @@ def audio_events(track, encoder, predictor, columns):
             and np.count_nonzero(scores["music"] >= 0.5) >= 0.75 * len(clips)
         ):
             instrumental = True
-    return instrumental, poor_sound_quality
+    result["instrumental"] = instrumental
+    return result
 
 
-def analyze(track, tracker, encoder, predictor, columns, head):
-    instrumental, poor_sound_quality = audio_events(track, encoder, predictor, columns)
-    result = {
-        "kind": None, "bpm": None,
-        "instrumental": instrumental, "poor_sound_quality": poor_sound_quality,
-    }
+def analyze(track, tracker, encoder, predictor, columns, head, genre_columns, voice_columns):
+    result = audio_events(track, encoder, predictor, columns, genre_columns, voice_columns)
     if track["detect_bpm"] or track["detect_type"]:
         clips = [clip for offset in (12, 45) if (clip := read_clip(track["path"], offset)) is not None]
         if not clips and (clip := read_clip(track["path"], 0)) is not None:
@@ -182,6 +198,12 @@ with torch.inference_mode():
         tracker = Audio2Beats(checkpoint_path=beat_this_weights, device="cpu")
     checkpoint = torch.load(beats_weights, map_location="cpu", weights_only=True)
     columns = event_columns(checkpoint["label_dict"])
+    by_id = {label: index for index, label in checkpoint["label_dict"].items()}
+    genre_columns = {genre: by_id[label] for genre, label in GENRES.items() if label in by_id}
+    voice_ids = ("/t/dd00003", "/t/dd00004")
+    voice_columns = [by_id[label] for label in voice_ids] if all(
+        label in by_id for label in voice_ids
+    ) else None
     encoder = BEATs(BEATsConfig(checkpoint["cfg"]))
     encoder.load_state_dict(checkpoint["model"])
     encoder.eval()
@@ -189,6 +211,7 @@ with torch.inference_mode():
     encoder.predictor = None
     del checkpoint
     print(json.dumps(
-        [analyze(track, tracker, encoder, predictor, columns, head) for track in tracks],
+        [analyze(track, tracker, encoder, predictor, columns, head, genre_columns, voice_columns)
+         for track in tracks],
         allow_nan=False,
     ))

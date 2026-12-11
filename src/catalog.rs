@@ -1102,6 +1102,24 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     }
     if has_tandas {
         transaction.execute_batch(include_str!("tandas/folders.sql"))?;
+        let has_membership_id = transaction.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('tanda_folder_tandas') WHERE name = 'id')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !has_membership_id {
+            transaction.execute_batch(
+                "ALTER TABLE tanda_folder_tandas RENAME TO old_tanda_folder_tandas;
+                 DROP INDEX IF EXISTS tanda_folder_tandas_by_folder;",
+            )?;
+            transaction.execute_batch(include_str!("tandas/folders.sql"))?;
+            // Preserve the insertion order of existing memberships using their legacy rowids.
+            transaction.execute_batch(
+                "INSERT INTO tanda_folder_tandas (id, tanda_id, folder_id)
+                 SELECT rowid, tanda_id, folder_id FROM old_tanda_folder_tandas;
+                 DROP TABLE old_tanda_folder_tandas;",
+            )?;
+        }
     }
     transaction.execute_batch(include_str!("playlists.sql"))?;
     let has_playlist_metadata = transaction.query_row(

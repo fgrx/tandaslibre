@@ -28,7 +28,7 @@ use std::{
 
 mod review;
 mod search_select;
-pub(crate) use search_select::{search_name_select, search_select};
+pub(crate) use search_select::{search_name_select, search_select, search_select_with_state};
 
 const PORTRAITS: &[(i64, &[u8])] = include!("../assets/portraits.rs");
 const CLASSIC_NAMED_PORTRAITS: &[(&str, &[u8])] = &[(
@@ -1634,27 +1634,17 @@ fn gallery(app: &App, db: &Catalog, cx: &Cx<App>) -> El {
     kit.scroll_bar(viewport).grow(1.0).min_h(0.0)
 }
 
-fn orchestra_card(app: &App, orchestra: &Orchestra) -> El {
-    let kit = &app.panel_kit(Role::Cards);
-    let lang = app.language();
-    let id = orchestra.id;
-    let count = orchestra.count;
-    let unit = if count == 1 {
-        lang.tr("track", "morceau", "tema")
-    } else {
-        lang.tr("tracks", "morceaux", "temas")
-    };
+fn orchestra_portrait(app: &App, orchestra: &Orchestra, kit: &Kit, size: f32) -> El {
     let initials: String = orchestra
         .name
         .split_whitespace()
         .take(2)
         .filter_map(|word| word.chars().next())
         .collect();
-    const PORTRAIT_SIZE: f32 = 96.0;
     const PORTRAIT_BORDER: f32 = 2.0;
     let portrait = el()
-        .size(PORTRAIT_SIZE, PORTRAIT_SIZE)
-        .radius(PORTRAIT_SIZE / 2.0)
+        .size(size, size)
+        .radius(size / 2.0)
         .center()
         .a11y_hidden();
     let image = app
@@ -1665,11 +1655,11 @@ fn orchestra_card(app: &App, orchestra: &Orchestra) -> El {
             if orchestra.is_modern {
                 app.bandoneon.as_ref()
             } else {
-                app.portraits.get(&id)
+                app.portraits.get(&orchestra.id)
             }
         });
-    let photo = if let Some(image) = image.filter(|image| image.error().is_none()) {
-        let image_size = PORTRAIT_SIZE - 2.0 * PORTRAIT_BORDER;
+    if let Some(image) = image.filter(|image| image.error().is_none()) {
+        let image_size = size - 2.0 * PORTRAIT_BORDER;
         portrait.border(PORTRAIT_BORDER, kit.c.bg_accent).child(
             el().size(image_size, image_size)
                 .radius(image_size / 2.0)
@@ -1679,16 +1669,28 @@ fn orchestra_card(app: &App, orchestra: &Orchestra) -> El {
     } else {
         portrait.border(1.0, kit.c.border_muted).child(
             text(initials)
-                .font(TextStyle::new(32.0, 700.0))
+                .font(TextStyle::new(size / 3.0, 700.0))
                 .color(kit.c.text_accent),
         )
+    }
+}
+
+fn orchestra_card(app: &App, orchestra: &Orchestra) -> El {
+    let kit = &app.panel_kit(Role::Cards);
+    let lang = app.language();
+    let id = orchestra.id;
+    let count = orchestra.count;
+    let unit = if count == 1 {
+        lang.tr("track", "morceau", "tema")
+    } else {
+        lang.tr("tracks", "morceaux", "temas")
     };
     col()
         .padding(12.0)
         .gap(4.0)
         .items_center()
         .radius(kit.radius.md)
-        .child(photo.mb(4.0))
+        .child(orchestra_portrait(app, orchestra, kit, 96.0).mb(4.0))
         .child(
             text(&orchestra.name)
                 .w_full()
@@ -1729,18 +1731,18 @@ fn repertoire(app: &App, db: &Catalog) -> El {
     let lang = app.language();
     let count = app.results.len();
     let unit = recording_unit(lang, count);
-    let title = db
+    let orchestra = db
         .orchestras
         .iter()
-        .find(|o| Some(o.id) == app.browsed_orchestra)
-        .map_or(
-            lang.tr(
-                "Catalog search",
-                "Recherche dans le catalogue",
-                "Búsqueda en el catálogo",
-            ),
-            |o| o.name.as_str(),
-        );
+        .find(|o| Some(o.id) == app.browsed_orchestra);
+    let title = orchestra.map_or(
+        lang.tr(
+            "Catalog search",
+            "Recherche dans le catalogue",
+            "Búsqueda en el catálogo",
+        ),
+        |o| o.name.as_str(),
+    );
     let back = IconButton::new(&BACK_ICON)
         .variant(IconButtonVariant::Ghost)
         .help(lang.tr(
@@ -1765,6 +1767,19 @@ fn repertoire(app: &App, db: &Catalog) -> El {
             .shrink()
             .truncate(),
     );
+    let heading = col().grow(1.0).min_w(0.0).gap(12.0).child(title).child(
+        text(format!("{count} {unit}"))
+            .font(kit.ty.body)
+            .color(kit.c.text_muted),
+    );
+    let header = row()
+        .w_full()
+        .items_start()
+        .gap(12.0)
+        .child(heading)
+        .children(
+            orchestra.map(|o| orchestra_portrait(app, o, kit, 72.0).key("repertoire-portrait")),
+        );
     let mut view = col()
         .key("repertoire")
         .grow(1.0)
@@ -1772,12 +1787,7 @@ fn repertoire(app: &App, db: &Catalog) -> El {
         .px(24.0)
         .pb(24.0)
         .gap(12.0)
-        .child(title)
-        .child(
-            text(format!("{count} {unit}"))
-                .font(kit.ty.body)
-                .color(kit.c.text_muted),
-        )
+        .child(header)
         .child(app.divider(kit, Divider::horizontal()));
     if app.results.is_empty() {
         let kit = &app.panel_kit(Role::Cards);

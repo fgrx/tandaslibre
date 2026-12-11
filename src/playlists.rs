@@ -683,6 +683,9 @@ fn insert_imported_track(
         credits.identify(path, directory, &[&entry.tags, &audio.tags], cortinas_only);
     classification.is_cortina =
         cortinas_only || entry.mixxx.as_ref().is_some_and(|meta| meta.is_cortina);
+    if classification.is_cortina {
+        classification.orchestra = None;
+    }
     let title = if entry.mixxx.is_some() {
         entry.tags.title.as_deref().unwrap_or(stem)
     } else {

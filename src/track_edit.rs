@@ -989,7 +989,7 @@ pub(crate) fn parse_bpm(edit: &TextEdit, lang: Language) -> Result<Option<f64>, 
         .transpose()
 }
 
-fn validate_date(
+pub(crate) fn validate_date(
     db: &Connection,
     date: Option<&str>,
     lang: Language,

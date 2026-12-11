@@ -107,10 +107,24 @@ enum TandaSort {
     NewestFirst,
     OldestFirst,
     Orchestra,
+    FolderAddition,
 }
 
 impl TandaSort {
-    const OPTIONS: [Self; 3] = [Self::NewestFirst, Self::OldestFirst, Self::Orchestra];
+    const OPTIONS: [Self; 4] = [
+        Self::NewestFirst,
+        Self::OldestFirst,
+        Self::Orchestra,
+        Self::FolderAddition,
+    ];
+
+    fn for_scope(self, in_folder: bool) -> Self {
+        if !in_folder && self == Self::FolderAddition {
+            Self::default()
+        } else {
+            self
+        }
+    }
 
     fn label(self, lang: Language) -> &'static str {
         match self {
@@ -125,10 +139,15 @@ impl TandaSort {
                 "Más antiguas primero",
             ),
             Self::Orchestra => lang.tr("By orchestra", "Par orchestre", "Por orquesta"),
+            Self::FolderAddition => lang.tr(
+                "By order added",
+                "Par ordre d’ajout",
+                "Por orden de adición",
+            ),
         }
     }
 
-    fn sort(self, matches: &mut [usize], tandas: &[Tanda]) {
+    fn sort(self, matches: &mut [usize], tandas: &[Tanda], folders: &folders::State) {
         match self {
             Self::NewestFirst => matches.sort_by_key(|&index| {
                 let tanda = &tandas[index];
@@ -145,6 +164,9 @@ impl TandaSort {
                     tanda.orchestra_rank.unwrap_or(i64::MAX),
                     tanda.orchestra.as_deref(),
                 )
+            }),
+            Self::FolderAddition => matches.sort_by_key(|&index| {
+                folders.addition_order(tandas[index].id).unwrap_or(i64::MAX)
             }),
         }
     }
@@ -723,6 +745,24 @@ fn create(
     )?;
     write_tracks(db, id, tracks, &[])?;
     Ok(id)
+}
+
+pub(crate) fn create_imported(
+    db: &Connection,
+    library: &Catalog,
+    tracks: &[i64],
+    name: &str,
+) -> rusqlite::Result<()> {
+    let types = crate::library::named_ids(db, "SELECT id, name FROM musical_types", [])?;
+    let type_ids = types.iter().map(|(id, name)| (name.as_str(), *id)).collect();
+    let selection = tracks.iter().filter_map(|&id| library.find_track(id));
+    let suggestion = suggest(selection, &type_ids);
+    let (Some(orchestra), Some(musical_type)) = (suggestion.orchestra, suggestion.musical_type) else {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    };
+    let title = if name.is_empty() { &suggestion.title } else { name };
+    create(db, title, orchestra, musical_type, "", None, tracks)?;
+    Ok(())
 }
 
 fn broadcast_tracks(
@@ -1316,7 +1356,6 @@ pub(crate) fn add_track_dialog(app: &App, form: &AddTrackForm, layers: &mut Vec<
     let kit = &app.dialog_kit();
     let lang = app.language();
     let scroll = "tanda-add-results";
-    let filters = TandaFilters::default();
     let words = catalog::search_words(&form.query.text);
     let tracks = (!words.is_empty()).then(|| track_index(catalog));
     let track_by_id = |id| indexed_track(catalog, tracks.as_ref()?, id);
@@ -1327,7 +1366,7 @@ pub(crate) fn add_track_dialog(app: &App, form: &AddTrackForm, layers: &mut Vec<
         .filter(|(_, tanda)| matches_query(tanda, &words, &track_by_id))
         .map(|(index, _)| index)
         .collect();
-    filters.sort.sort(&mut matches, tandas);
+    TandaSort::default().sort(&mut matches, tandas, &app.music.tanda_folders);
     let empty = if tandas.is_empty() {
         lang.tr("No tandas yet.", "Aucune tanda pour le moment.", "Aún no hay tandas.")
     } else {
@@ -2922,25 +2961,26 @@ fn orchestra_select<'a>(
     .build(&app.kit, layers)
 }
 
-fn sort_control(app: &App, layers: &mut Vec<El>) -> El {
+fn sort_control(app: &App, layers: &mut Vec<El>, in_folder: bool, selected: TandaSort) -> El {
     let lang = app.language();
-    let label = lang.tr(
-        "Sort by creation date or orchestra",
-        "Tri par date de création ou orchestre",
-        "Ordenar por fecha de creación u orquesta",
-    );
+    let label = lang.tr("Sort tandas", "Trier les tandas", "Ordenar las tandas");
+    let options = if in_folder {
+        &TandaSort::OPTIONS[..]
+    } else {
+        &TandaSort::OPTIONS[..TandaSort::FolderAddition as usize]
+    };
     ui::select_tx(
         app,
         "tandas-sort",
         label,
-        TandaSort::OPTIONS
+        options
             .iter()
             .map(|sort| sort.label(lang).to_owned())
             .collect(),
-        Some(app.music.tanda_filters.sort as usize),
+        options.iter().position(|&sort| sort == selected),
         TandaSort::default().label(lang),
-        |app, index, tx| {
-            let sort = TandaSort::OPTIONS[index];
+        move |app, index, tx| {
+            let sort = options[index];
             if app.music.tanda_filters.sort != sort {
                 app.music.tanda_filters.sort = sort;
                 tx.scroll_to_instant(TANDAS_SCROLL, 0.0, 0.0);
@@ -3187,6 +3227,8 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     };
     let filters = &app.music.tanda_filters;
     let folders = &app.music.tanda_folders;
+    let in_folder = folders.selected_folder().is_some();
+    let sort = filters.sort.for_scope(in_folder);
     let words = catalog::search_words(&filters.query.text);
     let mut scoped = app
         .music
@@ -3223,10 +3265,10 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
                     .truncate()
                     .key("tandas-list-title"),
             )
-            .child(sort_control(app, layers)),
+            .child(sort_control(app, layers, in_folder, sort)),
     );
     if empty_scope {
-        let message = if folders.selected_folder().is_some() {
+        let message = if in_folder {
             lang.tr("This folder is empty.", "Ce dossier est vide.", "Esta carpeta está vacía.")
         } else if app.music.tandas.is_empty() {
             lang.tr("No tandas yet.", "Aucune tanda pour le moment.", "Aún no hay tandas.")
@@ -3240,7 +3282,7 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         .filter(|(_, tanda)| filters.matches_filters(tanda, &track_by_id))
         .map(|(index, _)| index)
         .collect();
-    filters.sort.sort(&mut matches, &app.music.tandas);
+    sort.sort(&mut matches, &app.music.tandas, folders);
     if matches.is_empty() {
         return content.child(ui::copy(
             lang.tr(
@@ -4307,7 +4349,7 @@ mod tests {
     }
 
     #[test]
-    fn sorts_tandas_by_creation_date_and_keeps_orchestra_order_available() {
+    fn sorts_tandas_by_creation_date_orchestra_and_folder_addition_order() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
         std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
@@ -4322,6 +4364,15 @@ mod tests {
                  UNION ALL SELECT 42, 1, min(id), NULL FROM musical_types;
                  INSERT INTO tanda_tracks (tanda_id, position, track_id)
                  VALUES (40, 1, 1), (41, 1, 1), (42, 1, 1);
+                 INSERT INTO tanda_folders (id, name) VALUES (10, 'Archives'), (20, 'Favoris');
+                 DROP TABLE tanda_folder_tandas;
+                 CREATE TABLE tanda_folder_tandas (
+                     tanda_id INTEGER NOT NULL REFERENCES tandas (id) ON DELETE CASCADE,
+                     folder_id INTEGER NOT NULL REFERENCES tanda_folders (id) ON DELETE CASCADE,
+                     PRIMARY KEY (tanda_id, folder_id)
+                 ) STRICT;
+                 INSERT INTO tanda_folder_tandas (tanda_id, folder_id)
+                 VALUES (42, 10), (40, 10), (41, 10), (41, 20), (42, 20), (40, 20);
                  COMMIT;",
             )
             .unwrap();
@@ -4359,6 +4410,45 @@ mod tests {
         click(&mut runtime, "tandas-sort-trigger");
         click(&mut runtime, "option2");
         assert_order(&runtime, [42, 41, 40]);
+
+        click(&mut runtime, "tanda-folder-10");
+        click(&mut runtime, "tandas-sort-trigger");
+        click(&mut runtime, "option3");
+        assert_order(&runtime, [42, 40, 41]);
+        click(&mut runtime, "tanda-folder-20");
+        assert_order(&runtime, [41, 42, 40]);
+        click(&mut runtime, "tanda-folder-all");
+        assert_order(&runtime, [40, 41, 42]);
+        click(&mut runtime, "tandas-sort-trigger");
+        assert!(runtime.find("option3").is_none());
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        runtime.frame(0.3);
+        click(&mut runtime, "tanda-folder-10");
+        assert_order(&runtime, [42, 40, 41]);
+
+        runtime.update(|app, _| {
+            let db = &app.catalog.as_ref().unwrap().1.db;
+            folders::add_to_folder(db, 42, 10).unwrap();
+            folders::load(app);
+        });
+        runtime.frame(0.3);
+        assert_order(&runtime, [42, 40, 41]);
+
+        runtime.update(|app, _| {
+            let db = &app.catalog.as_ref().unwrap().1.db;
+            db.execute(
+                "DELETE FROM tanda_folder_tandas WHERE tanda_id = 42 AND folder_id = 10",
+                [],
+            )
+            .unwrap();
+            folders::add_to_folder(db, 42, 10).unwrap();
+            folders::load(app);
+        });
+        runtime.frame(0.3);
+        assert_order(&runtime, [40, 41, 42]);
     }
 
     #[test]

@@ -226,6 +226,7 @@ pub(crate) struct MusicTrack {
     pub detect_type: bool,
     pub detect_bpm: bool,
     pub detect_voice: bool,
+    pub detect_genre: bool,
     pub duration: Option<f64>,
 }
 
@@ -234,7 +235,8 @@ pub(crate) struct MusicAnalysis {
     pub kind: Option<String>,
     pub bpm: Option<f64>,
     pub instrumental: Option<bool>,
-    pub poor_sound_quality: bool,
+    pub female_voice: Option<bool>,
+    pub genre: Option<String>,
 }
 
 pub(crate) fn analyze_music(tracks: &[MusicTrack]) -> Result<Vec<MusicAnalysis>> {

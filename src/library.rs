@@ -117,9 +117,12 @@ pub fn scan(
             report.skipped += 1;
             continue;
         }
-        let (stem, classification, recording) =
+        let (stem, mut classification, recording) =
             credits.identify(path, Some(&directory), &[&tags], false);
         let bpm = file_bpm.map(|bpm| bpm.value(credits.tempo_style(&classification)));
+        if classification.is_cortina {
+            classification.orchestra = None;
+        }
         crate::library_repair::save_fingerprint(&tx, &file, fingerprint)?;
         if let Some(id) = existing_files.get(&file) {
             tx.prepare_cached(
@@ -622,6 +625,57 @@ impl FileCredits {
         (stem, classification, recording.map(|r| r.id))
     }
 
+    pub(crate) fn identify_for_import<'a>(
+        &self,
+        path: &'a Path,
+        directory: &Path,
+        tags: &TrackTags,
+        is_cortina: bool,
+    ) -> (&'a str, TrackClassification, Vec<ImportRecording>) {
+        let (stem, mut classification) =
+            self.classify(path, Some(directory), &[tags], is_cortina, None);
+        if is_cortina {
+            return (stem, classification, Vec::new());
+        }
+        // CatalogMatches indexes reference recordings, distinct from user imports.
+        // A unique reference filename can identify the recording even if its tags disagree.
+        let filename = catalog::key(stem);
+        let exact = self.recordings.filenames.get(&filename).and_then(|ids| {
+            unique(ids.iter().copied()).map(|id| &self.recordings.recordings[&id])
+        });
+        let recordings = exact.map_or_else(
+            || {
+                self.recordings
+                    .find_candidates(stem, tags.title.as_deref().into_iter(), &classification)
+            },
+            |recording| vec![recording],
+        );
+        if let [recording] = recordings.as_slice() {
+            classification.orchestra = Some(recording.orchestra);
+            classification.track_type = Some(recording.track_type);
+            classification.date = recording.date.clone().or(classification.date);
+            classification.singers.clone_from(&recording.singers);
+            classification.instrumental_override = Some(
+                recording
+                    .instrumental_override
+                    .unwrap_or(recording.singers.is_empty()),
+            );
+        }
+        let recordings = recordings
+            .into_iter()
+            .map(|recording| ImportRecording {
+                orchestra: recording.orchestra,
+                track_type: recording.track_type,
+                date: recording.date.clone(),
+                singers: recording.singers.clone(),
+                instrumental: recording
+                    .instrumental_override
+                    .unwrap_or(recording.singers.is_empty()),
+            })
+            .collect();
+        (stem, classification, recordings)
+    }
+
     fn classify<'a>(
         &self,
         path: &'a Path,
@@ -762,6 +816,14 @@ impl FileCredits {
     }
 }
 
+pub(crate) struct ImportRecording {
+    pub orchestra: i64,
+    pub track_type: i64,
+    pub date: Option<String>,
+    pub singers: Vec<i64>,
+    pub instrumental: bool,
+}
+
 fn contains_word(name: &Name, word: &str) -> bool {
     name.occurrences(word).next().is_some()
 }
@@ -823,7 +885,7 @@ impl TrackWriter {
             is_cortina,
             instrumental_override,
         } = classification;
-        let orchestra = match orchestra.filter(|_| !is_cortina) {
+        let orchestra = match orchestra {
             Some(id) => id,
             None => fallback(
                 db,
@@ -1008,6 +1070,18 @@ impl CatalogMatches {
         titles: impl Iterator<Item = &'a str>,
         hints: &TrackClassification,
     ) -> Option<&Recording> {
+        match self.find_candidates(stem, titles, hints).as_slice() {
+            [recording] => Some(*recording),
+            _ => None,
+        }
+    }
+
+    fn find_candidates<'a>(
+        &self,
+        stem: &str,
+        titles: impl Iterator<Item = &'a str>,
+        hints: &TrackClassification,
+    ) -> Vec<&Recording> {
         let date = hints.date.as_deref().and_then(date_hint).or_else(|| {
             unique(
                 stem.split(|c: char| !c.is_ascii_digit() && c != '-')
@@ -1034,7 +1108,7 @@ impl CatalogMatches {
         } else {
             None
         };
-        let mut best: Option<&Recording> = None;
+        let mut best: Vec<&Recording> = Vec::new();
         let mut best_rank = None;
         let mut consider = |key: &str, candidates: &[i64], exact: bool, filename: bool| {
             for id in candidates {
@@ -1069,11 +1143,12 @@ impl CatalogMatches {
                 );
                 if best_rank.is_none_or(|current| rank > current) {
                     best_rank = Some(rank);
-                    best = Some(recording);
+                    best.clear();
+                    best.push(recording);
                 } else if best_rank == Some(rank)
-                    && best.is_some_and(|best| best.id != recording.id)
+                    && !best.iter().any(|other| other.id == recording.id)
                 {
-                    best = None;
+                    best.push(recording);
                 }
             }
         };

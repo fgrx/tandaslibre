@@ -59,7 +59,7 @@ struct Folder {
 struct Library {
     folders: HashMap<i64, Folder>,
     children: HashMap<Option<i64>, Vec<i64>>,
-    memberships: HashMap<i64, HashSet<i64>>,
+    memberships: HashMap<i64, HashMap<i64, i64>>, // tanda ID → folder ID → membership ID
 }
 
 impl Library {
@@ -84,14 +84,14 @@ impl Library {
                 .push(folder.id);
             library.folders.insert(folder.id, folder);
         }
-        let mut links = db.prepare("SELECT tanda_id, folder_id FROM tanda_folder_tandas")?;
+        let mut links = db.prepare("SELECT tanda_id, folder_id, id FROM tanda_folder_tandas")?;
         let mut rows = links.query([])?;
         while let Some(row) = rows.next()? {
             library
                 .memberships
                 .entry(row.get(0)?)
                 .or_default()
-                .insert(row.get(1)?);
+                .insert(row.get(1)?, row.get(2)?);
         }
         Ok(library)
     }
@@ -213,8 +213,13 @@ impl State {
                 .library
                 .memberships
                 .get(&tanda)
-                .is_some_and(|ids| ids.contains(&id)),
+                .is_some_and(|ids| ids.contains_key(&id)),
         }
+    }
+
+    pub(super) fn addition_order(&self, tanda: i64) -> Option<i64> {
+        let folder = self.selected_folder()?;
+        self.library.memberships.get(&tanda)?.get(&folder).copied()
     }
 
     fn reload(&mut self, library: Library) {
@@ -786,7 +791,7 @@ fn folder_menu(app: &App, tanda: i64, layers: &mut Vec<El>) {
                 let from = state.selected_folder().or_else(|| {
                     let folders = state.library.memberships.get(&tanda)?;
                     folders
-                        .iter()
+                        .keys()
                         .copied()
                         .next()
                         .filter(|_| folders.len() == 1)
@@ -808,8 +813,9 @@ fn folder_menu(app: &App, tanda: i64, layers: &mut Vec<El>) {
                         .library
                         .memberships
                         .get(&tanda)
-                        .cloned()
-                        .unwrap_or_default();
+                        .into_iter()
+                        .flat_map(|folders| folders.keys().copied())
+                        .collect::<HashSet<_>>();
                     state.actions = None;
                     state.memberships = Some(EditMemberships {
                         tanda,
@@ -922,7 +928,7 @@ fn move_dialog(app: &App, form: &MoveTanda, layers: &mut Vec<El>) {
             options.extend(
                 library
                     .tree(|_| true)
-                    .filter(|(folder, _)| memberships.contains(&folder.id))
+                    .filter(|(folder, _)| memberships.contains_key(&folder.id))
                     .map(|(folder, _)| (Some(folder.id), library.path(folder.id))),
             );
             body = body.child(folder_select(
@@ -1408,6 +1414,12 @@ mod tests {
             assert!(rt.presented("tanda-drag-preview").is_none());
         };
         let stored = || Library::read(db).unwrap();
+        let memberships = |tanda| {
+            stored().memberships[&tanda]
+                .keys()
+                .copied()
+                .collect::<HashSet<_>>()
+        };
         let shows_saved = |rt: &Runtime<App>| {
             rt.elements()
                 .iter()
@@ -1443,26 +1455,23 @@ mod tests {
         assert_eq!(stored().folders[&child].parent, Some(parent));
         click(&mut runtime, "tanda-folder-all");
         drag(&mut runtime, "tanda-track-description-41-0", other);
-        assert_eq!(stored().memberships[&41], HashSet::from([child, other]));
+        assert_eq!(memberships(41), HashSet::from([child, other]));
 
         click(&mut runtime, &format!("tanda-folder-{child}"));
         drag(&mut runtime, "tanda-41/tanda-details", parent);
-        assert_eq!(stored().memberships[&41], HashSet::from([child, other]));
+        assert_eq!(memberships(41), HashSet::from([child, other]));
         click(&mut runtime, "tanda-drop-cancel");
-        assert_eq!(stored().memberships[&41], HashSet::from([child, other]));
+        assert_eq!(memberships(41), HashSet::from([child, other]));
         assert!(runtime.find("tanda-41").is_some());
 
         drag(&mut runtime, "tanda-41/tanda-details", parent);
         click(&mut runtime, "tanda-drop-add");
-        assert_eq!(
-            stored().memberships[&41],
-            HashSet::from([parent, child, other])
-        );
+        assert_eq!(memberships(41), HashSet::from([parent, child, other]));
         assert!(runtime.find("tanda-41").is_some());
 
         drag(&mut runtime, "tanda-41/tanda-details", parent);
         click(&mut runtime, "tanda-drop-move");
-        assert_eq!(stored().memberships[&41], HashSet::from([parent, other]));
+        assert_eq!(memberships(41), HashSet::from([parent, other]));
         assert!(runtime.find("tanda-41").is_none());
         click(&mut runtime, "tanda-folder-all");
         let actions = "tanda-folder-actions-41-trigger";
@@ -1473,21 +1482,18 @@ mod tests {
         click(&mut runtime, "tanda-move-destination-trigger");
         click(&mut runtime, "option0"); // Archives / Soirées
         click(&mut runtime, "tanda-move-confirm");
-        assert_eq!(stored().memberships[&41], HashSet::from([child, other]));
+        assert_eq!(memberships(41), HashSet::from([child, other]));
 
         click(&mut runtime, actions);
         click(&mut runtime, "tanda-manage-folders");
         click(&mut runtime, &format!("tanda-membership-{parent}"));
         click(&mut runtime, "tanda-membership-save");
-        assert_eq!(
-            stored().memberships[&41],
-            HashSet::from([parent, child, other])
-        );
+        assert_eq!(memberships(41), HashSet::from([parent, child, other]));
         click(&mut runtime, &format!("tanda-folder-{parent}"));
         click(&mut runtime, "tanda-folder-edit");
         click(&mut runtime, "tanda-folder-delete");
         click(&mut runtime, "tanda-folder-delete-confirm");
-        assert_eq!(stored().memberships[&41], HashSet::from([other]));
+        assert_eq!(memberships(41), HashSet::from([other]));
         assert!(!stored().folders.contains_key(&child));
         assert!(runtime.find("tanda-41").is_some());
 
@@ -1520,7 +1526,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(stored().memberships[&created], HashSet::from([other]));
+        assert_eq!(memberships(created), HashSet::from([other]));
 
         click(&mut runtime, &format!("tanda-folder-{other}"));
         click(&mut runtime, "tanda-folder-edit");
