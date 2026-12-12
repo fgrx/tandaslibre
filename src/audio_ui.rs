@@ -81,6 +81,12 @@ pub(crate) const FOLDER_ICON: Icon = Icon::svg(
         <path d="M3 6a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
     </svg>"#,
 );
+#[derive(Clone, Copy, Default)]
+struct PreviewTrackDraft {
+    gains: Option<[i8; 3]>,
+    speed: Option<u8>,
+}
+
 #[derive(Default)]
 pub struct AudioUi {
     pub(crate) waker: Option<Waker>,
@@ -96,6 +102,7 @@ pub struct AudioUi {
     preview: Playback,
     preview_waveform: Option<audio::Waveform>,
     preview_track: Option<PreviewTrack>,
+    preview_track_draft: Option<(i64, PreviewTrackDraft)>,
     preview_source: Option<PreviewSource>,
     preview_sequence: Option<PreviewSequence>,
     candidate_preview_error: Option<(PathBuf, String)>,
@@ -192,15 +199,26 @@ pub(crate) enum PreviewSource {
     Broadcast(i64),
     Playlist(i64),
     Tanda(i64),
-    TandaTrack(i64, PreviewTrack),
+    TandaTrack(Option<i64>, PreviewTrack),
 }
 
 struct PreviewSequence {
     source: PreviewSource,
     tracks: Vec<PreviewTrack>,
+    auto_advance: bool,
     current: Option<usize>,
     // Keep progressing past unavailable files without losing the position of the playing track.
     next: usize,
+}
+
+impl PreviewSequence {
+    fn source_for(&self, track: PreviewTrack) -> PreviewSource {
+        match self.source {
+            PreviewSource::Track(_) => PreviewSource::Track(track),
+            PreviewSource::TandaTrack(id, _) => PreviewSource::TandaTrack(id, track),
+            source => source,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -284,23 +302,27 @@ impl AudioUi {
         self.find_track(settings, db, track, action);
     }
 
-    pub(crate) fn preview_tanda_track(
+    pub(crate) fn preview_list_track(
         &mut self,
         settings: &Settings,
         catalog: &Catalog,
         track: &Track,
-        tanda: i64,
+        preview: PreviewTrack,
+        source: PreviewSource,
+        tracks: impl IntoIterator<Item = PreviewTrack>,
     ) {
-        let preview = PreviewTrack {
-            id: track.id,
-            playlist_entry: None,
-            as_cortina: false,
-        };
-        let source = PreviewSource::TandaTrack(tanda, preview);
         if self.toggle_preview_source(source) {
             return;
         }
-        self.preview_sequence = None;
+        let tracks: Vec<_> = tracks.into_iter().collect();
+        let sequence_index = tracks.iter().position(|&entry| entry == preview);
+        self.preview_sequence = sequence_index.map(|index| PreviewSequence {
+            source,
+            tracks,
+            auto_advance: false,
+            current: None,
+            next: index + 1,
+        });
         self.find_track(
             settings,
             catalog,
@@ -308,7 +330,7 @@ impl AudioUi {
             FileAction::Preview {
                 track: preview,
                 source,
-                sequence_index: None,
+                sequence_index,
             },
         );
     }
@@ -401,6 +423,10 @@ impl AudioUi {
         let advanced = self.dialog.is_none()
             && self.scrub_position.is_none()
             && self
+                .preview_sequence
+                .as_ref()
+                .is_some_and(|sequence| sequence.auto_advance)
+            && self
                 .preview
                 .playing
                 .as_ref()
@@ -482,7 +508,7 @@ impl AudioUi {
         let ready_to_advance = self
             .preview_sequence
             .as_ref()
-            .is_some_and(|sequence| sequence.next < sequence.tracks.len())
+            .is_some_and(|sequence| sequence.auto_advance && sequence.next < sequence.tracks.len())
             && self.dialog.is_none()
             && self.scrub_position.is_none();
         if !failed && (!ended || ready_to_advance) {
@@ -803,6 +829,7 @@ impl AudioUi {
         self.preview_sequence = Some(PreviewSequence {
             source,
             tracks,
+            auto_advance: true,
             current: None,
             next: 0,
         });
@@ -835,7 +862,7 @@ impl AudioUi {
             sequence
                 .tracks
                 .get(index)
-                .map(|&track| (track, sequence.source))
+                .map(|&track| (track, sequence.source_for(track)))
         })
         else {
             return;
@@ -909,8 +936,16 @@ impl AudioUi {
             .track_playback(track.id)
             .map_err(Into::into)
             .and_then(|mut playback| {
-                if let Some(gains) = self.preview_equalizer_override(settings, source)? {
+                let draft = self.preview_track_draft(track.id);
+                let gains = match draft.gains {
+                    Some(gains) => Some(gains),
+                    None => self.preview_equalizer_override(settings, source)?,
+                };
+                if let Some(gains) = gains {
                     playback.audio.gains = gains;
+                }
+                if let Some(speed) = draft.speed {
+                    playback.audio.speed = speed;
                 }
                 self.preview.play(
                     title.clone(),
@@ -946,7 +981,7 @@ impl AudioUi {
         source: PreviewSource,
     ) -> rusqlite::Result<Option<[i8; 3]>> {
         match source {
-            PreviewSource::Tanda(id) | PreviewSource::TandaTrack(id, _) => {
+            PreviewSource::Tanda(id) | PreviewSource::TandaTrack(Some(id), _) => {
                 crate::tandas::read_equalizer(&settings.db, id)
             }
             PreviewSource::Broadcast(id) => Ok(self
@@ -972,19 +1007,24 @@ impl AudioUi {
     }
 
     #[cfg(test)]
+    pub(crate) fn preview_speed_for_test(&self) -> Option<u8> {
+        self.preview.playing.as_ref().map(|playing| playing.speed)
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_preview_for_test(&mut self, track: PreviewTrack, playing: audio::Playing) {
         self.preview_track = Some(track);
         self.preview_source = Some(
             self.preview_sequence
                 .as_ref()
-                .map_or(PreviewSource::Track(track), |sequence| sequence.source),
+                .map_or(PreviewSource::Track(track), |sequence| sequence.source_for(track)),
         );
         self.preview.playing = Some(playing);
         if let Some(sequence) = &mut self.preview_sequence {
-            sequence.current = sequence
-                .next
-                .checked_sub(1)
-                .filter(|&index| sequence.tracks.get(index) == Some(&track));
+            sequence.current = sequence.tracks.iter().position(|&entry| entry == track);
+            if let Some(index) = sequence.current {
+                sequence.next = index + 1;
+            }
         }
     }
 
@@ -1543,25 +1583,31 @@ impl AudioUi {
         } else {
             (&PAUSE_ICON, lang.tr("Pause", "Pause", "Pausar"))
         };
+        let transport = IconButton::new(transport_icon)
+            .label(command)
+            .help(command)
+            .control_size(size)
+            .variant(IconButtonVariant::Neutral)
+            .on_press(|s: &mut App| {
+                if let Ok((_, settings)) = &s.catalog {
+                    s.audio.toggle_preview(settings);
+                }
+            })
+            .build(&app.kit)
+            .key("transport");
         Some(
-            IconButton::new(transport_icon)
-                .label(command)
-                .help(command)
-                .control_size(size)
-                .variant(IconButtonVariant::Neutral)
-                .on_press(|s: &mut App| {
-                    if let Ok((_, settings)) = &s.catalog {
-                        s.audio.toggle_preview(settings);
-                    }
-                })
-                .build(&app.kit)
-                .key("transport"),
+            row()
+                .center_y()
+                .gap(4.0)
+                .children(self.preview_skip_button(app, size, true))
+                .child(transport)
+                .children(self.preview_skip_button(app, size, false)),
         )
     }
 
-    fn preview_skip_button(&self, app: &App, previous: bool) -> Option<El> {
-        self.preview_track?;
+    fn preview_skip_button(&self, app: &App, size: ControlSize, previous: bool) -> Option<El> {
         let sequence = self.preview_sequence.as_ref()?;
+        sequence.current?;
         let lang = app.language();
         let (icon, label, key, enabled) = if previous {
             (
@@ -1582,7 +1628,7 @@ impl AudioUi {
             IconButton::new(icon)
                 .label(label)
                 .help(label)
-                .control_size(ControlSize::Large)
+                .control_size(size)
                 .variant(IconButtonVariant::Neutral)
                 .disabled(!enabled)
                 .on_press(move |app: &mut App| {
@@ -1663,9 +1709,7 @@ impl AudioUi {
                         app, track.id, "preview-track-equalizer", ControlSize::Large,
                     )
                 }))
-                .children(self.preview_skip_button(app, true))
                 .children(self.preview_transport(app, ControlSize::Large))
-                .children(self.preview_skip_button(app, false))
                 .child(music_ui::preview_actions(app, kit))
                 .child(
                     IconButton::new(&BROADCAST_TAB_ICON)
@@ -1770,7 +1814,7 @@ impl AudioUi {
                     && self.preview_track == Some(track)
             }
             PreviewSource::TandaTrack(id, track) => {
-                (current == source || current == PreviewSource::Tanda(id))
+                (current == source || id.is_some_and(|id| current == PreviewSource::Tanda(id)))
                     && self.preview_track == Some(track)
             }
             _ => current == source,
@@ -1860,6 +1904,52 @@ impl AudioUi {
         }
     }
 
+    fn preview_track_draft(&self, id: i64) -> PreviewTrackDraft {
+        self.preview_track_draft
+            .filter(|(track, _)| *track == id)
+            .map_or_else(PreviewTrackDraft::default, |(_, draft)| draft)
+    }
+
+    pub(crate) fn set_preview_track_draft(
+        &mut self,
+        settings: &Settings,
+        id: i64,
+        gains: Option<[i8; 3]>,
+        speed: Option<u8>,
+    ) {
+        let previous = self.preview_track_draft(id);
+        self.preview_track_draft =
+            (gains.is_some() || speed.is_some()).then_some((id, PreviewTrackDraft { gains, speed }));
+        let Some(source) = self
+            .preview_source
+            .filter(|_| self.preview_track.is_some_and(|track| track.id == id))
+        else {
+            return;
+        };
+        let reverting_eq = gains.is_none() && previous.gains.is_some();
+        let reverting_speed = speed.is_none() && previous.speed.is_some();
+        let saved = if reverting_eq || reverting_speed {
+            settings.track_playback(id).ok().map(|playback| playback.audio)
+        } else {
+            None
+        };
+        if gains != previous.gains {
+            let gains = gains.or_else(|| {
+                self.preview_equalizer_override(settings, source)
+                    .ok()?
+                    .or(saved.map(|audio| audio.gains))
+            });
+            if let Some(gains) = gains {
+                self.preview.set_track_equalizer(gains);
+            }
+        }
+        if speed != previous.speed {
+            if let Some(speed) = speed.or(saved.map(|audio| audio.speed)) {
+                self.set_preview_speed(settings.language(), speed);
+            }
+        }
+    }
+
     pub(crate) fn apply_preview_track_audio(
         &mut self,
         settings: &Settings,
@@ -1893,7 +1983,7 @@ impl AudioUi {
     ) {
         if matches!(
             self.preview_source,
-            Some(PreviewSource::Tanda(tanda) | PreviewSource::TandaTrack(tanda, _)) if tanda == id
+            Some(PreviewSource::Tanda(tanda) | PreviewSource::TandaTrack(Some(tanda), _)) if tanda == id
         ) {
             let gains = equalizer.or_else(|| {
                 settings
@@ -1918,6 +2008,7 @@ impl AudioUi {
 
     pub(crate) fn database_restored(&mut self, settings: &Settings) {
         self.clear_preview();
+        self.preview_track_draft = None;
         self.preview_volume_open = false;
         self.candidate_preview_error = None;
         self.scan = None;

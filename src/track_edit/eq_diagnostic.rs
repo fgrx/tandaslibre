@@ -271,6 +271,7 @@ pub(crate) fn poll(app: &mut App) -> bool {
         )),
     };
     form.eq_diagnostic.feedback = Some(feedback);
+    super::update_preview_audio(app);
     true
 }
 
@@ -322,6 +323,7 @@ fn undo(app: &mut App) {
             previous[band].unwrap_or(current[band])
         }));
         clear(form);
+        super::update_preview_audio(app);
     }
 }
 
@@ -333,6 +335,7 @@ pub(crate) fn edit_band(app: &mut App, band: usize, gain: i8, _: bool) {
             form.playback.set_eq_gains(gains);
             form.eq_diagnostic.previous_gains[band] = None;
             form.eq_diagnostic.invalidate_analysis();
+            super::update_preview_audio(app);
         }
     }
 }

@@ -139,7 +139,7 @@ pub(crate) fn is_audio(path: &Path) -> bool {
         })
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct TrackTags {
     pub title: Option<String>,
     pub artist: Option<String>,
@@ -1640,9 +1640,12 @@ mod tests {
     }
 
     #[test]
-    fn preview_adds_to_broadcast_at_the_saved_track_speed() {
+    fn preview_speed_updates_live_and_broadcast_uses_the_saved_speed() {
         use crate::{audio_ui::PreviewTrack, broadcast, ui};
-        use rune::{Env, Runtime};
+        use rune::{
+            accesskit::{Action, ActionData},
+            Env, Runtime,
+        };
 
         let directory = tempfile::tempdir().unwrap();
         let db_path = directory.path().join("preview.sqlite");
@@ -1703,14 +1706,31 @@ mod tests {
             .all(|entry| entry.track == 1 && entry.path.as_deref() == Some(audio_path.as_path())));
         click(&mut runtime, "preview-track-equalizer");
         click(&mut runtime, "track-tab-playback");
+        assert!(runtime.accessibility_action(
+            "track-audio-speed",
+            Action::SetValue,
+            Some(ActionData::NumericValue(120.0)),
+        ));
+        runtime.frame(0.3);
+        assert_eq!(runtime.state.audio.preview_speed_for_test(), Some(120));
+        assert_eq!(settings.track_audio(1).unwrap().speed, 104);
+        let entries = broadcast::read_entries(&settings.db).unwrap();
+        assert!(entries.iter().map(|entry| entry.speed).eq([104, 104]));
+        click(&mut runtime, "music-track-edit-dialog/header/close");
+        assert_eq!(runtime.state.audio.preview_speed_for_test(), Some(104));
+
+        click(&mut runtime, "preview-track-equalizer");
+        click(&mut runtime, "track-tab-playback");
         click(&mut runtime, "track-audio-reset");
+        assert_eq!(runtime.state.audio.preview_speed_for_test(), Some(100));
         click(&mut runtime, "music-track-save");
+        assert_eq!(runtime.state.audio.preview_speed_for_test(), Some(100));
         let entries = broadcast::read_entries(&settings.db).unwrap();
         assert!(entries.iter().map(|entry| entry.speed).eq([100, 100]));
     }
 
     #[test]
-    fn playlist_preview_follows_saved_order_past_the_natural_end() {
+    fn preview_navigates_playlists_and_tandas_in_saved_order() {
         use crate::{
             audio_ui::{PreviewSource, PreviewTrack},
             ui,
@@ -1731,7 +1751,13 @@ mod tests {
                  INSERT INTO playlists (id, name, icon)
                  VALUES (21, 'Preview test', 'headphones'), (22, 'Other playlist', NULL);
                  INSERT INTO playlist_tracks (rowid, playlist_id, position, track_id)
-                 VALUES (41, 21, 1, 2), (43, 21, 2, 3), (42, 21, 3, 1), (44, 22, 1, 1);",
+                 VALUES (41, 21, 1, 2), (43, 21, 2, 3), (42, 21, 3, 1), (44, 22, 1, 1);
+                 BEGIN;
+                 INSERT INTO tandas (id, title, musical_type_id)
+                 SELECT 41, 'Preview test tanda', min(id) FROM musical_types;
+                 INSERT INTO tanda_tracks (tanda_id, position, track_id)
+                 VALUES (41, 1, 2), (41, 2, 1);
+                 COMMIT;",
             )
             .unwrap();
         let mut runtime = rune::App::new(ui::spec())
@@ -1769,7 +1795,7 @@ mod tests {
         assert!(has_notice(&runtime, "First in playlist"));
 
         // Simulate playback without a system audio device.
-        let simulate_playback = |runtime: &mut Runtime<ui::App>, id, entry, title: &str| {
+        let simulate_playback = |runtime: &mut Runtime<ui::App>, id, entry: Option<i64>, title: &str| {
             let (player, source) = Player::new();
             player
                 .append(rodio::source::SineWave::new(440.0).take_duration(Duration::from_millis(1)));
@@ -1777,7 +1803,7 @@ mod tests {
                 app.audio.set_preview_for_test(
                     PreviewTrack {
                         id,
-                        playlist_entry: Some((21, entry)),
+                        playlist_entry: entry.map(|entry| (21, entry)),
                         as_cortina: false,
                     },
                     Playing {
@@ -1792,10 +1818,10 @@ mod tests {
                     },
                 );
             });
-            click(runtime, "audio-notice-dialog/header/close");
             source
         };
-        let mut source = simulate_playback(&mut runtime, 2, 41, "First in playlist");
+        let mut source = simulate_playback(&mut runtime, 2, Some(41), "First in playlist");
+        click(&mut runtime, "audio-notice-dialog/header/close");
         let disabled = |runtime: &Runtime<ui::App>, label: &str| {
             let tree = runtime.accessibility_tree();
             let (_, node) = tree
@@ -1828,13 +1854,15 @@ mod tests {
         assert!(!is_highlighted(&runtime, None));
         assert!(has_notice(&runtime, "Cortina in playlist"));
 
-        let _source = simulate_playback(&mut runtime, 3, 43, "Cortina in playlist");
+        let _source = simulate_playback(&mut runtime, 3, Some(43), "Cortina in playlist");
+        click(&mut runtime, "audio-notice-dialog/header/close");
         click(&mut runtime, "preview-next");
         assert!(has_notice(&runtime, "Second in playlist"));
 
         let frame = "music-playlist-track-42/track-preview-frame";
         assert!(runtime.find(frame).is_none());
-        let _source = simulate_playback(&mut runtime, 1, 42, "Second in playlist");
+        let _source = simulate_playback(&mut runtime, 1, Some(42), "Second in playlist");
+        click(&mut runtime, "audio-notice-dialog/header/close");
         assert!(has_button_label(&runtime, "In preview"));
         assert!(runtime.find(frame).is_some());
         let playlist_button = "music-playlist-root-21/select-playlist";
@@ -1879,6 +1907,49 @@ mod tests {
         assert!(runtime.find("transport").is_some());
         assert!(runtime.find("preview-previous").is_none());
         assert!(runtime.find("preview-next").is_none());
+
+        // A preview launched from a single row can navigate the saved playlist,
+        // including tracks hidden by the search.
+        runtime.update(|app, _| app.audio.clear_preview());
+        runtime.frame(0.3);
+        click(&mut runtime, "music-playlist-track-42/preview_output");
+        let _source = simulate_playback(&mut runtime, 1, Some(42), "Second in playlist");
+        runtime.update(|app, _| crate::audio_ui::close_dialog(app));
+        runtime.frame(0.3);
+        let (previous_x, _) = runtime.find("preview-previous").unwrap();
+        let (transport_x, _) = runtime.find("transport").unwrap();
+        let (next_x, _) = runtime.find("preview-next").unwrap();
+        assert!(previous_x < transport_x && transport_x < next_x);
+        assert!(!disabled(&runtime, "Previous track"));
+        assert!(disabled(&runtime, "Next track"));
+        click(&mut runtime, "preview-previous");
+        assert!(has_notice(&runtime, "Cortina in playlist"));
+        let mut source = simulate_playback(&mut runtime, 3, Some(43), "Cortina in playlist");
+        click(&mut runtime, "audio-notice-dialog/header/close");
+        source.by_ref().take(1000).for_each(drop);
+        runtime.frame(0.3);
+        assert!(!has_notice(&runtime, "Second in playlist"));
+        click(&mut runtime, "preview-next");
+        assert!(has_notice(&runtime, "Second in playlist"));
+
+        click(&mut runtime, "audio-notice-dialog/header/close");
+        runtime.update(|app, _| app.audio.clear_preview());
+        runtime.frame(0.3);
+        click(&mut runtime, "t-tandas");
+        click(&mut runtime, "tandas-search");
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Text("Preview test tanda".into()),
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(0.3);
+        click(&mut runtime, "tanda-41/tanda-track-1/preview");
+        let _source = simulate_playback(&mut runtime, 1, None, "Second in playlist");
+        runtime.update(|app, _| crate::audio_ui::close_dialog(app));
+        runtime.frame(0.3);
+        assert!(!disabled(&runtime, "Previous track"));
+        assert!(disabled(&runtime, "Next track"));
+        click(&mut runtime, "preview-previous");
+        assert!(has_notice(&runtime, "First in playlist"));
     }
 
     #[test]

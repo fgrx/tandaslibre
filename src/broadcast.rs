@@ -690,10 +690,22 @@ impl Broadcast {
     }
 
     pub fn play_previous(&mut self, settings: &Settings, tx: &mut Tx) {
-        if let Some(id) = self.previous() {
-            self.playback.clear_playing();
-            self.start_track(settings, id, tx);
+        let Some(id) = self.previous() else {
+            return;
+        };
+        if let Err(error) = settings.db.execute(
+            "UPDATE playlist_tracks AS entry SET broadcast_played = 0
+             WHERE entry.playlist_id = (SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1)
+               AND entry.broadcast_played = 1
+               AND entry.position > (SELECT target.position FROM playlist_tracks AS target
+                                     WHERE target.rowid = ?1 AND target.playlist_id = entry.playlist_id)",
+            [id],
+        ) {
+            self.error = Some(error.to_string());
+            return;
         }
+        self.playback.clear_playing();
+        self.start_track(settings, id, tx);
     }
 
     pub fn is_paused(&self) -> bool {

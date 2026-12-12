@@ -8,13 +8,14 @@ use crate::{
     track_color::{self, TrackColor},
     ui::{self, App},
 };
-use rune::{col, row, text, Cx, El, FileDialogOptions, ScrollSpec, TextEdit, Tx};
+use rune::{col, row, text, Cx, El, FileDialogOptions, Icon, ScrollSpec, TextEdit, Tx};
 use crate::appearance::{contrasting_tint, Button, IconButton, Role};
 use rune_kit::{
     ButtonVariant, Dialog, Divider, IconButtonVariant, Kit, ScrollBar, ScrollBarStyle,
     SelectAppearance, Switch, TextArea, TextInput,
 };
 use rusqlite::{params, Connection, TransactionBehavior};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub(crate) mod bulk;
@@ -30,6 +31,14 @@ const DIALOG_WIDTH: f32 = 760.0;
 const FIELDS_HEIGHT: f32 = 500.0;
 const FIELDS_PADDING: f32 = 12.0;
 const WIDE_MENU_WIDTH: f32 = DIALOG_WIDTH - 2.0 * FIELDS_PADDING;
+const PREVIOUS_TRACK_ICON: Icon = Icon::svg(
+    "edit-previous-track",
+    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5m7-7-7 7 7 7"/></svg>"#,
+);
+const NEXT_TRACK_ICON: Icon = Icon::svg(
+    "edit-next-track",
+    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-7-7 7 7-7 7"/></svg>"#,
+);
 const RESTORATION_ICON: rune::Icon = rune::Icon::svg(
     "track-sound-restoration",
     r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3.3 18.2 11-11 3.5 3.5-11 11zM11.5 10l3.5 3.5M19 2v5m-2.5-2.5h5M7 3v4M5 5h4m10 11v4m-2-2h4"/></svg>"#,
@@ -45,6 +54,15 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
+    fn scroll_key(self) -> &'static str {
+        match self {
+            Self::Information => "music-track-form-scroll",
+            Self::Database => "music-track-database-scroll",
+            Self::Playback => "music-track-playback-scroll",
+            Self::Restoration => restore::SCROLL_KEY,
+        }
+    }
+
     fn label(self, lang: Language) -> &'static str {
         match self {
             Self::Information => lang.tr("Information", "Informations", "Información"),
@@ -254,6 +272,7 @@ fn read_names(db: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
 
 pub(crate) struct TrackForm {
     id: i64,
+    sequence: Option<TrackSequence>,
     file_path: Option<PathBuf>,
     replacement: Option<PathBuf>,
     title: TextEdit,
@@ -289,7 +308,47 @@ pub(crate) struct TrackForm {
 #[derive(Clone, Copy)]
 enum TrackExit {
     Close,
-    SaveSettings,
+    SaveSettings(Option<usize>),
+    RestorationSettings,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TrackList {
+    Playlist { playlist: i64, entry: i64 },
+    Tanda { tanda: i64, row: usize },
+    TandaDraft { row: usize },
+}
+
+struct TrackSequence {
+    tracks: Vec<i64>,
+    position: usize,
+}
+
+impl TrackSequence {
+    fn read(app: &App, id: i64, list: TrackList) -> Option<Self> {
+        let (catalog, _) = app.catalog.as_ref().ok()?;
+        let (tracks, row) = match list {
+            TrackList::Playlist { playlist, entry } => {
+                app.music.playlist_track_order(playlist, entry)?
+            }
+            TrackList::Tanda { tanda, row } => {
+                (crate::tandas::track_order(app, Some(tanda))?.to_vec(), row)
+            }
+            TrackList::TandaDraft { row } => (crate::tandas::track_order(app, None)?.to_vec(), row),
+        };
+        if tracks.get(row) != Some(&id) {
+            return None;
+        }
+        let editable: HashSet<_> = catalog
+            .music_tracks
+            .iter()
+            .filter(|track| track.is_local)
+            .map(|track| track.id)
+            .collect();
+        let position = tracks[..row].iter().filter(|id| editable.contains(id)).count();
+        let tracks: Vec<_> = tracks.into_iter().filter(|id| editable.contains(id)).collect();
+        (tracks.get(position) == Some(&id)).then_some(Self { tracks, position })
+    }
 }
 
 #[derive(PartialEq)]
@@ -326,8 +385,9 @@ impl TrackForm {
                 let color = TrackColor::from_id(
                     row.get::<_, Option<String>>(11)?.as_deref(),
                 );
-                let form = Self {
-                    id,
+                 let form = Self {
+                     id,
+                     sequence: None,
                     file_path: row.get::<_, Option<String>>(10)?
                         .filter(|path| !path.trim().is_empty())
                         .map(PathBuf::from),
@@ -549,6 +609,93 @@ pub(crate) fn voice_field(
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn saves_and_moves_through_playlist_occurrences_and_tanda_tracks() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("music.sqlite");
+        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        let (_, mut settings) = catalog::open(&path).unwrap();
+        settings.set_language(Language::French).unwrap();
+        settings.db.execute_batch(
+            "BEGIN;
+             UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = 0, date = '1945'
+             WHERE id IN (1, 2);
+             INSERT INTO playlists (id, name) VALUES (21, 'Navigation');
+             INSERT INTO playlist_tracks (playlist_id, position, track_id)
+             VALUES (21, 1, 1), (21, 2, 2), (21, 3, 1);
+             INSERT INTO tandas (id, title, primary_orchestra_id, musical_type_id)
+             VALUES (10, 'Navigation tanda', 1, 1);
+             INSERT INTO tanda_tracks (tanda_id, position, track_id)
+             VALUES (10, 1, 2), (10, 2, 3), (10, 3, 1);
+             COMMIT;",
+        ).unwrap();
+        let library = catalog::read(&settings.db).unwrap();
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || App::new(Ok((library, settings))))
+            .headless_runtime((640.0, 620.0), Env::default());
+        let click = |rt: &mut Runtime<App>, key| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing control: {key}"));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+        };
+        let track_id = |rt: &Runtime<App>| rt.state.music.track_form.as_ref().unwrap().id;
+        let previous = "music-track-previous";
+        let next = "music-track-next";
+
+        rt.frame(0.3);
+        click(&mut rt, "t-music");
+        click(&mut rt, "music-playlist-root-21/select-playlist");
+        click(&mut rt, "music-track-actions-0-trigger");
+        click(&mut rt, "music-menu-edit-track");
+        assert_eq!(track_id(&rt), 1);
+        let elements = rt.elements();
+        let rect = |key| {
+            elements.iter().find(|el| el.key.as_deref() == Some(key)).unwrap().rect
+        };
+        let [left, _, left_width, _] = rect(previous);
+        let [right, _, right_width, _] = rect(next);
+        let [cancel, _, _, _] = rect("music-track-cancel");
+        let [save, _, save_width, _] = rect("music-track-save");
+        assert!(left + left_width < cancel && save + save_width < right);
+        assert!((cancel + save + save_width - left - right - right_width).abs() < 1.0);
+        click(&mut rt, previous);
+        assert_eq!(track_id(&rt), 1);
+
+        rt.update(|app, _| {
+            let form = app.music.track_form.as_mut().unwrap();
+            form.title = TextEdit::new("Titre enregistré");
+            form.date = TextEdit::new("1945-02-30");
+        });
+        click(&mut rt, next);
+        assert_eq!(track_id(&rt), 1);
+        assert!(rt.state.music.track_form.as_ref().unwrap().error.is_some());
+        rt.update(|app, _| {
+            app.music.track_form.as_mut().unwrap().date = TextEdit::new("1945-02");
+        });
+        click(&mut rt, next);
+        assert_eq!(track_id(&rt), 2);
+        click(&mut rt, next);
+        assert_eq!(track_id(&rt), 1);
+        assert_eq!(rt.state.music.track_form.as_ref().unwrap().title.text, "Titre enregistré");
+        click(&mut rt, next);
+        assert_eq!(track_id(&rt), 1);
+        click(&mut rt, previous);
+        assert_eq!(track_id(&rt), 2);
+        click(&mut rt, "music-track-cancel");
+        assert!(rt.state.music.track_form.is_none());
+
+        click(&mut rt, "t-tandas");
+        click(&mut rt, "tanda-track-actions-10-0-trigger");
+        click(&mut rt, "music-menu-edit-track");
+        assert_eq!(track_id(&rt), 2);
+        click(&mut rt, next);
+        assert_eq!(track_id(&rt), 1);
+        click(&mut rt, "music-track-save");
+        assert!(rt.state.music.track_form.is_none());
+    }
 
     #[test]
     fn saves_instrumental_and_uncredited_vocal_tracks_from_the_form() {
@@ -874,28 +1021,48 @@ pub(crate) fn settings_label(lang: Language) -> &'static str {
     lang.tr("Track settings", "Réglages de la piste", "Ajustes de la pista")
 }
 
-fn close(app: &mut App) {
+pub(crate) fn close(app: &mut App) {
     app.open_select = None;
-    app.music.track_form = None;
+    if let (Some(form), Ok((_, settings))) = (app.music.track_form.take(), &app.catalog) {
+        app.audio.set_preview_track_draft(settings, form.id, None, None);
+    }
+}
+
+pub(crate) fn update_preview_audio(app: &mut App) {
+    if let (Some(form), Ok((_, settings))) = (&app.music.track_form, &app.catalog) {
+        app.audio.set_preview_track_draft(
+            settings,
+            form.id,
+            form.playback.changed_eq_gains(),
+            form.playback.changed_speed(),
+        );
+    }
 }
 
 impl TrackExit {
-    fn request(self, app: &mut App) {
+    fn request(self, app: &mut App) -> Option<SettingsTab> {
         if let Some(form) = &mut app.music.track_form {
             if form.restoration.has_unsaved_versions() {
                 app.open_select = None;
                 form.pending_exit = Some(self);
-                return;
+                return None;
             }
         }
-        self.finish(app);
+        self.finish(app)
     }
 
-    fn finish(self, app: &mut App) {
+    fn finish(self, app: &mut App) -> Option<SettingsTab> {
         dismiss_exit_confirmation(app);
         match self {
-            Self::Close => close(app),
-            Self::SaveSettings => save(app),
+            Self::Close => {
+                close(app);
+                None
+            }
+            Self::SaveSettings(next) => save(app, next),
+            Self::RestorationSettings => {
+                restore::back_to_settings(app.music.track_form.as_mut()?);
+                Some(SettingsTab::Restoration)
+            }
         }
     }
 }
@@ -912,12 +1079,23 @@ pub(crate) fn open_restoration(app: &mut App,id:i64) {
 }
 
 pub(crate) fn open(app: &mut App, id: i64) {
+    open_form(app, id, None, SettingsTab::Information);
+}
+
+pub(crate) fn open_from_list(app: &mut App, id: i64, list: TrackList) {
+    let sequence = TrackSequence::read(app, id, list);
+    open_form(app, id, sequence, SettingsTab::Information);
+}
+
+fn open_form(app: &mut App, id: i64, sequence: Option<TrackSequence>, tab: SettingsTab) {
     let Ok((_, settings)) = &app.catalog else {
         return;
     };
     match TrackForm::read(settings, id) {
-        Ok(form) => {
-            app.open_select = None;
+        Ok(mut form) => {
+            close(app);
+            form.sequence = sequence;
+            form.tab = tab;
             app.music.track_form = Some(form);
         }
         Err(error) => app.error = Some((settings_label(app.language()), error.to_string())),
@@ -1104,11 +1282,11 @@ fn pick_audio_file(app: &mut App, tx: &mut Tx) {
     );
 }
 
-fn save(app: &mut App) {
+fn save(app: &mut App, next: Option<usize>) -> Option<SettingsTab> {
     let lang = app.language();
     let (Some(form), Ok((catalog, settings))) = (&mut app.music.track_form, &mut app.catalog)
     else {
-        return;
+        return None;
     };
     let mut error_tab = SettingsTab::Information;
     let result = (|| {
@@ -1208,6 +1386,13 @@ fn save(app: &mut App) {
             } else {
                 app.audio.broadcast.refresh(settings);
             }
+            let tab = form.tab;
+            let destination = next.and_then(|position| {
+                let mut sequence = form.sequence.take()?;
+                let id = *sequence.tracks.get(position)?;
+                sequence.position = position;
+                Some((id, sequence))
+            });
             close(app);
             if file_changed || form_version_changed {
                 app.tracks_updated();
@@ -1215,6 +1400,10 @@ fn save(app: &mut App) {
                 app.music.invalidate_track_scope();
             }
             app.notify_tracks_saved(1);
+            if let Some((id, sequence)) = destination {
+                open_form(app, id, Some(sequence), tab);
+                return app.music.track_form.as_ref().map(|form| form.tab);
+            }
         }
         Err(error) => {
             form.tab = error_tab;
@@ -1222,6 +1411,7 @@ fn save(app: &mut App) {
             app.open_select = None;
         }
     }
+    None
 }
 
 pub(crate) fn dialog(
@@ -1234,24 +1424,24 @@ pub(crate) fn dialog(
     let lang = app.language();
     let compact = cx.layout_size("app-page").is_some_and(|[width, _]| width < 560.0);
     let mut select_layers = Vec::new();
-    let (scroll_key, fields) = match form.tab {
-        SettingsTab::Restoration => (restore::SCROLL_KEY, restore::fields(app, form, cx)),
-        SettingsTab::Information => ("music-track-form-scroll", information_fields(app, form, &mut select_layers)),
-        SettingsTab::Database => ("music-track-database-scroll", database::fields(app, form)),
+    let fields = match form.tab {
+        SettingsTab::Restoration => restore::fields(app, form, cx),
+        SettingsTab::Information => information_fields(app, form, &mut select_layers),
+        SettingsTab::Database => database::fields(app, form),
         SettingsTab::Playback => {
             let bpm = if optional(&form.bpm) == form.original_bpm.map(ui::format_bpm).as_deref() {
                 form.original_bpm
             } else {
                 parse_bpm(&form.bpm, lang).ok().flatten()
             };
-            ("music-track-playback-scroll", track_audio_ui::track_fields(
+            track_audio_ui::track_fields(
                 app, &form.playback, optional(&form.title), bpm, restore::version_field(app,form),
                 eq_diagnostic::controls(app, form), compact,
-            ))
+            )
         }
     };
     let viewport = col()
-        .key(scroll_key)
+        .key(form.tab.scroll_key())
         .role("tabpanel")
         .label(form.tab.label(lang))
         .w_full()
@@ -1267,7 +1457,9 @@ pub(crate) fn dialog(
         .width(DIALOG_WIDTH)
         .fit()
         .close_label(lang.close())
-        .on_close(|app| TrackExit::Close.request(app))
+        .on_close(|app| {
+            TrackExit::Close.request(app);
+        })
         .child(settings_tabs(app, form.tab, true, compact, |app, tab| {
             if let Some(form) = &mut app.music.track_form {
                 if form.tab != tab {
@@ -1287,28 +1479,90 @@ pub(crate) fn dialog(
                 .padding(FIELDS_PADDING)
                 .gap(8.0)
                 .children(form.error.as_ref().map(|error| ui::copy(error, kit).wrap()))
-                .child(
-                    row().justify_end().gap(8.0)
-                        .child(
-                            ui::action(lang.cancel())
-                                .on_press(|app| TrackExit::Close.request(app))
-                                .build(kit)
-                                .key("music-track-cancel"),
-                        )
-                        .child(
-                            ui::action(lang.tr("Save", "Enregistrer", "Guardar"))
-                                .variant(ButtonVariant::Submit)
-                                .on_press(|app| TrackExit::SaveSettings.request(app))
-                                .build(kit)
-                                .key("music-track-save"),
-                        ),
-                ),
+                .child(footer(form.sequence.as_ref(), kit, lang)),
         )
         .build(kit, layers);
     layers.extend(select_layers);
     if let Some(exit) = form.pending_exit {
         exit_confirmation(kit, lang, exit, layers);
     }
+}
+
+fn footer(sequence: Option<&TrackSequence>, kit: &Kit, lang: Language) -> El {
+    let actions = row()
+        .justify_center()
+        .flex_wrap()
+        .gap(8.0)
+        .child(
+            ui::action(lang.cancel())
+                .on_press(|app| {
+                    TrackExit::Close.request(app);
+                })
+                .build(kit)
+                .key("music-track-cancel"),
+        )
+        .child(
+            ui::action(lang.tr("Save", "Enregistrer", "Guardar"))
+                .variant(ButtonVariant::Submit)
+                .on_press(|app| {
+                    TrackExit::SaveSettings(None).request(app);
+                })
+                .build(kit)
+                .key("music-track-save"),
+        );
+    let Some(sequence) = sequence else {
+        return row().w_full().justify_end().child(actions);
+    };
+    let previous = sequence.position.checked_sub(1);
+    let next = sequence.position + 1;
+    row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .gap(8.0)
+        .child(navigation_button(
+            kit,
+            &PREVIOUS_TRACK_ICON,
+            "music-track-previous",
+            lang.tr(
+                "Save and go to previous track",
+                "Enregistrer et passer à la piste précédente",
+                "Guardar e ir al tema anterior",
+            ),
+            previous,
+        ))
+        .child(actions.shrink().min_w(0.0))
+        .child(navigation_button(
+            kit,
+            &NEXT_TRACK_ICON,
+            "music-track-next",
+            lang.tr(
+                "Save and go to next track",
+                "Enregistrer et passer à la piste suivante",
+                "Guardar e ir al tema siguiente",
+            ),
+            (next < sequence.tracks.len()).then_some(next),
+        ))
+}
+
+fn navigation_button(
+    kit: &Kit,
+    icon: &'static Icon,
+    key: &'static str,
+    label: &str,
+    position: Option<usize>,
+) -> El {
+    IconButton::new(icon)
+        .label(label)
+        .help(label)
+        .disabled(position.is_none())
+        .on_press_tx(move |app, tx| {
+            if let Some(tab) = TrackExit::SaveSettings(position).request(app) {
+                tx.scroll_to_instant(tab.scroll_key(), 0.0, 0.0);
+            }
+        })
+        .build(kit)
+        .key(key)
 }
 
 fn exit_confirmation(kit: &Kit, lang: Language, exit: TrackExit, layers: &mut Vec<El>) {
@@ -1318,10 +1572,15 @@ fn exit_confirmation(kit: &Kit, lang: Language, exit: TrackExit, layers: &mut Ve
             "Fermer sans enregistrer",
             "Cerrar sin guardar",
         ),
-        TrackExit::SaveSettings => lang.tr(
+        TrackExit::SaveSettings(_) => lang.tr(
             "Save settings only",
             "Enregistrer uniquement les réglages",
             "Guardar solo los ajustes",
+        ),
+        TrackExit::RestorationSettings => lang.tr(
+            "Go back without saving",
+            "Revenir sans enregistrer",
+            "Volver sin guardar",
         ),
     };
     Dialog::new(
@@ -1341,14 +1600,17 @@ fn exit_confirmation(kit: &Kit, lang: Language, exit: TrackExit, layers: &mut Ve
         col()
             .padding(FIELDS_PADDING)
             .gap(12.)
-            .child(ui::copy(
-                lang.tr(
-                    "The restored versions will be lost if you close the track settings without saving one.",
-                    "Les versions restaurées seront perdues si vous fermez les réglages de la piste sans en enregistrer une.",
-                    "Las versiones restauradas se perderán si cierras los ajustes del tema sin guardar una.",
-                ),
-                kit,
-            ))
+            .child(
+                ui::copy(
+                    lang.tr(
+                        "The unsaved restored versions will be lost if you continue.",
+                        "Les versions restaurées non enregistrées seront perdues si vous continuez.",
+                        "Si continúas, se perderán las versiones restauradas que no hayas guardado.",
+                    ),
+                    kit,
+                )
+                .wrap(),
+            )
             .child(
                 row()
                     .justify_end()
@@ -1364,7 +1626,11 @@ fn exit_confirmation(kit: &Kit, lang: Language, exit: TrackExit, layers: &mut Ve
                     .child(
                         ui::action(confirm)
                             .variant(ButtonVariant::Danger)
-                            .on_press(move |app| exit.finish(app))
+                             .on_press_tx(move |app, tx| {
+                                 if let Some(tab) = exit.finish(app) {
+                                     tx.scroll_to_instant(tab.scroll_key(), 0.0, 0.0);
+                                 }
+                             })
                             .build(kit)
                             .key("restoration-confirm-close"),
                     ),

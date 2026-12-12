@@ -28,6 +28,7 @@ mod track_audio_ui;
 mod track_color;
 mod track_edit;
 mod track_import;
+mod traktor;
 mod ui;
 
 const APP_NAME: &str = "Tandas Libre";

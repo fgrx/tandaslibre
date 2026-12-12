@@ -316,7 +316,8 @@ pub(super) fn view(app: &App, form: &TandaForm) -> El {
             let year = track
                 .year
                 .map_or_else(|| "—".into(), |year| year.to_string());
-            let details = format!("{} · {} · {year}", track.track_type, track.primary);
+            let singers = track.singer_credit(lang);
+            let details = format!("{} · {} · {singers} · {year}", track.track_type, track.primary);
             row()
                 .key(format!("tanda-inspiration-discovery-{}", track.id))
                 .role("group")

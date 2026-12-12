@@ -93,6 +93,15 @@ impl Tanda {
     }
 }
 
+pub(crate) fn track_order(app: &App, tanda: Option<i64>) -> Option<&[i64]> {
+    match tanda {
+        Some(id) => app.music.tandas.iter()
+            .find(|tanda| tanda.id == id)
+            .map(|tanda| tanda.tracks.as_slice()),
+        None => app.music.tanda_form.as_ref().map(|form| form.tracks.as_slice()),
+    }
+}
+
 #[derive(Default)]
 enum OrchestraFilter {
     Instrumental,
@@ -817,7 +826,7 @@ fn submit_add_track(app: &mut App) {
                 (SELECT COALESCE(MAX(position), 0) + 1 FROM tanda_tracks WHERE tanda_id = ?1),
                 id
          FROM tracks
-         WHERE id = ?2 AND is_user_track = 1 AND is_local = 1 AND is_cortina = 0
+         WHERE id = ?2 AND is_user_track = 1 AND is_local = 1
            AND NOT EXISTS (SELECT 1 FROM tanda_tracks WHERE tanda_id = ?1 AND track_id = ?2)",
         params![tanda, track],
     );
@@ -831,9 +840,9 @@ fn submit_add_track(app: &mut App) {
                 return;
             }
             app.language().tr(
-                "The track is no longer available in Tangos.",
-                "Le morceau n’est plus disponible dans Tangos.",
-                "El tema ya no está disponible en Tangos.",
+                "The track is no longer available in the local library.",
+                "Le morceau n’est plus disponible dans la bibliothèque locale.",
+                "El tema ya no está disponible en la biblioteca local.",
             ).to_owned()
         }
         Ok(_) => {
@@ -2254,15 +2263,18 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
                         format!("tanda-draft-details-{index}"),
                         id,
                     ))
-                    .children(crate::track_audio_ui::track_button(
+                    .children(crate::track_audio_ui::track_button_in_list(
                         app, id, "track-audio-settings-button", ControlSize::Regular,
+                        Some(track_edit::TrackList::TandaDraft { row: index }),
                     ))
                     .child(track_preview_button(
                         app,
                         &app.kit,
                         id,
                         track,
-                        form.original.as_ref().map(|tanda| tanda.id),
+                        Some(PreviewList::Draft(
+                            form.original.as_ref().map(|tanda| tanda.id),
+                        )),
                         ControlSize::Regular,
                     ))
                     .child(
@@ -2709,12 +2721,18 @@ fn track_title(track: Option<&Track>, lang: Language) -> &str {
         .unwrap_or_else(|| untitled(lang))
 }
 
+#[derive(Clone, Copy)]
+enum PreviewList {
+    Saved(i64),
+    Draft(Option<i64>),
+}
+
 fn track_preview_button(
     app: &App,
     kit: &rune_kit::Kit,
     id: i64,
     track: Option<&Track>,
-    tanda: Option<i64>,
+    list: Option<PreviewList>,
     size: ControlSize,
 ) -> El {
     let lang = app.language();
@@ -2724,7 +2742,11 @@ fn track_preview_button(
         playlist_entry: None,
         as_cortina: false,
     };
-    let source = tanda.map_or(PreviewSource::Track(preview), |tanda| {
+    let source = list.map_or(PreviewSource::Track(preview), |list| {
+        let tanda = match list {
+            PreviewList::Saved(id) => Some(id),
+            PreviewList::Draft(original) => original,
+        };
         PreviewSource::TandaTrack(tanda, preview)
     });
     let (glyph, label, _) = app.audio.preview_action(source, lang, label, label);
@@ -2737,8 +2759,19 @@ fn track_preview_button(
         .on_press(move |app: &mut App| {
             if let Ok((catalog, settings)) = &app.catalog {
                 if let Some(track) = catalog.find_track(id) {
-                    if let Some(tanda) = tanda {
-                        app.audio.preview_tanda_track(settings, catalog, track, tanda);
+                    if let Some(list) = list {
+                        let tanda = match list {
+                            PreviewList::Saved(id) => Some(id),
+                            PreviewList::Draft(_) => None,
+                        };
+                        let tracks = track_order(app, tanda)
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|&id| PreviewTrack { id, ..preview })
+                            .collect::<Vec<_>>();
+                        app.audio.preview_list_track(
+                            settings, catalog, track, preview, source, tracks,
+                        );
                     } else {
                         app.audio.search(settings, catalog, track, PlaybackMode::Preview, None);
                     }
@@ -3637,20 +3670,24 @@ fn card_tracks(
                 .fill(color.unwrap_or(Color::TRANSPARENT))
                 .opacity(if is_source { 0.55 } else { 1.0 })
                 .child(description)
-                .children(crate::track_audio_ui::track_button(
+                .children(crate::track_audio_ui::track_button_in_list(
                     app,
                     track_id,
                     "track-audio-settings-button",
                     ControlSize::Small,
+                    Some(track_edit::TrackList::Tanda { tanda: id, row: index }),
                 ))
                 .child(track_preview_button(
                     app,
                     kit,
                     track_id,
                     track,
-                    Some(id),
+                    Some(PreviewList::Saved(id)),
                     ControlSize::Small,
                 ))
+                .children(track.filter(|track| track.is_local).map(|_| {
+                    music_ui::tanda_track_actions(app, kit, id, index, track_id)
+                }))
                 .child(
                     IconButton::new(kit.glyph.close)
                         .control_size(ControlSize::Small)
@@ -4025,7 +4062,7 @@ mod tests {
     }
 
     #[test]
-    fn creates_and_appends_tandas_from_the_tango_track_menu() {
+    fn creates_and_appends_tandas_from_track_menus() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
         std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
@@ -4064,8 +4101,11 @@ mod tests {
         click(&mut runtime, "t-cortinas");
         click(&mut runtime, actions);
         assert!(runtime.find("music-menu-create-tanda").is_none());
-        assert!(runtime.find("music-menu-add-tanda").is_none());
-        type_key(&mut runtime, Key::Escape);
+        click(&mut runtime, "music-menu-add-tanda");
+        click(&mut runtime, "tanda-add-choice-10");
+        click(&mut runtime, "tanda-add-submit");
+        assert_eq!(read(db, Some(10)).unwrap()[0].tracks, [3, 176, 2]);
+
         click(&mut runtime, "t-music");
         click(&mut runtime, "music-search");
         type_key(&mut runtime, Key::Text("Morceau à classer".into()));
@@ -4109,9 +4149,9 @@ mod tests {
         type_key(&mut runtime, Key::Text("bal de minuit".into()));
         assert!(runtime.find(&format!("tanda-add-choice-{}", created.id)).is_none());
         click(&mut runtime, "tanda-add-choice-10");
-        assert_eq!(read(db, Some(10)).unwrap()[0].tracks, [3, 176]);
+        assert_eq!(read(db, Some(10)).unwrap()[0].tracks, [3, 176, 2]);
         click(&mut runtime, "tanda-add-submit");
-        assert_eq!(read(db, Some(10)).unwrap()[0].tracks, [3, 176, 1]);
+        assert_eq!(read(db, Some(10)).unwrap()[0].tracks, [3, 176, 2, 1]);
         assert!(runtime.state.music.add_to_tanda.is_none());
 
         click(&mut runtime, actions);
@@ -4121,6 +4161,19 @@ mod tests {
         assert_eq!(choice.label.as_deref(), Some("Tango - Soirée instrumentale - José BASSO · Déjà ajouté"));
         click(&mut runtime, "tanda-add-choice-10");
         assert!(runtime.state.music.add_to_tanda.as_ref().unwrap().selected.is_none());
+        type_key(&mut runtime, Key::Escape);
+
+        click(&mut runtime, "t-tandas");
+        click(&mut runtime, "tandas-search");
+        type_key(&mut runtime, Key::Text("Soirée instrumentale".into()));
+        click(&mut runtime, "tanda-track-actions-10-2-trigger");
+        click(&mut runtime, "music-menu-add-tanda");
+        click(&mut runtime, "tanda-add-choice-10");
+        assert!(runtime.state.music.add_to_tanda.as_ref().unwrap().selected.is_none());
+        click(&mut runtime, &format!("tanda-add-choice-{}", created.id));
+        click(&mut runtime, "tanda-add-submit");
+        assert_eq!(read(db, Some(created.id)).unwrap()[0].tracks, [1, 2]);
+        assert_eq!(read(db, Some(10)).unwrap()[0].tracks, [3, 176, 2, 1]);
     }
 
     #[test]

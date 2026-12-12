@@ -2090,6 +2090,51 @@ mod tests {
     }
 
     #[test]
+    fn broadcast_previous_requeues_played_tracks_after_the_restarted_track() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("broadcast.sqlite");
+        fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        let audio_file = directory.path().join("track.wav");
+        fs::write(&audio_file, include_bytes!("test_audio/tone.wav")).unwrap();
+        let mut app = App::new(catalog::open(&path));
+        let (_, settings) = app.catalog.as_ref().unwrap();
+        let queue = &mut app.audio.broadcast;
+        queue.trim_silence = true;
+        for track in [1, 2, 1, 2, 1] {
+            queue.add(settings, track, &audio_file).unwrap();
+        }
+        let ids: Vec<_> = queue.entries.iter().map(|entry| entry.id).collect();
+        for &id in &ids[..4] {
+            settings
+                .db
+                .execute(
+                    "UPDATE playlist_tracks SET broadcast_played = 1 WHERE rowid = ?1",
+                    [id],
+                )
+                .unwrap();
+        }
+        queue.refresh(settings);
+        queue.transport = Transport::Preparing(ids[4]);
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || app)
+            .headless_runtime((960.0, 900.0), Env::default());
+
+        runtime.update(|app, tx| {
+            let (_, settings) = app.catalog.as_ref().unwrap();
+            let queue = &mut app.audio.broadcast;
+            queue.play_previous(settings, tx);
+            assert_eq!(queue.current(), Some(ids[3]));
+            queue.play_previous(settings, tx);
+            assert_eq!(queue.current(), Some(ids[2]));
+            assert_eq!(queue.next().unwrap().id, ids[3]);
+            let expected = [true, true, true, false, false];
+            assert!(queue.entries.iter().map(|entry| entry.played).eq(expected));
+            let saved = crate::broadcast::read_entries(&settings.db).unwrap();
+            assert!(saved.iter().map(|entry| entry.played).eq(expected));
+        });
+    }
+
+    #[test]
     fn past_sets_match_numbered_titles_with_typos_and_version_suffixes() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("milonga.m3u8");

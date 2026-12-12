@@ -459,18 +459,34 @@ pub(super) fn fields(app: &App, form: &TrackForm, cx: &rune::Cx<App>) -> El {
     };
 
     fields = fields
+        .child(
+            ui::copy(
+                lang.tr(
+                    "Save a restored version before going back to settings or leaving this window, or you’ll lose the restoration.",
+                    "Enregistrez une version restaurée avant de revenir aux réglages ou de quitter cette fenêtre, sinon vous perdrez la restauration.",
+                    "Guarda una versión restaurada antes de volver a los ajustes o salir de esta ventana. Si no, perderás la restauración.",
+                ),
+                kit,
+            )
+            .wrap()
+            .key("restoration-unsaved-warning"),
+        )
         .child(player::view(app, state, cx))
-        .child(row().child(step_button(
-            kit,
-            lang.tr(
-                "Back to settings",
-                "Retour aux réglages",
-                "Volver a los ajustes",
+        .child(
+            row().child(
+                ui::action(lang.tr(
+                    "Back to settings",
+                    "Retour aux réglages",
+                    "Volver a los ajustes",
+                ))
+                .variant(ButtonVariant::Outline)
+                .on_press(|app| {
+                    TrackExit::RestorationSettings.request(app);
+                })
+                .build(kit)
+                .key("restoration-back"),
             ),
-            Step::Settings,
-            ButtonVariant::Outline,
-            "restoration-back",
-        )));
+        );
     let version = &render.versions[state.selected];
     if version.master.is_none() {
         return fields.into();
@@ -577,17 +593,22 @@ fn step_button(
         .variant(variant)
         .on_press_tx(move |app: &mut App, tx| {
             if let Some(form) = &mut app.music.track_form {
-                let state = &mut form.restoration;
-                state.player.stop();
-                state.render = None;
-                state.confirm = false;
-                state.step = step;
+                form.restoration.step = step;
                 form.error = None;
                 tx.scroll_to_instant(SCROLL_KEY, 0., 0.);
             }
         })
         .build(kit)
         .key(key)
+}
+
+pub(super) fn back_to_settings(form: &mut TrackForm) {
+    let state = &mut form.restoration;
+    state.player.stop();
+    state.render = None;
+    state.confirm = false;
+    state.step = Step::Settings;
+    form.error = None;
 }
 
 fn pick_destination(app: &mut App, tx: &mut Tx, extension: &'static str) {
@@ -955,6 +976,7 @@ mod tests {
             e.text.as_deref() == Some(Step::Versions.title(runtime.state.language()))
                 && e.visible[3] > 0.
         }));
+        assert!(runtime.find("restoration-unsaved-warning").is_some());
         let ([viewport_x, _, viewport_width, _], _) =
             runtime.presented("music-restoration-scroll").unwrap();
         let ([wave_x, _, wave_width, _], _) = runtime.presented("restoration-waveform").unwrap();
@@ -977,6 +999,20 @@ mod tests {
         click(&mut runtime, "music-track-save");
         assert!(runtime.find("restoration-confirm-exit-dialog").is_some());
         click(&mut runtime, "restoration-keep-editing");
+        let (x, y) = runtime.find(SCROLL_KEY).unwrap();
+        runtime.wheel(x, y, -2000.);
+        runtime.frame(0.3);
+        click(&mut runtime, "restoration-back");
+        assert!(runtime.find("restoration-confirm-exit-dialog").is_some());
+        click(&mut runtime, "restoration-keep-editing");
+        assert!(runtime
+            .state
+            .music
+            .track_form
+            .as_ref()
+            .unwrap()
+            .restoration
+            .has_unsaved_versions());
 
         let app = &mut runtime.state;
         publish(app, Some(source.clone()));
@@ -1040,8 +1076,16 @@ mod tests {
             app.music.track_form.as_mut().unwrap().tab = SettingsTab::Restoration;
             prepare(app);
         });
-        click(&mut runtime, "music-track-cancel");
+        let (x, y) = runtime.find(SCROLL_KEY).unwrap();
+        runtime.wheel(x, y, -2000.);
+        runtime.frame(0.3);
+        click(&mut runtime, "restoration-back");
         click(&mut runtime, "restoration-confirm-close");
+        let state = &runtime.state.music.track_form.as_ref().unwrap().restoration;
+        assert_eq!(state.current_step(), Step::Settings);
+        assert!(!state.has_unsaved_versions());
+        assert!(runtime.find("restoration-unsaved-warning").is_none());
+        click(&mut runtime, "music-track-cancel");
         assert!(runtime.state.music.track_form.is_none());
     }
 }

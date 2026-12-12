@@ -806,6 +806,7 @@ impl App {
         self.credits = false;
         self.error = None;
         self.open_select = None;
+        crate::track_edit::close(self);
         self.music.close_dialog();
         self.audio.broadcast.pending_removal = None;
         self.audio.broadcast.history.preview_path = None;
@@ -1004,6 +1005,9 @@ impl App {
 
     pub(crate) fn select_tab(&mut self, tab: Tab) {
         if self.active_tab != tab {
+            if self.music.track_form.is_some() {
+                crate::track_edit::close(self);
+            }
             self.music.close_dialog();
             self.audio.broadcast.pending_removal = None;
             self.audio.broadcast.history.preview_path = None;
@@ -2537,7 +2541,23 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
                     db.tracks.get(index)
                 };
                 if let Some(track) = track {
-                    s.audio.search(settings, db, track, mode, playlist_entry);
+                    if let (PlaybackMode::Preview, Some((playlist, _))) = (mode, playlist_entry) {
+                        let preview = PreviewTrack {
+                            id: track.id,
+                            playlist_entry,
+                            as_cortina: false,
+                        };
+                        s.audio.preview_list_track(
+                            settings,
+                            db,
+                            track,
+                            preview,
+                            PreviewSource::Track(preview),
+                            s.music.playlist_preview_tracks(playlist),
+                        );
+                    } else {
+                        s.audio.search(settings, db, track, mode, playlist_entry);
+                    }
                 }
             }
         }
@@ -2629,11 +2649,14 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
             music_ui::track_details_button(app, kit, anchor, id)
         }))
         .children(if music {
-            crate::track_audio_ui::track_button(
+            crate::track_audio_ui::track_button_in_list(
                 app,
                 id,
                 "track-audio-settings-button",
                 ControlSize::Large,
+                playlist_entry.map(|(playlist, entry)| {
+                    crate::track_edit::TrackList::Playlist { playlist, entry }
+                }),
             )
         } else {
             None

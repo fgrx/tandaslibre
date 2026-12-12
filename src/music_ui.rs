@@ -14,6 +14,7 @@ use crate::{
     },
     tandas::{self, Tanda, TandaFilters, TandaForm},
     track_edit::{self, TrackForm},
+    traktor,
     ui::{self, App, Filters, TrackFilters, SPOTIFY_ICON, YOUTUBE_ICON},
 };
 use rune::{
@@ -30,7 +31,7 @@ use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{mpsc, Arc},
     thread,
     time::Duration,
 };
@@ -522,6 +523,7 @@ impl MusicResult {
 enum TrackMenu {
     Catalog(usize),
     Music { index: usize, row: usize },
+    Tanda { tanda: i64, row: usize, track: i64 },
     Broadcast(i64),
     Preview,
 }
@@ -584,6 +586,7 @@ enum ImportDialog {
 enum PlaylistSource {
     Mixxx(mixxx::Source),
     VirtualDj(Vec<playlist_import::VirtualDjPlaylist>),
+    Traktor(Arc<traktor::Source>),
     #[cfg(target_os = "macos")]
     AppleMusic(Vec<apple_music::Playlist>),
 }
@@ -597,6 +600,12 @@ impl PlaylistSource {
                 .map(|playlist| (playlist.id.to_string(), playlist.name.as_str()))
                 .collect(),
             Self::VirtualDj(playlists) => playlists
+                .iter()
+                .enumerate()
+                .map(|(index, playlist)| (index.to_string(), playlist.label.as_str()))
+                .collect(),
+            Self::Traktor(source) => source
+                .playlists
                 .iter()
                 .enumerate()
                 .map(|(index, playlist)| (index.to_string(), playlist.label.as_str()))
@@ -615,6 +624,7 @@ enum ImportOrigin {
     Files,
     Mixxx,
     VirtualDj,
+    Traktor,
     #[cfg(target_os = "macos")]
     AppleMusic,
 }
@@ -774,6 +784,33 @@ impl MusicUi {
 
     pub(crate) fn playlist_entry(&self, row: usize) -> Option<(i64, i64)> {
         Some((self.active?, self.results.get(row)?.entry?.id))
+    }
+
+    pub(crate) fn playlist_preview_tracks(
+        &self,
+        playlist: i64,
+    ) -> impl Iterator<Item = PreviewTrack> + '_ {
+        self.scope
+            .as_deref()
+            .filter(|_| self.active == Some(playlist))
+            .into_iter()
+            .flatten()
+            .filter_map(|result| result.entry)
+            .map(move |entry| PreviewTrack {
+                id: entry.track,
+                playlist_entry: Some((playlist, entry.id)),
+                as_cortina: false,
+            })
+    }
+
+    pub(crate) fn playlist_track_order(&self, playlist: i64, entry: i64) -> Option<(Vec<i64>, usize)> {
+        if self.active != Some(playlist) {
+            return None;
+        }
+        let row = self.results.iter().position(|result| {
+            result.entry.is_some_and(|item| item.id == entry)
+        })?;
+        Some((self.results.iter().map(|result| result.track).collect(), row))
     }
 
     pub fn rating_changed(&mut self) {
@@ -1476,6 +1513,46 @@ fn pick_virtual_dj_folder(app: &mut App, tx: &mut Tx) {
     );
 }
 
+fn pick_traktor_file(app: &mut App, tx: &mut Tx) {
+    let lang = app.language();
+    let cortinas_only = app.active_tab == Tab::Cortinas;
+    app.music.import_dialog = None;
+    tx.open_file(
+        FileDialogOptions {
+            title: lang
+                .tr(
+                    "Choose a Traktor playlist export or collection.nml",
+                    "Choisir un export de playlist Traktor ou le fichier collection.nml",
+                    "Elegir una lista exportada de Traktor o el archivo collection.nml",
+                )
+                .into(),
+            ..Default::default()
+        }
+        .filter("Traktor NML", &["nml"]),
+        move |app: &mut App, result, _| match result {
+            Ok(Some(path)) => start_import_job(
+                app,
+                cortinas_only,
+                ImportOrigin::Traktor,
+                lang.tr(
+                    "Reading Traktor playlists",
+                    "Lecture des playlists Traktor",
+                    "Leyendo las listas de Traktor",
+                ),
+                move || {
+                    let source = traktor::Source::open(&path, lang)
+                        .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+                    Ok(ImportResult::Playlists(PlaylistSource::Traktor(Arc::new(
+                        source,
+                    ))))
+                },
+            ),
+            Ok(None) => app.music.import_dialog = Some(ImportDialog::Source),
+            Err(error) => import_error(app, error, ImportOrigin::Traktor),
+        },
+    );
+}
+
 fn import_selected_playlists(app: &mut App) {
     let Some(ImportDialog::Playlists {
         source,
@@ -1512,6 +1589,15 @@ fn import_selected_playlists(app: &mut App) {
                     .into_iter()
                     .map(|playlist| playlist.read(lang))
                     .collect()
+            });
+        }
+        PlaylistSource::Traktor(source) => {
+            let indices: Vec<_> = (0..source.playlists.len())
+                .filter(|index| selected.contains(&index.to_string()))
+                .collect();
+            let source = Arc::clone(source);
+            prepare_import(app, cortinas_only, ImportOrigin::Traktor, move || {
+                Ok(source.read(&indices))
             });
         }
         #[cfg(target_os = "macos")]
@@ -1715,6 +1801,11 @@ fn import_error(app: &mut App, error: impl std::fmt::Display, origin: ImportOrig
             "Could not import from VirtualDJ",
             "Impossible d’importer depuis VirtualDJ",
             "No se pudo importar desde VirtualDJ",
+        ),
+        ImportOrigin::Traktor => lang.tr(
+            "Could not import from Traktor",
+            "Impossible d’importer depuis Traktor",
+            "No se pudo importar desde Traktor",
         ),
         ImportOrigin::Files => lang.tr(
             "Could not import the playlist",
@@ -2418,17 +2509,7 @@ fn preview_playlist(app: &mut App) {
     else {
         return;
     };
-    let tracks = app
-        .music
-        .scope
-        .iter()
-        .flatten()
-        .filter_map(|result| result.entry)
-        .map(|entry| PreviewTrack {
-            id: entry.track,
-            playlist_entry: Some((playlist.id, entry.id)),
-            as_cortina: false,
-        });
+    let tracks = app.music.playlist_preview_tracks(playlist.id);
     app.audio.preview_sequence(PreviewSource::Playlist(playlist.id), catalog, settings, tracks);
 }
 
@@ -3235,6 +3316,7 @@ impl TrackMenu {
         match self {
             Self::Catalog(index) => format!("catalog-track-actions-{index}"),
             Self::Music { row, .. } => format!("music-track-actions-{row}"),
+            Self::Tanda { tanda, row, .. } => format!("tanda-track-actions-{tanda}-{row}"),
             Self::Broadcast(id) => format!("broadcast-track-actions-{id}"),
             Self::Preview => "preview-track-actions".into(),
         }
@@ -3263,6 +3345,7 @@ impl TrackMenu {
         match self {
             Self::Catalog(index) => db.tracks.get(index),
             Self::Music { index, .. } => db.music_tracks.get(index),
+            Self::Tanda { track, .. } => db.find_track(track),
             Self::Broadcast(_) => {
                 let id = entry?.track;
                 db.music_tracks
@@ -3696,7 +3779,7 @@ fn change_track_file(
 }
 
 pub(crate) fn track_action_button(app: &App, kit: &Kit, index: usize, row: usize) -> El {
-    track_actions(app, kit, TrackMenu::Music { index, row })
+    track_actions(app, kit, TrackMenu::Music { index, row }, ControlSize::Large)
 }
 
 pub(crate) fn catalog_track_context(content: El, index: usize) -> El {
@@ -3754,11 +3837,15 @@ pub(crate) fn listening_button(
 }
 
 pub(crate) fn broadcast_actions(app: &App, id: i64) -> El {
-    track_actions(app, &app.kit, TrackMenu::Broadcast(id))
+    track_actions(app, &app.kit, TrackMenu::Broadcast(id), ControlSize::Large)
 }
 
 pub(crate) fn preview_actions(app: &App, kit: &Kit) -> El {
-    track_actions(app, kit, TrackMenu::Preview)
+    track_actions(app, kit, TrackMenu::Preview, ControlSize::Large)
+}
+
+pub(crate) fn tanda_track_actions(app: &App, kit: &Kit, tanda: i64, row: usize, track: i64) -> El {
+    track_actions(app, kit, TrackMenu::Tanda { tanda, row, track }, ControlSize::Small)
 }
 
 pub(crate) fn save_broadcast_button(app: &App, kit: &Kit) -> El {
@@ -3788,13 +3875,13 @@ pub(crate) fn export_broadcast_button(app: &App, kit: &Kit) -> El {
         .key("broadcast-export-playlist")
 }
 
-fn track_actions(app: &App, kit: &Kit, menu: TrackMenu) -> El {
+fn track_actions(app: &App, kit: &Kit, menu: TrackMenu, size: ControlSize) -> El {
     let label = app
         .language()
         .tr("Track actions", "Actions de la piste", "Acciones del tema");
     let open = app.music.track_menu == Some(menu);
     IconButton::new(&TRACK_ACTIONS_ICON)
-        .control_size(ControlSize::Large)
+        .control_size(size)
         .variant(IconButtonVariant::Ghost)
         .label(label)
         .help(label)
@@ -3867,7 +3954,15 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
             TrackMenu::Catalog(_) => app.discovery_has_file(track.id),
             _ => track.is_local,
         });
-    let can_manage = preview.is_none() || preview_music.is_some();
+    let library_track = match target {
+        TrackMenu::Music { .. } => recording,
+        TrackMenu::Tanda { track, .. } => db.music_tracks.iter().find(|item| item.id == track),
+        _ => preview_music,
+    };
+    let can_manage = match target {
+        TrackMenu::Tanda { .. } | TrackMenu::Preview => library_track.is_some(),
+        _ => true,
+    };
     let lang = app.language();
     let mut menu = Menu::new(target.key())
         .label(lang.tr("Track actions", "Actions de la piste", "Acciones del tema"))
@@ -3924,8 +4019,7 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
     }
     if is_local {
         let tango_row = app.active_tab == Tab::Music && matches!(target, TrackMenu::Music { .. });
-        let tanda_track = if tango_row { recording } else { preview_music };
-        if let Some(track) = tanda_track.filter(|track| !track.is_cortina) {
+        if let Some(track) = library_track {
             let id = track.id;
             menu = menu.item(
                 MenuItem::new(tandas::add_track_label(lang))
@@ -3936,19 +4030,18 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
                         tandas::open_add_track(app, id);
                     }),
             );
-            if tango_row {
-                menu = menu
-                    .item(
-                        MenuItem::new(tandas::create_label(lang))
-                            .key("music-menu-create-tanda")
-                            .icon(&ADD_ICON)
-                            .on_select(move |app: &mut App| {
-                                app.music.track_menu = None;
-                                tandas::open(app, vec![id]);
-                            }),
-                    )
-                    .separator();
+            if tango_row && !track.is_cortina {
+                menu = menu.item(
+                    MenuItem::new(tandas::create_label(lang))
+                        .key("music-menu-create-tanda")
+                        .icon(&ADD_ICON)
+                        .on_select(move |app: &mut App| {
+                            app.music.track_menu = None;
+                            tandas::open(app, vec![id]);
+                        }),
+                );
             }
+            menu = menu.separator();
         }
         menu = menu
             .item(
@@ -4064,12 +4157,11 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
             }),
         );
     }
-    let can_delete = if preview.is_some() {
-        preview_music.is_some_and(has_absolute_file)
-    } else if matches!(target, TrackMenu::Music { .. }) {
-        recording.is_some_and(has_absolute_file)
-    } else {
-        recording.is_some_and(Track::can_find_file)
+    let can_delete = match target {
+        TrackMenu::Music { .. } | TrackMenu::Tanda { .. } | TrackMenu::Preview => {
+            library_track.is_some_and(has_absolute_file)
+        }
+        _ => recording.is_some_and(Track::can_find_file),
     };
     menu.item(
         MenuItem::new(if can_delete {
@@ -4148,7 +4240,22 @@ fn manage_track(app: &mut App, target: TrackMenu, action: TrackManagement) {
     else {
         return;
     };
-    if matches!(target, TrackMenu::Music { .. }) {
+    if matches!(target, TrackMenu::Music { .. })
+        || matches!(target, TrackMenu::Tanda { .. })
+            && db.music_tracks.iter().any(|track| track.id == recording.id)
+    {
+        if matches!(action, TrackManagement::Edit) {
+            let list = match target {
+                TrackMenu::Music { row, .. } => app.music.playlist_entry(row)
+                    .map(|(playlist, entry)| track_edit::TrackList::Playlist { playlist, entry }),
+                TrackMenu::Tanda { tanda, row, .. } => Some(track_edit::TrackList::Tanda { tanda, row }),
+                _ => None,
+            };
+            if let Some(list) = list {
+                track_edit::open_from_list(app, recording.id, list);
+                return;
+            }
+        }
         apply_track_action(app, recording.id, action);
         return;
     }
@@ -4554,6 +4661,18 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
                     .w_full()
                     .justify_start()
                     .key("music-import-virtual-dj"),
+                )
+                .child(
+                    ui::action(lang.tr(
+                        "Import from Traktor",
+                        "Importer depuis Traktor",
+                        "Importar desde Traktor",
+                    ))
+                    .on_press_tx(pick_traktor_file)
+                    .build(kit)
+                    .w_full()
+                    .justify_start()
+                    .key("music-import-traktor"),
                 );
             #[cfg(target_os = "macos")]
             let actions = actions.child(
@@ -4602,6 +4721,15 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
                         "No se encontraron listas de VirtualDJ en esta carpeta.",
                     ),
                 ),
+                PlaylistSource::Traktor(_) => (
+                    "music-traktor",
+                    lang.tr("Traktor playlists", "Playlists Traktor", "Listas de Traktor"),
+                    lang.tr(
+                        "No regular playlists were found. Choose another NML file or export a playlist from Traktor.",
+                        "Aucune playlist classique trouvée. Choisissez un autre fichier NML ou exportez une playlist depuis Traktor.",
+                        "No se encontraron listas normales. Elige otro archivo NML o exporta una lista desde Traktor.",
+                    ),
+                ),
                 #[cfg(target_os = "macos")]
                 PlaylistSource::AppleMusic(_) => (
                     "music-apple-music",
@@ -4619,8 +4747,8 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
                 .on_close(close);
             let choices = source.choices();
             if choices.is_empty() {
-                let retry = matches!(source, PlaylistSource::VirtualDj(_)).then(|| {
-                    row().justify_end().child(
+                let retry = match source {
+                    PlaylistSource::VirtualDj(_) => Some(
                         ui::action(lang.tr(
                             "Choose another folder",
                             "Choisir un autre dossier",
@@ -4629,8 +4757,19 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
                         .on_press_tx(pick_virtual_dj_folder)
                         .build(kit)
                         .key("music-virtual-dj-choose-folder"),
-                    )
-                });
+                    ),
+                    PlaylistSource::Traktor(_) => Some(
+                        ui::action(lang.tr(
+                            "Choose another NML file",
+                            "Choisir un autre fichier NML",
+                            "Elegir otro archivo NML",
+                        ))
+                        .on_press_tx(pick_traktor_file)
+                        .build(kit)
+                        .key("music-traktor-choose-file"),
+                    ),
+                    _ => None,
+                };
                 dialog
                     .fit()
                     .child(
@@ -4638,7 +4777,7 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
                             .padding(12.0)
                             .gap(8.0)
                             .child(ui::copy(empty_message, kit))
-                            .children(retry),
+                            .children(retry.map(|action| row().justify_end().child(action))),
                     )
                     .build(kit, layers);
                 return;
@@ -6861,6 +7000,84 @@ mod tests {
             .query_row("SELECT count(*) FROM tandas", [], |row| row.get(0))
             .unwrap();
         assert_eq!(tandas, 0);
+    }
+
+    #[test]
+    fn imports_selected_traktor_playlist_with_nested_folder_and_track_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("music.sqlite");
+        std::fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
+        let nml = directory.path().join("collection.nml");
+        std::fs::write(
+            directory.path().join("Café.wav"),
+            include_bytes!("test_audio/tone.wav"),
+        )
+        .unwrap();
+        std::fs::write(
+            &nml,
+            r#"<NML VERSION="20">
+                <COLLECTION>
+                    <ENTRY TITLE="Café &amp; tango" ARTIST="Biagi">
+                        <LOCATION DIR="/:" FILE="Café.wav" VOLUME=""/>
+                    </ENTRY>
+                </COLLECTION>
+                <PLAYLISTS>
+                    <NODE TYPE="FOLDER" NAME="$ROOT"><SUBNODES>
+                        <NODE TYPE="FOLDER" NAME="Milongas"><SUBNODES>
+                            <NODE TYPE="PLAYLIST" NAME="Noche"><PLAYLIST>
+                                <ENTRY><PRIMARYKEY TYPE="TRACK" KEY="/:Café.wav"/></ENTRY>
+                                <ENTRY><PRIMARYKEY TYPE="TRACK" KEY="/:Absent.mp3"/></ENTRY>
+                                <ENTRY><PRIMARYKEY TYPE="TRACK" KEY="/:Café.wav"/></ENTRY>
+                                <ENTRY><PRIMARYKEY TYPE="TRACK" KEY="/:Unsupported.txt"/></ENTRY>
+                            </PLAYLIST></NODE>
+                        </SUBNODES></NODE>
+                        <NODE TYPE="PLAYLIST" NAME="Other"><PLAYLIST/></NODE>
+                        <NODE TYPE="SMARTLIST" NAME="Smart"><SMARTLIST/></NODE>
+                    </SUBNODES></NODE>
+                </PLAYLISTS>
+            </NML>"#,
+        )
+        .unwrap();
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&db_path)))
+            .headless_runtime((800.0, 640.0), Env::default());
+        rt.frame(0.0);
+        let click = |rt: &mut Runtime<App>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+        };
+        click(&mut rt, "t-music");
+        click(&mut rt, "music-import-playlist");
+        click(&mut rt, "music-import-traktor");
+        assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Open);
+        rt.resolve_file_dialog(Some(nml)).unwrap();
+        wait_for_playlist_import(&mut rt);
+        assert!(rt.find("music-traktor-playlist-1").is_some());
+        assert!(rt.find("music-traktor-playlist-2").is_none());
+        click(&mut rt, "music-traktor-playlist-0");
+        click(&mut rt, "music-traktor-confirm");
+        wait_for_playlist_import(&mut rt);
+        assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
+
+        let playlists = &rt.state.music.playlists;
+        assert_eq!(playlists.items.len(), 1);
+        let playlist = &playlists.items[0];
+        assert_eq!(playlist.name, "Noche");
+        assert_eq!(playlists.folders.len(), 1);
+        assert_eq!(playlists.folders[0].name, "Milongas");
+        assert_eq!(playlist.folders, [playlists.folders[0].id]);
+        let tracks = &playlist.tracks;
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0].track, tracks[2].track);
+        assert_ne!(tracks[0].track, tracks[1].track);
+        assert_eq!(rt.state.music.import_skipped.get(&playlist.id), Some(&1));
+        assert!(matches!(
+            &rt.state.music.import_dialog,
+            Some(ImportDialog::MissingFiles(files))
+                if files == &[directory.path().join("Absent.mp3").to_str().unwrap()]
+        ));
     }
 
     #[test]

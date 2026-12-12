@@ -63,6 +63,10 @@ impl PlaybackForm {
         self.draft.gains = gains;
     }
 
+    pub(crate) fn changed_eq_gains(&self) -> Option<[i8; 3]> {
+        (self.draft.gains != self.original.gains).then_some(self.draft.gains)
+    }
+
     pub(crate) fn changed_speed(&self) -> Option<u8> {
         (self.draft.speed != self.original.speed).then_some(self.draft.speed)
     }
@@ -135,6 +139,16 @@ fn parse_playback_time(edit: &TextEdit, error: &'static str) -> Result<u32, &'st
 }
 
 pub(crate) fn track_button(app: &App, id: i64, key: &'static str, size: ControlSize) -> Option<El> {
+    track_button_in_list(app, id, key, size, None)
+}
+
+pub(crate) fn track_button_in_list(
+    app: &App,
+    id: i64,
+    key: &'static str,
+    size: ControlSize,
+    list: Option<track_edit::TrackList>,
+) -> Option<El> {
     let (catalog, _) = app.catalog.as_ref().ok()?;
     if !catalog.music_tracks.iter().any(|track| track.id == id && track.is_local) {
         return None;
@@ -145,7 +159,10 @@ pub(crate) fn track_button(app: &App, id: i64, key: &'static str, size: ControlS
             .label(label)
             .help(label)
             .control_size(size)
-            .on_press(move |app| track_edit::open(app, id))
+            .on_press(move |app| match list {
+                Some(list) => track_edit::open_from_list(app, id, list),
+                None => track_edit::open(app, id),
+            })
             .build(&app.kit)
             .has_popup(HasPopup::Dialog)
             .key(key),
@@ -213,6 +230,7 @@ pub(crate) fn track_fields(
         .child(speed_slider(app, form.draft.speed, bpm, |app, speed| {
             if let Some(form) = &mut app.music.track_form {
                 form.playback.draft.speed = speed;
+                track_edit::update_preview_audio(app);
             }
         }))
         .child(playback_fields(app, &form.times))
@@ -236,6 +254,7 @@ pub(crate) fn track_fields(
                             form.playback.draft = TrackAudio::default();
                             form.playback.times.draft = std::array::from_fn(|_| TextEdit::new("0"));
                             form.playback.reset = true;
+                            track_edit::update_preview_audio(app);
                         }
                     })
                     .build(kit)
