@@ -1,6 +1,7 @@
-use super::{drag_entries, TitleKey};
+use super::{drag_entries, edit_queue, TitleKey};
 use crate::{
-    broadcast::{graph_groups, graph_tandas, Broadcast, BroadcastTanda, Entry, QueueDrag, Removal},
+    audio_ui::{queue_duration_label, sum_durations},
+    broadcast::{graph_groups, graph_tandas, Broadcast, BroadcastTanda, Edit, Entry, QueueDrag, Removal},
     i18n::Language,
     music_ui::TRASH_ICON,
     tandas,
@@ -10,6 +11,7 @@ use crate::{
 use crate::appearance::{IconButton, Role};
 use rune::{col, el, icon, row, text, Cursor, El, Icon, Live, TextStyle};
 use rune_kit::IconButtonVariant;
+use std::collections::HashSet;
 
 const CONNECTOR: Icon = Icon::svg(
     "broadcast-graph-connector",
@@ -18,6 +20,14 @@ const CONNECTOR: Icon = Icon::svg(
 const SAVE_TANDA: Icon = Icon::svg(
     "broadcast-save-tanda-icon",
     r#"<svg viewBox="0 0 24 24"><path d="M5 3h12l4 4v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm2 0v6h9V3M7 21v-8h10v8" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
+);
+const MOVE_UP: Icon = Icon::svg(
+    "broadcast-tanda-up-icon",
+    r#"<svg viewBox="0 0 24 24"><path d="M12 19V5m-5 5 5-5 5 5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
+);
+const MOVE_DOWN: Icon = Icon::svg(
+    "broadcast-tanda-down-icon",
+    r#"<svg viewBox="0 0 24 24"><path d="M12 5v14m-5-5 5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
 );
 
 pub(super) struct CardDrop {
@@ -43,36 +53,41 @@ pub(super) fn can_drop_tanda(
     anchor: i64,
     after: bool,
 ) -> bool {
-    let Some(current) = queue.current() else {
-        return true;
-    };
-    let Some(current_index) = queue.entries.iter().position(|entry| entry.id == current) else {
-        return true;
-    };
-    // The playing entry keeps its slot. A drop cannot leave it inside the moved block.
-    let start = queue
-        .entries
-        .iter()
-        .take_while(|entry| entry.id != anchor)
-        .filter(|entry| !drag.ids.contains(&entry.id) && entry.id != current)
-        .count()
-        + usize::from(after);
-    start >= current_index || start + drag.ids.len() <= current_index
+    can_move_tanda(queue, drag.source, anchor, after)
+}
+
+fn can_move_tanda(queue: &Broadcast, source: i64, anchor: i64, after: bool) -> bool {
+    let active = queue.current().and_then(|current| {
+        graph_groups(&queue.entries).find(|group| group.iter().any(|entry| entry.id == current))
+    });
+    let Some(active) = active else { return true };
+    // Keep the entire on-air group together and in place.
+    let position = |id| queue.entries.iter().position(|entry| entry.id == id);
+    let first = position(active[0].id).unwrap();
+    let last = first + active.len() - 1;
+    let (Some(source), Some(anchor)) = (position(source), position(anchor)) else { return false };
+    (source < first && (anchor < first || (anchor == first && !after)))
+        || (source > last && (anchor > last || (anchor == last && after)))
 }
 
 pub(super) fn view(
     app: &App,
     keys: &[TitleKey],
+    compact: bool,
     render_track: impl Fn(&Entry, &TitleKey) -> El,
 ) -> El {
+    let queue = &app.audio.broadcast;
+    let graph = queue.graph_view;
+    let groups: Vec<_> = graph_groups(&queue.entries).collect();
     let mut offset = 0;
     col()
-        .key("broadcast-graph")
+        .key(if graph { "broadcast-graph" } else { "broadcast-queue-groups" })
         .w_full()
         .items_center()
+        .gap(if graph { 0.0 } else { 4.0 })
         .children(
-            graph_groups(&app.audio.broadcast.entries).flat_map(|group| {
-                let connector = (offset != 0).then(|| {
+            groups.iter().enumerate().flat_map(|(index, group)| {
+                let connector = (graph && offset != 0).then(|| {
                     row().w_full().justify_center().child(
                         icon(&CONNECTOR, 24.0)
                             .color(app.kit.c.text_muted)
@@ -81,7 +96,12 @@ pub(super) fn view(
                 });
                 let group_keys = &keys[offset..offset + group.len()];
                 offset += group.len();
-                [connector, Some(card(app, group, group_keys, &render_track))]
+                let neighbors = [
+                    index.checked_sub(1).map(|previous| groups[previous][0].id),
+                    groups.get(index + 1).and_then(|group| group.last()).map(|entry| entry.id),
+                ];
+                let card = card(app, group, group_keys, neighbors, compact, &render_track);
+                [connector, Some(card)]
                     .into_iter()
                     .flatten()
             }),
@@ -92,9 +112,12 @@ fn card(
     app: &App,
     entries: &[Entry],
     keys: &[TitleKey],
+    neighbors: [Option<i64>; 2],
+    compact: bool,
     render_track: &impl Fn(&Entry, &TitleKey) -> El,
 ) -> El {
     let queue = &app.audio.broadcast;
+    let graph = queue.graph_view;
     let lang = app.language();
     let first = entries[0].id;
     let last = entries[entries.len() - 1].id;
@@ -155,6 +178,14 @@ fn card(
                 .color(kit.c.text_base)
                 .wrap(),
         )
+        .children(tanda.then(|| {
+            let duration = sum_durations(entries.iter().map(|entry| app.audio.broadcast_duration(entry)));
+            let estimated = entries.iter().any(|entry| app.audio.broadcast_duration_estimated(entry));
+            text(queue_duration_label(duration, estimated))
+                .key("broadcast-tanda-duration")
+                .font(kit.ty.ui)
+                .color(kit.c.text_muted)
+        }))
         .children(playing.filter(|_| collapsed).map(|entry| {
             let label = lang.tr("On air", "En cours de diffusion", "En reproducción");
             ui::copy(format!("{label} : {}", entry.title(lang)), kit)
@@ -186,6 +217,34 @@ fn card(
         .center_y()
         .gap(6.0)
         .child(heading)
+        .children(neighbors.into_iter().zip([false, true]).map(|(anchor, down)| {
+            let (glyph, label, key) = match (cortina, down) {
+                (true, false) => (&MOVE_UP, lang.tr("Move cortina up", "Monter la cortina", "Subir la cortina"), "broadcast-cortina-up"),
+                (true, true) => (&MOVE_DOWN, lang.tr("Move cortina down", "Descendre la cortina", "Bajar la cortina"), "broadcast-cortina-down"),
+                (false, false) => (&MOVE_UP, lang.tr("Move tanda up", "Monter la tanda", "Subir la tanda"), "broadcast-tanda-up"),
+                (false, true) => (&MOVE_DOWN, lang.tr("Move tanda down", "Descendre la tanda", "Bajar la tanda"), "broadcast-tanda-down"),
+            };
+            let anchor = anchor.filter(|&anchor| can_move_tanda(queue, first, anchor, down));
+            IconButton::new(glyph)
+                .variant(IconButtonVariant::Ghost)
+                .label(label)
+                .help(label)
+                .disabled(anchor.is_none())
+                .on_press(move |app: &mut App| {
+                    let Some(anchor) = anchor else { return };
+                    let queue = &app.audio.broadcast;
+                    if !can_move_tanda(queue, first, anchor, down) {
+                        return;
+                    }
+                    let Some(group) = graph_groups(&queue.entries).find(|group| group[0].id == first) else {
+                        return;
+                    };
+                    let ids: HashSet<_> = group.iter().map(|entry| entry.id).collect();
+                    edit_queue(app, Edit::Move { ids: &ids, anchor, after: down, whole_tanda: true });
+                })
+                .build(kit)
+                .key(key)
+        }))
         .children(tanda.then(|| {
             let label = lang.tr("Save tanda", "Enregistrer la tanda", "Guardar la tanda");
             IconButton::new(&SAVE_TANDA)
@@ -255,14 +314,18 @@ fn card(
         }));
     col()
         .key(if tanda {
-            format!("broadcast-tanda-{first}")
+            if graph {
+                format!("broadcast-tanda-{first}")
+            } else {
+                format!("broadcast-list-tanda-{first}")
+            }
         } else {
             format!("broadcast-card-{first}")
         })
         .hit()
         .drawn_rect_into(&rect)
         .data(CardDrop { first, last, rect })
-        .w_frac(0.8)
+        .w_frac(if graph && !compact { 0.8 } else { 1.0 })
         .child(line(first, false))
         .child(
             col()
@@ -270,7 +333,7 @@ fn card(
                 .padding(6.0)
                 .gap(4.0)
                 .radius(8.0)
-                .border(1.0, border)
+                .border(if graph { 1.0 } else { 0.0 }, border)
                 .fill(background)
                 .child(header)
                 .children(

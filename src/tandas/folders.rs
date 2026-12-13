@@ -1507,6 +1507,21 @@ mod tests {
             form.musical_type = Some(0);
         });
         runtime.frame(0.3);
+        let ([scroll_x, scroll_y, scroll_width, _], _) =
+            runtime.presented("tanda-create-scroll").unwrap();
+        let ([name_x, name_y, _, _], _) = runtime.presented("tanda-name").unwrap();
+        let ([field_x, _, field_width, _], _) = runtime.presented("tanda-type-trigger").unwrap();
+        assert!(name_x >= scroll_x + 6.0 && name_y >= scroll_y + 6.0);
+        assert!(field_x + field_width <= scroll_x + scroll_width - 6.0);
+        for key in [
+            "tanda-tags-trigger",
+            "tanda-comment",
+            "tanda-creation-folder-trigger",
+        ] {
+            let ([x, _, width, _], _) = runtime.presented(key).unwrap();
+            assert!((x - field_x).abs() <= 1.0, "{key}: left edge");
+            assert!((width - field_width).abs() <= 1.0, "{key}: width");
+        }
         click(&mut runtime, "tanda-creation-folder-trigger");
         click(&mut runtime, "option2"); // Favoris
         assert_eq!(

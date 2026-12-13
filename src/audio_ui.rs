@@ -34,6 +34,7 @@ use std::{
 
 mod backup;
 mod bpm;
+mod durations;
 mod metadata;
 mod organize;
 pub(crate) mod waveform;
@@ -100,6 +101,9 @@ pub struct AudioUi {
     organize: organize::Organize,
     pub(crate) repair: Repair,
     preview: Playback,
+    durations: durations::Durations,
+    pub(crate) durations_revision: u64,
+    duplicate_audio: Option<rodio::Player>,
     preview_waveform: Option<audio::Waveform>,
     preview_track: Option<PreviewTrack>,
     preview_track_draft: Option<(i64, PreviewTrackDraft)>,
@@ -419,6 +423,13 @@ impl AudioUi {
     }
 
     pub fn poll(&mut self, catalog: &Catalog, settings: &Settings, tx: &mut Tx) -> bool {
+        let durations_changed = self.durations.poll(tx, self.waker.as_ref());
+        if durations_changed {
+            self.durations_revision += 1;
+        }
+        if self.duplicate_audio.as_ref().is_some_and(rodio::Player::empty) {
+            self.duplicate_audio = None;
+        }
         let normalization_changed = self.preview.poll_normalization(tx);
         let advanced = self.dialog.is_none()
             && self.scrub_position.is_none()
@@ -450,6 +461,7 @@ impl AudioUi {
         }
         self.status = status;
         advanced
+            || durations_changed
             || normalization_changed
             || search_changed
             || models_changed
@@ -678,21 +690,26 @@ impl AudioUi {
     }
 
     fn queue_broadcast(&mut self, settings: &Settings, track: i64, path: &Path) {
-        if let Err(error) = self.broadcast.add(settings, track, path) {
-            self.notice(
+        match self.broadcast.add(settings, track, path) {
+            Ok(duplicates) => self.notify_broadcast_added(settings, 1, &duplicates),
+            Err(error) => self.notice(
                 settings.language().tr(
                     "Could not add the track to Broadcast",
                     "Impossible d’ajouter le morceau à la diffusion",
                     "No se pudo añadir el tema a la difusión",
                 ),
                 error,
-            );
-        } else {
-            self.notify_broadcast_added(settings.language(), 1);
+            ),
         }
     }
 
-    pub(crate) fn notify_broadcast_added(&mut self, lang: Language, count: usize) {
+    pub(crate) fn notify_broadcast_added(
+        &mut self,
+        settings: &Settings,
+        count: usize,
+        duplicates: &[String],
+    ) {
+        let lang = settings.language();
         let label = if count == 1 {
             lang.tr(
                 "track added to the Broadcast list",
@@ -706,9 +723,83 @@ impl AudioUi {
                 "temas añadidos a la lista de difusión",
             )
         };
-        if count > 0 {
+        if count > 0 && duplicates.is_empty() {
             self.operation_notices.push(format!("{count} {label}"), None);
         }
+        self.warn_broadcast_duplicates(settings, duplicates);
+    }
+
+    pub(crate) fn warn_broadcast_duplicates(&mut self, settings: &Settings, duplicates: &[String]) {
+        let lang = settings.language();
+        let warning = match duplicates {
+            [] => return,
+            [title] => {
+                let label = lang.tr("Already scheduled", "Déjà programmé", "Ya programado");
+                format!("{label} : {title}")
+            }
+            duplicates => {
+                let label = lang.tr(
+                    "duplicate tracks in Broadcast",
+                    "doublons dans la diffusion",
+                    "temas duplicados en la difusión",
+                );
+                format!("{} {label}", duplicates.len())
+            }
+        };
+        self.operation_notices.warn_duplicate(warning);
+        let broadcast = (!matches!(self.broadcast.transport, crate::broadcast::Transport::Idle))
+            .then_some(&self.broadcast.playback);
+        match self.preview.preview_alert(settings, broadcast) {
+            Ok(player) => self.duplicate_audio = Some(player),
+            Err(error) => diagnostics::failure(
+                "audio.preview", "Could not play duplicate alert", error.as_ref(),
+            ),
+        }
+    }
+
+    pub(crate) fn track_duration(&self, track: &Track) -> Option<Duration> {
+        self.durations.get(track.playback_path()?, false, 0, None, self.waker.as_ref())
+    }
+
+    pub(crate) fn invalidate_durations(&mut self) {
+        self.durations = durations::Durations::default();
+        self.durations_revision += 1;
+    }
+
+    pub(crate) fn tanda_duration<'a>(
+        &self,
+        tracks: impl Iterator<Item = Option<&'a Track>>,
+    ) -> Option<Duration> {
+        sum_durations(tracks.map(|track| {
+            let track = track?;
+            let duration = self.durations.get(
+                track.playback_path()?,
+                false,
+                track.start_ms,
+                track.end_ms,
+                self.waker.as_ref(),
+            )?;
+            Some(duration.div_f32(audio::speed_factor(track.audio.speed)))
+        }))
+    }
+
+    pub(crate) fn broadcast_duration(&self, entry: &crate::broadcast::Entry) -> Option<Duration> {
+        let queue = &self.broadcast;
+        let source = self.durations.get(
+            entry.path.as_deref()?,
+            queue.trim_silence,
+            entry.start_ms,
+            entry.end_ms,
+            self.waker.as_ref(),
+        );
+        queue.scheduled_duration(entry, source)
+    }
+
+    pub(crate) fn broadcast_duration_estimated(&self, entry: &crate::broadcast::Entry) -> bool {
+        self.broadcast.trim_silence
+            && !(self.broadcast.current() == Some(entry.id)
+                && self.broadcast.playback.playing.as_ref().is_some_and(|track| track.duration.is_some()))
+            && entry.path.as_deref().is_some_and(|path| self.durations.awaiting_trim(path))
     }
 
     fn queue_preview_for_broadcast(&mut self, settings: &Settings) {
@@ -1482,8 +1573,8 @@ impl AudioUi {
     }
 
     pub fn preview_player(&self, app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> Option<El> {
-        let preview = self.preview_track?;
         let kit = &app.panel_kit(Role::Surface);
+        let preview = self.preview_track?;
         let width = cx.layout_size(PLAYERS).map_or(640.0, |size| size[0]);
         let artwork = (width >= PREVIEW_MIN_BODY_WIDTH + PREVIEW_ARTWORK_SIZE)
             .then(|| {
@@ -2912,4 +3003,29 @@ fn output_picker(
 pub(crate) fn timestamp(time: Duration) -> String {
     let seconds = time.as_secs();
     format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+pub(crate) fn duration_label(time: Option<Duration>) -> String {
+    let Some(time) = time else { return "—".into() };
+    let seconds = time.as_secs();
+    if seconds < 3600 {
+        timestamp(time)
+    } else {
+        format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    }
+}
+
+pub(crate) fn queue_duration_label(time: Option<Duration>, estimated: bool) -> String {
+    if estimated && time.is_some() {
+        format!("≈{}", duration_label(time))
+    } else {
+        duration_label(time)
+    }
+}
+
+pub(crate) fn sum_durations(durations: impl Iterator<Item = Option<Duration>>) -> Option<Duration> {
+    // Visit every track so pending durations can all be requested in one pass.
+    durations.fold(Some(Duration::ZERO), |total, duration| {
+        total.zip(duration).map(|(total, duration)| total + duration)
+    })
 }

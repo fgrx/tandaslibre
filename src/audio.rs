@@ -49,7 +49,7 @@ pub(crate) fn local_file_available(path: &Path) -> bool {
     path.is_absolute() && path.is_file()
 }
 
-fn speed_factor(percent: u8) -> f32 {
+pub(crate) fn speed_factor(percent: u8) -> f32 {
     f32::from(percent) / f32::from(NORMAL_SPEED)
 }
 
@@ -327,6 +327,7 @@ fn identify_orchestra(
 }
 
 pub(crate) struct TrackAnalysis {
+    pub duration: Duration,
     pub envelope: Arc<[WaveformWindow]>,
     pub range: Option<Range<Duration>>,
 }
@@ -403,6 +404,17 @@ pub(crate) fn validate_playback_times(
     Ok(())
 }
 
+pub(crate) fn playback_duration(
+    file: Option<Duration>,
+    range: Option<Range<Duration>>,
+    start_ms: u32,
+    end_ms: Option<u32>,
+) -> Option<Duration> {
+    validate_playback_times(start_ms, end_ms, file, crate::i18n::Language::default()).ok()?;
+    let (start, range) = PlaybackSource::bounds(start_ms, end_ms, range);
+    Some(range.map(|range| range.end).or(file)?.saturating_sub(start))
+}
+
 pub(crate) fn analyze_track(
     path: &Path,
     trim_silence: bool,
@@ -473,9 +485,11 @@ fn waveform_envelope(
     };
     let range = (edges.start > 0 || edges.end < windows.len())
         .then(|| duration_at(edges.start)..duration_at(edges.end));
+    let duration = duration_at(windows.len());
     let windows = &windows[edges];
     let points = windows.len().min(DISPLAY_WINDOWS);
     Some(TrackAnalysis {
+        duration,
         range,
         envelope: (0..points)
             .map(|i| {
@@ -728,6 +742,43 @@ fn resolve_device(
 }
 
 impl Playback {
+    pub(crate) fn preview_alert(
+        &mut self,
+        settings: &Settings,
+        broadcast: Option<&Self>,
+    ) -> Result<Player, Box<dyn Error>> {
+        let host = cpal::default_host();
+        let selected = settings.audio_output(PlaybackMode::Preview);
+        let ((device, id), fallback) = resolve_device(&host, settings, PlaybackMode::Preview)?;
+        // A missing headphone device must not send the alert to the broadcast output.
+        if fallback && selected.is_some() {
+            return Err("The selected preview output is unavailable".into());
+        }
+        if let Some(broadcast) = broadcast {
+            let broadcast_id = broadcast.output.as_ref().and_then(|output| output.id.clone())
+                .or_else(|| resolve_device(&host, settings, PlaybackMode::Broadcast).ok()?.0.1);
+            if id.is_none() || broadcast_id.is_none() || id == broadcast_id {
+                return Err("The preview output is also used for live broadcast".into());
+            }
+        }
+        if self.playing.is_some() && self.output.as_ref().is_some_and(|output| output.id != id) {
+            return Err("The preview device changed during playback".into());
+        }
+        let output = match &mut self.output {
+            Some(output) if id.is_some() && output.id == id && !output.failed.load(Ordering::Relaxed) => output,
+            slot => slot.insert(Output::open(&device, id)?),
+        };
+        let player = Player::connect_new(output.sink.mixer());
+        player.set_volume(f32::from(settings.audio_volume(PlaybackMode::Preview)) / 100.0 * 0.18);
+        player.append(
+            rodio::source::SineWave::new(660.0)
+                .take_duration(Duration::from_millis(180))
+                .fade_in(Duration::from_millis(15))
+                .fade_out(Duration::from_millis(180)),
+        );
+        Ok(player)
+    }
+
     pub(crate) fn clear_playing(&mut self) {
         self.playing = None;
         self.pending_normalization = None;
@@ -2075,7 +2126,7 @@ mod tests {
             matches!(queue.transport, Transport::Waiting(until) if until == now + Duration::from_secs(2))
         );
         assert!(queue.entries[0].played);
-        assert!(!queue.poll(&settings, now + Duration::from_secs(1), &mut tx));
+        assert!(queue.poll(&settings, now + Duration::from_secs(1), &mut tx));
         assert_eq!(queue.previous(), Some(queue.entries[0].id));
         queue.toggle_pause(now + Duration::from_secs(1), &mut tx);
         assert!(
@@ -2131,6 +2182,88 @@ mod tests {
         assert!(!queue.entries[2].played);
         assert!(matches!(queue.transport, Transport::Idle));
         assert!(queue.error.is_some());
+    }
+
+    #[test]
+    fn broadcast_can_pause_at_the_end_of_a_tanda_and_keeps_the_next_track_pending() {
+        use crate::{broadcast::Transport, ui};
+        use rune::Env;
+
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("pause.sqlite");
+        fs::write(&db, include_bytes!("../tangodb.sqlite")).unwrap();
+        let mut app = ui::App::new(catalog::open(&db));
+        let (_, settings) = app.catalog.as_ref().unwrap();
+        settings.db.execute("UPDATE tracks SET is_cortina = 0 WHERE id IN (1, 2, 3)", []).unwrap();
+        let path = directory.path().join("recording.wav");
+        let queue = &mut app.audio.broadcast;
+        queue.trim_silence = false;
+        queue.add_tanda(settings, &[(1, &path), (2, &path)], None).unwrap();
+        queue.add_tanda(settings, &[(3, &path)], None).unwrap();
+        let [first, last, next] = std::array::from_fn(|index| queue.entries[index].id);
+        let now = Instant::now();
+        let (player, _source) = Player::new();
+        let playing = |player| Playing {
+            title: "Test track".into(),
+            path: path.clone(),
+            player,
+            duration: Some(Duration::from_secs(2)),
+            speed: NORMAL_SPEED,
+            initial_position: Duration::ZERO,
+            start: Duration::ZERO,
+            range: None,
+        };
+        queue.playback.playing = Some(playing(player));
+        queue.transport = Transport::Playing { id: first, fade: None, paused_at: None };
+        assert!(queue.poll(settings, now, &mut rune::Tx::default()));
+        assert!(!queue.collapsed_tandas.contains(&first));
+        let (player, _source) = Player::new();
+        player.append(rodio::source::SineWave::new(440.0));
+        queue.playback.playing = Some(playing(player));
+        queue.transport = Transport::Playing { id: last, fade: None, paused_at: None };
+        app.active_tab = catalog::Tab::Broadcast;
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || app)
+            .headless_runtime((850.0, 620.0), Env::default());
+        runtime.frame(0.0);
+        let click = |runtime: &mut rune::Runtime<ui::App>, key| {
+            let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.3);
+        };
+        click(&mut runtime, "broadcast-pause");
+        click(&mut runtime, "broadcast-pause-after-track");
+        assert_eq!(runtime.state.audio.broadcast.pause_after, Some(last));
+        click(&mut runtime, "broadcast-pause");
+        click(&mut runtime, "broadcast-pause-after-track");
+        assert_eq!(runtime.state.audio.broadcast.pause_after, None);
+        click(&mut runtime, "broadcast-pause");
+        click(&mut runtime, "broadcast-pause-after-track");
+        runtime.update(move |app, tx| {
+            let queue = &mut app.audio.broadcast;
+            let (_, settings) = app.catalog.as_ref().unwrap();
+            queue.playback.playing.as_mut().unwrap().player = Player::new().0;
+            assert!(queue.poll(settings, now, tx));
+        });
+        let queue = &runtime.state.audio.broadcast;
+        assert!(matches!(queue.transport, Transport::PausedGap(left) if left == Duration::from_secs(2)));
+        assert!(queue.collapsed_tandas.contains(&first));
+        assert_eq!(queue.next().unwrap().id, next);
+        assert_eq!(
+            queue.timing(now + Duration::from_secs(10), |_| Some(Duration::from_secs(2))),
+            (Some(Duration::from_secs(10)), Some(Duration::from_secs(4))),
+        );
+        runtime.update(move |app, _| {
+            let queue = &mut app.audio.broadcast;
+            let (_, settings) = app.catalog.as_mut().unwrap();
+            queue.edit(settings, crate::broadcast::Edit::Cortina(next, true));
+            let timing = queue.timing(now, |entry| {
+                assert!(!entry.cortina);
+                Some(Duration::from_secs(2))
+            });
+            assert_eq!(timing, (Some(Duration::from_secs(6)), Some(Duration::ZERO)));
+        });
     }
 
     #[test]

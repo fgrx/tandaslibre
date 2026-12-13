@@ -567,19 +567,23 @@ fn track_fields(
     );
     let fields = col().w_full().gap(8.0);
     if let Some(track) = reference {
+        let background = app.track_scheduled(track).then(|| ui::scheduled_background(kit.c.layer_01));
+        let scheduled_kit = background.map(|color| app.surface_kit(color));
+        let track_kit = scheduled_kit.as_ref().unwrap_or(kit);
         return fields
             .child(ui::filter_field(
                 kit,
                 label,
                 col()
                     .w_full()
+                    .fill(background.unwrap_or(rune::Color::TRANSPARENT))
                     .child(
                         text(track.display_title(lang))
                             .font(kit.ty.body)
-                            .color(kit.c.text_base)
+                            .color(track_kit.c.text_base)
                             .wrap(),
                     )
-                    .child(ui::copy(track_details(track, lang), kit)),
+                    .child(ui::copy(track_details(track, lang), track_kit)),
             ))
             .child(
                 row().child(
@@ -665,6 +669,9 @@ fn track_result(app: &App, track: &Track) -> El {
     let id = track.id;
     let title = track.display_title(lang);
     let details = track_details(track, lang);
+    let kit = app.dialog_kit();
+    let background = app.track_scheduled(track).then(|| ui::scheduled_background(kit.c.layer_01));
+    let scheduled_kit = background.map(|color| app.surface_kit(color));
     ui::action(&format!("{title} · {details}"))
         .variant(ButtonVariant::Ghost)
         .label_with(move |font, color| {
@@ -680,7 +687,8 @@ fn track_result(app: &App, track: &Track) -> El {
                 tx.focus("tanda-generation-change-track", true);
             }
         })
-        .build(&app.dialog_kit())
+        .build(scheduled_kit.as_ref().unwrap_or(&kit))
+        .fill(background.unwrap_or(rune::Color::TRANSPARENT))
         .h(SEARCH_ROW_HEIGHT)
         .w_full()
         .justify_start()

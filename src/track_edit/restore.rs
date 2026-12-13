@@ -760,6 +760,7 @@ fn publish(app: &mut App, destination: Option<PathBuf>) {
             form.tab = SettingsTab::Information;
             form.error = None;
             app.audio.broadcast.refresh(settings);
+            app.audio.invalidate_durations();
             app.tracks_updated();
             app.notify_tracks_saved(1);
         }

@@ -129,6 +129,7 @@ impl Scan {
             Some(&detail),
             lang,
             kit,
+            None,
             |app| {
                 if let Self::Finished { toast_until, .. } = &mut app.audio.bpm_scan {
                     *toast_until = None;

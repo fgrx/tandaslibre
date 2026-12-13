@@ -53,6 +53,9 @@ pub(crate) struct Entry {
     catalog_cortina: bool,
     pub played: bool,
     pub speed: u8,
+    pub bpm: Option<f64>,
+    pub start_ms: u32,
+    pub end_ms: Option<u32>,
     pub audio_modified: bool,
     pub(crate) equalizer: Option<[i8; 3]>,
 }
@@ -256,9 +259,14 @@ impl History {
 
 pub(crate) struct Broadcast {
     pub entries: Vec<Entry>,
+    scheduled: HashSet<i64>,
+    scheduled_paths: HashSet<PathBuf>,
+    pub schedule_revision: u64,
     pub playback: Playback,
     pub transport: Transport,
     pub pending_removal: Option<Removal>,
+    pub pause_menu_open: bool,
+    pub pause_after: Option<i64>,
     pub playlist_picker: Option<PlaylistPicker>,
     pub fields: [NumberFieldState; 3],
     pub seconds: [u32; 3],
@@ -289,9 +297,14 @@ impl Default for Broadcast {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
+            scheduled: HashSet::new(),
+            scheduled_paths: HashSet::new(),
+            schedule_revision: 0,
             playback: Playback::default(),
             transport: Transport::Idle,
             pending_removal: None,
+            pause_menu_open: false,
+            pause_after: None,
             playlist_picker: None,
             fields: DEFAULT_SECONDS.map(|value| NumberFieldState::new(Some(f64::from(value)))),
             seconds: DEFAULT_SECONDS,
@@ -315,6 +328,119 @@ impl Default for Broadcast {
 }
 
 impl Broadcast {
+    pub fn is_scheduled(&self, track: i64, path: Option<&Path>) -> bool {
+        self.scheduled.contains(&track) || path.is_some_and(|path| self.scheduled_paths.contains(path))
+    }
+
+    fn set_entries(&mut self, entries: Vec<Entry>) {
+        let scheduled = entries.iter().map(|entry| entry.track).collect();
+        let paths = entries.iter().filter_map(|entry| entry.path.clone()).collect();
+        if self.scheduled != scheduled || self.scheduled_paths != paths {
+            self.scheduled = scheduled;
+            self.scheduled_paths = paths;
+            self.schedule_revision += 1;
+        }
+        self.entries = entries;
+    }
+
+    fn cortina_limit(&self, entry: &Entry) -> Option<Duration> {
+        (self.auto_cortina && entry.cortina).then(|| Duration::from_secs(u64::from(self.seconds[2])))
+    }
+
+    pub fn scheduled_duration(&self, entry: &Entry, source: Option<Duration>) -> Option<Duration> {
+        let current = self.playback.playing.as_ref()
+            .filter(|_| self.current() == Some(entry.id));
+        let source = current
+            .and_then(|playing| {
+                playing.duration.map(|duration| duration.saturating_sub(playing.initial_position))
+            })
+            .or(source)?;
+        let speed = crate::audio::speed_factor(current.map_or(entry.speed, |playing| playing.speed));
+        let duration = source.div_f32(speed);
+        Some(self.cortina_limit(entry).map_or(duration, |cutoff| {
+            duration.min(cutoff.div_f32(speed) + Duration::from_secs(u64::from(self.seconds[0])))
+        }))
+    }
+
+    fn current_remaining(
+        &self,
+        entry: &Entry,
+        scheduled: Option<Duration>,
+        now: Instant,
+    ) -> Option<Duration> {
+        let Transport::Playing { fade, paused_at, .. } = self.transport else {
+            return scheduled;
+        };
+        let playing = self.playback.playing.as_ref()?;
+        let speed = crate::audio::speed_factor(playing.speed);
+        let position = playing.position();
+        let elapsed = position.saturating_sub(playing.initial_position).div_f32(speed);
+        let until_end = playing.duration
+            .map(|duration| duration.saturating_sub(position).div_f32(speed))
+            .or_else(|| scheduled.map(|total| total.saturating_sub(elapsed)));
+        if let Some(fade) = fade {
+            let elapsed = paused_at.unwrap_or(now).saturating_duration_since(fade.start);
+            let until_fade = fade.duration.saturating_sub(elapsed);
+            return Some(until_end.map_or(until_fade, |end| end.min(until_fade)));
+        }
+        let until_cortina_end = self.cortina_limit(entry).map(|cutoff| {
+            cutoff.div_f32(speed).saturating_sub(elapsed)
+                + Duration::from_secs(u64::from(self.seconds[0]))
+        });
+        match (until_end, until_cortina_end) {
+            (Some(end), Some(cortina)) => Some(end.min(cortina)),
+            _ => until_end.or(until_cortina_end),
+        }
+    }
+
+    pub fn timing(
+        &self,
+        now: Instant,
+        duration: impl Fn(&Entry) -> Option<Duration>,
+    ) -> (Option<Duration>, Option<Duration>) {
+        let gap = Duration::from_secs(u64::from(self.seconds[1]));
+        let mut total = Some(Duration::ZERO);
+        let current = self.current();
+        let current_music = self.entries.iter()
+            .find(|entry| Some(entry.id) == current && !entry.cortina);
+        let mut remaining = match current_music {
+            Some(entry) => self.current_remaining(entry, duration(entry), now),
+            None => Some(Duration::ZERO),
+        };
+        let mut previous_is_music = false;
+        let mut previous_pending_is_music = current_music.is_some()
+            && !matches!(self.transport, Transport::Playing { fade: Some(fade), .. } if !fade.automatic);
+        for entry in &self.entries {
+            let length = if entry.cortina { None } else { duration(entry) };
+            if !entry.cortina {
+                let interlude = if previous_is_music { gap } else { Duration::ZERO };
+                total = total.zip(length).map(|(total, length)| total + length + interlude);
+            }
+            previous_is_music = !entry.cortina;
+            if entry.played || Some(entry.id) == current {
+                continue;
+            }
+            if !entry.cortina {
+                let interlude = if previous_pending_is_music { gap } else { Duration::ZERO };
+                remaining = remaining.zip(length).map(|(total, length)| total + length + interlude);
+            }
+            previous_pending_is_music = !entry.cortina;
+        }
+        let previous_was_music = self.last_finished.is_some_and(|id| {
+            self.entries.iter().any(|entry| entry.id == id && !entry.cortina)
+        });
+        let extra = if previous_was_music && self.next().is_some_and(|entry| !entry.cortina) {
+            match self.transport {
+                Transport::Waiting(until) => until.saturating_duration_since(now),
+                Transport::PausedGap(left) => left,
+                _ => Duration::ZERO,
+            }
+        } else {
+            Duration::ZERO
+        };
+        (total, remaining.map(|remaining| remaining + extra))
+    }
+
     pub fn poll_waveform(
         &mut self,
         settings: &Settings,
@@ -455,6 +581,11 @@ impl Broadcast {
 
     pub fn load(&mut self, settings: &Settings) {
         self.refresh(settings);
+        self.collapsed_tandas.extend(
+            graph_tandas(&self.entries)
+                .filter(|group| group.iter().all(|entry| entry.played))
+                .map(|group| group[0].id),
+        );
         for (key, enabled, default) in [
             (AUTO_CORTINA_KEY, &mut self.auto_cortina, false),
             (TRIM_SILENCE_KEY, &mut self.trim_silence, true),
@@ -516,7 +647,7 @@ impl Broadcast {
                     let heads: HashSet<_> = graph_tandas(&entries).map(|group| group[0].id).collect();
                     self.collapsed_tandas.retain(|id| heads.contains(id));
                 }
-                self.entries = entries;
+                self.set_entries(entries);
             }
             Err(error) => self.error = Some(error.to_string()),
         }
@@ -590,7 +721,7 @@ impl Broadcast {
         settings: &Settings,
         track: i64,
         path: &Path,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         self.add_tracks(settings, &[(track, path)])
     }
 
@@ -598,7 +729,7 @@ impl Broadcast {
         &mut self,
         settings: &Settings,
         tracks: &[(i64, &Path)],
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         self.enqueue_tracks(settings, tracks, false, None)
     }
 
@@ -607,7 +738,7 @@ impl Broadcast {
         settings: &Settings,
         tracks: &[(i64, &Path)],
         equalizer: Option<[i8; 3]>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         self.enqueue_tracks(settings, tracks, true, equalizer)
     }
 
@@ -617,7 +748,7 @@ impl Broadcast {
         tracks: &[(i64, &Path)],
         starts_tanda: bool,
         equalizer: Option<[i8; 3]>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         let fingerprints = tracks
             .iter()
             .map(|&(_, path)| crate::library_repair::new_fingerprint(&settings.db, path))
@@ -625,6 +756,10 @@ impl Broadcast {
             .map_err(|error| error.to_string())?;
         let tx = rusqlite::Transaction::new_unchecked(&settings.db, TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        let existing = read_entries(&tx).map_err(|error| error.to_string())?;
+        let mut scheduled: HashSet<_> = existing.iter().map(|entry| entry.track).collect();
+        let mut paths: HashSet<_> = existing.iter().filter_map(|entry| entry.path.as_deref()).collect();
+        let mut duplicates = Vec::new();
         let mut insert = tx.prepare(
             "INSERT INTO playlist_tracks
                  (playlist_id, track_id, position, is_system, broadcast_path, is_cortina,
@@ -638,6 +773,8 @@ impl Broadcast {
         ).map_err(|error| error.to_string())?;
         let [bass, mid, treble] = equalizer.map_or([None; 3], |gains| gains.map(Some));
         for (index, &(track, path)) in tracks.iter().enumerate() {
+            let new_track = scheduled.insert(track);
+            let new_path = paths.insert(path);
             let path = path.to_str().ok_or_else(|| {
                 settings.language().tr(
                     "The file path is not valid UTF-8.",
@@ -651,13 +788,21 @@ impl Broadcast {
             if changed == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows.to_string());
             }
+            if !new_track || !new_path {
+                let title = tx.query_row(
+                    "SELECT coalesce(nullif(title, ''), ?2) FROM tracks WHERE id = ?1",
+                    params![track, settings.language().tr("Untitled", "Sans titre", "Sin título")],
+                    |row| row.get::<_, String>(0),
+                ).map_err(|error| error.to_string())?;
+                duplicates.push(title);
+            }
             crate::library_repair::save_fingerprint(&tx, path, fingerprints[index])
                 .map_err(|error| error.to_string())?;
         }
         drop(insert);
         tx.commit().map_err(|error| error.to_string())?;
         self.refresh(settings);
-        Ok(())
+        Ok(duplicates)
     }
 
     pub fn current(&self) -> Option<i64> {
@@ -731,6 +876,8 @@ impl Broadcast {
     }
 
     pub fn toggle_pause(&mut self, now: Instant, tx: &mut Tx) {
+        self.pause_menu_open = false;
+        self.pause_after = None;
         match &mut self.transport {
             Transport::Playing {
                 fade, paused_at, ..
@@ -755,7 +902,7 @@ impl Broadcast {
             Transport::PausedGap(remaining) => {
                 let remaining = *remaining;
                 self.transport = Transport::Waiting(now + remaining);
-                tx.wake_after(remaining);
+                tx.wake_after(remaining.min(Duration::from_secs(1)));
             }
             Transport::Idle | Transport::Preparing(_) => {}
         }
@@ -873,6 +1020,7 @@ impl Broadcast {
             return false;
         }
         self.stop();
+        self.collapsed_tandas.clear();
         self.last_finished = None;
         self.error = None;
         for entry in &mut self.entries {
@@ -885,7 +1033,7 @@ impl Broadcast {
         &mut self,
         settings: &mut Settings,
         playlist: i64,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         let lang = settings.language();
         if !matches!(self.transport, Transport::Idle) {
             return Err(lang
@@ -929,13 +1077,25 @@ impl Broadcast {
                 .into());
         }
         let entries = read_entries(&tx)?;
+        let mut scheduled = HashSet::new();
+        let mut paths = HashSet::new();
+        let duplicates = entries.iter()
+            .filter(|entry| {
+                let new_track = scheduled.insert(entry.track);
+                let new_path = entry.path.as_deref().is_none_or(|path| paths.insert(path));
+                !new_track || !new_path
+            })
+            .map(|entry| entry.title(lang).to_owned())
+            .collect();
         tx.commit()?;
         self.reset_queue();
-        self.entries = entries;
-        Ok(())
+        self.set_entries(entries);
+        Ok(duplicates)
     }
 
     pub fn stop(&mut self) {
+        self.pause_menu_open = false;
+        self.pause_after = None;
         self.transport = Transport::Idle;
         self.playback = Playback::default();
         self.waveform = None;
@@ -947,7 +1107,7 @@ impl Broadcast {
 
     pub(crate) fn reset_queue(&mut self) {
         self.stop();
-        self.entries.clear();
+        self.set_entries(Vec::new());
         self.selected.clear();
         self.collapsed_tandas.clear();
         self.pending_removal = None;
@@ -961,6 +1121,8 @@ impl Broadcast {
         if self.next().is_none() {
             return;
         }
+        self.pause_menu_open = false;
+        self.pause_after = None;
         match &mut self.transport {
             Transport::Playing {
                 fade: active,
@@ -1000,8 +1162,9 @@ impl Broadcast {
                     self.start_next(settings, tx);
                     true
                 } else {
-                    tx.wake_after(until.duration_since(now));
-                    false
+                    let remaining = until.duration_since(now);
+                    tx.wake_after(remaining.min(Duration::from_secs(1)));
+                    true
                 }
             }
             Transport::Playing {
@@ -1073,15 +1236,18 @@ impl Broadcast {
                 if player_empty
                     || fading.is_some_and(|(fade, elapsed)| elapsed >= fade.duration)
                 {
+                    let pause_after = self.pause_after == Some(id);
                     if !self.complete_current(settings) || self.next().is_none() {
                         self.stop();
                     } else {
                         let gap = Duration::from_secs(u64::from(self.seconds[1]));
-                        if fade.is_some_and(|fade| !fade.automatic) || gap.is_zero() {
+                        if pause_after {
+                            self.transport = Transport::PausedGap(gap);
+                        } else if fade.is_some_and(|fade| !fade.automatic) || gap.is_zero() {
                             self.start_next(settings, tx);
                         } else {
                             self.transport = Transport::Waiting(now + gap);
-                            tx.wake_after(gap);
+                            tx.wake_after(gap.min(Duration::from_secs(1)));
                         }
                     }
                     return true;
@@ -1103,6 +1269,8 @@ impl Broadcast {
             return false;
         };
         self.playback.clear_playing();
+        self.pause_menu_open = false;
+        self.pause_after = None;
         self.transport = Transport::Idle;
         self.scrub_position = None;
         let result = settings.db.execute(
@@ -1115,6 +1283,12 @@ impl Broadcast {
                 self.last_finished = Some(id);
                 if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
                     entry.played = true;
+                }
+                if let Some(group) = graph_tandas(&self.entries)
+                    .find(|group| group.iter().any(|entry| entry.id == id))
+                    .filter(|group| group.iter().all(|entry| entry.played))
+                {
+                    self.collapsed_tandas.insert(group[0].id);
                 }
                 true
             }
@@ -1135,6 +1309,8 @@ impl Broadcast {
     }
 
     fn start_track(&mut self, settings: &Settings, id: i64, tx: &mut Tx) {
+        self.pause_menu_open = false;
+        self.pause_after = None;
         self.refresh(settings);
         self.selected.remove(&id);
         if self
@@ -1284,7 +1460,8 @@ pub(crate) fn read_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
                    o.id, o.name, ty.id, ty.name, pt.broadcast_tanda_start, t.display_color,
                    v.restored_file_path, (v.prefer_restored OR EXISTS(SELECT 1 FROM settings WHERE key='always_restored' AND value='true')), coalesce(v.original_restored,0),
                     (SELECT value FROM settings WHERE key='language'),
-                    pt.broadcast_eq_bass, pt.broadcast_eq_mid, pt.broadcast_eq_treble
+                    pt.broadcast_eq_bass, pt.broadcast_eq_mid, pt.broadcast_eq_treble,
+                    t.playback_start_ms, t.playback_end_ms, t.bpm
          FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id
          JOIN tracks t ON t.id = pt.track_id JOIN orchestras o ON o.id = t.primary_orchestra_id
          JOIN musical_types ty ON ty.id = t.musical_type_id
@@ -1320,6 +1497,9 @@ pub(crate) fn read_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
             played: row.get(6)?,
             artist: row.get(7)?,
             speed: row.get(8)?,
+            start_ms: row.get(24)?,
+            end_ms: row.get(25)?,
+            bpm: row.get(26)?,
             rating: row.get(9)?,
             audio_modified: row.get(10)?,
             equalizer: crate::catalog::read_equalizer_override(row, 21)?,

@@ -25,6 +25,8 @@ pub struct Orchestra {
 pub struct Track {
     pub id: i64,
     pub(crate) audio: TrackAudio,
+    pub(crate) start_ms: u32,
+    pub(crate) end_ms: Option<u32>,
     pub is_local: bool,
     pub is_cortina: bool,
     pub file_path: Option<PathBuf>,
@@ -1400,10 +1402,16 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
     } else {
         "NULL"
     };
+    let times = if has_track_column(db, "playback_start_ms")? {
+        "t.playback_start_ms, t.playback_end_ms"
+    } else {
+        "0, NULL"
+    };
     let mut q = db.prepare(&format!("SELECT t.id,t.title,t.date,ty.name,o.name,t.is_local,
             CASE WHEN ?1 THEN t.file_path END, t.rating, t.is_cortina, t.artist, t.genre,
              t.bpm, t.comments, datetime(t.added_at), t.eq_bass, t.eq_mid, t.eq_treble, t.playback_speed,
-               {gain_db}, o.id, {display_color}, {version}, {voice}
+               {gain_db}, o.id, {display_color}, {version}, {voice},
+               {times}
          FROM tracks t
         JOIN musical_types ty ON ty.id=t.musical_type_id JOIN orchestras o ON o.id=t.primary_orchestra_id
         WHERE t.is_user_track = ?1 AND (NOT ?1 OR t.is_local = 1)
@@ -1437,6 +1445,8 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
         tracks.push(Track {
             id,
             audio: TrackAudio::read(row, 14)?,
+            start_ms: row.get(25)?,
+            end_ms: row.get(26)?,
             version: crate::restoration::Version::from_row(row,21)?,
             is_local: row.get(5)?,
             is_cortina: row.get(8)?,

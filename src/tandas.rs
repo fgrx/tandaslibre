@@ -1366,8 +1366,8 @@ pub(crate) fn add_track_dialog(app: &App, form: &AddTrackForm, layers: &mut Vec<
     let lang = app.language();
     let scroll = "tanda-add-results";
     let words = catalog::search_words(&form.query.text);
-    let tracks = (!words.is_empty()).then(|| track_index(catalog));
-    let track_by_id = |id| indexed_track(catalog, tracks.as_ref()?, id);
+    let tracks = track_index(catalog);
+    let track_by_id = |id| indexed_track(catalog, &tracks, id);
     let tandas = &app.music.tandas;
     let mut matches: Vec<_> = tandas
         .iter()
@@ -1410,9 +1410,17 @@ pub(crate) fn add_track_dialog(app: &App, form: &AddTrackForm, layers: &mut Vec<
             let orchestra = tanda.orchestra.as_deref().unwrap_or_else(|| {
                 lang.tr("No orchestra", "Aucun orchestre", "Sin orquesta")
             });
+            let duration = app.audio.tanda_duration(tanda.tracks.iter().map(|&id| track_by_id(id)));
             let label = format!("{} - {title} - {orchestra}", tanda.musical_type);
             let status = lang.tr("Already added", "Déjà ajouté", "Ya añadido");
-            let accessible = if added { format!("{label} · {status}") } else { label.clone() };
+            let mut accessible = label.clone();
+            if let Some(duration) = duration {
+                accessible.push_str(&format!(" · {}", crate::audio_ui::duration_label(Some(duration))));
+            }
+            if added {
+                accessible.push_str(&format!(" · {status}"));
+            }
+            let duration = crate::audio_ui::duration_label(duration);
             ui::action(&accessible)
                 .variant(if selected { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
                 .disabled(added)
@@ -1423,6 +1431,7 @@ pub(crate) fn add_track_dialog(app: &App, form: &AddTrackForm, layers: &mut Vec<
                         .center_y()
                         .gap(12.0)
                         .child(text(label).font(font).color(color).truncate().shrink().min_w(0.0).grow(1.0))
+                        .child(text(duration).font(font).color(color))
                         .children(added.then(|| text(status).font(font).color(color)))
                 })
                 .on_press(move |app: &mut App| {
@@ -1541,6 +1550,7 @@ pub(crate) fn dialog(app: &App, form: &TandaForm, layers: &mut Vec<El>) {
     } else {
         form.can_create()
     };
+    let creation_inset = 16.0;
     let content = match &form.editor {
         Some(edit) => {
             let panel = match edit.tab {
@@ -1600,7 +1610,13 @@ pub(crate) fn dialog(app: &App, form: &TandaForm, layers: &mut Vec<El>) {
                 .w_full()
                 .max_h(520.0)
                 .scroll(ScrollSpec::default())
-                .child(details_fields(app, form, kit, &mut popups)),
+                .child(
+                    col()
+                        .w_full()
+                        .px(creation_inset)
+                        .py(6.0)
+                        .child(details_fields(app, form, kit, &mut popups)),
+                ),
         )
         .shrink()
         .min_h(0.0),
@@ -1625,10 +1641,17 @@ pub(crate) fn dialog(app: &App, form: &TandaForm, layers: &mut Vec<El>) {
                     (!editing)
                         .then(|| folders::creation_folder_field(app, form.folder, &mut popups))
                         .flatten()
-                        .map(|field| field.max_w(396.0)),
+                        .map(|field| {
+                            if has_editor {
+                                field.max_w(396.0)
+                            } else {
+                                col().w_full().px(creation_inset).child(field)
+                            }
+                        }),
                 )
                 .child(
                     row()
+                        .px(if has_editor { 0.0 } else { creation_inset })
                         .flex_wrap()
                         .justify_end()
                         .center_y()
@@ -1773,8 +1796,7 @@ fn details_fields(app: &App, form: &TandaForm, kit: &rune_kit::Kit, popups: &mut
     )
     .fill()
     .menu_width(field_width)
-    .build(kit, popups)
-    .max_w(field_width);
+    .build(kit, popups);
     let type_select = ui::select(
         app,
         "tanda-type",
@@ -1794,8 +1816,7 @@ fn details_fields(app: &App, form: &TandaForm, kit: &rune_kit::Kit, popups: &mut
     .appearance(SelectAppearance::Field)
     .fill()
     .menu_width(field_width)
-    .build(kit, popups)
-    .max_w(field_width);
+    .build(kit, popups);
     let orchestra_field = col()
         .gap(4.0)
         .child(ui::copy(orchestra, kit))
@@ -1840,6 +1861,7 @@ fn details_fields(app: &App, form: &TandaForm, kit: &rune_kit::Kit, popups: &mut
         })
         .build(&field_kit)
         .key("tanda-name");
+    let name_field = col().gap(4.0).child(ui::copy(name, kit)).child(name_input);
     let rating_field = col()
         .key("tanda-rating")
         .gap(4.0)
@@ -1870,7 +1892,7 @@ fn details_fields(app: &App, form: &TandaForm, kit: &rune_kit::Kit, popups: &mut
     let fields = col().w_full().gap(12.0);
     let fields = if has_editor {
         fields.max_w(field_width)
-            .child(col().gap(4.0).child(ui::copy(name, kit)).child(name_input))
+            .child(name_field)
             .child(orchestra_field)
             .child(type_field)
             .children(color_field)
@@ -1879,9 +1901,14 @@ fn details_fields(app: &App, form: &TandaForm, kit: &rune_kit::Kit, popups: &mut
             .child(notes_field)
     } else {
         fields
-            .child(row().items_start().gap(10.0)
-                .child(col().w(0.0).grow(1.0).min_w(0.0).child(name_input))
-                .child(rating_field))
+            .child(
+                row()
+                    .items_start()
+                    .flex_wrap()
+                    .gap(12.0)
+                    .child(name_field.w(160.0).grow(1.0).shrink().min_w(0.0))
+                    .child(rating_field),
+            )
             .child(orchestra_field)
             .child(type_field)
             .child(tags)
@@ -2224,6 +2251,10 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
             .scroll(ScrollSpec::default())
             .children(form.tracks.iter().enumerate().map(|(index, &id)| {
                 let track = catalog.find_track(id);
+                let background = track.filter(|track| app.track_scheduled(track))
+                    .map(|_| ui::scheduled_background(kit.c.layer_01));
+                let scheduled_kit = background.map(|color| app.surface_kit(color));
+                let kit = scheduled_kit.as_ref().unwrap_or(kit);
                 let color = edit.track_color.unwrap_or_else(|| track.and_then(|track| track.color));
                 let moving = edit.drag.as_ref().is_some_and(|drag| drag.from == index);
                 let description = row()
@@ -2255,6 +2286,8 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
                     .center_y()
                     .gap(6.0)
                     .px(4.0)
+                    .radius(4.0)
+                    .fill(background.unwrap_or(Color::TRANSPARENT))
                     .opacity(if moving { 0.55 } else { 1.0 })
                     .child(description)
                     .child(music_ui::track_details_button(
@@ -2308,6 +2341,9 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
         "Morceaux de la tanda",
         "Temas de la tanda",
     );
+    let duration = crate::audio_ui::duration_label(
+        app.audio.tanda_duration(form.tracks.iter().map(|&id| catalog.find_track(id))),
+    );
     let current = col()
         .w_full()
         .h(26.0 + count.clamp(1, 4) as f32 * TRACK_HEIGHT)
@@ -2320,7 +2356,7 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
                 .center_y()
                 .gap(12.0)
                 .child(
-                    text(format!("{tracks_label} ({count})"))
+                    text(format!("{tracks_label} ({count}) · {duration}"))
                         .font(kit.ty.body_medium)
                         .color(kit.c.text_base),
                 )
@@ -2786,6 +2822,11 @@ fn track_text(app: &App, kit: &rune_kit::Kit, track: Option<&Track>, in_card: bo
     let lang = app.language();
     let title = track.map(|t|t.display_title(lang)).unwrap_or_else(||track_title(track,lang).to_owned());
     let missing = track.is_some_and(Track::missing_file);
+    let ink = if missing {
+        kit.c.danger.fg
+    } else {
+        kit.c.text_base
+    };
     let title = if missing {
         format!("{} — {title}", ui::missing_file_label(lang))
     } else {
@@ -2816,7 +2857,7 @@ fn track_text(app: &App, kit: &rune_kit::Kit, track: Option<&Track>, in_card: bo
     };
     let title_text = text(&title)
         .font(title_style)
-        .color(if missing { kit.c.danger.fg } else { kit.c.text_base })
+        .color(ink)
         .max_lines(1)
         .help(&title);
     let heading = if let Some(track) = track.filter(|_| in_card) {
@@ -2828,7 +2869,7 @@ fn track_text(app: &App, kit: &rune_kit::Kit, track: Option<&Track>, in_card: bo
         };
         let singers_text = text(format!(" · {singers}"))
             .font(kit.ty.body)
-            .color(if missing { kit.c.danger.fg } else { kit.c.text_base })
+            .color(ink)
             .max_lines(1)
             .help(&singers);
         let singers_text = if instrumental {
@@ -2876,6 +2917,7 @@ fn track_text(app: &App, kit: &rune_kit::Kit, track: Option<&Track>, in_card: bo
     let modified = track.and_then(|track| {
         crate::track_audio_ui::modified_label(app, kit, track.audio != catalog::TrackAudio::default())
     });
+    let duration = track.map(|track| crate::audio_ui::duration_label(app.audio.track_duration(track)));
     let first_line = row()
         .center_y()
         .gap(6.0)
@@ -2901,9 +2943,13 @@ fn track_text(app: &App, kit: &rune_kit::Kit, track: Option<&Track>, in_card: bo
                         track.map(|track| music_ui::compact_rating_summary(app, kit, track.rating)),
                     ),
             )
-            .children(bpm.map(|bpm| {
-                text(bpm).font(kit.ty.text_small).color(kit.c.text_muted)
-            }))
+            .child(
+                row().center_y().gap(6.0)
+                    .children(bpm.map(|bpm| text(bpm).font(kit.ty.text_small).color(kit.c.text_muted)))
+                    .children(duration.map(|duration| {
+                        text(duration).key("tanda-track-duration").font(kit.ty.text_small).color(kit.c.text_muted)
+                    })),
+            )
     } else {
         col()
             .grow(1.0)
@@ -2914,7 +2960,11 @@ fn track_text(app: &App, kit: &rune_kit::Kit, track: Option<&Track>, in_card: bo
                     .children(modified)
                     .children(track.map(|track| music_ui::rating_summary(app, kit, track.rating))),
             )
-            .children(details)
+            .child(row().center_y().gap(6.0)
+                .children(details.map(|details| details.shrink().min_w(0.0)))
+                .children(duration.map(|duration| {
+                    text(duration).key("tanda-track-duration").font(kit.ty.body).color(kit.c.text_muted)
+                })))
     }
 }
 
@@ -3410,12 +3460,24 @@ fn card<'a>(
         .as_deref()
         .or(orchestra)
         .unwrap_or_else(|| untitled(lang));
+    let duration = crate::audio_ui::duration_label(
+        app.audio.tanda_duration(tracks.iter().map(|&(_, track, _)| track)),
+    );
+    let orchestra_in_title = orchestra == Some(heading_label);
+    let title_style = TextStyle::new(20.0, 670.0);
     let title_text = text(heading_label)
         .key("tanda-title")
-        .font(TextStyle::new(20.0, 670.0))
+        .font(title_style)
         .color(kit.c.text_base)
         .wrap()
         .min_w(0.0);
+    let title_text = if orchestra_in_title {
+        row().center_y().min_w(0.0).gap(4.0)
+            .child(title_text.shrink())
+            .child(text(format!("- {duration}")).key("tanda-duration").font(title_style).color(kit.c.text_base))
+    } else {
+        title_text
+    };
     let expanded = app.music.expanded_tanda_details.contains(&id);
     let heading = if tanda.created_at.is_some() || tanda.comment.is_some() {
         let (glyph, action) = if expanded {
@@ -3531,17 +3593,15 @@ fn card<'a>(
                         .shrink()
                         .gap(2.0)
                         .child(heading)
-                        .children(
-                            orchestra
-                                .filter(|name| *name != heading_label)
-                                .map(|name| {
-                                    text(name)
-                                        .font(kit.ty.body)
-                                        .color(kit.c.text_base)
-                                        .max_lines(1)
-                                        .help(name)
-                                }),
-                        ),
+                        .children((!orchestra_in_title).then(|| {
+                            row().center_y().min_w(0.0).gap(4.0)
+                                .children(orchestra.map(|name| {
+                                    text(name).font(kit.ty.body).color(kit.c.text_base)
+                                        .min_w(0.0).shrink().max_lines(1).help(name)
+                                }))
+                                .child(text(if orchestra.is_some() { format!("- {duration}") } else { duration })
+                                    .key("tanda-duration").font(kit.ty.body).color(kit.c.text_base))
+                        })),
                 )
                 .child(
                     col().items_end().gap(2.0).child(actions).child(
@@ -3599,6 +3659,11 @@ fn card_tracks(
         .gap(2.0)
         .py(4.0)
         .children(tracks.iter().enumerate().map(|(index, &(track_id, track, color))| {
+            let color = if track.is_some_and(|track| app.track_scheduled(track)) {
+                Some(ui::scheduled_background(color.unwrap_or(card_kit.c.layer_01)))
+            } else {
+                color
+            };
             let row_kit = color.map(|color| app.surface_kit(color));
             let kit = row_kit.as_ref().unwrap_or(card_kit);
             let is_source = drag.is_some_and(|drag| drag.tanda == id && drag.from == index);
@@ -3912,11 +3977,11 @@ fn add_to_broadcast(app: &mut App, id: i64) {
             );
             return Err(format!("{label}\n{}", missing.join("\n")));
         }
-        app.audio.broadcast.add_tanda(settings, &files, tanda.equalizer)?;
-        Ok(files.len())
+        let duplicates = app.audio.broadcast.add_tanda(settings, &files, tanda.equalizer)?;
+        Ok((files.len(), duplicates))
     })();
     match result {
-        Ok(count) => app.audio.notify_broadcast_added(lang, count),
+        Ok((count, duplicates)) => app.audio.notify_broadcast_added(settings, count, &duplicates),
         Err(error) => app.error = Some((
             lang.tr(
                 "Could not add the tanda to Broadcast",
@@ -5229,7 +5294,13 @@ mod tests {
         click(&mut runtime, "tanda-tab-information");
         assert!(has_text(&runtime, "Turquoise"));
         click(&mut runtime, "tanda-track-color-trigger");
+        runtime.frame(1.0);
         click(&mut runtime, "tanda-track-color-palette/default");
+        assert!(matches!(
+            runtime.state.music.tanda_form.as_ref().unwrap().editor.as_ref().unwrap().track_color,
+            Some(None)
+        ));
+        runtime.frame(1.0);
         click(&mut runtime, "tanda-save");
         assert!(runtime
             .state

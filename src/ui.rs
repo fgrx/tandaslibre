@@ -331,12 +331,17 @@ pub struct App {
     results_dirty: bool,
     results: Vec<usize>,
     results_revision: u64,
-    discovery_files: Option<HashMap<i64, bool>>,
+    discovery_files: Option<HashMap<i64, DiscoveryFiles>>,
     credits: bool,
     pub(crate) error: Option<(&'static str, String)>,
     scope: Option<Option<i64>>,
     #[cfg(target_os = "macos")]
     windowed: Option<crate::fullscreen_macos::WindowedState>,
+}
+
+struct DiscoveryFiles {
+    all_restored: bool,
+    tracks: Vec<i64>,
 }
 
 #[derive(Default)]
@@ -350,19 +355,30 @@ struct OperationNotice {
     title: String,
     detail: Option<String>,
     expires: Instant,
+    warning: bool,
 }
 
 impl OperationNotices {
     pub(crate) fn push(&mut self, title: impl Into<String>, detail: Option<String>) {
+        self.push_notice(title.into(), detail, false);
+    }
+
+    pub(crate) fn warn_duplicate(&mut self, title: String) {
+        self.visible.retain(|notice| !notice.warning);
+        self.push_notice(title, None, true);
+    }
+
+    fn push_notice(&mut self, title: String, detail: Option<String>, warning: bool) {
         if self.visible.len() == 3 {
             self.visible.remove(0);
         }
         self.next_id += 1;
         self.visible.push(OperationNotice {
             id: self.next_id,
-            title: title.into(),
+            title,
             detail,
             expires: Instant::now() + NOTIFICATION_DURATION,
+            warning,
         });
     }
 
@@ -376,15 +392,25 @@ impl OperationNotices {
         self.visible.len() != previous
     }
 
-    fn toasts<'a>(&'a self, lang: Language, kit: &'a Kit) -> impl Iterator<Item = El> + 'a {
+    fn toasts<'a>(&'a self, lang: Language, kit: &'a Kit, warning_kit: &'a Kit) -> impl Iterator<Item = El> + 'a {
+        const WARNING: Icon = Icon::svg(
+            "broadcast-duplicate-warning-icon",
+            r#"<svg viewBox="0 0 24 24"><path d="M10.3 4.7 2.8 18a1.8 1.8 0 0 0 1.6 2.7h15.2a1.8 1.8 0 0 0 1.6-2.7L13.7 4.7a2 2 0 0 0-3.4 0zM12 9v4m0 3v.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
+        );
         self.visible.iter().map(move |notice| {
             let id = notice.id;
+            let (key, kit, glyph) = if notice.warning {
+                ("broadcast-duplicate-warning".to_owned(), warning_kit, Some(&WARNING))
+            } else {
+                (format!("operation-{id}"), kit, None)
+            };
             notification_card(
-                format!("operation-{id}"),
+                key,
                 &notice.title,
                 notice.detail.as_deref(),
                 lang,
                 kit,
+                glyph,
                 move |app: &mut App| {
                     app.audio.operation_notices.visible.retain(|notice| notice.id != id);
                 },
@@ -399,6 +425,7 @@ pub(crate) fn notification_card(
     detail: Option<&str>,
     lang: Language,
     kit: &Kit,
+    leading_icon: Option<&'static Icon>,
     on_close: impl Fn(&mut App) + 'static,
 ) -> El {
     let content = col()
@@ -441,6 +468,9 @@ pub(crate) fn notification_card(
                 .w_full()
                 .items_center()
                 .gap(12.0)
+                .children(leading_icon.map(|glyph| {
+                    icon(glyph, 22.0).color(kit.c.text_base).a11y_hidden()
+                }))
                 .child(content)
                 .child(
                     IconButton::new(kit.glyph.close)
@@ -843,6 +873,13 @@ impl App {
             .is_some_and(|files| files.contains_key(&id))
     }
 
+    pub(crate) fn track_scheduled(&self, track: &Track) -> bool {
+        let queue = &self.audio.broadcast;
+        queue.is_scheduled(track.id, track.playback_path())
+            || self.discovery_files.as_ref().and_then(|files| files.get(&track.id))
+                .is_some_and(|files| files.tracks.iter().any(|&id| queue.is_scheduled(id, None)))
+    }
+
     fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let import_changed = track_import::poll(self);
         let playlist_import_changed = music_ui::poll_import(self);
@@ -866,6 +903,7 @@ impl App {
             || metadata_scan_changed == Some(true)
         {
             self.audio.broadcast.refresh(settings);
+            self.audio.invalidate_durations();
             self.discovery_files = None;
             self.music.invalidate();
         }
@@ -898,7 +936,12 @@ impl App {
             if let Ok(versions) = crate::library::matching_music_versions(settings, db) {
                 let restored: HashSet<_> = db.music_tracks.iter().filter(|t|t.version.restored()).map(|t|t.id).collect();
                 for (recording,id,_) in versions {
-                    *files.entry(recording).or_insert(true) &= restored.contains(&id);
+                    let entry = files.entry(recording).or_insert_with(|| DiscoveryFiles {
+                        all_restored: true,
+                        tracks: Vec::new(),
+                    });
+                    entry.all_restored &= restored.contains(&id);
+                    entry.tracks.push(id);
                 }
             }
             self.discovery_files = Some(files);
@@ -961,6 +1004,7 @@ impl App {
     }
 
     pub(crate) fn tracks_imported(&mut self) {
+        self.audio.invalidate_durations();
         self.invalidate_catalog_track_results();
         self.music.invalidate();
     }
@@ -982,6 +1026,7 @@ impl App {
         };
         let years = catalog.years;
         self.audio.database_restored(settings);
+        self.audio.invalidate_durations();
         self.open_select = None;
         self.error = None;
         self.query.clear();
@@ -1314,11 +1359,14 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
     }
     track_import::view(app, &mut layers);
     let notice_kit = app.panel_kit(Role::Surface);
+    let warning_background = rune::color::hex("#A9212E").unwrap();
+    let mut warning_kit = app.surface_kit(warning_background);
+    warning_kit.c.layer_01 = warning_background;
     let toasts = app
         .audio
         .bpm_scan_toast(lang, &notice_kit)
         .into_iter()
-        .chain(app.audio.operation_notices.toasts(lang, &notice_kit))
+        .chain(app.audio.operation_notices.toasts(lang, &notice_kit, &warning_kit))
         .collect::<Vec<_>>();
     if !toasts.is_empty() {
         layers.push(
@@ -1821,7 +1869,7 @@ fn repertoire(app: &App, db: &Catalog) -> El {
         RESULTS,
         |viewport| viewport,
         app.results.len(),
-        app.results_revision,
+        app.results_revision + app.audio.broadcast.schedule_revision,
         |s: &App, index| Cow::Owned(format!("track-{}", s.results[index])),
         |s: &App, index| track_row(s, s.results[index], None),
     ));
@@ -2414,12 +2462,17 @@ pub(crate) fn track_preview_indicator(kit: &Kit, lang: Language) -> El {
         .help(label)
 }
 
+pub(crate) fn scheduled_background(surface: Color) -> Color {
+    Color::BLACK.mix(Color::WHITE, if surface.luminance() > 0.35 { 0.65 } else { 0.095 })
+}
+
 pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El {
     let Ok((db, settings)) = &app.catalog else {
         return el();
     };
     let music = music_row.is_some();
     let t = track_at(db, index, music);
+    let scheduled = app.track_scheduled(t);
     let missing_file = t.missing_file();
     let local = if music {
         t.is_local
@@ -2441,9 +2494,10 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         (None, true) => cards.c.info.bg,
         (None, false) => cards.c.layer_01,
     };
-    let kit = &color.map_or(cards, |_| app.surface_kit(background));
+    let background = if scheduled { scheduled_background(background) } else { background };
+    let kit = &if color.is_some() || scheduled { app.surface_kit(background) } else { cards };
     let mut display_title = t.display_title(lang);
-    if !music && app.discovery_files.as_ref().and_then(|files|files.get(&t.id))==Some(&true) {
+    if !music && app.discovery_files.as_ref().and_then(|files| files.get(&t.id)).is_some_and(|files| files.all_restored) {
         display_title = format!("{display_title} · {}",crate::restoration::badge(lang));
     }
     let title = display_title.as_str();
@@ -2563,14 +2617,18 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         }
     };
     let broadcast = || {
-        let label = lang.tr(
-            "Add to Broadcast",
-            "Ajouter à la diffusion",
-            "Añadir a la difusión",
-        );
+        let label = if scheduled {
+            lang.tr(
+                "Already scheduled · Add again",
+                "Déjà programmé · Ajouter de nouveau",
+                "Ya programado · Añadir de nuevo",
+            )
+        } else {
+            lang.tr("Add to Broadcast", "Ajouter à la diffusion", "Añadir a la difusión")
+        };
         IconButton::new(&BROADCAST_TAB_ICON)
             .control_size(ControlSize::Large)
-            .variant(IconButtonVariant::Submit)
+            .variant(if scheduled { IconButtonVariant::Ghost } else { IconButtonVariant::Submit })
             .label(label)
             .help(label)
             .disabled(!playable)
@@ -2628,7 +2686,16 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
                 } else {
                     heading.truncate()
                 })
-                .children(summary)
+                .child(if music {
+                    row().center_y().gap(8.0)
+                        .children(summary.map(|summary| summary.min_w(0.0).shrink()))
+                        .child(text(crate::audio_ui::duration_label(app.audio.track_duration(t)))
+                            .key("library-track-duration")
+                            .font(kit.ty.ui)
+                            .color(kit.c.text_muted))
+                } else {
+                    el().children(summary)
+                })
                 .children(if music {
                     None
                 } else {
@@ -3872,7 +3939,12 @@ mod tests {
             click(&mut rt, &format!("t-{}", tab.id()));
             if let Some((_, id)) = colored_tabs.iter().find(|(target, _)| *target == tab) {
                 let color = crate::track_color::TrackColor::from_id(Some(id)).unwrap();
-                assert!(row_uses_color(&rt, tab, color.color()), "{tab:?}");
+                let expected = if tab == Tab::Music {
+                    scheduled_background(color.color())
+                } else {
+                    color.color()
+                };
+                assert!(row_uses_color(&rt, tab, expected), "{tab:?}");
             }
             if tab == Tab::Database {
                 click(&mut rt, "search");
@@ -3910,9 +3982,10 @@ mod tests {
                 Tab::Broadcast => Some(format!("broadcast-track-details-{broadcast_id}")),
                 Tab::Tandas => None,
             };
-            let shows_tempo = matches!(tab, Tab::Music | Tab::Cortinas | Tab::Tandas);
+            let shows_tempo = matches!(tab, Tab::Music | Tab::Cortinas | Tab::Tandas | Tab::Broadcast);
             if shows_tempo {
-                assert!(title < text_top("124 BPM → 148 BPM"));
+                let expected = if tab == Tab::Broadcast { "124 BPM" } else { "124 BPM → 148 BPM" };
+                assert!(title < text_top(expected));
             }
             if tab == Tab::Cortinas {
                 text_top("Cortina artist - Tempo example");
@@ -4005,7 +4078,8 @@ mod tests {
         let neutral = rt.state.panel_kit(Role::Cards).c.layer_01;
         for (tab, _) in colored_tabs {
             click(&mut rt, &format!("t-{}", tab.id()));
-            assert!(row_uses_color(&rt, tab, neutral), "{tab:?}");
+            let expected = if tab == Tab::Music { scheduled_background(neutral) } else { neutral };
+            assert!(row_uses_color(&rt, tab, expected), "{tab:?}");
         }
         let (catalog, settings) = catalog::open(&path).unwrap();
         assert!(!settings.show_track_colors());
@@ -4019,6 +4093,8 @@ mod tests {
         let t = Track {
             id: 1,
             audio: Default::default(),
+            start_ms: 0,
+            end_ms: None,
             is_local: false,
             is_cortina: false,
             file_path: None,

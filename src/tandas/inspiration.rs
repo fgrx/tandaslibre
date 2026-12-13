@@ -262,6 +262,9 @@ pub(super) fn view(app: &App, form: &TandaForm) -> El {
             "No hay temas compatibles con un archivo de audio disponible.",
         ),
         local.into_iter().map(|track| {
+            let background = app.track_scheduled(track).then(|| ui::scheduled_background(kit.c.layer_01));
+            let scheduled_kit = background.map(|color| app.surface_kit(color));
+            let kit = scheduled_kit.as_ref().unwrap_or(kit);
             let id = track.id;
             let add = lang.tr("Add to tanda", "Ajouter à la tanda", "Añadir a la tanda");
             row()
@@ -270,6 +273,8 @@ pub(super) fn view(app: &App, form: &TandaForm) -> El {
                 .min_h(48.0)
                 .center_y()
                 .gap(6.0)
+                .radius(4.0)
+                .fill(background.unwrap_or(rune::Color::TRANSPARENT))
                 .child(track_text(app, kit, Some(track), false))
                 .child(track_preview_button(
                     app,
@@ -312,6 +317,9 @@ pub(super) fn view(app: &App, form: &TandaForm) -> El {
             "No hay grabaciones compatibles fuera de tu biblioteca.",
         ),
         discovery.into_iter().map(|track| {
+            let background = app.track_scheduled(track).then(|| ui::scheduled_background(kit.c.layer_01));
+            let scheduled_kit = background.map(|color| app.surface_kit(color));
+            let kit = scheduled_kit.as_ref().unwrap_or(kit);
             let title = track_title(Some(track), lang);
             let year = track
                 .year
@@ -326,6 +334,8 @@ pub(super) fn view(app: &App, form: &TandaForm) -> El {
                 .min_h(48.0)
                 .center_y()
                 .gap(6.0)
+                .radius(4.0)
+                .fill(background.unwrap_or(rune::Color::TRANSPARENT))
                 .child(
                     col()
                         .grow(1.0)

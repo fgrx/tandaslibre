@@ -2138,12 +2138,12 @@ fn add_selection_to_broadcast(app: &mut App) {
         })
         .collect::<Result<Vec<_>, _>>();
     match files.and_then(|files| {
-        app.audio.broadcast.add_tracks(settings, &files)?;
-        Ok(files.len())
+        let duplicates = app.audio.broadcast.add_tracks(settings, &files)?;
+        Ok((files.len(), duplicates))
     }) {
-        Ok(count) => {
+        Ok((count, duplicates)) => {
             app.music.clear_selection();
-            app.audio.notify_broadcast_added(lang, count);
+            app.audio.notify_broadcast_added(settings, count, &duplicates);
         }
         Err(error) => {
             app.error = Some((
@@ -2399,7 +2399,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
             TRACK_SCROLL,
             |viewport| track_list_interactions(app, viewport),
             count,
-            app.music.revision,
+            app.music.revision + app.audio.durations_revision + app.audio.broadcast.schedule_revision,
             |s, i| {
                 let result = s.music.results[i];
                 Cow::Owned(match result.entry {
@@ -3783,7 +3783,14 @@ pub(crate) fn track_action_button(app: &App, kit: &Kit, index: usize, row: usize
 }
 
 pub(crate) fn catalog_track_context(content: El, index: usize) -> El {
-    let menu = TrackMenu::Catalog(index);
+    track_context(content, TrackMenu::Catalog(index))
+}
+
+pub(crate) fn broadcast_track_context(content: El, id: i64) -> El {
+    track_context(content, TrackMenu::Broadcast(id))
+}
+
+fn track_context(content: El, menu: TrackMenu) -> El {
     content
         .key(format!("{}-trigger", menu.key()))
         .on_secondary_press(move |app: &mut App, _, _| {
@@ -3834,10 +3841,6 @@ pub(crate) fn listening_button(
         .on_press(move |app: &mut App| app.open_in_browser(&url))
         .build(kit)
         .key(format!("listen-{}", service.id()))
-}
-
-pub(crate) fn broadcast_actions(app: &App, id: i64) -> El {
-    track_actions(app, &app.kit, TrackMenu::Broadcast(id), ControlSize::Large)
 }
 
 pub(crate) fn preview_actions(app: &App, kit: &Kit) -> El {
