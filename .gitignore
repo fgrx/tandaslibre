@@ -1,6 +1,7 @@
 /target/
 /dist/
 *.key
+__pycache__/
 .DS_Store
 /tangodb copie.sqlite
 /tangodb.sqlite-journal

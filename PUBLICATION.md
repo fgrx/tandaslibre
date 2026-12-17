@@ -14,7 +14,7 @@ La version locale `0.1.0` ne correspond pas à une publication GitHub existante.
 - [x] Ajouter le workflow manuel de vérification des plateformes.
 - [x] Connecter GitHub CLI et vérifier les droits d'écriture (`fgrx`, ADMIN).
 - [x] Générer la paire de signature et versionner la clé publique `DC95D1F87D0F0E72`.
-- [ ] Conserver une copie de secours de la clé privée chiffrée hors du Mac.
+- [ ] Transférer la copie chiffrée de Téléchargements sur un support hors du Mac.
 - [x] Confirmer Windows MSVC et Ubuntu x64 sur [GitHub Actions](https://github.com/fgrx/tandaslibre/actions/runs/50120218774).
 - [ ] Confirmer les deux cibles macOS sur GitHub Actions.
 
@@ -68,18 +68,45 @@ des vérifications. Aucune action Git distante. `notes` sans argument affiche
 les notes de la version courante. Les fichiers JSON constituent l'historique
 traduit pour l'application et le futur site ; anglais par défaut.
 
-## 2. Installateurs et distribution
+## 2. Installateurs et distribution — en cours
+
+Workflow : [Installateurs](https://github.com/fgrx/tandaslibre/actions/workflows/installers.yml).
+Le [premier essai technique](https://github.com/fgrx/tandaslibre/actions/runs/50122043038)
+porte sur `0.1.0`, sans publication. Les artefacts de CI sont accessibles aux
+utilisateurs connectés pendant 14 jours, y compris avant publication sur ce dépôt public.
+
+### Procédure pour une version avec notes
+
+1. Après confirmation des notes, vérifier les modifications, committer les
+   fichiers de la version et pousser `main`. Depuis ce commit, lancer
+   `gh workflow run installers.yml --ref main`. Conserver le numéro du run.
+2. Ouvrir le résultat avec `gh run view NUMERO`. Une fois les quatre tâches
+   réussies, lancer `python3 scripts/distribute.py draft NUMERO` dans le
+   Terminal du Mac de publication. Entrer le mot de passe Minisign localement.
+   Le script vérifie le dépôt et le commit, récupère les cinq installateurs
+   et les deux ZIP Mac, signe `manifest.json` et crée un brouillon GitHub.
+   La clé privée ne passe jamais dans GitHub Actions.
+3. Tester le contenu de `dist/run-NUMERO/` sur les plateformes concernées.
+   Pour Linux, l'AppImage embarque le lanceur et le binaire ; les bibliothèques
+   système audio et d'affichage restent nécessaires. Le DEB déclare ses dépendances.
+4. Seulement après accord, sur le même commit, exécuter
+   `python3 scripts/distribute.py publish`. La commande télécharge le brouillon
+   dans un dossier temporaire et vérifie à nouveau les notes, la signature et
+   chaque SHA-256. Saisir le tag demandé pour publier sans recompilation.
+   En cas de divergence, abandonner le brouillon et refaire les essais.
 
 - [ ] Construire sur les machines standard gratuites de GitHub Actions, depuis
   un même commit identifié. Vérifier les dépendances natives, licences, icônes
   et ressources du catalogue dans chaque paquet.
 - [ ] macOS Apple Silicon et Intel : deux DMG, conserver les noms
   `Tandas-Libre-<version>-macos-<arm64|x86_64>.dmg` attendus par les clients.
+  Essai local Apple Silicon sur `2c5a454` réussi : application, DMG et ZIP vérifiés.
 - [ ] Windows 10/11 x64 : assistant EXE. Windows ARM différé.
 - [ ] Linux x64 : AppImage et DEB Ubuntu/Debian. Pas de Linux ARM ni de RPM.
-- [ ] Produire les archives de mise à jour et un manifeste avec type, version,
+- [x] Préparer un manifeste avec type, version,
   canal, cible, taille et empreinte de chaque fichier. Signer le manifeste
-  localement avec Minisign, vérifier la signature et les empreintes des fichiers.
+  localement avec Minisign, vérifier la signature et les empreintes des fichiers
+  (essai avec clé éphémère et rejet d'un fichier altéré).
 - [ ] Créer un brouillon GitHub Releases avec notes, tag `v<version>` et tous
   les fichiers. Bloquer la publication si une cible échoue. Fournir les liens de test.
 - [ ] Après accord explicite, vérifier le commit et les empreintes et publier
