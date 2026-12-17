@@ -15,7 +15,7 @@ use std::{
 mod install;
 pub use install::launch;
 
-const REPO: &str = "fgrx/tandaslibre";
+pub(crate) const REPO: &str = "fgrx/tandaslibre";
 const PUBLIC_KEY: &str = include_str!("../releases/tandaslibre.pub");
 const MAX_FILE: u64 = 512 * 1024 * 1024;
 
@@ -116,7 +116,7 @@ pub struct Update {
     asset: Asset,
 }
 
-fn agent(seconds: u64) -> ureq::Agent {
+pub(crate) fn agent(seconds: u64) -> ureq::Agent {
     // Keep the ring provider for cross-compilation with the Windows SDK on macOS.
     #[allow(deprecated)]
     let tls = ureq::tls::TlsConfig::builder()
@@ -251,6 +251,10 @@ fn authenticate(key: &str, data: &[u8], sig: &[u8]) -> Result<()> {
     let signature = Signature::decode(std::str::from_utf8(sig)?)?;
     PublicKey::decode(key)?.verify(data, &signature, false)?;
     Ok(())
+}
+
+pub(crate) fn verify_catalogue(data: &[u8], sig: &[u8]) -> Result<()> {
+    authenticate(PUBLIC_KEY, data, sig)
 }
 
 pub struct Package {

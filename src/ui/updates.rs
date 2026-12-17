@@ -1,3 +1,4 @@
+use crate::catalog::distribution;
 use crate::{
     appearance::Button,
     broadcast::Transport,
@@ -9,6 +10,7 @@ use crate::{
 use rune::{col, row, text, El, Tx, Waker};
 use rune_kit::{ButtonVariant, Kit, Switch};
 use rusqlite::OptionalExtension;
+use semver::Version;
 use std::{
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
@@ -35,6 +37,59 @@ enum Event {
     Failed,
 }
 
+enum CatalogueState {
+    Idle,
+    Checking(Receiver<anyhow::Result<Option<distribution::Offer>>>),
+    Current,
+    Available(distribution::Offer),
+    Downloading(Receiver<anyhow::Result<()>>),
+    Pending,
+    Failed,
+}
+
+struct Catalogue {
+    version: Option<Version>,
+    state: CatalogueState,
+    dismissed: bool,
+    previous_failure: bool,
+}
+
+impl Catalogue {
+    fn check(&mut self, wake: Waker) {
+        if matches!(
+            self.state,
+            CatalogueState::Downloading(_) | CatalogueState::Pending | CatalogueState::Checking(_)
+        ) {
+            return;
+        }
+        let current = self.version.clone();
+        let (send, recv) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = send.send(distribution::discover(current.as_ref()));
+            wake();
+        });
+        self.state = CatalogueState::Checking(recv);
+    }
+
+    fn poll(&mut self) -> bool {
+        self.state = match &self.state {
+            CatalogueState::Checking(receiver) => match receiver.try_recv() {
+                Ok(Ok(Some(offer))) => CatalogueState::Available(offer),
+                Ok(Ok(None)) => CatalogueState::Current,
+                Err(TryRecvError::Empty) => return false,
+                _ => CatalogueState::Failed,
+            },
+            CatalogueState::Downloading(receiver) => match receiver.try_recv() {
+                Ok(Ok(())) => CatalogueState::Pending,
+                Err(TryRecvError::Empty) => return false,
+                _ => CatalogueState::Failed,
+            },
+            _ => return false,
+        };
+        true
+    }
+}
+
 pub(super) struct Updates {
     platform: Platform,
     automatic: bool,
@@ -44,6 +99,7 @@ pub(super) struct Updates {
     events: Option<Receiver<Event>>,
     state: State,
     available: Option<Update>,
+    catalogue: Option<Catalogue>,
     dismissed: bool,
 }
 
@@ -60,6 +116,15 @@ impl App {
                     .unwrap_or_default()
             };
             self.updates = Some(Updates {
+                catalogue: std::env::args_os()
+                    .nth(1)
+                    .is_none_or(|a| a.to_string_lossy().starts_with("--"))
+                    .then(|| Catalogue {
+                        version: distribution::installed(&settings.db).unwrap_or_default(),
+                        state: CatalogueState::Idle,
+                        previous_failure: read("catalogue_failed").as_deref() == Some("true"),
+                        dismissed: false,
+                    }),
                 platform,
                 automatic: read("updates_auto").as_deref() != Some("false"),
                 beta: read("updates_beta").as_deref() == Some("true"),
@@ -103,6 +168,9 @@ impl Updates {
     }
 
     fn check(&mut self, waker: Waker) {
+        if let Some(catalogue) = &mut self.catalogue {
+            catalogue.check(waker.clone());
+        }
         self.next = Instant::now() + INTERVAL;
         self.available = None;
         self.state = State::Checking;
@@ -157,7 +225,7 @@ pub(super) fn poll(app: &mut App, tx: &mut Tx) -> bool {
     let (Some(u), Some(waker)) = (&mut app.updates, &app.audio.waker) else {
         return false;
     };
-    let mut changed = false;
+    let mut changed = u.catalogue.as_mut().is_some_and(Catalogue::poll);
     while let Some(receiver) = &u.events {
         let event = match receiver.try_recv() {
             Ok(event) => event,
@@ -395,12 +463,165 @@ fn content(app: &App, u: &Updates, kit: &Kit, toast: bool) -> El {
     body.into()
 }
 
+fn catalogue_panel(c: &Catalogue, lang: Language, kit: &Kit, toast: bool) -> El {
+    let label = lang.tr(
+        "Discover catalogue",
+        "Catalogue Découverte",
+        "Catálogo Descubrir",
+    );
+    let current = c
+        .version
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| lang.tr("included", "intégré", "incluido").into());
+    let mut body = col().gap(8.0).w_full().child(
+        text(format!("{label} · {current}"))
+            .font(kit.ty.body_medium)
+            .color(kit.c.text_base)
+            .wrap(),
+    );
+    if c.previous_failure && !matches!(c.state, CatalogueState::Pending) {
+        body=body.child(text(lang.tr("The previous catalogue could not be applied. Your library was preserved.",
+            "Le catalogue précédent n’a pas pu être appliqué. Votre bibliothèque a été conservée.",
+            "No se pudo aplicar el catálogo anterior. Se conservó tu biblioteca.")).color(kit.c.text_base).wrap());
+    }
+    let status = match &c.state {
+        CatalogueState::Available(offer) => format!(
+            "{} {}",
+            lang.tr("New catalogue:", "Nouveau catalogue :", "Nuevo catálogo:"),
+            offer.version
+        ),
+        CatalogueState::Downloading(_) => lang
+            .tr(
+                "Downloading catalogue",
+                "Téléchargement du catalogue",
+                "Descargando catálogo",
+            )
+            .into(),
+        CatalogueState::Pending => lang
+            .tr(
+                "Verified. Changes apply at next launch.",
+                "Catalogue vérifié. Les changements seront appliqués au prochain lancement.",
+                "Catálogo verificado. Se aplicará al volver a abrir la aplicación.",
+            )
+            .into(),
+        CatalogueState::Checking(_) => lang
+            .tr(
+                "Checking catalogue",
+                "Vérification du catalogue",
+                "Comprobando catálogo",
+            )
+            .into(),
+        CatalogueState::Current => lang
+            .tr(
+                "No newer compatible catalogue.",
+                "Aucun catalogue compatible plus récent.",
+                "No hay un catálogo compatible más reciente.",
+            )
+            .into(),
+        CatalogueState::Failed => lang
+            .tr(
+                "Catalogue update failed. Check again.",
+                "Échec de la mise à jour du catalogue. Relancez la recherche.",
+                "Error al actualizar el catálogo. Vuelve a buscar.",
+            )
+            .into(),
+        CatalogueState::Idle => String::new(),
+    };
+    if !status.is_empty() {
+        body = body.child(text(status).color(kit.c.text_muted).wrap());
+    }
+    let mut buttons = row().gap(8.0).flex_wrap();
+    if matches!(c.state, CatalogueState::Available(_)) {
+        buttons = buttons.child(
+            Button::new(lang.tr(
+                "Download catalogue",
+                "Télécharger le catalogue",
+                "Descargar catálogo",
+            ))
+            .on_press(|app: &mut App| {
+                let (Some(c), Some(wake), Ok((_, settings))) = (
+                    app.updates.as_mut().and_then(|u| u.catalogue.as_mut()),
+                    app.audio.waker.clone(),
+                    &app.catalog,
+                ) else {
+                    return;
+                };
+                let CatalogueState::Available(offer) = &c.state else {
+                    return;
+                };
+                let offer = offer.clone();
+                let path = settings.database_path().to_owned();
+                let (send, recv) = mpsc::channel();
+                thread::spawn(move || {
+                    let _ = send.send(distribution::stage(path, offer));
+                    wake();
+                });
+                c.state = CatalogueState::Downloading(recv);
+            })
+            .build(kit),
+        );
+    }
+    if toast {
+        buttons = buttons.child(
+            Button::new(lang.tr("Later", "Plus tard", "Más tarde"))
+                .variant(ButtonVariant::Outline)
+                .on_press(|app: &mut App| {
+                    if let Some(c) = app.updates.as_mut().and_then(|u| u.catalogue.as_mut()) {
+                        c.dismissed = true
+                    }
+                })
+                .build(kit),
+        );
+    } else {
+        buttons = buttons.child(
+            Button::new(lang.tr(
+                "Check catalogue",
+                "Vérifier le catalogue",
+                "Comprobar catálogo",
+            ))
+            .variant(ButtonVariant::Outline)
+            .disabled(matches!(
+                c.state,
+                CatalogueState::Pending
+                    | CatalogueState::Checking(_)
+                    | CatalogueState::Downloading(_)
+            ))
+            .on_press(|app: &mut App| {
+                if let (Some(c), Some(wake)) = (
+                    app.updates.as_mut().and_then(|u| u.catalogue.as_mut()),
+                    app.audio.waker.clone(),
+                ) {
+                    c.check(wake)
+                }
+            })
+            .build(kit),
+        );
+    }
+    body.child(buttons).into()
+}
+
 pub(super) fn notice(app: &App, kit: &Kit) -> Option<El> {
     let u = app.updates.as_ref()?;
-    u.available.as_ref()?;
-    if u.dismissed || !matches!(app.audio.broadcast.transport, Transport::Idle) {
+    if !matches!(app.audio.broadcast.transport, Transport::Idle) {
         return None;
     }
+    let panel = if u.available.is_some() && !u.dismissed {
+        content(app, u, kit, true)
+    } else {
+        let c = u.catalogue.as_ref()?;
+        if c.dismissed
+            || !matches!(
+                c.state,
+                CatalogueState::Available(_)
+                    | CatalogueState::Downloading(_)
+                    | CatalogueState::Pending
+            )
+        {
+            return None;
+        }
+        catalogue_panel(c, app.language(), kit, true)
+    };
     let card = col()
         .key("update-notice")
         .w_full()
@@ -409,7 +630,7 @@ pub(super) fn notice(app: &App, kit: &Kit) -> Option<El> {
         .radius(kit.radius.md)
         .fill(kit.c.layer_01)
         .border(1.0, kit.c.text_base.alpha(0.20))
-        .child(content(app, u, kit, true));
+        .child(panel);
     Some(kit.elevate(card, &kit.elevation.floating))
 }
 
@@ -484,6 +705,11 @@ pub(crate) fn settings(app: &App, kit: &Kit) -> Option<El> {
                 })
                 .build(kit),
             )
+            .children(
+                u.catalogue
+                    .as_ref()
+                    .map(|c| catalogue_panel(c, lang, kit, false)),
+            )
             .into(),
     )
 }
@@ -508,6 +734,7 @@ mod tests {
                 events: None,
                 state: State::Checked,
                 available: Some(update),
+                catalogue: None,
                 dismissed: false,
             });
             app.audio.broadcast.transport = Transport::Waiting(Instant::now());

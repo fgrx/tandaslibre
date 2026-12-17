@@ -11,6 +11,7 @@ use std::{
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 mod builtin_tracks;
+pub(crate) mod distribution;
 mod split;
 pub(crate) mod review;
 
@@ -898,7 +899,10 @@ pub fn load(path: Option<PathBuf>) -> Result<(Catalog, Settings), Box<dyn Error>
         }
     };
     let record_version = installed && (created || protect_migration(&path)?);
-    let result = open(&path)?;
+    let mut result = open(&path)?;
+    if installed {
+        distribution::apply_pending(&mut result);
+    }
     if record_version {
         result.1.write("last_app_version", env!("CARGO_PKG_VERSION"))?;
         result.1.write("library_format", &LIBRARY_FORMAT.to_string())?;

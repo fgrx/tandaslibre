@@ -74,6 +74,12 @@ L’alerte attend la fin de la diffusion. Choisissez **Télécharger la mise à 
 
 Le paquet DEB demande une autorisation système. Sur Mac, placez l’app dans Applications avant de lancer une mise à jour. Si le système bloque le remplacement, utilisez l’installateur des [versions officielles](https://github.com/fgrx/tandaslibre/releases). Pour publier les fichiers et leur manifeste signé, suivre la [procédure de publication](PUBLICATION.md).
 
+### Actualiser le catalogue Découverte
+
+Dans **Paramètres → Gestion**, utilisez **Vérifier le catalogue**, puis **Télécharger le catalogue**. La recherche automatique suit le réglage de l’application. Les versions installées sur la bibliothèque par défaut vérifient la signature du catalogue téléchargé et l’appliquent au lancement suivant, sans réinstaller le logiciel.
+
+Tandas Libre conserve vos modifications personnelles et vos playlists. Avant la fusion, une copie de la base est enregistrée dans `backups/before-catalogue.sqlite` à côté de la bibliothèque. Si la fusion échoue, les changements sont annulés. Vous pouvez relancer la recherche depuis les paramètres.
+
 ## Compilation
 
 Avec Rust stable et les outils de compilation de la plateforme :

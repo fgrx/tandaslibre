@@ -33,14 +33,14 @@ mod support;
 pub(crate) mod updates;
 pub(crate) use search_select::{search_name_select, search_select, search_select_with_state};
 
-const PORTRAITS: &[(i64, &[u8])] = include!("../assets/portraits.rs");
-const CLASSIC_NAMED_PORTRAITS: &[(&str, &[u8])] = &[(
+pub(crate) const PORTRAITS: &[(i64, &[u8])] = include!("../assets/portraits.rs");
+pub(crate) const CLASSIC_NAMED_PORTRAITS: &[(&str, &[u8])] = &[(
     "Fulvio Salamanca",
     include_bytes!("../assets/fulvio-salamanca.jpg"),
 )];
-const MODERN_PORTRAITS: &[(&str, &[u8])] = include!("../assets/modern-orchestras/portraits.rs");
+pub(crate) const MODERN_PORTRAITS: &[(&str, &[u8])] = include!("../assets/modern-orchestras/portraits.rs");
 const BANDONEON: &[u8] = include_bytes!("../assets/modern-orchestras/bandoneon.jpg");
-const CREDITS: &str = include_str!("../assets/credits.tsv");
+pub(crate) const CREDITS: &str = include_str!("../assets/credits.tsv");
 
 #[derive(Clone, Copy)]
 enum Credits {
@@ -333,7 +333,8 @@ pub struct App {
     pub(crate) track_import: Option<track_import::State>,
     logo: Option<Image>,
     portraits: HashMap<i64, Image>,
-    named_portraits: HashMap<&'static str, Image>,
+    named_portraits: HashMap<String, Image>,
+    photo_credits: Option<String>,
     bandoneon: Option<Image>,
     query: TextEdit,
     filters: TrackFilters,
@@ -599,6 +600,7 @@ impl App {
             logo: None,
             portraits: HashMap::new(),
             named_portraits: HashMap::new(),
+            photo_credits: None,
             bandoneon: None,
             query: TextEdit::default(),
             filters: TrackFilters {
@@ -662,8 +664,22 @@ impl App {
         self.named_portraits = MODERN_PORTRAITS
             .iter()
             .chain(CLASSIC_NAMED_PORTRAITS)
-            .map(|&(name, bytes)| (name, cache.load(bytes)))
+            .map(|&(name, bytes)| (name.to_owned(), cache.load(bytes)))
             .collect();
+        if let Ok((catalog, settings)) = &self.catalog {
+            if let Ok(Some((credits, photos))) = catalog::distribution::artwork(&settings.db) {
+                self.photo_credits = Some(credits);
+                self.portraits.clear();
+                self.named_portraits.clear();
+                for (name, bytes) in photos {
+                    let image = cache.load(bytes);
+                    if let Some(o) = catalog.orchestras.iter().find(|o| o.name == name) {
+                        self.portraits.insert(o.id, image.clone());
+                    }
+                    self.named_portraits.insert(name, image);
+                }
+            }
+        }
         self.bandoneon = Some(cache.load(BANDONEON));
     }
 
@@ -1371,7 +1387,10 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 support::dialog(app, &mut layers);
             }
             if let Some(page) = app.credits {
-                credits(page, &app.dialog_kit(), lang, &mut layers);
+                credits(
+                    page, &app.dialog_kit(), lang, &mut layers,
+                    app.photo_credits.as_deref().unwrap_or(CREDITS),
+                );
             }
             page
         }
@@ -2839,7 +2858,7 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         }))
 }
 
-fn credits(page: Credits, kit: &Kit, lang: Language, layers: &mut Vec<El>) {
+fn credits(page: Credits, kit: &Kit, lang: Language, layers: &mut Vec<El>, photos: &str) {
     let link = |label: &str, url: &str| {
         let url = url.to_owned();
         action(label)
@@ -2853,12 +2872,16 @@ fn credits(page: Credits, kit: &Kit, lang: Language, layers: &mut Vec<El>) {
             .build(kit)
             .role("link")
     };
-    let entries = CREDITS.lines().filter_map(|line| {
+    let entries = photos.lines().filter_map(|line| {
         let [id, name, file, author, credit, license, url, source] =
             line.split('\t').collect::<Vec<_>>()[..]
         else {
             return None;
         };
+        if [source, url].iter().any(|link| !link.is_empty()
+            && !link.starts_with("https://") && !link.starts_with("http://")) {
+            return None;
+        }
         let mut body = col().gap(4.0).child(copy(author, kit));
         if !credit.is_empty() {
             body = body.child(copy(credit, kit));
@@ -2874,7 +2897,7 @@ fn credits(page: Credits, kit: &Kit, lang: Language, layers: &mut Vec<El>) {
                 .child(row().child(link(file, source).max_w(460.0)))
                 .child(body)
                 .build(kit)
-                .key(id),
+                .key(id.to_owned()),
         )
     });
     let (id, title, description, content) = match page {

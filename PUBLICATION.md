@@ -136,18 +136,41 @@ utilisateurs connectés pendant 14 jours, y compris avant publication sur ce dé
 - [ ] Vérifier le cycle complet entre deux versions signées (phase 6). L'essai
   `0.1.0` de phase 2 est antérieur à cet outil et n’intègre pas ces changements.
 
-## 4. Catalogue indépendant
+## 4. Catalogue indépendant — validation en cours
 
-- [ ] Partir de `src/catalog/builtin_tracks.rs` (révision 11). Définir une
+- [x] Partir de `src/catalog/builtin_tracks.rs` (révision 11). Définir une
   version de catalogue indépendante, la compatibilité minimale de l'application
   et un paquet de données signé, sans exécutable ni base personnelle.
-- [ ] Publier séparément sans changer la dernière version de l'application.
+- [x] Préparer une publication séparée sans changer la dernière version de l'application.
   Afficher les deux versions et permettre la mise à jour sans réinstallation.
-- [ ] Fusionner ajouts et corrections, orchestres, photos et crédits. Priorité
+- [x] Fusionner ajouts et corrections, orchestres, photos et crédits. Priorité
   aux modifications locales. Conserver morceaux personnels, chemins, notes,
   couleurs, historique, tandas, playlists, préférences audio et fichiers restaurés.
-- [ ] Sauvegarde SQLite cohérente, migration transactionnelle, tests sur copie :
-  mises à jour successives, double application, interruption et restauration.
+- [x] Sauvegarde SQLite cohérente, migration transactionnelle, tests sur copie :
+  mises à jour successives, double application et annulation sur erreur.
+- [ ] Valider un téléchargement signé réel et la restauration manuelle (phase 6).
+
+### Publication d’un catalogue
+
+Utiliser un numéro `AAAA.M.N` croissant, par exemple `2026.12.1`. Garder les
+identifiants négatifs historiques de `builtin_tracks` : ne jamais les réattribuer.
+Les données sont extraites du catalogue embarqué, pas de la base utilisateur.
+Le paquet contient les métadonnées publiques, les portraits et les crédits.
+Les titres omis ne sont pas supprimés des bibliothèques existantes.
+
+1. Prévisualiser avec `python3 scripts/catalogue.py export 2026.12.1` dans `dist/`.
+   Le répertoire est local ; la commande refuse d’écraser un export existant.
+2. Créer `releases/catalogue-2026.12.1.json` avec les listes `fr`, `en`, `es`
+   du modèle de la phase 1. Vérifier, committer et pousser les sources et les notes.
+3. Depuis ce commit propre, `python3 scripts/catalogue.py draft 2026.12.1`
+   génère et signe le JSON, vérifie la signature et crée un brouillon GitHub.
+   `--minimum 0.2.0-beta.1` est la valeur par défaut. L’augmenter si le format
+   ou les données nécessitent un client plus récent.
+4. Après les essais et l’accord explicite, `python3 scripts/catalogue.py publish 2026.12.1`
+   vérifie la signature et compare le brouillon à un nouvel export local. Saisir
+   `catalogue-v2026.12.1` pour confirmer. GitHub marque ces données comme
+   préversion pour préserver la dernière application stable ; le catalogue est
+   détecté sur les deux canaux indépendamment des bêta du logiciel.
 
 ## 5. Assistant OpenCode
 

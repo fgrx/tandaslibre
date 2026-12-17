@@ -258,7 +258,7 @@ const ORCHESTRAS: &[&str] = &[
     "Adolfo BERÓN",
     UNKNOWN_ORCHESTRA,
 ];
-const MODERN_ORCHESTRAS: &[(&str, &[&str])] = &[
+pub(crate) const MODERN_ORCHESTRAS: &[(&str, &[&str])] = &[
     ("Astillero", &[]),
     ("Bandonegro", &[]),
     ("Color Tango", &[]),
@@ -534,7 +534,7 @@ pub(crate) fn add_builtin_singers(db: &Connection, names: &[String]) -> rusqlite
     install_lock_triggers(db, Kind::Singer.table())
 }
 
-fn install_lock_triggers(db: &Connection, table: &str) -> rusqlite::Result<()> {
+pub(crate) fn install_lock_triggers(db: &Connection, table: &str) -> rusqlite::Result<()> {
     // Include key collisions so SQLite's REPLACE cannot implicitly delete a locked row.
     let collision = format!(
         "EXISTS (SELECT 1 FROM {table} WHERE is_builtin
