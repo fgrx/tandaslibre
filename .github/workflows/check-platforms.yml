@@ -13,7 +13,7 @@ jobs:
         os: [macos-15, windows-2025, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - if: runner.os == 'Linux'
@@ -22,6 +22,7 @@ jobs:
           sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libdbus-1-dev
       - run: rustup default stable
       - run: cargo check --locked
+      - run: cargo test --locked update
       - if: runner.os == 'macOS'
         run: |
           rustup target add x86_64-apple-darwin

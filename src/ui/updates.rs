@@ -1,319 +1,421 @@
-use crate::{appearance::Button, broadcast::Transport, diagnostics, i18n::Language, ui::App};
-use anyhow::{bail, Context, Result};
+use crate::{
+    appearance::Button,
+    broadcast::Transport,
+    diagnostics,
+    i18n::Language,
+    ui::App,
+    update::{self, Package, Platform, Update},
+};
 use rune::{col, row, text, El, Tx, Waker};
-use rune_kit::{ButtonVariant, Kit};
-use semver::Version;
-use serde::Deserialize;
+use rune_kit::{ButtonVariant, Kit, Switch};
+use rusqlite::OptionalExtension;
 use std::{
-    ffi::OsStr,
-    process::Command,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
     time::{Duration, Instant},
 };
 
-const REPOSITORY: &str = "fgrx/tandaslibre";
-const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-const MAC_ARCH: &str = if cfg!(target_arch = "aarch64") {
-    "arm64"
-} else {
-    "x86_64"
-};
+const INTERVAL: Duration = Duration::from_secs(86400);
 
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    assets: Vec<Asset>,
+enum State {
+    Idle,
+    Checking,
+    Checked,
+    Downloading(u8),
+    Ready(Package),
+    Preparing,
+    Failed,
 }
 
-#[derive(Deserialize)]
-struct Asset {
-    name: String,
-    state: String,
-}
-
-struct Update {
-    version: Version,
-    url: String,
-}
-
-enum Check {
-    NotStarted,
-    Running(Receiver<Result<Option<Update>>>),
-    Complete,
+enum Event {
+    Checked(Option<Update>),
+    Progress(u8),
+    Ready(Package),
+    Prepared(Package),
     Failed,
 }
 
 pub(super) struct Updates {
-    next_check: Instant,
-    check: Check,
+    platform: Platform,
+    automatic: bool,
+    beta: bool,
+    ignored: String,
+    next: Instant,
+    events: Option<Receiver<Event>>,
+    state: State,
     available: Option<Update>,
-    dismissed: Option<Version>,
+    dismissed: bool,
 }
 
 impl App {
-    pub(crate) fn with_macos_updates(mut self) -> Self {
-        let bundled = std::env::current_exe().is_ok_and(|path| {
-            path.ends_with("Contents/MacOS/TangoDB")
-                && path.ancestors().nth(3).and_then(|path| path.extension())
-                    == Some(OsStr::new("app"))
-        });
-        if bundled {
+    pub(crate) fn with_updates(mut self) -> Self {
+        if let (Some(platform), Ok((_, settings))) = (Platform::installed(), &self.catalog) {
+            let read = |key: &str| -> Option<String> {
+                settings
+                    .db
+                    .query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
+                        row.get(0)
+                    })
+                    .optional()
+                    .unwrap_or_default()
+            };
             self.updates = Some(Updates {
-                next_check: Instant::now(),
-                check: Check::NotStarted,
+                platform,
+                automatic: read("updates_auto").as_deref() != Some("false"),
+                beta: read("updates_beta").as_deref() == Some("true"),
+                ignored: read("updates_ignore").unwrap_or_default(),
+                next: Instant::now(),
+                state: State::Idle,
+                events: None,
                 available: None,
-                dismissed: None,
+                dismissed: false,
             });
         }
         self
     }
 }
 
-fn check_release() -> Result<Option<Update>> {
-    let response = Command::new("/usr/bin/curl")
-        .args([
-            "--disable",
-            "--silent",
-            "--show-error",
-            "--max-time",
-            "15",
-            "--max-filesize",
-            "1048576",
-            "--header",
-            "Accept: application/vnd.github+json",
-            "--user-agent",
-            "Tandas-Libre",
-            "--write-out",
-            "\n%{http_code}",
-        ])
-        .arg(format!(
-            "https://api.github.com/repos/{REPOSITORY}/releases/latest"
-        ))
-        .output()?;
-    if !response.status.success() {
-        bail!("GitHub request failed");
-    }
-    let response = std::str::from_utf8(&response.stdout)?;
-    let (body, status) = response.rsplit_once('\n').context("Missing HTTP status")?;
-    match status {
-        "404" => Ok(None), // No published stable release yet.
-        "200" => matching_update(
-            serde_json::from_str(body)?,
-            &Version::parse(env!("CARGO_PKG_VERSION"))?,
-            MAC_ARCH,
-        ),
-        _ => bail!("Unexpected HTTP status"),
-    }
-}
-
-fn matching_update(release: Release, current: &Version, arch: &str) -> Result<Option<Update>> {
-    let tag = release.tag_name;
-    let version = Version::parse(tag.strip_prefix('v').unwrap_or(&tag))?;
-    if !version.pre.is_empty() || !version.cmp_precedence(current).is_gt() {
-        return Ok(None);
-    }
-    let filename = format!("Tandas-Libre-{version}-macos-{arch}.dmg");
-    Ok(release
-        .assets
-        .iter()
-        .any(|asset| asset.name == filename && asset.state == "uploaded")
-        .then(|| Update {
-            version,
-            url: format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{filename}"),
-        }))
-}
-
 impl Updates {
-    fn start(&mut self, waker: Waker) {
-        if matches!(self.check, Check::Running(_)) {
-            return;
-        }
-        self.next_check = Instant::now() + CHECK_INTERVAL;
+    fn run(
+        &mut self,
+        waker: Waker,
+        work: impl FnOnce(&Sender<Event>, &Waker) -> anyhow::Result<Event> + Send + 'static,
+    ) {
         let (sender, receiver) = mpsc::channel();
         let worker = thread::Builder::new()
-            .name("macos-updates".into())
+            .name("app-update".into())
             .spawn(move || {
-                let _ = sender.send(check_release());
+                let result = work(&sender, &waker);
+                let event = result.unwrap_or_else(|error| {
+                    diagnostics::failure("updates", "Update operation failed", error.as_ref());
+                    Event::Failed
+                });
+                let _ = sender.send(event);
                 waker();
             });
-        self.check = match worker {
-            Ok(_) => Check::Running(receiver),
+        match worker {
+            Ok(_) => self.events = Some(receiver),
             Err(error) => {
-                diagnostics::failure("updates", "Could not start version check", &error);
-                Check::Failed
+                diagnostics::failure("updates", "Could not start worker", &error);
+                self.state = State::Failed;
             }
-        };
+        }
     }
 
-    fn poll(&mut self, waker: &Waker, tx: &mut Tx) -> bool {
-        if let Check::Running(receiver) = &self.check {
-            match receiver.try_recv() {
-                Ok(Ok(update)) => {
-                    self.available = update;
-                    self.check = Check::Complete;
-                }
-                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
-                    diagnostics::error("updates", "Could not check for a new version");
-                    self.check = Check::Failed;
-                }
-                Err(TryRecvError::Empty) => return false,
+    fn check(&mut self, waker: Waker) {
+        self.next = Instant::now() + INTERVAL;
+        self.available = None;
+        self.state = State::Checking;
+        let platform = self.platform.clone();
+        let beta = self.beta;
+        self.run(waker, move |_, _| {
+            Ok(Event::Checked(update::check(&platform, beta)?))
+        });
+    }
+
+    fn status(&self, lang: Language) -> String {
+        match self.state {
+            State::Idle => "",
+            State::Checking => lang.tr(
+                "Checking for updates",
+                "Recherche en cours",
+                "Buscando actualizaciones",
+            ),
+            State::Checked if self.available.is_none() => lang.tr(
+                "No compatible update available.",
+                "Aucune mise à jour compatible.",
+                "No hay actualizaciones compatibles.",
+            ),
+            State::Checked => "",
+            State::Downloading(percent) => {
+                return format!(
+                    "{} {percent} %",
+                    lang.tr("Downloading", "Téléchargement", "Descarga")
+                )
             }
-            tx.wake_after(self.next_check.saturating_duration_since(Instant::now()));
-            return true;
+            State::Ready(_) => lang.tr(
+                "Download verified. Restart to install.",
+                "Téléchargement vérifié. Redémarrez pour installer.",
+                "Descarga verificada. Reinicia para instalar.",
+            ),
+            State::Preparing => lang.tr(
+                "Backing up your library",
+                "Sauvegarde de la bibliothèque",
+                "Guardando la biblioteca",
+            ),
+            State::Failed => lang.tr(
+                "Update failed. Try again.",
+                "Échec de la mise à jour. Réessayez.",
+                "Error de actualización. Inténtalo de nuevo.",
+            ),
         }
-        let remaining = self.next_check.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            self.start(waker.clone());
-            if matches!(self.check, Check::Failed) {
-                tx.wake_after(CHECK_INTERVAL);
-            }
-            true
-        } else {
-            tx.wake_after(remaining);
-            false
-        }
+        .into()
     }
 }
 
 pub(super) fn poll(app: &mut App, tx: &mut Tx) -> bool {
-    match (&mut app.updates, &app.audio.waker) {
-        (Some(updates), Some(waker)) => updates.poll(waker, tx),
-        _ => false,
+    let (Some(u), Some(waker)) = (&mut app.updates, &app.audio.waker) else {
+        return false;
+    };
+    let mut changed = false;
+    while let Some(receiver) = &u.events {
+        let event = match receiver.try_recv() {
+            Ok(event) => event,
+            Err(TryRecvError::Disconnected) => Event::Failed,
+            Err(TryRecvError::Empty) => return changed,
+        };
+        changed = true;
+        if let Event::Progress(percent) = event {
+            u.state = State::Downloading(percent);
+            continue;
+        }
+        u.events = None;
+        u.state = match event {
+            Event::Checked(update) => {
+                u.dismissed = update
+                    .as_ref()
+                    .is_some_and(|new| new.version.to_string() == u.ignored);
+                u.available = update;
+                State::Checked
+            }
+            Event::Ready(package) => State::Ready(package),
+            Event::Prepared(package) => {
+                if !matches!(app.audio.broadcast.transport, Transport::Idle) {
+                    State::Ready(package)
+                } else {
+                    match update::launch(package, &u.platform) {
+                        Ok(()) => {
+                            tx.quit();
+                            State::Preparing
+                        }
+                        Err(error) => {
+                            diagnostics::failure(
+                                "updates",
+                                "Installer launch failed",
+                                error.as_ref(),
+                            );
+                            State::Failed
+                        }
+                    }
+                }
+            }
+            Event::Failed => State::Failed,
+            Event::Progress(_) => unreachable!(),
+        };
+    }
+    if u.automatic && !matches!(u.state, State::Ready(_) | State::Preparing) {
+        if Instant::now() >= u.next {
+            u.check(waker.clone());
+            changed = true;
+        }
+        tx.wake_after(u.next.saturating_duration_since(Instant::now()));
+    }
+    changed
+}
+
+fn action(app: &mut App) {
+    let (Some(u), Some(waker), Ok((_, settings))) =
+        (&mut app.updates, &app.audio.waker, &app.catalog)
+    else {
+        return;
+    };
+    let Some(update) = u.available.clone() else {
+        return;
+    };
+    match u.state {
+        State::Downloading(_) => {
+            // Disconnecting this receiver also cancels the writer on its next chunk.
+            u.events = None;
+            u.state = State::Checked;
+        }
+        State::Ready(_) if matches!(app.audio.broadcast.transport, Transport::Idle) => {
+            let State::Ready(package) = std::mem::replace(&mut u.state, State::Preparing) else {
+                unreachable!()
+            };
+            let database = settings.database_path().to_owned();
+            u.run(waker.clone(), move |_, _| {
+                package.prepare(&database)?;
+                Ok(Event::Prepared(package))
+            });
+        }
+        State::Checked | State::Failed => {
+            u.state = State::Downloading(0);
+            u.run(waker.clone(), move |sender, wake| {
+                let percent = std::cell::Cell::new(0);
+                let package = update::download(update, |value| {
+                    if percent.replace(value) != value {
+                        if sender.send(Event::Progress(value)).is_err() {
+                            return false;
+                        }
+                        wake();
+                    }
+                    true
+                })?;
+                Ok(Event::Ready(package))
+            });
+        }
+        _ => {}
     }
 }
 
-fn dismiss(app: &mut App) {
-    if let Some(updates) = &mut app.updates {
-        updates.dismissed = updates
+fn preference(app: &mut App, key: &'static str) {
+    let (Some(u), Ok((_, settings))) = (&mut app.updates, &app.catalog) else {
+        return;
+    };
+    let value = match key {
+        "updates_auto" => (!u.automatic).to_string(),
+        "updates_beta" => (!u.beta).to_string(),
+        _ => u
             .available
             .as_ref()
-            .map(|update| update.version.clone());
+            .map(|a| a.version.to_string())
+            .unwrap_or_default(),
+    };
+    if let Err(error) = settings.write(key, &value) {
+        app.error = Some((app.language().settings(), error.to_string()));
+        return;
     }
-}
-
-fn download_button(lang: Language, kit: &Kit) -> El {
-    Button::new(lang.tr(
-        "Download update",
-        "Télécharger la mise à jour",
-        "Descargar actualización",
-    ))
-    .on_press(|app: &mut App| {
-        let Some(update) = app
-            .updates
-            .as_ref()
-            .and_then(|updates| updates.available.as_ref())
-        else {
-            return;
-        };
-        if webbrowser::open(&update.url).is_ok() {
-            dismiss(app);
-        } else {
-            let lang = app.language();
-            app.error = Some((
-                lang.tr(
-                    "Could not open the download",
-                    "Impossible d’ouvrir le téléchargement",
-                    "No se pudo abrir la descarga",
-                ),
-                format!("https://github.com/{REPOSITORY}/releases"),
-            ));
+    match key {
+        "updates_auto" => {
+            u.automatic = !u.automatic;
+            if u.automatic {
+                u.next = Instant::now();
+            }
         }
-    })
-    .build(kit)
-    .key("download-update")
+        "updates_beta" => {
+            u.beta = !u.beta;
+            u.available = None;
+            u.events = None;
+            u.state = State::Idle;
+            u.next = Instant::now();
+        }
+        _ => {
+            u.ignored = value;
+            u.dismissed = true;
+        }
+    }
+    if let Some(wake) = &app.audio.waker {
+        wake();
+    }
 }
 
-fn version_available(lang: Language, version: &Version) -> String {
-    let message = lang.tr(
-        "Version available:",
-        "Version disponible :",
-        "Versión disponible:",
-    );
-    format!("{message} {version}")
-}
-
-pub(super) fn notice(app: &App, kit: &Kit) -> Option<El> {
-    if !matches!(app.audio.broadcast.transport, Transport::Idle) {
-        return None;
-    }
-    let updates = app.updates.as_ref()?;
-    let update = updates.available.as_ref()?;
-    if updates.dismissed.as_ref() == Some(&update.version) {
-        return None;
-    }
+fn controls(app: &App, u: &Updates, kit: &Kit, toast: bool) -> El {
     let lang = app.language();
-    let title = version_available(lang, &update.version);
-    let card = col()
-        .key("macos-update-notice")
-        .w_full()
-        .max_w(420.0)
-        .gap(8.0)
-        .padding(12.0)
-        .radius(kit.radius.md)
-        .fill(kit.c.layer_01)
-        .border(1.0, kit.c.text_base.alpha(0.20))
-        .child(
-            text(title)
+    let busy = !matches!(app.audio.broadcast.transport, Transport::Idle);
+    let label = match u.state {
+        State::Downloading(_) => lang.cancel(),
+        State::Ready(_) | State::Preparing => lang.tr(
+            "Install and restart",
+            "Installer et redémarrer",
+            "Instalar y reiniciar",
+        ),
+        State::Failed => lang.tr("Retry", "Réessayer", "Reintentar"),
+        _ => lang.tr(
+            "Download update",
+            "Télécharger la mise à jour",
+            "Descargar actualización",
+        ),
+    };
+    let mut buttons = row().gap(8.0).flex_wrap().child(
+        Button::new(label)
+            .disabled(
+                matches!(u.state, State::Preparing) || (busy && matches!(u.state, State::Ready(_))),
+            )
+            .on_press(action)
+            .build(kit)
+            .key(if toast {
+                "download-update"
+            } else {
+                "settings-download-update"
+            }),
+    );
+    if toast && !matches!(u.state, State::Preparing) {
+        buttons = buttons.child(
+            Button::new(lang.tr("Later", "Plus tard", "Más tarde"))
+                .variant(ButtonVariant::Outline)
+                .on_press(|app: &mut App| {
+                    if let Some(u) = &mut app.updates {
+                        u.dismissed = true
+                    }
+                })
+                .build(kit)
+                .key("dismiss-update"),
+        );
+        if matches!(u.state, State::Checked | State::Failed) {
+            buttons = buttons.child(
+                Button::new(lang.tr(
+                    "Skip this version",
+                    "Ignorer cette version",
+                    "Omitir esta versión",
+                ))
+                .variant(ButtonVariant::Outline)
+                .on_press(|app| preference(app, "updates_ignore"))
+                .build(kit),
+            );
+        }
+    }
+    buttons.into()
+}
+
+fn content(app: &App, u: &Updates, kit: &Kit, toast: bool) -> El {
+    let lang = app.language();
+    let mut body = col().gap(8.0).w_full();
+    if let Some(update) = &u.available {
+        let label = lang.tr(
+            "Version available:",
+            "Version disponible :",
+            "Versión disponible:",
+        );
+        body = body.child(
+            text(format!("{label} {}", update.version))
                 .role("status")
                 .font(kit.ty.body_medium)
                 .color(kit.c.text_base)
                 .wrap(),
-        )
-        .child(
-            text(lang.tr(
-                "After downloading, quit Tandas Libre and replace it in Applications.",
-                "Après le téléchargement, quittez Tandas Libre et remplacez l’app dans Applications.",
-                "Tras descargarla, cierra Tandas Libre y reemplázala en Aplicaciones.",
-            ))
-            .font(kit.ty.body)
-            .color(kit.c.text_muted)
-            .wrap(),
-        )
-        .child(
-            row()
-                .gap(8.0)
-                .flex_wrap()
-                .child(download_button(lang, kit))
-                .child(
-                    Button::new(lang.tr("Later", "Plus tard", "Más tarde"))
-                        .variant(ButtonVariant::Outline)
-                        .on_press(dismiss)
-                        .build(kit)
-                        .key("dismiss-update"),
-                ),
         );
+        if let Some(notes) = update
+            .notes
+            .get(lang.code())
+            .or_else(|| update.notes.get("en"))
+        {
+            let copy = text(format!("• {}", notes.join("\n• ")))
+                .font(kit.ty.body)
+                .color(kit.c.text_muted)
+                .wrap();
+            body = body.child(if toast { copy.max_lines(5) } else { copy });
+        }
+    }
+    let status = u.status(lang);
+    if !status.is_empty() {
+        body = body.child(text(status).role("status").color(kit.c.text_muted).wrap());
+    }
+    if u.available.is_some() {
+        body = body.child(controls(app, u, kit, toast));
+    }
+    body.into()
+}
+
+pub(super) fn notice(app: &App, kit: &Kit) -> Option<El> {
+    let u = app.updates.as_ref()?;
+    u.available.as_ref()?;
+    if u.dismissed || !matches!(app.audio.broadcast.transport, Transport::Idle) {
+        return None;
+    }
+    let card = col()
+        .key("update-notice")
+        .w_full()
+        .max_w(440.0)
+        .padding(12.0)
+        .radius(kit.radius.md)
+        .fill(kit.c.layer_01)
+        .border(1.0, kit.c.text_base.alpha(0.20))
+        .child(content(app, u, kit, true));
     Some(kit.elevate(card, &kit.elevation.floating))
 }
 
 pub(crate) fn settings(app: &App, kit: &Kit) -> Option<El> {
-    let updates = app.updates.as_ref()?;
+    let u = app.updates.as_ref()?;
     let lang = app.language();
-    let status = match (&updates.check, &updates.available) {
-        (Check::Running(_), _) => lang
-            .tr(
-                "Checking for updates",
-                "Recherche en cours",
-                "Buscando actualizaciones",
-            )
-            .into(),
-        (Check::Failed, _) => lang
-            .tr(
-                "Could not check for updates. Try again.",
-                "La recherche a échoué. Réessayez.",
-                "No se pudo buscar. Inténtalo de nuevo.",
-            )
-            .into(),
-        (_, Some(update)) => version_available(lang, &update.version),
-        (Check::Complete, None) => lang
-            .tr(
-                "No compatible update is available.",
-                "Aucune mise à jour compatible n’est disponible.",
-                "No hay ninguna actualización compatible.",
-            )
-            .into(),
-        (Check::NotStarted, None) => String::new(),
-    };
     let installed = lang.tr(
         "Installed version:",
         "Version installée :",
@@ -321,7 +423,7 @@ pub(crate) fn settings(app: &App, kit: &Kit) -> Option<El> {
     );
     Some(
         col()
-            .key("macos-updates-settings")
+            .key("updates-settings")
             .gap(8.0)
             .child(
                 text(lang.tr(
@@ -338,37 +440,49 @@ pub(crate) fn settings(app: &App, kit: &Kit) -> Option<El> {
                     .color(kit.c.text_muted)
                     .wrap(),
             )
-            .children(
-                (!status.is_empty())
-                    .then(|| text(status).role("status").color(kit.c.text_muted).wrap()),
+            .child(
+                Switch::new(u.automatic)
+                    .label(lang.tr(
+                        "Check at startup and daily",
+                        "Vérifier au démarrage puis chaque jour",
+                        "Buscar al iniciar y cada día",
+                    ))
+                    .standard()
+                    .on_toggle(|app| preference(app, "updates_auto"))
+                    .build(kit),
             )
             .child(
-                row()
-                    .gap(8.0)
-                    .flex_wrap()
-                    .child(
-                        Button::new(lang.tr(
-                            "Check for updates",
-                            "Rechercher des mises à jour",
-                            "Buscar actualizaciones",
-                        ))
-                        .variant(ButtonVariant::Outline)
-                        .disabled(matches!(updates.check, Check::Running(_)))
-                        .on_press(|app: &mut App| {
-                            if let (Some(updates), Some(waker)) =
-                                (&mut app.updates, &app.audio.waker)
-                            {
-                                updates.start(waker.clone());
-                            }
-                        })
-                        .build(kit),
-                    )
-                    .children(
-                        updates
-                            .available
-                            .as_ref()
-                            .map(|_| download_button(lang, kit)),
-                    ),
+                Switch::new(u.beta)
+                    .label(lang.tr(
+                        "Include beta versions",
+                        "Inclure les versions bêta",
+                        "Incluir versiones beta",
+                    ))
+                    .standard()
+                    .disabled(matches!(
+                        u.state,
+                        State::Preparing | State::Downloading(_) | State::Ready(_)
+                    ))
+                    .on_toggle(|app| preference(app, "updates_beta"))
+                    .build(kit),
+            )
+            .child(content(app, u, kit, false))
+            .child(
+                Button::new(lang.tr(
+                    "Check for updates",
+                    "Rechercher des mises à jour",
+                    "Buscar actualizaciones",
+                ))
+                .variant(ButtonVariant::Outline)
+                .disabled(
+                    u.events.is_some() || matches!(u.state, State::Ready(_) | State::Preparing),
+                )
+                .on_press(|app: &mut App| {
+                    if let (Some(u), Some(waker)) = (&mut app.updates, &app.audio.waker) {
+                        u.check(waker.clone());
+                    }
+                })
+                .build(kit),
             )
             .into(),
     )
@@ -378,79 +492,35 @@ pub(crate) fn settings(app: &App, kit: &Kit) -> Option<El> {
 mod tests {
     use super::*;
 
-    fn release(tag: &str, filename: &str, state: &str) -> Release {
-        Release {
-            tag_name: tag.into(),
-            assets: vec![Asset {
-                name: filename.into(),
-                state: state.into(),
-            }],
-        }
-    }
-
     #[test]
-    fn only_a_newer_stable_release_with_an_uploaded_compatible_dmg_is_offered() {
-        let current = Version::new(0, 9, 0);
-        let arm = "Tandas-Libre-0.10.0-macos-arm64.dmg";
-        let update = matching_update(release("v0.10.0", arm, "uploaded"), &current, "arm64")
-            .unwrap()
-            .unwrap();
-        assert_eq!(update.version, Version::new(0, 10, 0));
-        assert_eq!(
-            update.url,
-            "https://github.com/fgrx/tandaslibre/releases/download/v0.10.0/Tandas-Libre-0.10.0-macos-arm64.dmg"
-        );
-        for (tag, filename, state, arch) in [
-            ("v0.10.0", arm, "uploaded", "x86_64"),
-            ("v0.10.0", arm, "starter", "arm64"),
-            (
-                "v0.9.0",
-                "Tandas-Libre-0.9.0-macos-arm64.dmg",
-                "uploaded",
-                "arm64",
-            ),
-            (
-                "v1.0.0-rc.1",
-                "Tandas-Libre-1.0.0-rc.1-macos-arm64.dmg",
-                "uploaded",
-                "arm64",
-            ),
-        ] {
-            assert!(
-                matching_update(release(tag, filename, state), &current, arch)
-                    .unwrap()
-                    .is_none()
-            );
-        }
-    }
-
-    #[test]
-    fn update_notice_stays_hidden_during_a_broadcast_and_can_be_dismissed() {
+    fn notice_waits_for_broadcast_and_later_keeps_settings_accessible() {
         let mut rt = rune::App::new(crate::ui::spec())
             .init(|| App::new(Err(std::io::Error::other("test catalog").into())))
             .headless_runtime((640.0, 480.0), rune::Env::default());
         rt.update(|app, _| {
+            let (platform, update) = update::fixture();
             app.updates = Some(Updates {
-                next_check: Instant::now() + CHECK_INTERVAL,
-                check: Check::Complete,
-                available: Some(Update {
-                    version: Version::new(1, 0, 0),
-                    url: format!("https://github.com/{REPOSITORY}/releases"),
-                }),
-                dismissed: None,
+                platform,
+                automatic: false,
+                beta: false,
+                ignored: String::new(),
+                next: Instant::now(),
+                events: None,
+                state: State::Checked,
+                available: Some(update),
+                dismissed: false,
             });
             app.audio.broadcast.transport = Transport::Waiting(Instant::now());
         });
         rt.frame(0.3);
         assert!(rt.find("download-update").is_none());
-
         rt.update(|app, _| app.audio.broadcast.transport = Transport::Idle);
         rt.frame(0.3);
         assert!(rt.find("download-update").is_some());
         let title = rt
             .elements()
             .into_iter()
-            .find(|element| element.text.as_deref() == Some("Version available: 1.0.0"))
+            .find(|el| el.text.as_deref() == Some("Version available: 1.0.0"))
             .unwrap();
         assert!(!title.text_cut);
         let (x, y) = rt.find("dismiss-update").unwrap();

@@ -873,6 +873,8 @@ pub(crate) fn unknown_singer(lang: Language) -> &'static str {
 }
 
 pub fn load(path: Option<PathBuf>) -> Result<(Catalog, Settings), Box<dyn Error>> {
+    let installed = path.is_none() && crate::update::Platform::installed().is_some();
+    let mut created = false;
     let path = match path {
         Some(path) => path,
         None => {
@@ -887,7 +889,7 @@ pub fn load(path: Option<PathBuf>) -> Result<(Catalog, Settings), Box<dyn Error>
                 file.as_file().sync_all()?;
                 // A second instance may have installed the same catalogue in the meantime.
                 match file.persist_noclobber(&path) {
-                    Ok(_) => {}
+                    Ok(_) => created = true,
                     Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => return Err(error.into()),
                 }
@@ -895,7 +897,52 @@ pub fn load(path: Option<PathBuf>) -> Result<(Catalog, Settings), Box<dyn Error>
             path
         }
     };
-    open(&path)
+    let record_version = installed && (created || protect_migration(&path)?);
+    let result = open(&path)?;
+    if record_version {
+        result.1.write("last_app_version", env!("CARGO_PKG_VERSION"))?;
+        result.1.write("library_format", &LIBRARY_FORMAT.to_string())?;
+    }
+    Ok(result)
+}
+
+// Increment before shipping a migration incompatible with previous clients.
+const LIBRARY_FORMAT: u32 = 1;
+
+fn protect_migration(path: &Path) -> Result<bool, Box<dyn Error>> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if db.table_exists(None, "settings")? {
+        let value = |key: &str| {
+            db.query_row("SELECT value FROM settings WHERE key=?1", [key],
+                |row| row.get::<_, String>(0)).optional()
+        };
+        if value("library_format")?.unwrap_or_else(|| "0".into()).parse::<u32>()? > LIBRARY_FORMAT {
+            return Err("This library requires a newer version of Tandas Libre.".into());
+        }
+        if value("last_app_version")?.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
+            return Ok(false);
+        }
+    }
+    let directory = path.parent().ok_or("Missing library directory")?.join("backups");
+    fs::create_dir_all(&directory)?;
+    let file = tempfile::NamedTempFile::new_in(&directory)?;
+    db.backup(rusqlite::MAIN_DB, file.path(), None)?;
+    file.persist(directory.join("before-migration.sqlite"))?;
+    Ok(true)
+}
+
+#[test]
+fn update_guard_snapshots_changed_versions_and_rejects_future_formats() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("library.sqlite");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE settings(key TEXT, value TEXT);").unwrap();
+    assert!(protect_migration(&path).unwrap());
+    assert!(root.path().join("backups/before-migration.sqlite").is_file());
+    db.execute("INSERT INTO settings VALUES ('last_app_version', ?1)", [env!("CARGO_PKG_VERSION")]).unwrap();
+    assert!(!protect_migration(&path).unwrap());
+    db.execute("INSERT INTO settings VALUES ('library_format', ?1)", [LIBRARY_FORMAT + 1]).unwrap();
+    assert!(protect_migration(&path).is_err());
 }
 
 #[cfg(test)]

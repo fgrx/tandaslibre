@@ -30,7 +30,6 @@ mod about;
 mod review;
 mod search_select;
 mod support;
-#[cfg(target_os = "macos")]
 pub(crate) mod updates;
 pub(crate) use search_select::{search_name_select, search_select, search_select_with_state};
 
@@ -355,7 +354,6 @@ pub struct App {
     scope: Option<Option<i64>>,
     #[cfg(target_os = "macos")]
     windowed: Option<crate::fullscreen_macos::WindowedState>,
-    #[cfg(target_os = "macos")]
     updates: Option<updates::Updates>,
 }
 
@@ -630,7 +628,6 @@ impl App {
             scope: None,
             #[cfg(target_os = "macos")]
             windowed: None,
-            #[cfg(target_os = "macos")]
             updates: None,
         };
         music_ui::load_playlists(&mut app);
@@ -640,7 +637,6 @@ impl App {
     fn setup(&mut self, waker: Waker) {
         self.language().apply_to_toolkit();
         self.audio.waker = Some(waker.clone());
-        #[cfg(target_os = "macos")]
         if self.updates.is_some() {
             waker();
         }
@@ -918,7 +914,6 @@ impl App {
         let restoration_changed = crate::track_edit::restore::poll(self,tx);
         let eq_diagnostic_changed = crate::track_edit::eq_diagnostic::poll(self);
         let notices_changed = self.audio.operation_notices.poll(tx);
-        #[cfg(target_os = "macos")]
         let notices_changed = updates::poll(self, tx) || notices_changed;
         let track_details_changed = self.music.poll_track_details(now, tx);
         let Ok((db, settings)) = &mut self.catalog else {
@@ -1413,7 +1408,6 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
         .bpm_scan_toast(lang, &notice_kit)
         .into_iter()
         .chain(app.audio.operation_notices.toasts(lang, &notice_kit, &warning_kit));
-    #[cfg(target_os = "macos")]
     let toasts = toasts.chain(updates::notice(app, &notice_kit));
     let toasts = toasts.collect::<Vec<_>>();
     if !toasts.is_empty() {

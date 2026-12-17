@@ -117,19 +117,24 @@ utilisateurs connectés pendant 14 jours, y compris avant publication sur ce dé
   exactement les fichiers testés. Seule une stable devient « latest » ;
   les bêta sont des préversions. Conserver les anciennes versions.
 
-## 3. Mise à jour de l'application
+## 3. Mise à jour de l'application — validation en cours
 
-- [ ] Étendre `src/ui/updates.rs` aux trois systèmes : contrôle non bloquant
+- [x] Étendre `src/ui/updates.rs` aux trois systèmes : contrôle non bloquant
   au lancement, toutes les 24 h et sur demande. Fonctionner hors connexion.
-- [ ] Stable par défaut ; option bêta incluant les stables plus récentes.
+- [x] Stable par défaut ; option bêta incluant les stables plus récentes.
   Afficher les notes traduites, proposer de reporter, ignorer ou installer.
-- [ ] Télécharger en arrière-plan avec progression et annulation. Vérifier la
+- [x] Télécharger en arrière-plan avec progression et annulation. Vérifier la
   signature avec la clé embarquée, la cible, la version et l'empreinte avant installation.
-- [ ] Ne jamais interrompre une diffusion. Après confirmation, installer et
+- [x] Masquer l’alerte et bloquer l’installation pendant une diffusion, y compris
+  si elle démarre pendant la sauvegarde. Attendre la sortie normale du processus.
+- [ ] Tester sur chaque système les scripts `src/update/install.*` : installer et
   relancer avec récupération en cas d'échec. Prévoir les autorisations DEB et
   une procédure assistée si macOS ou Windows bloque l'installation sans certificat.
-- [ ] Partager la bibliothèque entre stable et bêta ; sauvegarder avant toute
-  migration et contrôler la compatibilité au retour sur le canal stable.
+- [x] Partager la bibliothèque entre stable et bêta ; sauvegarder la bibliothèque
+  par défaut avant migration au changement de version et refuser un format
+  plus récent. Incrémenter `LIBRARY_FORMAT` lors d'une rupture de compatibilité.
+- [ ] Vérifier le cycle complet entre deux versions signées (phase 6). L'essai
+  `0.1.0` de phase 2 est antérieur à cet outil et n’intègre pas ces changements.
 
 ## 4. Catalogue indépendant
 

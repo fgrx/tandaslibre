@@ -1191,7 +1191,6 @@ impl AudioUi {
                     .padding(16.0)
                     .gap(8.0)
                     .w_full();
-                #[cfg(target_os = "macos")]
                 let body = body.children(crate::ui::updates::settings(app, kit).map(|updates| {
                     col().gap(8.0).child(updates).child(app.divider(kit, Divider::horizontal()))
                 }));

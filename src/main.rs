@@ -31,6 +31,7 @@ mod track_edit;
 mod track_import;
 mod traktor;
 mod ui;
+mod update;
 
 const APP_NAME: &str = "Tandas Libre";
 const APP_LOGO: &[u8] = include_bytes!("../assets/tands-libre.png");
@@ -53,9 +54,9 @@ fn main() {
         Ok(_) => diagnostics::info("catalog", "Catalog opened"),
         Err(error) => diagnostics::failure("catalog", "Catalog open failed", error.as_ref()),
     }
-    let app = ui::App::new(catalog).with_support_reminder();
+    let app = ui::App::new(catalog).with_support_reminder().with_updates();
     #[cfg(target_os = "macos")]
-    let mut app = app.with_macos_updates();
+    let mut app = app;
     if rune::set_app_icon(APP_LOGO).is_err() {
         diagnostics::error("app", "Could not load the app icon");
     }

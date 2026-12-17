@@ -66,14 +66,13 @@ Chaque orchestre est testé avec un modèle entraîné sans ses morceaux. Le rap
 2. Ouvrez le `.dmg` et glissez **Tandas Libre** dans **Applications**.
 3. Si macOS indique qu’il ne peut pas vérifier l’app, essayez de l’ouvrir une première fois, puis allez dans **Réglages Système → Confidentialité et sécurité → Ouvrir quand même**. Faites-le uniquement pour un téléchargement issu de la page officielle. L’app utilise une signature locale et n’est pas notarisée ; macOS peut redemander cette autorisation après une mise à jour.
 
-L’app vérifie les mises à jour au lancement, puis toutes les 24 heures si elle reste ouverte. L’alerte attend la fin de la diffusion. Vous pouvez aussi lancer la recherche dans **Paramètres → Gestion → Mises à jour de l’application**. Après avoir téléchargé une mise à jour, quittez Tandas Libre, remplacez l’app dans **Applications**, puis relancez-la. Le catalogue et les réglages sont conservés à part dans `~/Library/Application Support/TangoDB/`.
+### Mises à jour sur macOS, Windows et Linux
 
-### Publier une version macOS
+Dans les versions installées, ouvrez **Paramètres → Gestion → Mises à jour de l’application**. Par défaut, Tandas Libre recherche les versions stables au démarrage puis toutes les 24 h. Vous pouvez désactiver cette recherche, la lancer manuellement ou activer **Inclure les versions bêta**. Les deux canaux utilisent la même bibliothèque. Désactiver les bêta attend la prochaine stable plus récente sans rétrograder.
 
-1. Augmentez la version dans `Cargo.toml`, mettez à jour `Cargo.lock` (`cargo check`) et lancez `sh scripts/package-macos.sh`. Le script génère `dist/Tandas Libre.app` et `dist/Tandas-Libre-<version>-macos-<architecture>.dmg` pour l’architecture compilée. Pour publier les deux architectures, construisez aussi le fichier sur l’autre architecture.
-2. Créez un brouillon de release sur `fgrx/tandaslibre`, avec le tag `v<version>` sur le commit correspondant. Ajoutez les `.dmg` produits en conservant leurs noms, puis publiez comme **dernière version stable**. Les mises à jour sont proposées seulement si cette release contient le `.dmg` de l’architecture utilisée par l’app. Incluez donc les deux fichiers si vous distribuez sur les deux architectures.
+L’alerte attend la fin de la diffusion. Choisissez **Télécharger la mise à jour**, puis **Installer et redémarrer** après vérification du fichier. **Plus tard** masque l’alerte ; **Ignorer cette version** mémorise le choix. Les réglages restent accessibles. Avant de quitter, Tandas Libre sauvegarde la base dans `backups/before-update.sqlite` à côté de la bibliothèque. Une seconde copie `backups/before-migration.sqlite` protège la bibliothèque par défaut au premier lancement d’une nouvelle version.
 
-À la fin des notes de version, ajoutez : `Si Tandas Libre vous accompagne en milonga, vous pouvez [soutenir son développement sur Ko-fi](https://ko-fi.com/fabiengrignoux).`
+Le paquet DEB demande une autorisation système. Sur Mac, placez l’app dans Applications avant de lancer une mise à jour. Si le système bloque le remplacement, utilisez l’installateur des [versions officielles](https://github.com/fgrx/tandaslibre/releases). Pour publier les fichiers et leur manifeste signé, suivre la [procédure de publication](PUBLICATION.md).
 
 ## Compilation
 
