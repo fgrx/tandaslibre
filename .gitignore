@@ -1,5 +1,6 @@
 /target/
 /dist/
+*.key
 .DS_Store
 /tangodb copie.sqlite
 /tangodb.sqlite-journal

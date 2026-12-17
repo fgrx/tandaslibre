@@ -1,5 +1,7 @@
 # Tandas Libre
 
+[Publication : procédure et avancement du projet](PUBLICATION.md)
+
 [![Licence : GNU GPL v3 ou ultérieure](https://img.shields.io/badge/licence-GPL--3.0--or--later-blue)](LICENSE)
 
 [♡ Soutenir Tandas Libre sur Ko-fi](https://ko-fi.com/fabiengrignoux)

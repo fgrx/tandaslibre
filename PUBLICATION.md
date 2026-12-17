@@ -1,0 +1,142 @@
+# Publication de Tandas Libre
+
+Feuille de route et procédure de reprise. Cocher une étape après vérification,
+en précisant la version ou le résultat utile. Première cible : `0.2.0-beta.1`.
+La version locale `0.1.0` ne correspond pas à une publication GitHub existante.
+
+## 1. Fondations — en cours
+
+- [x] Confirmer le dépôt public `fgrx/tandaslibre` et installer `gh` et Minisign sur le Mac.
+- [x] Utiliser `Cargo.toml` comme référence pour la version, le tag et le canal.
+- [x] Valider et rendre les notes FR, EN, ES ; tester la préparation et le retour arrière.
+- [x] Vérifier `cargo check --locked` sur Mac Apple Silicon et en cible Intel.
+- [x] Vérifier la cible Windows x64 MSVC depuis macOS avec `cargo xwin check --locked --target x86_64-pc-windows-msvc`.
+- [x] Ajouter le workflow manuel de vérification des plateformes.
+- [x] Connecter GitHub CLI et vérifier les droits d'écriture (`fgrx`, ADMIN).
+- [ ] Générer la paire de signature, sauvegarder la clé privée et versionner la clé publique.
+- [ ] Exécuter le workflow sur GitHub, confirmer Windows MSVC et Ubuntu x64.
+
+### Initialisation sur le Mac de publication
+
+Depuis la racine du dépôt, dans un terminal interactif :
+
+```sh
+sh scripts/setup-release.sh
+```
+
+Le script ouvre la connexion GitHub dans le navigateur si nécessaire et affiche les
+droits attendus (`WRITE`, `MAINTAIN` ou `ADMIN`). Choisir un mot de passe pour
+Minisign 2. La clé Ed25519 chiffrée `~/.minisign/tandaslibre.key` reste locale ;
+en conserver une sauvegarde indépendante et garder le mot de passe dans un
+gestionnaire. Ajouter uniquement `releases/tandaslibre.pub` à Git. Le script
+refuse de remplacer une clé. Ne pas renouveler la paire sans prévoir la
+transition des applications déjà installées.
+
+Une fois le workflow présent sur `main`, lancer depuis GitHub Actions
+« Vérification des plateformes » ou `gh workflow run check-platforms.yml`.
+Ces contrôles Rust ne remplacent pas les essais des installateurs.
+
+### Préparer une version localement
+
+Rust stable et Python 3.9+ requis. Si Cargo est introuvable, charger
+`source "$HOME/.cargo/env"`. `python3 scripts/release.py status` lit la version
+locale, sans interroger les publications distantes.
+
+Après validation du texte, créer `releases/0.2.0-beta.1.json` sur ce modèle
+(exemple fictif, remplacer les trois listes) :
+
+```json
+{
+  "fr": ["Correction de la lecture."],
+  "en": ["Fixed playback."],
+  "es": ["Se ha corregido la reproducción."]
+}
+```
+
+```sh
+python3 scripts/release.py notes 0.2.0-beta.1
+cargo fetch --locked
+python3 scripts/release.py prepare 0.2.0-beta.1
+git diff -- Cargo.toml Cargo.lock
+```
+
+`prepare` exige une progression stricte (`X.Y.Z-beta.1`, `X.Y.Z-beta.2`,
+`X.Y.Z`), actualise les fichiers Cargo et restaure leur contenu en cas d'échec
+des vérifications. Aucune action Git distante. `notes` sans argument affiche
+les notes de la version courante. Les fichiers JSON constituent l'historique
+traduit pour l'application et le futur site ; anglais par défaut.
+
+## 2. Installateurs et distribution
+
+- [ ] Construire sur les machines standard gratuites de GitHub Actions, depuis
+  un même commit identifié. Vérifier les dépendances natives, licences, icônes
+  et ressources du catalogue dans chaque paquet.
+- [ ] macOS Apple Silicon et Intel : deux DMG, conserver les noms
+  `Tandas-Libre-<version>-macos-<arm64|x86_64>.dmg` attendus par les clients.
+- [ ] Windows 10/11 x64 : assistant EXE. Windows ARM différé.
+- [ ] Linux x64 : AppImage et DEB Ubuntu/Debian. Pas de Linux ARM ni de RPM.
+- [ ] Produire les archives de mise à jour et un manifeste avec type, version,
+  canal, cible, taille et empreinte de chaque fichier. Signer le manifeste
+  localement avec Minisign, vérifier la signature et les empreintes des fichiers.
+- [ ] Créer un brouillon GitHub Releases avec notes, tag `v<version>` et tous
+  les fichiers. Bloquer la publication si une cible échoue. Fournir les liens de test.
+- [ ] Après accord explicite, vérifier le commit et les empreintes et publier
+  exactement les fichiers testés. Seule une stable devient « latest » ;
+  les bêta sont des préversions. Conserver les anciennes versions.
+
+## 3. Mise à jour de l'application
+
+- [ ] Étendre `src/ui/updates.rs` aux trois systèmes : contrôle non bloquant
+  au lancement, toutes les 24 h et sur demande. Fonctionner hors connexion.
+- [ ] Stable par défaut ; option bêta incluant les stables plus récentes.
+  Afficher les notes traduites, proposer de reporter, ignorer ou installer.
+- [ ] Télécharger en arrière-plan avec progression et annulation. Vérifier la
+  signature avec la clé embarquée, la cible, la version et l'empreinte avant installation.
+- [ ] Ne jamais interrompre une diffusion. Après confirmation, installer et
+  relancer avec récupération en cas d'échec. Prévoir les autorisations DEB et
+  une procédure assistée si macOS ou Windows bloque l'installation sans certificat.
+- [ ] Partager la bibliothèque entre stable et bêta ; sauvegarder avant toute
+  migration et contrôler la compatibilité au retour sur le canal stable.
+
+## 4. Catalogue indépendant
+
+- [ ] Partir de `src/catalog/builtin_tracks.rs` (révision 11). Définir une
+  version de catalogue indépendante, la compatibilité minimale de l'application
+  et un paquet de données signé, sans exécutable ni base personnelle.
+- [ ] Publier séparément sans changer la dernière version de l'application.
+  Afficher les deux versions et permettre la mise à jour sans réinstallation.
+- [ ] Fusionner ajouts et corrections, orchestres, photos et crédits. Priorité
+  aux modifications locales. Conserver morceaux personnels, chemins, notes,
+  couleurs, historique, tandas, playlists, préférences audio et fichiers restaurés.
+- [ ] Sauvegarde SQLite cohérente, migration transactionnelle, tests sur copie :
+  mises à jour successives, double application, interruption et restauration.
+
+## 5. Assistant OpenCode
+
+- [ ] `/publier`, `/publier-beta` : analyser les changements depuis la dernière
+  publication et le travail local, proposer version et synthèse française,
+  recueillir les corrections, traduire en anglais et espagnol.
+- [ ] Afficher le récapitulatif et les fichiers à inclure. Après accord, préparer
+  les notes et la version, tester, effectuer commit et push puis lancer les builds.
+- [ ] `/statut-publication`, `/annuler-publication` et `/valider-publication` :
+  reprendre un brouillon, l'abandonner ou le publier après les essais manuels.
+- [ ] `/publier-catalogue` : même cycle de validation pour les données seules.
+  Accepter aussi les demandes en langage naturel.
+
+## 6. Essais de bout en bout
+
+- [ ] Tester les installations propres de `0.2.0-beta.1` avant publication.
+- [ ] Tester la mise à jour vers `0.2.0-beta.2`, puis le passage à la stable.
+- [ ] Vérifier le refus des paquets altérés, le mode hors ligne, la diffusion,
+  les sauvegardes et une actualisation indépendante du catalogue.
+
+## 7. Site — chantier séparé
+
+- [ ] Créer `fgrx/tandaslibre-website` public, Astro et GitHub Pages ;
+  concevoir ensemble l'identité visuelle. Confirmer l'achat et les DNS de
+  `tandaslibre.com`, activer HTTPS. Budget récurrent visé : 0 € hors domaine.
+- [ ] FR/EN/ES, anglais par défaut. Accueil, fonctionnalités, téléchargements,
+  nouveautés, documentation, FAQ, Ko-fi, projet, licence et crédits.
+- [ ] Synchroniser automatiquement les publications GitHub validées, afficher
+  la stable en priorité, les bêta à part et l'historique localisé. Suggérer le
+  système détecté tout en proposant les cinq fichiers hébergés par GitHub.
