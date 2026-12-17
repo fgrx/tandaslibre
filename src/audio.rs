@@ -2212,7 +2212,7 @@ mod tests {
         queue.add_tanda(settings, &[(1, &path), (2, &path)], None).unwrap();
         queue.add_tanda(settings, &[(3, &path)], None).unwrap();
         let [first, last, next] = std::array::from_fn(|index| queue.entries[index].id);
-        let now = Instant::now();
+        let now = std::time::Instant::now();
         let (player, _source) = Player::new();
         let playing = |player| Playing {
             title: "Test track".into(),
