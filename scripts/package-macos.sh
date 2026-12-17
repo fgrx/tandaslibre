@@ -4,7 +4,13 @@ cd "$(dirname "$0")/.."
 metadata=$(cargo metadata --locked --no-deps --format-version 1)
 version=$(printf '%s' "$metadata" | plutil -extract packages.0.version raw -o - -)
 target_dir=$(printf '%s' "$metadata" | plutil -extract target_directory raw -o - -)
-cargo build --locked --release
+case "${1:-}" in
+    '') cargo build --locked --release ;;
+    aarch64-apple-darwin|x86_64-apple-darwin)
+        cargo build --locked --release --target "$1"
+        target_dir="$target_dir/$1" ;;
+    *) echo "Unsupported macOS target: $1" >&2; exit 1 ;;
+esac
 binary="$target_dir/release/tangodb"
 arch=$(lipo -archs "$binary")
 case "$arch" in
@@ -40,7 +46,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleExecutable</key><string>TangoDB</string>
 <key>CFBundleIdentifier</key><string>org.tangodb.catalogue</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>$version</string>
+<key>CFBundleShortVersionString</key><string>${version%%[-+]*}</string>
 <key>CFBundleVersion</key><string>${version%%[-+]*}</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>Tandas Libre uses the microphone to display the sound level in the room during playback.</string>
@@ -53,7 +59,10 @@ codesign --verify --strict "$app"
 dmg="Tandas-Libre-$version-macos-$arch.dmg"
 ln -s /Applications "$work/image/Applications"
 hdiutil create -quiet -volname "Tandas Libre" -srcfolder "$work/image" -format UDZO "$work/$dmg"
+hdiutil verify -quiet "$work/$dmg"
 mkdir -p dist
 ditto "$app" "dist/Tandas Libre.app"
 mv "$work/$dmg" "dist/$dmg"
+ditto -c -k --sequesterRsrc --keepParent "$app" "dist/${dmg%.dmg}.zip"
+unzip -tq "dist/${dmg%.dmg}.zip"
 printf 'Created dist/%s\n' "$dmg"

@@ -1,0 +1,60 @@
+name: Installateurs
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup default stable
+      - if: runner.os == 'macOS'
+        run: |
+          rustup target add "${{ matrix.target }}"
+          sh scripts/package-macos.sh "${{ matrix.target }}"
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libdbus-1-dev \
+            desktop-file-utils imagemagick squashfs-tools dpkg-dev
+          bash scripts/package-linux.sh
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --locked --release
+          $env:APP_VERSION = (python scripts/release.py status | ConvertFrom-Json).version
+          magick assets/tands-libre.png -define icon:auto-resize=256,128,64,48,32,16 target/app.ico
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" scripts/package-windows.iss
+          $exe = Resolve-Path "dist/Tandas-Libre-$env:APP_VERSION-windows-x64.exe"
+          $dir = "$env:RUNNER_TEMP\install"
+          $proc = Start-Process $exe -Wait -PassThru -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$dir`""
+          if ($proc.ExitCode -ne 0) { throw "Installation failed: $($proc.ExitCode)" }
+          if ((Get-FileHash "$dir\Tandas Libre.exe").Hash -ne (Get-FileHash target/release/tangodb.exe).Hash) {
+            throw 'Unexpected installed executable'
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.target }}
+          path: dist/Tandas-Libre-*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
