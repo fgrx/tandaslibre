@@ -16,7 +16,7 @@ La version locale `0.1.0` ne correspond pas à une publication GitHub existante.
 - [x] Générer la paire de signature et versionner la clé publique `DC95D1F87D0F0E72`.
 - [ ] Transférer la copie chiffrée de Téléchargements sur un support hors du Mac.
 - [x] Confirmer Windows MSVC et Ubuntu x64 sur [GitHub Actions](https://github.com/fgrx/tandaslibre/actions/runs/50120218774).
-- [ ] Confirmer les deux cibles macOS sur GitHub Actions.
+- [x] Confirmer les deux cibles macOS sur GitHub Actions.
 
 ### Initialisation sur le Mac de publication
 
@@ -95,14 +95,18 @@ utilisateurs connectés pendant 14 jours, y compris avant publication sur ce dé
    chaque SHA-256. Saisir le tag demandé pour publier sans recompilation.
    En cas de divergence, abandonner le brouillon et refaire les essais.
 
-- [ ] Construire sur les machines standard gratuites de GitHub Actions, depuis
-  un même commit identifié. Vérifier les dépendances natives, licences, icônes
+- [x] Construire les cinq installateurs et les deux ZIP sur les machines standard
+  de GitHub Actions depuis `2c5a454` (run `50122043038`, sept fichiers récupérés).
+- [ ] Vérifier les dépendances natives, licences, icônes
   et ressources du catalogue dans chaque paquet.
-- [ ] macOS Apple Silicon et Intel : deux DMG, conserver les noms
+- [x] macOS Apple Silicon et Intel : deux DMG, conserver les noms
   `Tandas-Libre-<version>-macos-<arm64|x86_64>.dmg` attendus par les clients.
-  Essai local Apple Silicon sur `2c5a454` réussi : application, DMG et ZIP vérifiés.
-- [ ] Windows 10/11 x64 : assistant EXE. Windows ARM différé.
-- [ ] Linux x64 : AppImage et DEB Ubuntu/Debian. Pas de Linux ARM ni de RPM.
+  Essais locaux sur `2c5a454` réussis pour Apple Silicon et Intel : signatures
+  des applications, DMG et ZIP vérifiés. L’exécution sur un Mac Intel reste à tester.
+- [x] Windows x64 : assistant EXE et installation silencieuse vérifiés sur
+  Windows Server 2025. Tests utilisateurs sur Windows 10/11 à prévoir. Windows ARM différé.
+- [x] Linux x64 : AppImage et DEB construits et extraits sous Ubuntu 22.04.
+  Pas de Linux ARM ni de RPM.
 - [x] Préparer un manifeste avec type, version,
   canal, cible, taille et empreinte de chaque fichier. Signer le manifeste
   localement avec Minisign, vérifier la signature et les empreintes des fichiers
