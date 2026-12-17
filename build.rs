@@ -2,6 +2,14 @@ use std::{env, fs, io, path::PathBuf};
 
 fn main() -> io::Result<()> {
     let directory = "assets/builtin-tracks";
+    let classics = "discography/classics/artists.tsv";
+    println!("cargo:rerun-if-changed={classics}");
+    let artists = fs::read_to_string(classics)?;
+    let retired: std::collections::HashSet<_> = artists
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once('\t').map(|(name, _)| name))
+        .collect();
     println!("cargo:rerun-if-changed={directory}");
     let mut manifests = fs::read_dir(directory)?
         .map(|entry| entry.map(|entry| entry.path()))
@@ -15,6 +23,13 @@ fn main() -> io::Result<()> {
     {
         let contents = fs::read_to_string(path)?;
         for line in contents.lines().skip(1) {
+            if line
+                .split('\t')
+                .nth(1)
+                .is_some_and(|name| retired.contains(name))
+            {
+                continue;
+            }
             if matches!(line.split('\t').nth(6), Some("review" | "auto")) {
                 pending.push_str(line);
                 pending.push('\n');

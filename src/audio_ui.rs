@@ -46,7 +46,7 @@ const PREVIEW_ARTWORK_SIZE: f32 = 44.0;
 const PREVIEW_MIN_BODY_WIDTH: f32 = 360.0;
 const PREVIEW_WAVEFORM_MAX_WIDTH: f32 = 163.2;
 
-const VOLUME_ICON: Icon = Icon::svg(
+pub(crate) const VOLUME_ICON: Icon = Icon::svg(
     "tangodb-volume",
     r#"<svg viewBox="0 0 24 24"><path d="M3 9v6h4l5 4V5L7 9H3Zm12 .5a3.5 3.5 0 0 1 0 5m2.5-7.5a7 7 0 0 1 0 10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
 );
@@ -1187,10 +1187,15 @@ impl AudioUi {
                     },
                     |path| path.display().to_string(),
                 );
-                let mut body = col()
+                let body = col()
                     .padding(16.0)
                     .gap(8.0)
-                    .w_full()
+                    .w_full();
+                #[cfg(target_os = "macos")]
+                let body = body.children(crate::ui::updates::settings(app, kit).map(|updates| {
+                    col().gap(8.0).child(updates).child(app.divider(kit, Divider::horizontal()))
+                }));
+                let mut body = body
                     .child(
                         text(lang.tr(
                             "Music library folder",
@@ -2228,7 +2233,9 @@ pub(crate) fn broadcast_equalizer_button(app: &App, layers: &mut Vec<El>) -> El 
         .build(&app.panel_kit(Role::Surface))
         .key("broadcast-eq-button")
         .has_popup(HasPopup::Dialog);
+    let kit = app.dialog_kit();
     let mut popover = Popover::new(KEY)
+        .surface_fill(kit.c.layer_01)
         .title(label)
         .trigger(trigger)
         .placement(Placement::BottomEnd)
@@ -2237,7 +2244,7 @@ pub(crate) fn broadcast_equalizer_button(app: &App, layers: &mut Vec<El>) -> El 
     if let (true, Ok((_, settings))) = (open, &app.catalog) {
         popover = popover.child(broadcast_equalizer(app, settings));
     }
-    popover.build(&app.dialog_kit(), layers)
+    popover.build(&kit, layers)
 }
 
 fn broadcast_equalizer(app: &App, settings: &Settings) -> El {

@@ -68,7 +68,7 @@ impl Settings {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let already_classified = tx
-            .prepare("SELECT 1 FROM tracks WHERE id = ?1 AND NOT is_user_track")?
+            .prepare("SELECT 1 FROM builtin_tracks WHERE id = ?1")?
             .exists([recording.id])?;
         if !already_classified {
             let singers: Vec<_> = recording

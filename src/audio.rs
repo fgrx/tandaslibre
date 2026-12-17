@@ -742,6 +742,11 @@ fn resolve_device(
 }
 
 impl Playback {
+    pub(crate) fn take_peak(&self) -> f32 {
+        self.equalizer.as_ref().and_then(|eq| eq.broadcast_peak.as_ref())
+            .map_or(0.0, |peak| f32::from_bits(peak.swap(0, Ordering::Relaxed)))
+    }
+
     pub(crate) fn preview_alert(
         &mut self,
         settings: &Settings,
@@ -1123,7 +1128,12 @@ fn queued_player(
     } else {
         append(&player, decoder, remaining, speed);
     }
-    mixer.add(source);
+    // Tap the player after EQ, normalization, volume and fades, including after seeks.
+    if let Some(peak) = equalizer.and_then(|eq| eq.broadcast_peak.clone()) {
+        mixer.add(crate::monitoring::Metered(source, peak));
+    } else {
+        mixer.add(source);
+    }
     player
 }
 
@@ -1372,7 +1382,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let db = directory.path().join("preview.sqlite");
-        fs::write(&db, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&db, &[]).unwrap();
         let path = directory.path().join("preview.wav");
         library::tests::write_click_track(File::create(&path).unwrap());
         let mut runtime = rune::App::new(ui::spec())
@@ -1572,13 +1582,14 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let db_path = directory.path().join("preview.sqlite");
-        fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&db_path, &[2, 3]).unwrap();
         let db = catalog::connect(&db_path).unwrap();
         db.execute_batch(
             "BEGIN;
-             UPDATE tracks SET title = 'Test preview', is_local = 1 WHERE id IN (1, 2, 3);
-             UPDATE tracks SET is_user_track = 1, file_path = '/music/first.wav' WHERE id = 2;
-             UPDATE tracks SET is_user_track = 1, is_cortina = 0, file_path = '/music/second.wav' WHERE id = 3;
+             UPDATE builtin_tracks SET title = 'Test preview', is_local = 1 WHERE id = 1;
+             UPDATE tracks SET title = 'Test preview', is_local = 1 WHERE id IN (2, 3);
+             UPDATE tracks SET file_path = '/music/first.wav' WHERE id = 2;
+             UPDATE tracks SET is_cortina = 0, file_path = '/music/second.wav' WHERE id = 3;
              INSERT INTO playlists (id, name) VALUES
                  (10, 'Preview playlist'), (11, 'Same version'), (12, 'Other version');
              INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES
@@ -1700,10 +1711,10 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let db_path = directory.path().join("preview.sqlite");
-        fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&db_path, &[1]).unwrap();
         let (_, settings) = catalog::open(&db_path).unwrap();
         settings.db.execute(
-            "UPDATE tracks SET is_user_track = 1, is_local = 1 WHERE id = 1", [],
+            "UPDATE tracks SET is_local = 1 WHERE id = 1", [],
         ).unwrap();
         let audio_path = directory.path().join("preview.wav");
         settings
@@ -1790,12 +1801,12 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("preview.sqlite");
-        fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 3]).unwrap();
         let (_, settings) = catalog::open(&path).unwrap();
         settings
             .db
             .execute_batch(
-                "UPDATE tracks SET is_user_track = 1, is_local = 1 WHERE id IN (1, 2, 3);
+                "UPDATE tracks SET is_local = 1 WHERE id IN (1, 2, 3);
                  UPDATE tracks SET title = 'First in playlist' WHERE id = 2;
                  UPDATE tracks SET title = 'Second in playlist' WHERE id = 1;
                  UPDATE tracks SET title = 'Cortina in playlist', is_cortina = 1 WHERE id = 3;
@@ -2011,7 +2022,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let db_path = directory.path().join("space.sqlite");
         let path = directory.path().join("recording.wav");
-        fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&db_path, &[]).unwrap();
         let (_, mut settings) = catalog::open(&db_path).unwrap();
         settings.set_language(Language::English).unwrap();
 
@@ -2096,7 +2107,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let db = directory.path().join("broadcast.sqlite");
-        fs::write(&db, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&db, &[]).unwrap();
         let (_, settings) = catalog::open(&db).unwrap();
         let mut queue = Broadcast::default();
         queue.trim_silence = false;
@@ -2143,7 +2154,7 @@ mod tests {
         let history = settings
             .db
             .query_row(
-                "SELECT play_count, last_played_at FROM tracks WHERE id = 2",
+                "SELECT play_count, last_played_at FROM builtin_tracks WHERE id = 2",
                 [],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
             )
@@ -2191,10 +2202,10 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let db = directory.path().join("pause.sqlite");
-        fs::write(&db, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&db, &[]).unwrap();
         let mut app = ui::App::new(catalog::open(&db));
         let (_, settings) = app.catalog.as_ref().unwrap();
-        settings.db.execute("UPDATE tracks SET is_cortina = 0 WHERE id IN (1, 2, 3)", []).unwrap();
+        settings.db.execute("UPDATE builtin_tracks SET is_cortina = 0 WHERE id IN (1, 2, 3)", []).unwrap();
         let path = directory.path().join("recording.wav");
         let queue = &mut app.audio.broadcast;
         queue.trim_silence = false;
@@ -2273,7 +2284,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let db = directory.path().join("broadcast.sqlite");
-        fs::write(&db, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&db, &[]).unwrap();
         let (_, mut settings) = catalog::open(&db).unwrap();
         let mut queue = Broadcast::default();
         let path = directory.path().join("cortina.wav");

@@ -6,6 +6,7 @@ mod audio;
 mod audio_ui;
 mod broadcast;
 mod broadcast_ui;
+mod monitoring;
 mod catalog;
 mod diagnostics;
 mod equalizer;
@@ -53,6 +54,8 @@ fn main() {
         Err(error) => diagnostics::failure("catalog", "Catalog open failed", error.as_ref()),
     }
     let app = ui::App::new(catalog);
+    #[cfg(target_os = "macos")]
+    let app = app.with_macos_updates();
     if rune::set_app_icon(APP_LOGO).is_err() {
         diagnostics::error("app", "Could not load the app icon");
     }

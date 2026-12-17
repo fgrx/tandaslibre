@@ -58,14 +58,13 @@ def seed_track(db, track_id, track, style):
     type_id = db.execute("SELECT id FROM musical_types WHERE name = ?", (style,)).fetchone()[0]
     values = (track["title"], track["date"] or None, type_id, orchestra_id)
     existing = db.execute(
-        "SELECT title, date, musical_type_id, primary_orchestra_id FROM tracks WHERE id = ?",
+        "SELECT title, date, musical_type_id, primary_orchestra_id FROM builtin_tracks WHERE id = ?",
         (track_id,),
     ).fetchone()
     if existing is None:
         db.execute(
-            """INSERT INTO tracks (id, title, date, musical_type_id, primary_orchestra_id,
-                                   is_user_track, is_local)
-               VALUES (?, ?, ?, ?, ?, 0, 0)""",
+            """INSERT INTO builtin_tracks (id, title, date, musical_type_id, primary_orchestra_id)
+               VALUES (?, ?, ?, ?, ?)""",
             (track_id, *values),
         )
         db.execute("INSERT INTO track_orchestras VALUES (?, ?)", (track_id, orchestra_id))
@@ -84,6 +83,8 @@ def main():
     parser.add_argument("manifests", type=Path, nargs="*")
     args = parser.parse_args()
     manifests = args.manifests or sorted((ROOT / "assets/builtin-tracks").glob("*.tsv"))
+    with (ROOT / "discography/classics/artists.tsv").open(encoding="utf-8", newline="") as file:
+        classics = {row["orchestra"] for row in csv.DictReader(file, delimiter="\t")}
     mode = "rw" if args.apply else "ro"
 
     with closing(sqlite3.connect(f"{args.database.resolve().as_uri()}?mode={mode}", uri=True)) as db, db:
@@ -92,8 +93,8 @@ def main():
             db.execute("BEGIN IMMEDIATE")
         classic_types = defaultdict(set)
         for title, style in db.execute(
-            """SELECT t.title, m.name FROM tracks t JOIN musical_types m ON m.id = t.musical_type_id
-               WHERE t.id > 0 AND NOT t.is_user_track AND NOT t.is_cortina
+            """SELECT t.title, m.name FROM builtin_tracks t JOIN musical_types m ON m.id = t.musical_type_id
+               WHERE t.id < -2000000 AND NOT t.is_cortina
                  AND t.date < '2000' AND t.title IS NOT NULL"""
         ):
             classic_types[title_key(title)].add(style)
@@ -104,6 +105,8 @@ def main():
         for manifest in manifests:
             with manifest.open(encoding="utf-8", newline="") as file:
                 for track in csv.DictReader(file, delimiter="\t"):
+                    if track["orchestra"] in classics:
+                        continue
                     manifest_id = int(track["id"])
                     if manifest_id >= 0 or manifest_id in seen:
                         raise ValueError(f"{manifest}: expected a unique negative track ID, got {manifest_id}")
@@ -113,7 +116,7 @@ def main():
                     if style is None:
                         pending += 1
                         print(f"REVIEW\t{track['orchestra']}\t{track['release']}\t{track['title']}\t{reason}")
-                        if args.apply and db.execute("SELECT 1 FROM tracks WHERE id = ?", (track_id,)).fetchone():
+                        if args.apply and db.execute("SELECT 1 FROM builtin_tracks WHERE id = ?", (track_id,)).fetchone():
                             raise ValueError(f"Published track {track_id} cannot be moved to review by an additive import")
                         continue
                     approved += 1

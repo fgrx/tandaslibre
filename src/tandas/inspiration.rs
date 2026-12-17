@@ -411,7 +411,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
         let audio_path = directory.path().join("preview.mp3");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 3, 4, 9]).unwrap();
         std::fs::write(&audio_path, []).unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         settings.set_language(Language::French).unwrap();
@@ -424,15 +424,19 @@ mod tests {
              INSERT INTO musical_types (id, name) VALUES (999, 'Tango inspiration');
              UPDATE tracks SET musical_type_id = 999, is_cortina = 0,
                  primary_orchestra_id = (SELECT primary_orchestra_id FROM tracks WHERE id = 1),
-                  is_user_track = (id <= 4 OR id = 9), is_local = (id <= 4 OR id IN (7, 9))
+                  is_local = 1
+              WHERE id BETWEEN 1 AND 9;
+             UPDATE builtin_tracks SET musical_type_id = 999, is_cortina = 0,
+                 primary_orchestra_id = (SELECT primary_orchestra_id FROM tracks WHERE id = 1), is_local = (id = 7)
               WHERE id BETWEEN 1 AND 9;
              DELETE FROM track_singers WHERE track_id BETWEEN 1 AND 9;
              UPDATE tracks SET title = 'Départ', date = '1940-01-01' WHERE id = 1;
              UPDATE tracks SET title = 'Lointain', date = '1950-01-01' WHERE id = 2;
              UPDATE tracks SET title = 'Indisponible', date = '1940-01-02' WHERE id = 3;
-             UPDATE tracks SET title = 'Clarté', date = '1941-01-01' WHERE id IN (4, 5);
-             UPDATE tracks SET title = 'Clarté', date = '1945-01-01' WHERE id = 6;
-             UPDATE tracks SET title = 'Départ', date = NULL WHERE id = 8;
+             UPDATE tracks SET title = 'Clarté', date = '1941-01-01' WHERE id = 4;
+             UPDATE builtin_tracks SET title = 'Clarté', date = '1941-01-01' WHERE id = 5;
+             UPDATE builtin_tracks SET title = 'Clarté', date = '1945-01-01' WHERE id = 6;
+             UPDATE builtin_tracks SET title = 'Départ', date = NULL WHERE id = 8;
              UPDATE tracks SET title = 'Clarté', date = NULL WHERE id = 9;
              INSERT INTO tandas (id, title, musical_type_id) VALUES (10, 'Soirée', 999);
              INSERT INTO tanda_tracks (tanda_id, position, track_id) VALUES (10, 1, 1);
@@ -492,7 +496,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
         let audio_path = directory.path().join("preview.mp3");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 3, 4]).unwrap();
         std::fs::write(&audio_path, []).unwrap();
         let (_, settings) = catalog::open(&path).unwrap();
         settings
@@ -500,28 +504,31 @@ mod tests {
             .execute_batch(
                 "INSERT INTO musical_types (id, name) VALUES (999, 'Tango inspiration moderne');
              INSERT OR IGNORE INTO track_orchestras (track_id, orchestra_id)
-                 SELECT id, (SELECT primary_orchestra_id FROM tracks WHERE id = 176)
-                 FROM tracks WHERE id BETWEEN 2 AND 7;
+                 SELECT id, (SELECT primary_orchestra_id FROM builtin_tracks WHERE id = 176)
+                 FROM all_tracks WHERE id BETWEEN 2 AND 7;
+             UPDATE builtin_tracks SET musical_type_id = 999, is_cortina = 0,
+                 primary_orchestra_id = (SELECT primary_orchestra_id FROM builtin_tracks WHERE id = 176)
+             WHERE id BETWEEN 5 AND 7;
              UPDATE tracks SET musical_type_id = 999, is_cortina = 0,
-                 is_user_track = (id <= 4), is_local = (id <= 4),
+                 is_local = (id <= 4),
                  primary_orchestra_id = (
-                     SELECT primary_orchestra_id FROM tracks WHERE id = 176
+                     SELECT primary_orchestra_id FROM builtin_tracks WHERE id = 176
                  )
              WHERE id BETWEEN 2 AND 7;
              UPDATE tracks SET musical_type_id = 999, is_cortina = 0,
-                 is_user_track = 1, is_local = 1, date = '2008', bpm = 120 WHERE id = 1;
+                 is_local = 1, date = '2008', bpm = 120 WHERE id = 1;
               DELETE FROM track_orchestras
               WHERE track_id BETWEEN 2 AND 7
-                  AND orchestra_id != (SELECT primary_orchestra_id FROM tracks WHERE id = 176);
+                  AND orchestra_id != (SELECT primary_orchestra_id FROM builtin_tracks WHERE id = 176);
              INSERT OR IGNORE INTO track_singers (track_id, singer_id)
                  SELECT 3, singer_id FROM track_singers WHERE track_id = 1;
              DELETE FROM track_singers WHERE track_id IN (1, 2, 4, 5, 6, 7);
              UPDATE tracks SET date = '2018', bpm = 130 WHERE id = 2;
              UPDATE tracks SET date = '2008', bpm = 121 WHERE id = 3;
              UPDATE tracks SET date = '2020', bpm = 120 WHERE id = 4;
-             UPDATE tracks SET date = '1998', bpm = 130 WHERE id = 5;
-             UPDATE tracks SET date = '2008', bpm = 125 WHERE id = 6;
-             UPDATE tracks SET date = '1959', bpm = 120 WHERE id = 7;",
+             UPDATE builtin_tracks SET date = '1998', bpm = 130 WHERE id = 5;
+             UPDATE builtin_tracks SET date = '2008', bpm = 125 WHERE id = 6;
+             UPDATE builtin_tracks SET date = '1959', bpm = 120 WHERE id = 7;",
             )
             .unwrap();
         settings

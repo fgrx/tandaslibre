@@ -85,7 +85,7 @@ fn plan(db: &Connection, root: &Path) -> Result<Plan> {
                      WHERE ts.track_id = t.id ORDER BY s.name COLLATE NOCASE, s.id)), ''),
                  t.date, t.bpm, t.rating, t.comments, t.is_cortina, t.is_user_track,
                  {voice}
-         FROM tracks t JOIN orchestras o ON o.id = t.primary_orchestra_id
+         FROM all_tracks t JOIN orchestras o ON o.id = t.primary_orchestra_id
          JOIN musical_types m ON m.id = t.musical_type_id
          WHERE trim(t.file_path) != ''
          ORDER BY t.added_at, t.id",

@@ -643,7 +643,7 @@ fn similar_tanda(
     let three_track_type = ["Vals", "Valse", "Cortina"]
         .iter()
         .any(|name| musical_type.eq_ignore_ascii_case(name));
-    let mut cortinas = db.prepare_cached("SELECT 1 FROM tracks WHERE id = ?1 AND is_cortina")?;
+    let mut cortinas = db.prepare_cached("SELECT 1 FROM all_tracks WHERE id = ?1 AND is_cortina")?;
     let mut all_cortinas = !tracks.is_empty();
     for &track in &tracks {
         if !cortinas.exists([track])? {
@@ -794,7 +794,7 @@ fn write_tracks(
 ) -> rusqlite::Result<()> {
     let mut link = db.prepare(
         "INSERT INTO tanda_tracks (tanda_id, position, track_id)
-         SELECT ?1, ?2, id FROM tracks WHERE id = ?3 AND (?4 OR (is_user_track = 1 AND is_local = 1))",
+         SELECT ?1, ?2, id FROM all_tracks WHERE id = ?3 AND (?4 OR (is_user_track = 1 AND is_local = 1))",
     )?;
     for (index, track) in tracks.iter().enumerate() {
         if link.execute(params![
@@ -826,7 +826,7 @@ fn submit_add_track(app: &mut App) {
                 (SELECT COALESCE(MAX(position), 0) + 1 FROM tanda_tracks WHERE tanda_id = ?1),
                 id
          FROM tracks
-         WHERE id = ?2 AND is_user_track = 1 AND is_local = 1
+         WHERE id = ?2 AND is_local = 1
            AND NOT EXISTS (SELECT 1 FROM tanda_tracks WHERE tanda_id = ?1 AND track_id = ?2)",
         params![tanda, track],
     );
@@ -1310,11 +1310,13 @@ fn update(
             ],
         )?;
         if let Some(color) = form.editor.as_ref().and_then(|edit| edit.track_color) {
-            tx.execute(
-                "UPDATE tracks SET display_color = ?2
-                 WHERE id IN (SELECT track_id FROM tanda_tracks WHERE tanda_id = ?1)",
-                params![id, color.map(|color| color.id)],
-            )?;
+            for table in ["tracks", "builtin_tracks"] {
+                tx.execute(
+                    &format!("UPDATE {table} SET display_color = ?2
+                     WHERE id IN (SELECT track_id FROM tanda_tracks WHERE tanda_id = ?1)"),
+                    params![id, color.map(|color| color.id)],
+                )?;
+            }
         }
         if let Some(edit) = &form.editor {
             let equalizer = edit.equalizer();
@@ -3941,6 +3943,17 @@ fn preview_tanda(app: &mut App, id: i64) {
 }
 
 fn add_to_broadcast(app: &mut App, id: i64) {
+    enqueue_tanda(app, id, None);
+}
+
+pub(crate) fn broadcast_choices(app: &App) -> Vec<(i64, String)> {
+    app.music.tandas.iter().filter(|t| !t.tracks.is_empty()).map(|t| {
+        let title = t.title.as_deref().unwrap_or_else(|| untitled(app.language()));
+        (t.id, format!("{title} · {} · {} · {}", t.orchestra.as_deref().unwrap_or_default(), t.musical_type, t.tracks.len()))
+    }).collect()
+}
+
+pub(crate) fn enqueue_tanda(app: &mut App, id: i64, target: Option<i64>) {
     let lang = app.language();
     let Ok((catalog, settings)) = &app.catalog else {
         return;
@@ -3977,7 +3990,11 @@ fn add_to_broadcast(app: &mut App, id: i64) {
             );
             return Err(format!("{label}\n{}", missing.join("\n")));
         }
-        let duplicates = app.audio.broadcast.add_tanda(settings, &files, tanda.equalizer)?;
+        let duplicates = if let Some(target) = target {
+            app.audio.broadcast.enqueue_tracks(settings, &files, true, tanda.equalizer, Some(target))?
+        } else {
+            app.audio.broadcast.add_tanda(settings, &files, tanda.equalizer)?
+        };
         Ok((files.len(), duplicates))
     })();
     match result {
@@ -4002,13 +4019,13 @@ mod tests {
     fn warns_before_creating_a_similar_tanda_and_keeps_the_draft_on_cancel() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         settings.set_language(Language::French).unwrap();
         let db = &settings.db;
         db.execute_batch(
             "BEGIN;
-             UPDATE tracks SET is_user_track = 1, is_local = 1 WHERE id BETWEEN 1 AND 10;
+             UPDATE tracks SET is_local = 1 WHERE id BETWEEN 1 AND 10;
              UPDATE tracks SET is_cortina = 1 WHERE id BETWEEN 6 AND 8;
              INSERT INTO tandas (id, title, musical_type_id) VALUES (10, 'Bal de minuit', 1);
              INSERT INTO tanda_tracks (tanda_id, position, track_id)
@@ -4064,7 +4081,7 @@ mod tests {
     fn duplicates_a_legacy_tanda_from_its_card() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        catalog::seed_user_tracks(&path, &[]).unwrap();
         let (_, settings) = catalog::open(&path).unwrap();
         let db = &settings.db;
         // Existing tandas can have no orchestra and reference tracks that are not local.
@@ -4130,13 +4147,13 @@ mod tests {
     fn creates_and_appends_tandas_from_track_menus() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 176]).unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         settings.set_language(Language::French).unwrap();
         let db = &settings.db;
         db.execute_batch(
             "BEGIN;
-             UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = (id = 2)
+             UPDATE tracks SET is_local = 1, is_cortina = (id = 2)
              WHERE id IN (1, 2, 176);
              UPDATE tracks SET title = 'Morceau à classer' WHERE id = 1;
              UPDATE tracks SET title = 'Bal de minuit' WHERE id = 176;
@@ -4245,11 +4262,11 @@ mod tests {
     fn creates_a_tanda_from_the_empty_tab_with_live_suggestions() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 176]).unwrap();
         let (_, settings) = catalog::open(&path).unwrap();
         let db = &settings.db;
         db.execute_batch(
-            "UPDATE tracks SET is_user_track = 1, is_local = 1 WHERE id IN (1, 176);
+            "UPDATE tracks SET is_local = 1 WHERE id IN (1, 176);
              DELETE FROM track_singers WHERE track_id = 1;
              INSERT INTO tags (name) VALUES ('Test tanda');
              INSERT INTO track_tags (track_id, tag_id) VALUES (1, last_insert_rowid());",
@@ -4422,7 +4439,7 @@ mod tests {
     fn builds_tanda_cards_only_near_the_scroll_viewport() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        catalog::seed_user_tracks(&path, &[]).unwrap();
         let (_, settings) = catalog::open(&path).unwrap();
         settings
             .db
@@ -4470,7 +4487,7 @@ mod tests {
     fn sorts_tandas_by_creation_date_orchestra_and_folder_addition_order() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        catalog::seed_user_tracks(&path, &[]).unwrap();
         let (_, settings) = catalog::open(&path).unwrap();
         settings
             .db
@@ -4573,7 +4590,7 @@ mod tests {
     fn filters_instrumental_tandas_from_the_orchestra_menu() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        catalog::seed_user_tracks(&path, &[]).unwrap();
         let (_, settings) = catalog::open(&path).unwrap();
         settings
             .db
@@ -4686,7 +4703,7 @@ mod tests {
     fn tanda_and_broadcast_cards_use_the_most_common_track_color() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("colors.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 3]).unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         settings.set_show_track_colors(true).unwrap();
         let file = directory.path().join("track.wav");
@@ -4694,7 +4711,7 @@ mod tests {
         settings
             .db
             .execute(
-                "UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = 0, file_path = ?1,
+                "UPDATE tracks SET is_local = 1, is_cortina = 0, file_path = ?1,
                     musical_type_id = 1, display_color = CASE WHEN id = 1 THEN 'turquoise' END
                  WHERE id IN (1, 2, 3)",
                 [file.to_str().unwrap()],
@@ -4739,7 +4756,6 @@ mod tests {
 
         click(&mut runtime, "tanda-41/broadcast");
         click(&mut runtime, "t-broadcast");
-        click(&mut runtime, "broadcast-graph-view");
         let id = runtime.state.audio.broadcast.entries[0].id;
         let second_id = runtime.state.audio.broadcast.entries[1].id;
         let broadcast_card = format!("/broadcast-tanda-{id}/");
@@ -4771,7 +4787,7 @@ mod tests {
     fn removes_a_card_track_only_after_confirmation() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        catalog::seed_user_tracks(&path, &[]).unwrap();
         let (_, settings) = catalog::open(&path).unwrap();
         let db = &settings.db;
         db.execute_batch(
@@ -4811,7 +4827,7 @@ mod tests {
         click(&mut runtime, "tanda-track-removal-confirm");
         assert_eq!(stored_tracks(), [2]);
         assert_eq!(
-            db.query_row("SELECT id FROM tracks WHERE id = 1", [], |row| row.get::<_, i64>(0))
+            db.query_row("SELECT id FROM builtin_tracks WHERE id = 1", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
             1,
         );
@@ -4825,7 +4841,7 @@ mod tests {
     fn drags_tracks_between_tanda_cards() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        catalog::seed_user_tracks(&path, &[]).unwrap();
         let (_, settings) = catalog::open(&path).unwrap();
         let db = &settings.db;
         db.execute_batch(
@@ -4935,7 +4951,7 @@ mod tests {
     fn edits_a_tanda_and_queues_its_tracks_as_one_ordered_batch() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 3]).unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         settings.set_show_track_colors(true).unwrap();
         let db = &settings.db;
@@ -4947,7 +4963,7 @@ mod tests {
             let file = directory.path().join(format!("{id}.wav"));
             std::fs::write(&file, []).unwrap();
             db.execute(
-                "UPDATE tracks SET is_user_track = 1, is_local = 1, title = ?2, file_path = ?3 WHERE id = ?1",
+                "UPDATE tracks SET is_local = 1, title = ?2, file_path = ?3 WHERE id = ?1",
                 params![id, title, file.to_str().unwrap()],
             ).unwrap();
         }

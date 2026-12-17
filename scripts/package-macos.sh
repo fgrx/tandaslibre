@@ -1,15 +1,26 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+metadata=$(cargo metadata --locked --no-deps --format-version 1)
+version=$(printf '%s' "$metadata" | plutil -extract packages.0.version raw -o - -)
+target_dir=$(printf '%s' "$metadata" | plutil -extract target_directory raw -o - -)
 cargo build --locked --release
-app="dist/Tandas Libre.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/tangodb "$app/Contents/MacOS/TangoDB"
-cp src/restoration/beats/LICENSE "$app/Contents/Resources/BEATs-LICENSE.txt"
+binary="$target_dir/release/tangodb"
+arch=$(lipo -archs "$binary")
+case "$arch" in
+    arm64|x86_64) ;;
+    *) printf 'Unsupported macOS binary architecture: %s\n' "$arch" >&2; exit 1 ;;
+esac
 
-icon_tmp=$(mktemp -d "${TMPDIR:-/tmp}/tands-libre-icon.XXXXXX")
-trap 'rm -r "$icon_tmp"' EXIT
-iconset="$icon_tmp/AppIcon.iconset"
+work=$(mktemp -d "${TMPDIR:-/tmp}/tandas-libre-package.XXXXXX")
+trap 'rm -r "$work"' EXIT
+app="$work/image/Tandas Libre.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$binary" "$app/Contents/MacOS/TangoDB"
+cp src/restoration/beats/LICENSE "$app/Contents/Resources/BEATs-LICENSE.txt"
+cp discography/classics/LICENSE-Tango-Discographies.txt "$app/Contents/Resources/"
+
+iconset="$work/AppIcon.iconset"
 mkdir "$iconset"
 for size in 16 32 128 256 512; do
     retina_size=$((size * 2))
@@ -18,7 +29,7 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
 
-cat > "$app/Contents/Info.plist" <<'PLIST'
+cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -28,11 +39,20 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>TangoDB</string>
 <key>CFBundleIdentifier</key><string>org.tangodb.catalogue</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>CFBundleVersion</key><string>${version%%[-+]*}</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>Tandas Libre uses the microphone to display the sound level in the room during playback.</string>
 <key>NSAppleEventsUsageDescription</key><string>Tandas Libre reads playlists and local file paths from Music to import your playlists.</string>
 </dict></plist>
 PLIST
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
+
+dmg="Tandas-Libre-$version-macos-$arch.dmg"
+ln -s /Applications "$work/image/Applications"
+hdiutil create -quiet -volname "Tandas Libre" -srcfolder "$work/image" -format UDZO "$work/$dmg"
+mkdir -p dist
+ditto "$app" "dist/Tandas Libre.app"
+mv "$work/$dmg" "dist/$dmg"
+printf 'Created dist/%s\n' "$dmg"

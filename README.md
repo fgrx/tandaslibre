@@ -42,6 +42,19 @@ Si l’installation réutilise l’environnement Demucs de PerfectSound, remplac
 
 Chaque orchestre est testé avec un modèle entraîné sans ses morceaux. Le rapport indique les confusions entre types et, pour plusieurs seuils, la proportion de morceaux qui reçoivent une suggestion, la part de suggestions correctes et les suggestions faites sur des morceaux hors répertoire.
 
+## Installation et mises à jour sur macOS
+
+1. Téléchargez le `.dmg` depuis les [versions de Tandas Libre](https://github.com/fgrx/tandaslibre/releases) : `macos-arm64` pour une puce Apple, `macos-x86_64` pour un Mac Intel.
+2. Ouvrez le `.dmg` et glissez **Tandas Libre** dans **Applications**.
+3. Si macOS indique qu’il ne peut pas vérifier l’app, essayez de l’ouvrir une première fois, puis allez dans **Réglages Système → Confidentialité et sécurité → Ouvrir quand même**. Faites-le uniquement pour un téléchargement issu de la page officielle. L’app utilise une signature locale et n’est pas notarisée ; macOS peut redemander cette autorisation après une mise à jour.
+
+L’app vérifie les mises à jour au lancement, puis toutes les 24 heures si elle reste ouverte. L’alerte attend la fin de la diffusion. Vous pouvez aussi lancer la recherche dans **Paramètres → Gestion → Mises à jour de l’application**. Après avoir téléchargé une mise à jour, quittez Tandas Libre, remplacez l’app dans **Applications**, puis relancez-la. Le catalogue et les réglages sont conservés à part dans `~/Library/Application Support/TangoDB/`.
+
+### Publier une version macOS
+
+1. Augmentez la version dans `Cargo.toml`, mettez à jour `Cargo.lock` (`cargo check`) et lancez `sh scripts/package-macos.sh`. Le script génère `dist/Tandas Libre.app` et `dist/Tandas-Libre-<version>-macos-<architecture>.dmg` pour l’architecture compilée. Pour publier les deux architectures, construisez aussi le fichier sur l’autre architecture.
+2. Créez un brouillon de release sur `fgrx/tandaslibre`, avec le tag `v<version>` sur le commit correspondant. Ajoutez les `.dmg` produits en conservant leurs noms, puis publiez comme **dernière version stable**. Les mises à jour sont proposées seulement si cette release contient le `.dmg` de l’architecture utilisée par l’app. Incluez donc les deux fichiers si vous distribuez sur les deux architectures.
+
 ## Compilation
 
 Avec Rust stable et les outils de compilation de la plateforme :
@@ -50,10 +63,14 @@ Avec Rust stable et les outils de compilation de la plateforme :
 cargo run --locked --release
 ```
 
-Sur macOS, `sh scripts/package-macos.sh` produit `dist/Tandas Libre.app` pour l’architecture du Mac courant (signature locale, sans notarisation). Sur Windows, utiliser la chaîne Rust MSVC et les outils de compilation Visual C++. Sur Linux, prévoir les [prérequis de compilation de Rune](https://github.com/anomalyco/rune/blob/c8424ac797a2a7097a3530607c9ecadef37deec6/crates/rune/README.md), les en-têtes ALSA et un portail de bureau pour le sélecteur de dossier. SQLite est compilé avec le projet.
+Sur Windows, utiliser la chaîne Rust MSVC et les outils de compilation Visual C++. Sur Linux, prévoir les [prérequis de compilation de Rune](https://github.com/anomalyco/rune/blob/c8424ac797a2a7097a3530607c9ecadef37deec6/crates/rune/README.md), les en-têtes ALSA et un portail de bureau pour le sélecteur de dossier. SQLite est compilé avec le projet.
 
 Au premier lancement, Tandas Libre copie le catalogue embarqué dans son dossier de données utilisateur (`~/Library/Application Support/TangoDB/` sur macOS), puis réutilise cette copie et ses paramètres aux lancements suivants. Pour utiliser une autre base de même schéma sans recompiler, indiquer son chemin et s’assurer qu’elle est accessible en écriture :
 
 ```sh
 cargo run --locked --release -- /chemin/vers/tangodb.sqlite
 ```
+
+Les morceaux de **Découverte** sont stockés dans `builtin_tracks`, ceux de la bibliothèque personnelle dans `tracks`. À l’ouverture d’une ancienne base, la migration conserve les identifiants et les associations. Un morceau du catalogue reste dans `builtin_tracks` même si un fichier local lui correspond. La vue `all_tracks` permet de consulter les deux tables, par exemple pour retrouver les morceaux d’une diffusion.
+
+La révision 11 du catalogue intègre 15 097 enregistrements classiques de [Tango Discographies](https://github.com/sericson0/tango-discographies) (Sean Ericson, 2026, [licence MIT](discography/classics/LICENSE-Tango-Discographies.txt)). La [documentation du catalogue](discography/classics/README.md) décrit le rapprochement avec MusicBrainz et les fiches écartées. La mise à jour remplace les anciennes fiches classiques inutilisées. Les fiches associées à des fichiers, listes, tandas, tags ou réglages personnels gardent leurs identifiants. Le nombre de fiches peut donc varier selon l’installation.

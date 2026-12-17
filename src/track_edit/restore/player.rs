@@ -395,11 +395,11 @@ mod tests {
             .arg(&source)
             .status()?
             .success());
-        fs::write(&db, catalog::SHIPPED_DATABASE)?;
+        crate::catalog::seed_user_tracks(&db, &[1])?;
         let mut app = App::new(catalog::open(&db));
         let (catalog, settings) = app.catalog.as_mut().unwrap();
         settings.db.execute(
-            "UPDATE tracks SET is_local=1,is_user_track=1,file_path=?1 WHERE id=1",
+            "UPDATE tracks SET is_local=1,file_path=?1 WHERE id=1",
             [source.to_str()],
         )?;
         settings.refresh_local_tracks(catalog)?;

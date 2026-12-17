@@ -616,8 +616,8 @@ mod tests {
             let tx = db.unchecked_transaction().unwrap();
             tx.execute(
                 "INSERT INTO tracks (id, title, date, musical_type_id, primary_orchestra_id,
-                file_path, is_local, is_user_track, bpm, rating, comments)
-                VALUES (?1, 'Song', '1941-02-13', ?2, -1, ?3, 1, 1, 92, 4, 'Note')",
+                file_path, is_local, bpm, rating, comments)
+                VALUES (?1, 'Song', '1941-02-13', ?2, -1, ?3, 1, 92, 4, 'Note')",
                 rusqlite::params![id, genre, path.to_str().unwrap()],
             )
             .unwrap();

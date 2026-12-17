@@ -3617,7 +3617,7 @@ fn track_details_overlay(app: &App, layers: &mut Vec<El>) {
     }
     let metadata = settings.db.query_row(
         "SELECT bpm, date(added_at), comments, rating, play_count, datetime(last_played_at)
-         FROM tracks WHERE id = ?1",
+         FROM all_tracks WHERE id = ?1",
         [details.track],
         |row| {
             Ok((
@@ -5535,7 +5535,7 @@ mod tests {
         let database = directory.path().join("missing.sqlite");
         let missing = directory.path().join("missing.wav");
         let replacement = directory.path().join("replacement.wav");
-        std::fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&database, &[1, 2]).unwrap();
         std::fs::write(
             &replacement,
             b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0",
@@ -5545,7 +5545,7 @@ mod tests {
         let db = catalog::connect(&database).unwrap();
         for (id, path) in [(1, &missing), (2, &replacement)] {
             db.execute(
-                "UPDATE tracks SET is_user_track = 1, is_local = 1, file_path = ?2 WHERE id = ?1",
+                "UPDATE tracks SET is_local = 1, file_path = ?2 WHERE id = ?1",
                 rusqlite::params![id, path.to_str().unwrap()],
             )
             .unwrap();
@@ -5595,13 +5595,13 @@ mod tests {
     fn combines_duplicate_and_membership_filters_in_the_music_library() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("orphans.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 3, 4, 5]).unwrap();
         catalog::open(&path).unwrap();
         catalog::connect(&path)
             .unwrap()
             .execute_batch(
                 "BEGIN;
-                 UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = (id IN (3, 4)),
+                 UPDATE tracks SET is_local = 1, is_cortina = (id IN (3, 4)),
                     title = CASE id WHEN 2 THEN 'Á Media Luz' ELSE 'A media luz' END,
                     artist = CASE id WHEN 5 THEN 'Different artist' ELSE 'Test artist' END
                  WHERE id BETWEEN 1 AND 5;
@@ -5703,11 +5703,11 @@ mod tests {
     fn sorts_tracks_and_cortinas_without_reordering_the_playlist() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 3, 4, 5, 6]).unwrap();
         let db = catalog::connect(&path).unwrap();
         catalog::open(&path).unwrap();
         db.execute_batch(
-            "UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = (id >= 4),
+            "UPDATE tracks SET is_local = 1, is_cortina = (id >= 4),
                  added_at = CASE id WHEN 2 THEN '2024-06-03 15:00:00'
                                     WHEN 3 THEN '2024-06-03 10:00:00'
                                     WHEN 4 THEN '2021-12-11 12:00:00'
@@ -5936,12 +5936,12 @@ mod tests {
     fn drops_tangos_and_cortinas_on_sidebar_playlists() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2]).unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         settings.set_language(Language::French).unwrap();
         let db = catalog::connect(&path).unwrap();
         db.execute_batch(
-            "UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = (id = 2)
+            "UPDATE tracks SET is_local = 1, is_cortina = (id = 2)
              WHERE id IN (1, 2);
              INSERT INTO playlists (id, name, is_cortina)
              VALUES (21, 'Tangos', 0), (22, 'Cortinas', 1), (23, 'Other tangos', 0);",
@@ -6037,12 +6037,12 @@ mod tests {
     fn restores_each_library_tabs_playlist_and_scroll_position() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2]).unwrap();
         catalog::open(&path).unwrap();
         catalog::connect(&path)
             .unwrap()
             .execute_batch(
-                "UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = (id = 2)
+                "UPDATE tracks SET is_local = 1, is_cortina = (id = 2)
                  WHERE id IN (1, 2);
                  INSERT INTO playlists (id, name, is_cortina)
                  VALUES (21, 'Tangos', 0), (22, 'Cortinas', 1);
@@ -6087,11 +6087,11 @@ mod tests {
     fn selects_playlist_occurrences_with_modified_clicks_across_virtual_rows() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1]).unwrap();
         let db = catalog::connect(&path).unwrap();
         catalog::open(&path).unwrap();
         db.execute_batch(
-            "UPDATE tracks SET is_user_track = 1, is_local = 1 WHERE id = 1;
+            "UPDATE tracks SET is_local = 1 WHERE id = 1;
              INSERT INTO playlists (id, name) VALUES (21, 'Source');
              WITH RECURSIVE slots(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM slots WHERE n < 40)
              INSERT INTO playlist_tracks (playlist_id, position, track_id)
@@ -6142,11 +6142,11 @@ mod tests {
     fn drags_selected_playlist_occurrences_offscreen_and_persists_the_block() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2]).unwrap();
         let db = catalog::connect(&path).unwrap();
         catalog::open(&path).unwrap();
         db.execute_batch(
-            "UPDATE tracks SET is_user_track = 1, is_local = 1 WHERE id IN (1, 2);
+            "UPDATE tracks SET is_local = 1 WHERE id IN (1, 2);
              INSERT INTO playlists (id, name) VALUES (21, 'Source');
              WITH RECURSIVE slots(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM slots WHERE n < 40)
              INSERT INTO playlist_tracks (playlist_id, position, track_id, is_cortina)
@@ -6257,11 +6257,11 @@ mod tests {
     fn edits_selected_tracks_once_each_and_rolls_back_on_error() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 3]).unwrap();
         catalog::open(&path).unwrap();
         let db = catalog::connect(&path).unwrap();
         db.execute_batch(
-            "UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = 0,
+            "UPDATE tracks SET is_local = 1, is_cortina = 0,
                  title = 'Track ' || id, genre = 'Genre ' || id, rating = id WHERE id IN (1, 2, 3);
              INSERT INTO playlists (id, name) VALUES (21, 'Source');
              INSERT INTO playlist_tracks (playlist_id, position, track_id)
@@ -6354,12 +6354,12 @@ mod tests {
     fn reclassifies_selected_tracks_from_both_music_tabs() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 3]).unwrap();
         let db = catalog::connect(&path).unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         settings.set_language(Language::French).unwrap();
         db.execute_batch(
-            "UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = 0 WHERE id IN (1, 2, 3);",
+            "UPDATE tracks SET is_local = 1, is_cortina = 0 WHERE id IN (1, 2, 3);",
         )
         .unwrap();
         let app_path = path.clone();
@@ -6457,7 +6457,7 @@ mod tests {
     fn applies_music_selection_in_playlist_order_and_only_removes_selected_occurrences() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 3, 4]).unwrap();
         catalog::open(&path).unwrap();
         let files = [
             directory.path().join("one.flac"),
@@ -6467,7 +6467,7 @@ mod tests {
         for (index, file) in files.iter().enumerate() {
             std::fs::write(file, []).unwrap();
             db.execute(
-                "UPDATE tracks SET file_path = ?1, is_user_track = 1, is_local = 1 WHERE id = ?2",
+                "UPDATE tracks SET file_path = ?1, is_local = 1 WHERE id = ?2",
                 rusqlite::params![file.to_str().unwrap(), index + 1],
             )
             .unwrap();
@@ -6478,7 +6478,7 @@ mod tests {
              WHERE id = 1;
              UPDATE tracks SET date = '1944-01-01', musical_type_id = 3, primary_orchestra_id = 2
              WHERE id = 2;
-             UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = 1,
+             UPDATE tracks SET is_local = 1, is_cortina = 1,
                  date = CASE id WHEN 3 THEN '1954' END, musical_type_id = 6, primary_orchestra_id = 2
              WHERE id IN (3, 4);
              INSERT INTO playlists (id, name) VALUES (21, 'Source'), (22, 'Destination');
@@ -6697,13 +6697,13 @@ mod tests {
     fn imports_only_selected_mixxx_playlists_and_preserves_track_metadata_and_order() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1]).unwrap();
         let existing = directory.path().join("existing.mp3");
         std::fs::write(&existing, []).unwrap();
         let existing = existing.canonicalize().unwrap();
         let db = catalog::connect(&path).unwrap();
         db.execute(
-            "UPDATE tracks SET title = 'My title', file_path = ?1, is_user_track = 1, is_local = 1,
+            "UPDATE tracks SET title = 'My title', file_path = ?1, is_local = 1,
                  added_at = '2024-02-01 09:00:00'
              WHERE id = 1",
             [existing.to_str().unwrap()],
@@ -7087,7 +7087,7 @@ mod tests {
     fn imports_and_exports_a_playlist_preserving_file_order_and_repeated_tracks() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1]).unwrap();
         let existing = directory.path().join("Café.flac");
         std::fs::write(&existing, []).unwrap();
         let mut tagged = b"ID3\x03\0\0\0\0\0\x0fTBPM\0\0\0\x05\0\0\0".to_vec();
@@ -7096,7 +7096,7 @@ mod tests {
         std::fs::write(directory.path().join("Vals.wav"), tagged).unwrap();
         let db = catalog::connect(&path).unwrap();
         db.execute(
-            "UPDATE tracks SET file_path = ?1, is_user_track = 1, is_local = 1, bpm = 111 WHERE id = 1",
+            "UPDATE tracks SET file_path = ?1, is_local = 1, bpm = 111 WHERE id = 1",
             [existing.to_str().unwrap()],
         )
         .unwrap();
@@ -7277,14 +7277,14 @@ mod tests {
     fn music_filters_local_user_tracks_and_persists_playlist_edits_through_the_ui() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 3]).unwrap();
         let db = catalog::connect(&path).unwrap();
         db.execute_batch(
             "UPDATE tracks SET title = 'Café du bal', file_path = '/music/cafe.flac', bpm = 123.5,
-                is_user_track = 1, is_local = 1 WHERE id = 1;
-             UPDATE tracks SET title = 'Valse du soir', is_user_track = 1, is_local = 1 WHERE id = 2;
-             UPDATE tracks SET is_user_track = 1, is_local = 0 WHERE id = 3;
-             UPDATE tracks SET is_user_track = 0, is_local = 1 WHERE id = 4;
+                is_local = 1 WHERE id = 1;
+             UPDATE tracks SET title = 'Valse du soir', is_local = 1 WHERE id = 2;
+             UPDATE tracks SET is_local = 0 WHERE id = 3;
+             UPDATE builtin_tracks SET is_local = 1 WHERE id = 4;
              INSERT INTO playlists (id, name) VALUES (10, 'Milongá');
              INSERT INTO playlist_tracks (playlist_id, track_id, position)
              VALUES (10, 2, 1), (10, 3, 2), (10, 4, 3), (10, 1, 4);",
@@ -7774,11 +7774,11 @@ mod tests {
     fn tangos_and_cortinas_keep_independent_searches() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 3, 4]).unwrap();
         catalog::open(&path).unwrap();
         let db = catalog::connect(&path).unwrap();
         db.execute_batch(
-            "UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = (id IN (3, 4)),
+            "UPDATE tracks SET is_local = 1, is_cortina = (id IN (3, 4)),
                 title = CASE id WHEN 1 THEN 'Nuit' WHEN 2 THEN 'Nuit bleue'
                                 WHEN 3 THEN 'Matin' ELSE 'Midi' END,
                 bpm = CASE id WHEN 1 THEN 120 ELSE 80 END
@@ -7869,7 +7869,7 @@ mod tests {
     fn music_combines_filters_and_search_and_saves_row_ratings() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 3, 4]).unwrap();
         let db = catalog::connect(&path).unwrap();
         db.execute_batch(
             "BEGIN;
@@ -7883,7 +7883,7 @@ mod tests {
              DELETE FROM track_orchestras WHERE track_id IN (1, 2, 3, 4);
              INSERT INTO track_singers VALUES (1, 20001);
              INSERT INTO track_orchestras VALUES (1, 20001), (2, 20002), (3, 20001), (4, 20001);
-             UPDATE tracks SET is_user_track = 1, is_local = 1,
+             UPDATE tracks SET is_local = 1,
                  primary_orchestra_id = CASE id WHEN 2 THEN 20002 ELSE 20001 END,
                  musical_type_id = CASE id WHEN 2 THEN 20002 ELSE 20001 END,
                  title = CASE id WHEN 1 THEN 'Nuit café' WHEN 2 THEN 'Nuit vals'

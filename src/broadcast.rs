@@ -32,7 +32,8 @@ const TIMING_KEYS: [&str; 3] = [
 const DEFAULT_SECONDS: [u32; 3] = [3, 2, 30];
 const AUTO_CORTINA_KEY: &str = "broadcast_auto_cortina";
 const TRIM_SILENCE_KEY: &str = "broadcast_trim_silence";
-const GRAPH_VIEW_KEY: &str = "broadcast_graph_view";
+
+mod alternatives;
 
 #[derive(Clone)]
 pub(crate) struct Entry {
@@ -50,6 +51,10 @@ pub(crate) struct Entry {
     pub path: Option<PathBuf>,
     pub cortina: bool,
     tanda_start: bool,
+    // Consecutive tandas sharing a slot are alternatives. Only the chosen
+    // tanda's tracks are active; skipped alternatives are never marked played.
+    pub slot: Option<i64>,
+    pub active: bool,
     catalog_cortina: bool,
     pub played: bool,
     pub speed: u8,
@@ -61,7 +66,9 @@ pub(crate) struct Entry {
 }
 
 pub(crate) fn graph_groups(entries: &[Entry]) -> impl Iterator<Item = &[Entry]> {
-    entries.chunk_by(|left, right| !left.cortina && !right.cortina && !right.tanda_start)
+    entries.chunk_by(|left, right| {
+        !left.cortina && !right.cortina && !right.tanda_start && left.slot == right.slot
+    })
 }
 
 pub(crate) fn graph_tandas(entries: &[Entry]) -> impl Iterator<Item = &[Entry]> {
@@ -133,6 +140,8 @@ impl Fade {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Edit<'a> {
+    Choose(i64),
+    Alternative { ids: &'a HashSet<i64>, target: i64 },
     Move {
         ids: &'a HashSet<i64>,
         anchor: i64,
@@ -164,6 +173,7 @@ pub(crate) enum Transport {
 }
 
 pub(crate) struct QueueDrag {
+    pub alternative: Option<i64>,
     pub source: i64,
     pub ids: HashSet<i64>,
     pub target: Option<(i64, bool)>,
@@ -263,6 +273,7 @@ pub(crate) struct Broadcast {
     scheduled_paths: HashSet<PathBuf>,
     pub schedule_revision: u64,
     pub playback: Playback,
+    pub monitor: crate::monitoring::Monitor,
     pub transport: Transport,
     pub pending_removal: Option<Removal>,
     pub pause_menu_open: bool,
@@ -272,7 +283,7 @@ pub(crate) struct Broadcast {
     pub seconds: [u32; 3],
     pub auto_cortina: bool,
     pub trim_silence: bool,
-    pub graph_view: bool,
+    pub alternative_picker: Option<i64>,
     pub collapsed_tandas: HashSet<i64>,
     pub scrub_position: Option<Duration>,
     pub error: Option<String>,
@@ -307,10 +318,11 @@ impl Default for Broadcast {
             pause_after: None,
             playlist_picker: None,
             fields: DEFAULT_SECONDS.map(|value| NumberFieldState::new(Some(f64::from(value)))),
+            monitor: Default::default(),
             seconds: DEFAULT_SECONDS,
             auto_cortina: false,
             trim_silence: true,
-            graph_view: false,
+            alternative_picker: None,
             collapsed_tandas: HashSet::new(),
             scrub_position: None,
             error: None,
@@ -410,7 +422,7 @@ impl Broadcast {
         let mut previous_is_music = false;
         let mut previous_pending_is_music = current_music.is_some()
             && !matches!(self.transport, Transport::Playing { fade: Some(fade), .. } if !fade.automatic);
-        for entry in &self.entries {
+        for entry in self.entries.iter().filter(|entry| entry.active) {
             let length = if entry.cortina { None } else { duration(entry) };
             if !entry.cortina {
                 let interlude = if previous_is_music { gap } else { Duration::ZERO };
@@ -580,6 +592,7 @@ impl Broadcast {
     }
 
     pub fn load(&mut self, settings: &Settings) {
+        self.monitor.load(settings);
         self.refresh(settings);
         self.collapsed_tandas.extend(
             graph_tandas(&self.entries)
@@ -589,7 +602,6 @@ impl Broadcast {
         for (key, enabled, default) in [
             (AUTO_CORTINA_KEY, &mut self.auto_cortina, false),
             (TRIM_SILENCE_KEY, &mut self.trim_silence, true),
-            (GRAPH_VIEW_KEY, &mut self.graph_view, false),
         ] {
             match settings
                 .db
@@ -680,17 +692,6 @@ impl Broadcast {
         }
     }
 
-    pub fn toggle_graph_view(&mut self, settings: &Settings) {
-        let enabled = !self.graph_view;
-        match settings.write(GRAPH_VIEW_KEY, if enabled { "true" } else { "false" }) {
-            Ok(()) => {
-                self.graph_view = enabled;
-                self.drag = None;
-            }
-            Err(error) => self.error = Some(error.to_string()),
-        }
-    }
-
     pub fn scrub(&mut self, id: i64, position: Duration, done: bool, lang: Language, tx: &mut Tx) {
         if self.current() != Some(id) {
             return;
@@ -730,7 +731,7 @@ impl Broadcast {
         settings: &Settings,
         tracks: &[(i64, &Path)],
     ) -> Result<Vec<String>, String> {
-        self.enqueue_tracks(settings, tracks, false, None)
+        self.enqueue_tracks(settings, tracks, false, None, None)
     }
 
     pub(crate) fn add_tanda(
@@ -739,15 +740,16 @@ impl Broadcast {
         tracks: &[(i64, &Path)],
         equalizer: Option<[i8; 3]>,
     ) -> Result<Vec<String>, String> {
-        self.enqueue_tracks(settings, tracks, true, equalizer)
+        self.enqueue_tracks(settings, tracks, true, equalizer, None)
     }
 
-    fn enqueue_tracks(
+    pub(crate) fn enqueue_tracks(
         &mut self,
         settings: &Settings,
         tracks: &[(i64, &Path)],
         starts_tanda: bool,
         equalizer: Option<[i8; 3]>,
+        alternative: Option<i64>,
     ) -> Result<Vec<String>, String> {
         let fingerprints = tracks
             .iter()
@@ -760,6 +762,7 @@ impl Broadcast {
         let mut scheduled: HashSet<_> = existing.iter().map(|entry| entry.track).collect();
         let mut paths: HashSet<_> = existing.iter().filter_map(|entry| entry.path.as_deref()).collect();
         let mut duplicates = Vec::new();
+        let mut added = HashSet::new();
         let mut insert = tx.prepare(
             "INSERT INTO playlist_tracks
                  (playlist_id, track_id, position, is_system, broadcast_path, is_cortina,
@@ -768,7 +771,7 @@ impl Broadcast {
                  SELECT max(position) FROM playlist_tracks WHERE playlist_id = p.id
              ), 0) + 1, 1, coalesce((SELECT file_path FROM tracks
                   WHERE restored_file_path=?2 ORDER BY id LIMIT 1), ?2), t.is_cortina, ?3, ?4, ?5, ?6
-             FROM playlists p CROSS JOIN tracks t
+             FROM playlists p CROSS JOIN all_tracks t
              WHERE p.name = 'broadcast' AND p.is_system = 1 AND t.id = ?1"
         ).map_err(|error| error.to_string())?;
         let [bass, mid, treble] = equalizer.map_or([None; 3], |gains| gains.map(Some));
@@ -788,9 +791,12 @@ impl Broadcast {
             if changed == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows.to_string());
             }
+            if alternative.is_some() {
+                added.insert(tx.last_insert_rowid());
+            }
             if !new_track || !new_path {
                 let title = tx.query_row(
-                    "SELECT coalesce(nullif(title, ''), ?2) FROM tracks WHERE id = ?1",
+                    "SELECT coalesce(nullif(title, ''), ?2) FROM all_tracks WHERE id = ?1",
                     params![track, settings.language().tr("Untitled", "Sans titre", "Sin título")],
                     |row| row.get::<_, String>(0),
                 ).map_err(|error| error.to_string())?;
@@ -800,6 +806,15 @@ impl Broadcast {
                 .map_err(|error| error.to_string())?;
         }
         drop(insert);
+        if let Some(target) = alternative {
+            if !alternatives::attach(&tx, &added, target, self.current()).map_err(|e| e.to_string())? {
+                return Err(settings.language().tr(
+                    "This slot cannot accept another tanda.",
+                    "Ce créneau ne peut plus recevoir de tanda.",
+                    "Este espacio no admite otra tanda.",
+                ).into());
+            }
+        }
         tx.commit().map_err(|error| error.to_string())?;
         self.refresh(settings);
         Ok(duplicates)
@@ -816,15 +831,14 @@ impl Broadcast {
         let current = self.current();
         self.entries
             .iter()
-            .find(|entry| !entry.played && Some(entry.id) != current)
+            .find(|entry| entry.active && !entry.played && Some(entry.id) != current)
     }
 
     pub fn previous(&self) -> Option<i64> {
         match self.transport {
             Transport::Playing { id, .. } | Transport::Preparing(id) => {
                 let index = self.entries.iter().position(|entry| entry.id == id)?;
-                self.entries
-                    .get(index.checked_sub(1)?)
+                self.entries[..index].iter().rev().find(|entry| entry.active)
                     .map(|entry| entry.id)
             }
             Transport::Waiting(_) | Transport::PausedGap(_) => self
@@ -910,6 +924,19 @@ impl Broadcast {
 
     pub fn edit(&mut self, settings: &mut Settings, edit: Edit<'_>) -> bool {
         let current = self.current();
+        // A started branch owns its slot until the next reset. Removing it
+        // must never promote an unplayed alternative into the live queue.
+        for group in graph_tandas(&self.entries).filter(|g| g[0].slot.is_some() && g[0].active) {
+            if group.iter().any(|e| e.played || Some(e.id) == current) {
+                match edit {
+                    Edit::Remove(Removal::Tanda(id)) if id == group[0].id => return false,
+                    Edit::Remove(Removal::Track(id)) if group.iter().any(|e| e.id == id && e.played) => return false,
+                    Edit::Move { ids, .. } | Edit::Alternative { ids, .. }
+                        if group.iter().any(|e| ids.contains(&e.id) && e.played) => return false,
+                    _ => {}
+                }
+            }
+        }
         match edit {
             Edit::Move { ids, anchor, .. }
                 if current.is_some_and(|id| anchor == id || ids.contains(&id)) =>
@@ -920,6 +947,9 @@ impl Broadcast {
             _ => {}
         }
         let result = match edit {
+            Edit::Choose(first) => alternatives::choose(settings, first, current),
+            Edit::Alternative { ids, target } => alternatives::add(settings, ids, target, current),
+            Edit::Cortina(id, _) if self.entries.iter().any(|e| e.id == id && e.slot.is_some()) => return false,
             Edit::Move {
                 ids,
                 anchor,
@@ -1056,14 +1086,14 @@ impl Broadcast {
         let inserted = tx.execute(
             "INSERT INTO playlist_tracks
                  (playlist_id, track_id, position, is_system, is_cortina,
-                  broadcast_tanda_start, broadcast_speed, has_broadcast_speed_override,
+                  broadcast_tanda_start, broadcast_slot, broadcast_active, broadcast_speed, has_broadcast_speed_override,
                   broadcast_eq_bass, broadcast_eq_mid, broadcast_eq_treble)
              SELECT ?1, pt.track_id, pt.position, 1, pt.is_cortina OR t.is_cortina,
-                    pt.broadcast_tanda_start, pt.broadcast_speed, pt.has_broadcast_speed_override,
+                    pt.broadcast_tanda_start, pt.broadcast_slot, pt.broadcast_active, pt.broadcast_speed, pt.has_broadcast_speed_override,
                     pt.broadcast_eq_bass, pt.broadcast_eq_mid, pt.broadcast_eq_treble
              FROM playlist_tracks pt
              JOIN playlists p ON p.id = pt.playlist_id
-             JOIN tracks t ON t.id = pt.track_id
+             JOIN all_tracks t ON t.id = pt.track_id
              WHERE p.id = ?2 AND p.is_system = 0",
             params![queue, playlist],
         )?;
@@ -1106,6 +1136,7 @@ impl Broadcast {
     }
 
     pub(crate) fn reset_queue(&mut self) {
+        self.alternative_picker = None;
         self.stop();
         self.set_entries(Vec::new());
         self.selected.clear();
@@ -1399,11 +1430,21 @@ impl Broadcast {
                     self.elapsed = playing.initial_position.as_secs();
                 }
                 self.scrub_position = None;
-                if let Err(error) = settings.db.execute(
+                let history = settings.db.execute(
                     "UPDATE tracks SET play_count = play_count + 1, last_played_at = CURRENT_TIMESTAMP
                      WHERE id = ?1",
                     [track],
-                ) {
+                ).and_then(|changed| {
+                    if changed != 0 {
+                        return Ok(changed);
+                    }
+                    settings.db.execute(
+                        "UPDATE builtin_tracks SET play_count = play_count + 1,
+                         last_played_at = CURRENT_TIMESTAMP WHERE id = ?1",
+                        [track],
+                    )
+                });
+                if let Err(error) = history {
                     let message = lang.tr(
                         "Could not save playback history",
                         "Impossible d’enregistrer l’historique de lecture",
@@ -1427,6 +1468,7 @@ fn remove_entries(
     next_head: Option<i64>,
 ) -> rusqlite::Result<bool> {
     let tx = settings.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let before = read_entries(&tx)?;
     let mut removed = 0;
     {
         let mut delete = tx.prepare(
@@ -1443,6 +1485,7 @@ fn remove_entries(
             [id],
         )?;
     }
+    alternatives::repair(&tx, &before)?;
     tx.commit()?;
     Ok(removed > 0)
 }
@@ -1461,11 +1504,11 @@ pub(crate) fn read_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
                    v.restored_file_path, (v.prefer_restored OR EXISTS(SELECT 1 FROM settings WHERE key='always_restored' AND value='true')), coalesce(v.original_restored,0),
                     (SELECT value FROM settings WHERE key='language'),
                     pt.broadcast_eq_bass, pt.broadcast_eq_mid, pt.broadcast_eq_treble,
-                    t.playback_start_ms, t.playback_end_ms, t.bpm
+                    t.playback_start_ms, t.playback_end_ms, t.bpm, pt.broadcast_slot, pt.broadcast_active
          FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id
-         JOIN tracks t ON t.id = pt.track_id JOIN orchestras o ON o.id = t.primary_orchestra_id
+         JOIN all_tracks t ON t.id = pt.track_id JOIN orchestras o ON o.id = t.primary_orchestra_id
          JOIN musical_types ty ON ty.id = t.musical_type_id
-         LEFT JOIN tracks v ON v.id = CASE WHEN pt.broadcast_path IS NULL OR pt.broadcast_path IN(t.file_path,t.restored_file_path) THEN t.id ELSE
+         LEFT JOIN all_tracks v ON v.id = CASE WHEN pt.broadcast_path IS NULL OR pt.broadcast_path IN(t.file_path,t.restored_file_path) THEN t.id ELSE
              (SELECT id FROM tracks WHERE file_path=pt.broadcast_path OR restored_file_path=pt.broadcast_path LIMIT 1) END
          WHERE p.name = 'broadcast' AND p.is_system = 1 ORDER BY pt.position",
     )?
@@ -1494,6 +1537,8 @@ pub(crate) fn read_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
             path: version.chosen().map(Path::to_owned).or(row.get::<_, Option<String>>(4)?.map(PathBuf::from)),
              cortina: row.get(5)?,
              tanda_start: row.get(15)?,
+            slot: row.get(27)?,
+            active: row.get(28)?,
             played: row.get(6)?,
             artist: row.get(7)?,
             speed: row.get(8)?,
@@ -1525,13 +1570,51 @@ fn move_entries(
         |row| row.get(0),
     )?;
     let previous = read_entries(&tx)?;
-    let changed = playlists::move_tracks(&tx, playlist, ids, anchor, after, current)?;
-    let reordered = read_entries(&tx)?;
-    if !previous
-        .iter()
-        .map(|entry| entry.id)
-        .eq(reordered.iter().map(|entry| entry.id))
+    let Some(destination) = previous.iter().find(|e| e.id == anchor) else {
+        return Ok(false);
+    };
+    if ids.contains(&anchor) || ids.is_empty() {
+        return Ok(false);
+    }
+    if !whole_tanda && destination.slot.is_some()
+        && previous.iter().any(|e| ids.contains(&e.id) && e.cortina)
     {
+        return Ok(false);
+    }
+    // A whole tanda goes before or after the entire fork. A single track
+    // dropped inside a card inherits that particular branch instead.
+    let anchor = if whole_tanda && destination.slot.is_some() {
+        let mut edges = previous.iter().filter(|e| e.slot == destination.slot && !ids.contains(&e.id));
+        let edge = if after { edges.next_back() } else { edges.next() };
+        let Some(edge) = edge else { return Ok(false) };
+        edge.id
+    } else { anchor };
+    let moving: Vec<_> = previous.iter().filter(|e| ids.contains(&e.id)).collect();
+    if moving.len() != ids.len() {
+        return Ok(false);
+    }
+    // Pinning the current position when a spare branch crosses it would
+    // split the on-air tanda. Its row id remains stable during the move.
+    let pinned = current.filter(|id| {
+        moving.iter().any(|e| e.active)
+            && !previous.iter().any(|e| e.id == *id && e.slot.is_some())
+    });
+    let changed = playlists::move_tracks(&tx, playlist, ids, anchor, after, pinned)?;
+    let (slot, active) = if whole_tanda {
+        (None, true)
+    } else {
+        (destination.slot, destination.active)
+    };
+    let mut reassigned = false;
+    for entry in moving {
+        if (entry.slot, entry.active) != (slot, active) {
+            tx.execute("UPDATE playlist_tracks SET broadcast_slot=?2, broadcast_active=?3 WHERE rowid=?1",
+                params![entry.id, slot, active])?;
+            reassigned = true;
+        }
+    }
+    let reordered = read_entries(&tx)?;
+    if reassigned || changed || (!whole_tanda && slot.is_some()) {
         let old_heads: HashSet<_> = previous
             .iter()
             .filter(|entry| entry.tanda_start)
@@ -1558,10 +1641,12 @@ fn move_entries(
         )?;
         for id in old_heads.symmetric_difference(&new_heads) {
             update.execute(params![id, new_heads.contains(id)])?;
+            reassigned = true;
         }
     }
+    alternatives::repair(&tx, &previous)?;
     tx.commit()?;
-    Ok(changed)
+    Ok(changed || reassigned)
 }
 
 fn track_move_heads(

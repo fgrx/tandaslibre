@@ -27,7 +27,7 @@ pub(crate) fn mark_imported_cortina(db: &Connection, id: i64) -> rusqlite::Resul
     let other = named_id(db, "musical_types", OTHER_TYPE)?;
     db.prepare_cached(
         "UPDATE tracks SET is_local = 1, is_cortina = 1, musical_type_id = ?2
-         WHERE id = ?1 AND is_user_track = 1
+         WHERE id = ?1
            AND (is_local = 0 OR is_cortina = 0 OR musical_type_id IS NOT ?2)",
     )?
     .execute(params![id, other])?;
@@ -94,7 +94,7 @@ pub fn scan(
     let mut writer = TrackWriter::default();
     let existing_files: HashMap<_, _> = named_ids(
         &tx,
-        "SELECT min(id), file_path FROM tracks WHERE is_user_track = 1 AND file_path IS NOT NULL
+        "SELECT min(id), file_path FROM tracks WHERE file_path IS NOT NULL
          GROUP BY file_path",
         [],
     )?
@@ -136,7 +136,7 @@ pub fn scan(
         }
         if let Some(id) = recording {
             report.marked_local += tx
-                .prepare_cached("UPDATE tracks SET is_local = 1 WHERE id = ?1 AND is_local = 0")?
+                .prepare_cached("UPDATE builtin_tracks SET is_local = 1 WHERE id = ?1 AND is_local = 0")?
                 .execute([id])?;
         }
     }
@@ -192,7 +192,7 @@ pub(crate) fn guess_track_metadata(
     let files = named_ids(
         &db,
         "SELECT id, file_path FROM tracks
-         WHERE is_user_track = 1 AND is_local = 1 AND is_cortina = 0
+         WHERE is_local = 1 AND is_cortina = 0
            AND file_path IS NOT NULL AND trim(file_path) != ''",
         [],
     )?;
@@ -218,7 +218,7 @@ pub(crate) fn guess_track_metadata(
             .prepare_cached(
                 "SELECT title, primary_orchestra_id, date, instrumental_override
                  FROM tracks WHERE id = ?1 AND file_path = ?2
-                    AND is_user_track = 1 AND is_local = 1 AND is_cortina = 0",
+                     AND is_local = 1 AND is_cortina = 0",
             )?
             .query_row(params![id, file], |row| {
                 Ok((
@@ -912,12 +912,12 @@ impl TrackWriter {
         let title = Some(stem.trim()).filter(|title| !title.is_empty());
         db.prepare_cached(
             "INSERT INTO tracks (title, musical_type_id, primary_orchestra_id, bpm, file_path, date,
-                                  is_local, is_user_track, is_cortina, instrumental_override)
+                                  is_local, is_cortina, instrumental_override)
              VALUES (?1, ?2, ?3, ?4, ?5, CASE
                  WHEN ?6 GLOB '[0-9][0-9][0-9][0-9]'
                    OR (length(?6) = 7 AND date(?6 || '-01', '+0 days') IS (?6 || '-01'))
                    OR (length(?6) = 10 AND date(?6, '+0 days') IS ?6)
-                  THEN ?6 END, 1, 1, ?7, ?8)",
+                  THEN ?6 END, 1, ?7, ?8)",
         )?
         .execute(params![
             title, track_type, orchestra, bpm, file, date, is_cortina, instrumental_override,
@@ -1011,7 +1011,7 @@ impl CatalogMatches {
         let mut statement = db.prepare(
             "SELECT id, title, primary_orchestra_id, musical_type_id, date, file_path,
                     instrumental_override
-             FROM tracks WHERE is_user_track = 0 AND is_cortina = 0",
+             FROM builtin_tracks WHERE is_cortina = 0",
         )?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
@@ -1046,8 +1046,8 @@ impl CatalogMatches {
         }
         let mut statement = db.prepare(
             "SELECT ts.track_id, ts.singer_id, s.name FROM track_singers ts
-             JOIN tracks t ON t.id = ts.track_id JOIN singers s ON s.id = ts.singer_id
-             WHERE t.is_user_track = 0 AND t.is_cortina = 0
+             JOIN builtin_tracks t ON t.id = ts.track_id JOIN singers s ON s.id = ts.singer_id
+             WHERE t.is_cortina = 0
              ORDER BY ts.track_id, ts.singer_id",
         )?;
         let mut rows = statement.query([])?;
@@ -1440,7 +1440,7 @@ pub(crate) mod tests {
         let tx = db.transaction().unwrap();
         let (orchestra, track_type): (i64, i64) = tx
             .query_row(
-                "SELECT primary_orchestra_id, musical_type_id FROM tracks WHERE id = 2037",
+                "SELECT primary_orchestra_id, musical_type_id FROM builtin_tracks WHERE id = -2021857",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -1479,7 +1479,7 @@ pub(crate) mod tests {
             .unwrap()
             .map(|(recording, track, _)| (recording, track))
             .collect();
-        assert_eq!(matches, [(2037, available)]);
+        assert_eq!(matches, [(-2021857, available)]);
     }
 
     #[test]
@@ -1490,7 +1490,7 @@ pub(crate) mod tests {
         let (mut before, settings) = catalog::open(&database).unwrap();
         let db = catalog::connect(&database).unwrap();
         db.execute(
-            "UPDATE tracks SET file_path = ?1 WHERE id = 6649",
+            "UPDATE builtin_tracks SET file_path = ?1 WHERE id = -2015203",
             [r"Z:\Catalog\Référence disque.flac"],
         )
         .unwrap();
@@ -1515,13 +1515,13 @@ pub(crate) mod tests {
             (5, 0, 3)
         );
         let marked: Vec<i64> = db
-            .prepare("SELECT id FROM tracks WHERE is_user_track = 0 AND is_local = 1 ORDER BY id")
+            .prepare("SELECT id FROM builtin_tracks WHERE is_local = 1 ORDER BY id")
             .unwrap()
             .query_map([], |row| row.get(0))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(marked, [8, 4117, 6649]);
+        assert_eq!(marked, [-2024145, -2015203, -2015037]);
         settings.refresh_local_tracks(&mut before).unwrap();
         assert!(before
             .tracks
@@ -1547,7 +1547,7 @@ pub(crate) mod tests {
                 "SELECT o.name, ty.name, bpm IS NULL
                  FROM tracks t JOIN orchestras o ON o.id = t.primary_orchestra_id
                   JOIN musical_types ty ON ty.id = t.musical_type_id
-                 WHERE t.title = 'Inconnu' AND t.is_local = 1 AND t.is_user_track = 1",
+                 WHERE t.title = 'Inconnu' AND t.is_local = 1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )

@@ -11,6 +11,7 @@ use std::{
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 mod builtin_tracks;
+mod split;
 pub(crate) mod review;
 
 pub(crate) const SHIPPED_DATABASE: &[u8] = include_bytes!("../tangodb.sqlite");
@@ -385,26 +386,26 @@ impl Settings {
                  SELECT id FROM playlists WHERE is_system AND name = 'broadcast'
              );
              DELETE FROM tandas;
-             DELETE FROM tracks WHERE is_user_track;",
+             DELETE FROM tracks;",
         )?;
 
         // A retained catalogue track can reference a personal entry. Give required
         // references their built-in defaults and unlink optional ones before deleting.
         tx.execute(
-            "UPDATE tracks SET musical_type_id = (
+            "UPDATE builtin_tracks SET musical_type_id = (
                  SELECT id FROM musical_types WHERE is_builtin AND name = ?1 COLLATE NOCASE
              ) WHERE musical_type_id IN (SELECT id FROM musical_types WHERE NOT is_builtin)",
             [crate::library::OTHER_TYPE],
         )?;
         tx.execute(
-            "UPDATE tracks SET primary_orchestra_id = (
+            "UPDATE builtin_tracks SET primary_orchestra_id = (
                  SELECT id FROM orchestras WHERE is_builtin AND name = ?1 COLLATE NOCASE
              ) WHERE primary_orchestra_id IN (SELECT id FROM orchestras WHERE NOT is_builtin)",
             [crate::library::UNKNOWN_ORCHESTRA],
         )?;
         tx.execute_batch(
             "INSERT INTO track_orchestras (track_id, orchestra_id)
-             SELECT t.id, t.primary_orchestra_id FROM tracks t
+             SELECT t.id, t.primary_orchestra_id FROM builtin_tracks t
              WHERE NOT EXISTS (
                  SELECT 1 FROM track_orchestras link
                  WHERE link.track_id = t.id AND link.orchestra_id = t.primary_orchestra_id
@@ -434,10 +435,16 @@ impl Settings {
         rating: Option<u8>,
         discovery_file: bool,
     ) -> rusqlite::Result<()> {
-        let changed = self.db.execute(
-            "UPDATE tracks SET rating = ?2 WHERE id = ?1 AND (is_local = 1 OR (NOT is_user_track AND ?3))",
-            params![track, rating, discovery_file],
+        let mut changed = self.db.execute(
+            "UPDATE tracks SET rating = ?2 WHERE id = ?1 AND is_local",
+            params![track, rating],
         )?;
+        if changed == 0 {
+            changed = self.db.execute(
+                "UPDATE builtin_tracks SET rating = ?2 WHERE id = ?1 AND (is_local OR ?3)",
+                params![track, rating, discovery_file],
+            )?;
+        }
         if changed == 0 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
@@ -457,7 +464,7 @@ impl Settings {
         db.query_row(
             "SELECT eq_bass, eq_mid, eq_treble, playback_speed, playback_gain_db,
                     playback_start_ms, playback_end_ms
-             FROM tracks WHERE id = ?1",
+             FROM all_tracks WHERE id = ?1",
             [id],
             |row| {
                 Ok(TrackPlayback {
@@ -500,7 +507,7 @@ impl Settings {
                  playback_gain_db = coalesce(?6, playback_gain_db),
                  playback_start_ms = CASE WHEN ?7 THEN ?8 ELSE playback_start_ms END,
                  playback_end_ms = CASE WHEN ?7 THEN ?9 ELSE playback_end_ms END
-             WHERE id = ?1 AND is_user_track = 1 AND is_local = 1",
+             WHERE id = ?1 AND is_local = 1",
              params![id, bass, mid, treble, speed, gain_db, times.is_some(), start, end],
         )?;
         if updated == 0 {
@@ -530,7 +537,7 @@ impl Settings {
     pub(crate) fn refresh_local_tracks(&self, catalog: &mut Catalog) -> rusqlite::Result<()> {
         let local_ids = self
             .db
-            .prepare("SELECT id FROM tracks WHERE is_user_track = 0 AND is_local = 1")?
+            .prepare("SELECT id FROM builtin_tracks WHERE is_local = 1")?
             .query_map([], |row| row.get::<_, i64>(0))?
             .collect::<Result<HashSet<_>, _>>()?;
         catalog.music_tracks = read_tracks(&self.db, true)?;
@@ -891,6 +898,50 @@ pub fn load(path: Option<PathBuf>) -> Result<(Catalog, Settings), Box<dyn Error>
     open(&path)
 }
 
+#[cfg(test)]
+pub(crate) fn seed_user_tracks(path: &Path, ids: &[i64]) -> anyhow::Result<()> {
+    fs::write(path, SHIPPED_DATABASE)?;
+    let mut db = connect(path)?;
+    // Legacy positive IDs belong to test fixtures, not to the current discography.
+    db.pragma_update(None, "foreign_keys", false)?;
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "WITH RECURSIVE numbers(id) AS (
+             VALUES(1) UNION ALL SELECT id+1 FROM numbers WHERE id<21
+         ), fixtures(id) AS (
+             SELECT id FROM numbers UNION ALL VALUES(176),(2202),(2213),(2231),(3682),(4660),(6649)
+         )
+         INSERT INTO builtin_tracks(id,title,date,primary_orchestra_id,musical_type_id,genre)
+         SELECT id, 'Fixture ' || id, CASE id WHEN 12 THEN '1940' WHEN 3 THEN '1941'
+                 WHEN 21 THEN '1942' WHEN 176 THEN '1944' ELSE '1960' END,
+                CASE WHEN id IN (2202,2213,2231) THEN 11 WHEN id=176 THEN 3
+                     WHEN id=3682 THEN 7 ELSE 2 END,
+                CASE WHEN id IN (2213,2231) THEN 2 WHEN id IN (2,176) THEN 3 ELSE 1 END, 'Tango'
+         FROM fixtures;
+         INSERT INTO track_orchestras SELECT id, primary_orchestra_id FROM builtin_tracks WHERE id>0;
+         INSERT INTO track_singers SELECT id, (SELECT id FROM singers WHERE name='Hugo Duval')
+            FROM builtin_tracks WHERE id IN (1,19,2202);
+         INSERT INTO track_singers SELECT 2,id FROM singers WHERE name='Jorge Ortiz';
+         INSERT INTO track_singers SELECT 176,id FROM singers WHERE name='Raúl Berón';
+         CREATE TEMP TABLE fixture AS SELECT * FROM builtin_tracks LIMIT 0;",
+    )?;
+    for id in ids {
+        assert_eq!(
+            tx.execute(
+                "INSERT INTO fixture SELECT * FROM builtin_tracks WHERE id = ?1",
+                [id]
+            )?,
+            1
+        );
+        tx.execute("DELETE FROM builtin_tracks WHERE id = ?1", [id])?;
+    }
+    tx.execute("UPDATE fixture SET genre=NULL", [])?;
+    tx.execute("INSERT INTO tracks SELECT * FROM fixture", [])?;
+    assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn connect(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.pragma_update(None, "foreign_keys", true)?;
@@ -1041,7 +1092,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
             "ALTER TABLE tracks RENAME COLUMN isUserTrack TO is_user_track",
             [],
         )?;
-    } else if !has_user_track {
+    } else if !has_user_track && !transaction.table_exists(None, "builtin_tracks")? {
         transaction.execute_batch(include_str!("track_metadata.sql"))?;
     }
     if !has_local_storage_flag {
@@ -1157,6 +1208,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     )?;
     if !has_playlist_cortina {
         transaction.execute_batch(include_str!("playlist_cortinas.sql"))?;
+        transaction.execute_batch(&format!(include_str!("playlist_cortina_checks.sql"), table = "tracks"))?;
     }
     let has_folder_cortina = transaction.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlist_folders') WHERE name = 'is_cortina')",
@@ -1230,6 +1282,16 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
         transaction.execute_batch(
             "ALTER TABLE playlist_tracks ADD COLUMN broadcast_tanda_start INTEGER NOT NULL DEFAULT 0
                  CHECK (broadcast_tanda_start IN (0, 1));",
+        )?;
+    }
+    if !transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlist_tracks') WHERE name='broadcast_slot')",
+        [], |row| row.get::<_, bool>(0),
+    )? {
+        transaction.execute_batch(
+            "ALTER TABLE playlist_tracks ADD COLUMN broadcast_slot INTEGER;
+             ALTER TABLE playlist_tracks ADD COLUMN broadcast_active INTEGER NOT NULL DEFAULT 1
+                 CHECK (broadcast_active IN (0, 1));",
         )?;
     }
     // NULL means use the track's equalizer. An explicit 0/0/0 overrides it.
@@ -1309,8 +1371,17 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     }
     migrate_track_voice(&transaction)?;
     crate::reference_data::migrate(&transaction)?;
-    builtin_tracks::migrate(&transaction)?;
     crate::library_repair::migrate(&transaction)?;
+    let transaction = if (has_musical_types || has_legacy_genres)
+        && !transaction.table_exists(None, "builtin_tracks")?
+    {
+        transaction.commit()?;
+        split::migrate(db)?;
+        db.transaction_with_behavior(TransactionBehavior::Immediate)?
+    } else {
+        transaction
+    };
+    builtin_tracks::migrate(&transaction)?;
     transaction.commit()
 }
 
@@ -1320,8 +1391,8 @@ pub(crate) fn read(db: &Connection) -> rusqlite::Result<Catalog> {
             "SELECT o.id,o.name,o.is_modern FROM orchestras o
              WHERE trim(o.name) != ?1 COLLATE NOCASE
                AND (o.is_modern OR o.ranking IS NOT NULL OR EXISTS (
-                   SELECT 1 FROM track_orchestras link JOIN tracks t ON t.id = link.track_id
-                   WHERE link.orchestra_id = o.id AND t.is_user_track = 0 AND t.is_cortina = 0
+                   SELECT 1 FROM track_orchestras link JOIN builtin_tracks t ON t.id = link.track_id
+                   WHERE link.orchestra_id = o.id AND t.is_cortina = 0
                ))
              ORDER BY ranking NULLS LAST,name COLLATE NOCASE,id",
         )?
@@ -1354,13 +1425,14 @@ pub(crate) fn read(db: &Connection) -> rusqlite::Result<Catalog> {
 }
 
 pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Result<Vec<Track>> {
+    let table = if user_tracks { "tracks" } else { "builtin_tracks" };
     let mut singers: HashMap<i64, Vec<String>> = HashMap::new();
-    let mut q = db.prepare(
+    let mut q = db.prepare(&format!(
         "SELECT ts.track_id, s.name FROM track_singers ts
-         JOIN singers s ON s.id = ts.singer_id JOIN tracks t ON t.id = ts.track_id
-         WHERE t.is_user_track = ?1 AND (NOT ?1 OR t.is_local = 1)
+         JOIN singers s ON s.id = ts.singer_id JOIN {table} t ON t.id = ts.track_id
+         WHERE (NOT ?1 OR t.is_local = 1)
          ORDER BY s.name",
-    )?;
+    ))?;
     for row in q.query_map([user_tracks], |r| Ok((r.get(0)?, r.get(1)?)))? {
         let (track, name): (i64, String) = row?;
         if !instrumental_label(&name) {
@@ -1368,23 +1440,23 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
         }
     }
     let mut tags: HashMap<i64, Vec<String>> = HashMap::new();
-    let mut q = db.prepare(
+    let mut q = db.prepare(&format!(
         "SELECT link.track_id, tag.name FROM track_tags link
-         JOIN tags tag ON tag.id = link.tag_id JOIN tracks t ON t.id = link.track_id
-         WHERE t.is_user_track = ?1 AND (NOT ?1 OR t.is_local = 1)",
-    )?;
+         JOIN tags tag ON tag.id = link.tag_id JOIN {table} t ON t.id = link.track_id
+         WHERE (NOT ?1 OR t.is_local = 1)",
+    ))?;
     for row in q.query_map([user_tracks], |r| Ok((r.get(0)?, r.get(1)?)))? {
         let (track, name) = row?;
         tags.entry(track).or_default().push(name);
     }
     let mut links: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
-    let mut q = db.prepare(
+    let mut q = db.prepare(&format!(
         "SELECT link.track_id, o.id, o.name FROM track_orchestras link
-         JOIN orchestras o ON o.id = link.orchestra_id JOIN tracks t ON t.id = link.track_id
-         WHERE t.is_user_track = ?1 AND (NOT ?1 OR t.is_local = 1)
+         JOIN orchestras o ON o.id = link.orchestra_id JOIN {table} t ON t.id = link.track_id
+         WHERE (NOT ?1 OR t.is_local = 1)
            AND t.is_cortina = 0 AND trim(o.name) != ?2 COLLATE NOCASE
          ORDER BY o.id",
-    )?;
+    ))?;
     for row in q.query_map(
         params![user_tracks, crate::library::UNKNOWN_ORCHESTRA],
         |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))),
@@ -1412,9 +1484,9 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
              t.bpm, t.comments, datetime(t.added_at), t.eq_bass, t.eq_mid, t.eq_treble, t.playback_speed,
                {gain_db}, o.id, {display_color}, {version}, {voice},
                {times}
-         FROM tracks t
+         FROM {table} t
         JOIN musical_types ty ON ty.id=t.musical_type_id JOIN orchestras o ON o.id=t.primary_orchestra_id
-        WHERE t.is_user_track = ?1 AND (NOT ?1 OR t.is_local = 1)
+        WHERE (NOT ?1 OR t.is_local = 1)
          ORDER BY t.date IS NULL,t.date,t.title COLLATE NOCASE,t.id"))?;
     let mut tracks = Vec::new();
     let mut rows = q.query([user_tracks])?;
@@ -1682,24 +1754,36 @@ mod tests {
     fn track_search_combines_orchestra_type_tag_and_instrumentals() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalogue.sqlite");
-        fs::write(&path, SHIPPED_DATABASE).unwrap();
-        let connection = connect(&path).unwrap();
-        // Tag one Di Sarli vals and one Di Sarli tango; leave a second vals untagged.
-        connection
-            .execute_batch(
-                "DELETE FROM track_singers WHERE track_id IN (2213, 2231);
+        for user_tracks in [false, true] {
+            seed_user_tracks(
+                &path,
+                if user_tracks {
+                    &[2202, 2213, 2231]
+                } else {
+                    &[]
+                },
+            )
+            .unwrap();
+            let mut connection = connect(&path).unwrap();
+            // Tag one Di Sarli vals and one Di Sarli tango; leave a second vals untagged.
+            connection
+                .execute_batch(
+                    "DELETE FROM track_singers WHERE track_id IN (2213, 2231);
                  INSERT INTO singers (name) VALUES ('Instrumental');
                  INSERT INTO track_singers (track_id, singer_id) VALUES (2231, last_insert_rowid());
                  INSERT INTO tags (name) VALUES ('Soirée test'), ('Instrumental');
                  INSERT INTO track_tags (track_id, tag_id)
-                 SELECT tracks.id, tags.id FROM tracks CROSS JOIN tags
-                 WHERE tracks.id IN (2202, 2213) AND tags.name = 'Soirée test';
+                 SELECT track_ids.id, tags.id FROM track_ids CROSS JOIN tags
+                 WHERE track_ids.id IN (2202, 2213) AND tags.name = 'Soirée test';
                  INSERT INTO track_tags (track_id, tag_id)
                  SELECT 2202, id FROM tags WHERE name = 'Instrumental';",
-            )
-            .unwrap();
+                )
+                .unwrap();
 
-        for user_tracks in [false, true] {
+            connection
+                .execute("UPDATE tracks SET is_local = 1", [])
+                .unwrap();
+            migrate(&mut connection).unwrap();
             let tracks = read_tracks(&connection, user_tracks).unwrap();
             let results = |query| {
                 let words = search_words(query);
@@ -1717,29 +1801,100 @@ mod tests {
             assert_eq!(results("di sarli soiree test instrumental"), [2213]);
             assert_eq!(results("di sarli soiree test INSTRU"), [2213]);
             assert!(results("di sarli vals instrumentaux").contains(&2231));
-
-            if !user_tracks {
-                connection
-                    .execute(
-                        "UPDATE tracks SET is_user_track = 1, is_local = 1
-                         WHERE id IN (2202, 2213, 2231)",
-                        [],
-                    )
-                    .unwrap();
-            }
         }
+    }
+
+    fn legacy_database(path: &Path) -> Connection {
+        seed_user_tracks(path, &[]).unwrap();
+        let db = connect(path).unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             PRAGMA legacy_alter_table = OFF;
+             DROP VIEW all_tracks;
+             DROP TRIGGER cortina_playlist_track_insert;
+             DROP TRIGGER cortina_playlist_track_update;
+             DROP TRIGGER cortina_playlist_type_update;
+             DROP TABLE tracks;
+             ALTER TABLE track_ids RENAME TO tracks;
+             DROP TABLE tracks;
+             CREATE TABLE tracks (
+                id INTEGER PRIMARY KEY, title TEXT, date TEXT, musical_type_id INTEGER,
+                rating INTEGER, primary_orchestra_id INTEGER, is_cortina INTEGER,
+                artist TEXT, genre TEXT, comments TEXT
+             ) STRICT;
+             INSERT INTO tracks SELECT id, title, date, musical_type_id, rating,
+                 primary_orchestra_id, is_cortina, artist, genre, comments FROM builtin_tracks;
+             DROP TABLE builtin_tracks;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+        db.execute_batch(include_str!("track_metadata.sql"))
+            .unwrap();
+        db.execute_batch(include_str!("track_local_storage.sql"))
+            .unwrap();
+        db
+    }
+
+    #[test]
+    fn split_preserves_mixed_lists_and_reserves_catalogue_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mixed.sqlite");
+        let mut db = legacy_database(&path);
+        db.execute_batch(
+            "BEGIN;
+             UPDATE tracks SET is_user_track = 1, file_path = 'local.wav', play_count = 7
+                 WHERE id = 1;
+             UPDATE tracks SET is_local = 1, rating = 4 WHERE id = 2;
+             INSERT INTO playlists (id, name) VALUES (10, 'Mixed');
+             INSERT INTO playlist_tracks (playlist_id, position, track_id) VALUES (10, 1, 2), (10, 2, 1);
+             INSERT INTO tandas (id, musical_type_id) VALUES (10, 1);
+             INSERT INTO tanda_tracks (tanda_id, position, track_id) VALUES (10, 1, 1), (10, 2, 2);
+             COMMIT;",
+        ).unwrap();
+        migrate(&mut db).unwrap();
+        migrate(&mut db).unwrap();
+        assert!(db.query_row(
+            "SELECT (SELECT count(*) FROM tracks) = 1
+                AND EXISTS (SELECT 1 FROM tracks WHERE id = 1 AND file_path = 'local.wav' AND play_count = 7)
+                AND EXISTS (SELECT 1 FROM builtin_tracks WHERE id = 2 AND is_local AND rating = 4)
+                AND (SELECT group_concat(track_id ORDER BY position) FROM playlist_tracks WHERE playlist_id = 10) = '2,1'
+                AND (SELECT group_concat(track_id ORDER BY position) FROM tanda_tracks WHERE tanda_id = 10) = '1,2'
+                AND NOT EXISTS (SELECT 1 FROM pragma_foreign_key_check)",
+            [], |r| r.get::<_, bool>(0),
+        ).unwrap());
+        assert!(db
+            .execute(
+                "INSERT INTO tracks SELECT * FROM builtin_tracks WHERE id = 2",
+                []
+            )
+            .is_err());
+        assert!(db.execute("DELETE FROM tracks WHERE id = 1", []).is_err());
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO tracks (title, musical_type_id, primary_orchestra_id)
+             SELECT 'New', musical_type_id, primary_orchestra_id FROM builtin_tracks WHERE id = 2",
+            [],
+        )
+        .unwrap();
+        let id = tx.last_insert_rowid();
+        assert!(tx
+            .query_row("SELECT ?1 > max(id) FROM builtin_tracks", [id], |r| r
+                .get::<_, bool>(0))
+            .unwrap());
+        tx.execute("INSERT INTO track_orchestras SELECT id, primary_orchestra_id FROM tracks WHERE id = ?1", [id]).unwrap();
+        tx.commit().unwrap();
     }
 
     #[test]
     fn excludes_user_tracks_from_the_catalog_and_orchestra_counts() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalogue.sqlite");
-        fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
-        let mut connection = Connection::open(&path).unwrap();
-        migrate(&mut connection).unwrap();
-        let original = read(&connection).unwrap();
+        let connection = legacy_database(&path);
+        let original: usize = connection
+            .query_row("SELECT count(*) FROM tracks", [], |r| r.get(0))
+            .unwrap();
         let id = connection
-            .query_row("SELECT min(id) FROM tracks", [], |row| row.get::<_, i64>(0))
+            .query_row("SELECT max(id) FROM tracks", [], |row| row.get::<_, i64>(0))
             .unwrap();
         connection
             .execute(
@@ -1756,7 +1911,7 @@ mod tests {
         drop(connection);
 
         let (db, _) = open(&path).unwrap();
-        assert_eq!(db.tracks.len(), original.tracks.len() - 1);
+        assert_eq!(db.tracks.len(), original - 1);
         assert!(db.tracks.iter().all(|t| t.title != "Private test track"));
         assert_eq!(
             db.orchestras.iter().map(|o| o.count).sum::<usize>(),
@@ -1768,9 +1923,7 @@ mod tests {
     fn migrates_existing_catalog_and_restores_audio_settings() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalogue.sqlite");
-        fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
-
-        let legacy = connect(&path).unwrap();
+        let legacy = legacy_database(&path);
         legacy.execute_batch(
             "BEGIN;
              DROP INDEX musical_type_unique_name;
@@ -1828,7 +1981,7 @@ mod tests {
             .db
             .execute_batch(
                 "INSERT INTO musical_types (name) VALUES ('Cortina');
-             UPDATE tracks SET genre = 'Soul',
+             UPDATE builtin_tracks SET genre = 'Soul',
                 musical_type_id = (SELECT id FROM musical_types WHERE name = 'Cortina')
              WHERE id = 1;",
             )

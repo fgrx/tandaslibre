@@ -443,7 +443,7 @@ mod tests {
     fn edits_track_and_tanda_audio_across_tabs_and_restores_it_after_reopening() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("audio.sqlite");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2]).unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         settings.set_language(Language::French).unwrap();
         settings
@@ -456,7 +456,7 @@ mod tests {
             .db
             .execute_batch(
                 "BEGIN;
-             UPDATE tracks SET is_user_track = 1, is_local = 1 WHERE id IN (1, 2);
+             UPDATE tracks SET is_local = 1 WHERE id IN (1, 2);
              UPDATE tracks SET bpm = 124.5 WHERE id = 1;
              UPDATE tracks SET is_cortina = 1, bpm = NULL WHERE id = 2;
              INSERT INTO tandas (id, title, musical_type_id)

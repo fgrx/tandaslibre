@@ -194,7 +194,7 @@ impl BulkForm {
         {
             let mut track = tx.prepare(
                 "SELECT primary_orchestra_id, is_cortina FROM tracks
-                 WHERE id = ?1 AND is_user_track = 1 AND is_local = 1",
+                 WHERE id = ?1 AND is_local = 1",
             )?;
             let mut update = if columns.is_empty() {
                 None
@@ -781,11 +781,11 @@ mod tests {
     fn adds_to_each_tag_list_and_replaces_singers_only_when_requested() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2]).unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         let db = &mut settings.db;
         db.execute_batch(
-            "UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = 1 WHERE id IN (1, 2);
+            "UPDATE tracks SET is_local = 1, is_cortina = 1 WHERE id IN (1, 2);
              INSERT INTO tags (id, name) VALUES (10001, 'Tag one'), (10002, 'Tag two');
              INSERT INTO track_tags (track_id, tag_id) VALUES (1, 10001), (2, 10002);",
         )
@@ -840,11 +840,11 @@ mod tests {
     fn instrumental_bulk_edit_clears_credits_and_adding_a_singer_reclassifies() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2]).unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         let db = &mut settings.db;
         db.execute(
-            "UPDATE tracks SET is_user_track = 1, is_local = 1 WHERE id IN (1, 2)",
+            "UPDATE tracks SET is_local = 1 WHERE id IN (1, 2)",
             [],
         )
         .unwrap();

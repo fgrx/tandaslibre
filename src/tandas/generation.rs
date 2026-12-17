@@ -893,12 +893,13 @@ mod tests {
     fn generates_a_shorter_tanda_in_the_editor_and_saves_only_on_confirmation() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 3, 5, 12, 21, 176]).unwrap();
         let (_, settings) = catalog::open(&path).unwrap();
         let db = &settings.db;
         db.execute_batch(
-            "UPDATE tracks SET is_user_track = 1, is_local = 1
+            "UPDATE tracks SET is_local = 1
               WHERE id IN (1, 2, 3, 5, 12, 21, 176);
+             UPDATE tracks SET title = 'Carillón' WHERE id = 12;
               UPDATE tracks SET is_cortina = 1 WHERE id = 5;
               UPDATE tracks SET musical_type_id = (SELECT musical_type_id FROM tracks WHERE id = 1),
                   date = '1940-01-01', rating = 1 WHERE id = 176;
@@ -1027,7 +1028,7 @@ mod tests {
     fn prioritizes_the_period_then_the_preferred_voice_and_a_coherent_fallback() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        catalog::seed_user_tracks(&path, &[]).unwrap();
         let (mut catalog, _) = catalog::open(&path).unwrap();
         catalog
             .tracks

@@ -375,7 +375,7 @@ impl TrackForm {
              FROM tracks t JOIN musical_types ty ON ty.id = t.musical_type_id
              LEFT JOIN orchestras o ON o.id = t.primary_orchestra_id
                 AND trim(o.name) != ?2 COLLATE NOCASE
-             WHERE t.id = ?1 AND t.is_user_track = 1 AND t.is_local = 1",
+             WHERE t.id = ?1 AND t.is_local = 1",
             params![id, UNKNOWN_ORCHESTRA],
             |row| {
                 let title: Option<String> = row.get(0)?;
@@ -531,7 +531,7 @@ impl TrackForm {
                  genre = ?10, comments = ?11,
                    display_color = CASE WHEN ?12 THEN ?13 ELSE display_color END,
                    instrumental_override = ?14
-             WHERE id = ?1 AND is_user_track = 1 AND is_local = 1",
+             WHERE id = ?1 AND is_local = 1",
             params![
                 id,
                 optional(&self.title),
@@ -614,12 +614,12 @@ mod tests {
     fn saves_and_moves_through_playlist_occurrences_and_tanda_tracks() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2]).unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         settings.set_language(Language::French).unwrap();
         settings.db.execute_batch(
             "BEGIN;
-             UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = 0, date = '1945'
+             UPDATE tracks SET is_local = 1, is_cortina = 0, date = '1945'
              WHERE id IN (1, 2);
              INSERT INTO playlists (id, name) VALUES (21, 'Navigation');
              INSERT INTO playlist_tracks (playlist_id, position, track_id)
@@ -701,10 +701,10 @@ mod tests {
     fn saves_instrumental_and_uncredited_vocal_tracks_from_the_form() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1]).unwrap();
         let (_, settings) = catalog::open(&path).unwrap();
         settings.db.execute_batch(
-            "UPDATE tracks SET is_user_track = 1, is_local = 1 WHERE id = 1;
+            "UPDATE tracks SET is_local = 1 WHERE id = 1;
              INSERT INTO singers (name) VALUES ('Voice form test singer');
              INSERT INTO track_singers (track_id, singer_id) VALUES (1, last_insert_rowid());",
         ).unwrap();
@@ -1135,7 +1135,7 @@ pub(crate) fn set_cortina_status(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     {
         let mut update = tx.prepare(
-            "UPDATE tracks SET is_cortina = ?2 WHERE id = ?1 AND is_user_track = 1 AND is_local = 1",
+            "UPDATE tracks SET is_cortina = ?2 WHERE id = ?1 AND is_local = 1",
         )?;
         for &id in ids {
             if !is_cortina {
@@ -1234,7 +1234,7 @@ pub(crate) fn write_audio_file(
     let old_path = old_path.and_then(Path::to_str);
     let updated = db.execute(
         "UPDATE tracks SET file_path = ?1, restored_file_path=NULL, prefer_restored=0, original_restored=0
-         WHERE id = ?2 AND is_user_track = 1 AND is_local = 1
+         WHERE id = ?2 AND is_local = 1
            AND (file_path IS ?3 OR (?3 IS NULL AND trim(file_path) = ''))",
         params![new_path, id, old_path],
     )?;

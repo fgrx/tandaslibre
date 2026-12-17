@@ -14,6 +14,7 @@ pub(crate) struct Equalizer {
     gains: Arc<AtomicU32>,
     // The output EQ is a separate filter applied after the track EQ.
     output: Option<Arc<AtomicU32>>,
+    pub(crate) broadcast_peak: Option<Arc<AtomicU32>>,
 }
 
 impl Equalizer {
@@ -24,6 +25,7 @@ impl Equalizer {
             let output_eq = Self::default();
             output_eq.set(gains);
             eq.output = Some(output_eq.gains);
+            eq.broadcast_peak = Some(Arc::default());
         }
         eq
     }
@@ -32,6 +34,7 @@ impl Equalizer {
         self.output.as_ref().map(|gains| Self {
             gains: gains.clone(),
             output: None,
+            broadcast_peak: None,
         })
     }
 

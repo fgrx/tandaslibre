@@ -1351,13 +1351,13 @@ mod tests {
     fn organizes_tandas_with_nested_folders_and_multiple_memberships() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("tandas.sqlite");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[2]).unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         settings.set_language(Language::French).unwrap();
         let db = &settings.db;
         db.execute_batch(
             "BEGIN;
-             UPDATE tracks SET is_user_track = 1, is_local = 1 WHERE id = 2;
+             UPDATE tracks SET is_local = 1 WHERE id = 2;
               INSERT INTO tandas (id, title, musical_type_id, description)
               SELECT 41, 'Example tanda', min(id), 'Tanda note' FROM musical_types;
               INSERT INTO tanda_tracks (tanda_id, position, track_id) VALUES (41, 1, 1), (41, 2, 3);

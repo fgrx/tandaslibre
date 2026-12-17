@@ -131,7 +131,7 @@ impl Kind {
                 "tanda_tags WHERE tag_id = ?1",
             ),
             Self::MusicalType => (
-                "tracks WHERE musical_type_id = ?1",
+                "all_tracks WHERE musical_type_id = ?1",
                 "tandas WHERE musical_type_id = ?1",
             ),
         };
@@ -169,6 +169,7 @@ impl Kind {
                      SELECT track_id, ?2 FROM track_orchestras WHERE orchestra_id = ?1
                      ON CONFLICT DO NOTHING",
                     "UPDATE tracks SET primary_orchestra_id = ?2 WHERE primary_orchestra_id = ?1",
+                    "UPDATE builtin_tracks SET primary_orchestra_id = ?2 WHERE primary_orchestra_id = ?1",
                     "UPDATE tandas SET primary_orchestra_id = ?2 WHERE primary_orchestra_id = ?1",
                 ],
                 Self::Singer => &[
@@ -184,6 +185,7 @@ impl Kind {
                 ],
                 Self::MusicalType => &[
                     "UPDATE tracks SET musical_type_id = ?2 WHERE musical_type_id = ?1",
+                    "UPDATE builtin_tracks SET musical_type_id = ?2 WHERE musical_type_id = ?1",
                     "UPDATE tandas SET musical_type_id = ?2 WHERE musical_type_id = ?1",
                 ],
             };
@@ -622,7 +624,7 @@ mod tests {
     fn modern_orchestras_upgrade_a_locked_catalogue_without_losing_track_links() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalog.sqlite");
-        std::fs::write(&path, SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[]).unwrap();
         let db = catalog::connect(&path).unwrap();
         db.execute_batch(
             "ALTER TABLE orchestras ADD COLUMN is_builtin INTEGER NOT NULL DEFAULT 0;
@@ -686,12 +688,12 @@ mod tests {
     fn adds_new_builtin_orchestras_to_an_already_migrated_catalogue() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalogue.sqlite");
-        std::fs::write(&path, SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[]).unwrap();
         let db = catalog::connect(&path).unwrap();
         db.execute_batch(
             "ALTER TABLE orchestras ADD COLUMN is_builtin INTEGER NOT NULL DEFAULT 0;
              ALTER TABLE orchestras ADD COLUMN is_modern INTEGER NOT NULL DEFAULT 0;
-             DELETE FROM tracks WHERE primary_orchestra_id IN (
+             DELETE FROM builtin_tracks WHERE primary_orchestra_id IN (
                  SELECT id FROM orchestras WHERE name IN
                     ('Fulvio Salamanca', 'Rafael Canaro', 'Juan Cambareri', 'Miguel Villasboas', 'Julio Pollero')
              );
@@ -763,7 +765,7 @@ mod tests {
     fn removing_a_used_singer_preserves_track_credits_with_the_replacement() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalog.sqlite");
-        std::fs::write(&path, SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[]).unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         let tx = settings.db.transaction().unwrap();
         let kind = Kind::Singer;

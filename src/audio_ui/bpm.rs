@@ -520,7 +520,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("catalog.sqlite");
         let audio = directory.path().join("recording.mp3");
-        std::fs::write(&database, catalog::SHIPPED_DATABASE).unwrap();
+        catalog::seed_user_tracks(&database, &[1, 6649]).unwrap();
+        catalog::open(&database).unwrap();
         std::fs::write(&audio, b"recording").unwrap();
         let db = catalog::connect(&database).unwrap();
         db.execute(

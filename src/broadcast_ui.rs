@@ -27,6 +27,7 @@ use std::{
 };
 
 mod graph;
+mod monitor;
 
 const LIST: &str = "broadcast-list";
 const PLAYER: &str = "broadcast-player";
@@ -50,7 +51,7 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     let lang = app.language();
     let compact = cx.layout_size(LIST).map_or_else(
         || cx.layout_size("app-page").is_some_and(|[width, _]| width < 820.0),
-        |[width, _]| width < if queue.graph_view { 570.0 } else { 460.0 },
+        |[width, _]| width < 570.0,
     );
     let mut titles = HashMap::new();
     let mut past_titles = Vec::new();
@@ -73,6 +74,9 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         if !key.full.is_empty() {
             *titles.entry(&key.full).or_insert(0) += 1;
         }
+    }
+    if let Some(step) = queue.monitor.dialog {
+        monitor::dialog(app, step, layers);
     }
     if let Some(removal) = queue.pending_removal {
         removal_dialog(app, removal, layers);
@@ -104,13 +108,16 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         track_row(
             app,
             entry,
-            compact,
+            compact || entry.slot.is_some(),
             titles.get(&key.full).is_some_and(|&count| count > 1),
             &matches,
         )
     };
     if let Some(picker) = &queue.playlist_picker {
         load_playlist_dialog(app, picker, layers);
+    }
+    if let Some(target) = queue.alternative_picker {
+        graph::picker(app, target, layers);
     }
     let content = if queue.entries.is_empty() {
         col().w_full().child(ui::copy(
@@ -239,23 +246,13 @@ fn sidebar(app: &App) -> El {
         .w_full()
         .padding(10.0)
         .gap(8.0)
+        .child(monitor::panel(app))
+        .child(app.divider(kit, Divider::horizontal()))
         .child(
             col()
                 .w_full()
                 .gap(8.0)
                 .pb(12.0)
-                .child(
-                    sidebar_switch(
-                        app,
-                        Switch::new(queue.graph_view).on_toggle(|app: &mut App| {
-                            if let Ok((_, settings)) = &app.catalog {
-                                app.audio.broadcast.toggle_graph_view(settings);
-                            }
-                        }),
-                        lang.tr("Graph view", "Vue Graphe", "Vista de grafo"),
-                    )
-                    .key("broadcast-graph-view"),
-                )
                 .child(
                     Button::new(load_playlist_label(app))
                         .icon(&music_ui::IMPORT_ICON)
@@ -868,9 +865,9 @@ fn player(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     };
     let (total, remaining) = queue.timing(Instant::now(), |entry| app.audio.broadcast_duration(entry));
     let estimated = |entry: &Entry| !entry.cortina && app.audio.broadcast_duration_estimated(entry);
-    let total_estimated = queue.entries.iter().any(estimated);
+    let total_estimated = queue.entries.iter().filter(|e| e.active).any(estimated);
     let remaining_estimated = queue.entries.iter()
-        .any(|entry| (!entry.played || Some(entry.id) == queue.current()) && estimated(entry));
+        .any(|entry| entry.active && (!entry.played || Some(entry.id) == queue.current()) && estimated(entry));
     let timing = format!(
         "{} : {}  ·  {} : {}",
         lang.tr("Total time without cortinas", "Temps total sans cortinas", "Tiempo total sin cortinas"),
@@ -1200,6 +1197,7 @@ fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut
             HashSet::from([id])
         };
         queue.drag = Some(QueueDrag {
+            alternative: None,
             source: id,
             ids,
             target: None,
@@ -1215,6 +1213,7 @@ fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut
             queue.drag = None;
         } else {
             state.target = None;
+            state.alternative = None;
         }
         return;
     }
@@ -1232,7 +1231,15 @@ fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut
             let Some(state) = queue.drag.as_ref().filter(|drag| drag.source == id) else {
                 return;
             };
-            let target = hit.and_then(|hit| {
+            let alternative = hit.as_ref().and_then(|hit| {
+                let target = hit.data::<graph::AlternativeDrop>().map(|drop| drop.0)
+                    .or_else(|| {
+                        if !state.whole_tanda { return None; }
+                        hit.data::<graph::SlotDrop>()?.side_target(x, y)
+                    })?;
+                (!state.ids.contains(&target)).then_some(target)
+            });
+            let target = hit.filter(|_| alternative.is_none()).and_then(|hit| {
                 let track = hit.data::<TrackDrop>();
                 let (anchor, after) = match hit.data::<graph::CardDrop>() {
                     Some(card) if state.whole_tanda || track.is_none() => card.anchor(y),
@@ -1248,6 +1255,12 @@ fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut
                     .then_some((anchor, after))
             });
             if dropping {
+                if let Some(target) = alternative {
+                    if let Some(state) = queue.drag.take() {
+                        edit_queue(app, Edit::Alternative { ids: &state.ids, target });
+                    }
+                    return;
+                }
                 if let (Some(state), Some((anchor, after))) = (queue.drag.take(), target) {
                     edit_queue(
                         app,
@@ -1261,6 +1274,7 @@ fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut
                 }
             } else if let Some(drag) = &mut queue.drag {
                 drag.target = target;
+                drag.alternative = alternative;
             }
         },
     );
@@ -1470,6 +1484,7 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
         ))
         .child(
             Switch::new(cortina)
+                .disabled(entry.slot.is_some())
                 .label("Cortina")
                 .on_toggle(move |app: &mut App| edit_queue(app, Edit::Cortina(id, !cortina)))
                 .build(kit)
@@ -1517,7 +1532,7 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
                 .variant(IconButtonVariant::Ghost)
                 .label(label)
                 .help(label)
-                .disabled(current)
+                .disabled(current || (entry.slot.is_some() && entry.played))
                 .on_press(move |app: &mut App| {
                     app.audio.broadcast.pending_removal = Some(Removal::Track(id));
                 })
@@ -1626,7 +1641,8 @@ pub(crate) fn edit_queue(app: &mut App, edit: Edit<'_>) {
         return;
     }
     let title = match edit {
-        Edit::Move { .. } | Edit::Cortina(..) => lang.tr(
+        Edit::Choose(_) => return,
+        Edit::Alternative { .. } | Edit::Move { .. } | Edit::Cortina(..) => lang.tr(
             "Broadcast list updated",
             "Liste de diffusion modifiée",
             "Lista de difusión modificada",
@@ -1659,7 +1675,7 @@ mod tests {
     fn loading_a_library_playlist_replaces_the_broadcast_queue_after_confirmation() {
         let directory = tempfile::tempdir().unwrap();
         let db_path = directory.path().join("broadcast.sqlite");
-        fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&db_path, &[]).unwrap();
         let (_, settings) = catalog::open(&db_path).unwrap();
         let db = &settings.db;
         let playlist: i64 = db
@@ -1759,7 +1775,7 @@ mod tests {
 
         for size in [(640.0, 480.0), (1080.0, 740.0)] {
             let path = directory.path().join(format!("broadcast-{}.sqlite", size.0));
-            fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+            crate::catalog::seed_user_tracks(&path, &[]).unwrap();
             let mut app = App::new(catalog::open(&path));
             let (_, settings) = app.catalog.as_ref().unwrap();
             let queue = &mut app.audio.broadcast;
@@ -1810,20 +1826,154 @@ mod tests {
     }
 
     #[test]
+    fn broadcast_alternative_edits_preserve_boundaries_and_only_time_the_active_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("choices.sqlite");
+        catalog::seed_user_tracks(&db_path, &[]).unwrap();
+        let (_, mut settings) = catalog::open(&db_path).unwrap();
+        settings.db.execute_batch("UPDATE builtin_tracks SET is_cortina=0 WHERE id BETWEEN 1 AND 5").unwrap();
+        let mut queue = crate::broadcast::Broadcast::default();
+        let file = directory.path().join("test.flac");
+        fs::write(&file, []).unwrap();
+        queue.add_tanda(&settings, &[(1, &file)], None).unwrap();
+        queue.add_tanda(&settings, &[(2, &file), (3, &file)], None).unwrap();
+        let [a, extra, tail] = std::array::from_fn(|i| queue.entries[i].id);
+        queue.enqueue_tracks(&settings, &[(4, &file), (5, &file)], true, None, Some(a)).unwrap();
+        let b = queue.entries[1].id;
+        assert_eq!(queue.next().unwrap().id, a);
+        assert!(queue.edit(&mut settings, Edit::Move {
+            ids: &HashSet::from([extra]), anchor: b, after: false, whole_tanda: false,
+        }));
+        let groups = graph_tandas(&queue.entries)
+            .map(|g| g.iter().map(|e| e.track).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(groups, [vec![1], vec![2,4,5], vec![3]]);
+        assert!(queue.edit(&mut settings, Edit::Choose(extra)));
+        queue.seconds[1] = 0;
+        let total = queue.timing(Instant::now(), |e| Some(Duration::from_secs(e.track as u64)));
+        assert_eq!(total, (Some(Duration::from_secs(14)), Some(Duration::from_secs(14))));
+        assert!(queue.edit(&mut settings, Edit::Remove(Removal::Track(extra))));
+        assert_eq!(queue.next().unwrap().id, b);
+        assert!(queue.edit(&mut settings, Edit::Remove(Removal::Tanda(b))));
+        assert!(queue.entries.iter().all(|e| e.slot.is_none() && e.active));
+        assert!(queue.entries.iter().map(|e| e.id).eq([a, tail]));
+    }
+
+    #[test]
+    fn broadcast_alternatives_follow_the_live_choice_and_rejoin_the_cortina() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("alternatives.sqlite");
+        catalog::seed_user_tracks(&path, &[3]).unwrap();
+        let saved = directory.path().join("saved.flac");
+        fs::write(&saved, []).unwrap();
+        {
+            let (_, settings) = catalog::open(&path).unwrap();
+            settings.db.execute(
+                "UPDATE tracks SET is_local=1, is_cortina=0, file_path=?1 WHERE id=3",
+                [saved.to_str().unwrap()],
+            ).unwrap();
+            settings.db.execute_batch(
+                "BEGIN;
+                 INSERT INTO tandas (id, title, musical_type_id) VALUES (41, 'Tanda C', 1);
+                 INSERT INTO tanda_tracks (tanda_id, position, track_id) VALUES (41, 1, 3);
+                 COMMIT;"
+            ).unwrap();
+        }
+        let mut app = App::new(catalog::open(&path));
+        let (_, settings) = app.catalog.as_mut().unwrap();
+        settings.db.execute_batch(
+            "UPDATE builtin_tracks SET is_cortina = (id = 6) WHERE id BETWEEN 1 AND 6;"
+        ).unwrap();
+        let file = directory.path().join("test.flac");
+        fs::write(&file, []).unwrap();
+        let queue = &mut app.audio.broadcast;
+        for id in [6, 1, 6, 2, 4] {
+            queue.add_tanda(settings, &[(id, &file)], None).unwrap();
+        }
+        let [intro, a, end, b, d] = std::array::from_fn(|i| queue.entries[i].id);
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || app)
+            .headless_runtime((1260.0, 1800.0), Env::default());
+        rt.frame(0.0);
+        let click = |rt: &mut Runtime<App>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+        };
+        click(&mut rt, "t-broadcast");
+        let add = format!("broadcast-tanda-{a}/broadcast-add-alternative");
+        {
+            rt.frame(1.0);
+            let (x,y) = rt.find(&format!("broadcast-tanda-{b}/broadcast-drag-tanda")).unwrap();
+            let ([left, top, width, height], _) = rt.presented(&format!("broadcast-tanda-{a}")).unwrap();
+            let (dx, dy) = (left + width + 12.0, top + height / 2.0);
+            rt.pointer_move(x,y);
+            rt.pointer_down(x,y);
+            rt.frame(0.05);
+            assert!(rt.find("broadcast-parallel-drop").is_some());
+            rt.pointer_move(dx,dy);
+            rt.frame(0.05);
+            assert_eq!(rt.state.audio.broadcast.drag.as_ref().unwrap().alternative, Some(a));
+            rt.pointer_up(dx,dy);
+            rt.frame(0.3);
+        }
+        rt.frame(1.0);
+        click(&mut rt, &add);
+        click(&mut rt, "broadcast-alternative-choice-value-trigger");
+        rt.key(KeyEvent { key: Key::Text("Tanda C".into()), mods: Mods::default() });
+        rt.frame(0.3);
+        let option = rt.elements().into_iter()
+            .find_map(|el| el.key.filter(|key| key.starts_with("broadcast-alternative-choice-option-")))
+            .unwrap();
+        click(&mut rt, &option);
+        let c = rt.state.audio.broadcast.entries.iter().find(|e| e.track == 3).unwrap().id;
+        assert!(rt.find(&add).is_none());
+        rt.frame(1.0);
+        let cards = [a,b,c].map(|id| rt.presented(&format!("broadcast-tanda-{id}")).unwrap().0);
+        for pair in cards.windows(2) {
+            assert!((pair[0][1] - pair[1][1]).abs() < 1.0);
+            assert!(pair[0][0] + pair[0][2] <= pair[1][0] + 1.0, "{cards:?}");
+        }
+        assert!(rt.find(&format!("broadcast-tanda-{a}/broadcast-scheduled")).is_some());
+        click(&mut rt, &format!("broadcast-tanda-{b}/broadcast-choose"));
+        assert!(rt.find(&format!("broadcast-tanda-{b}/broadcast-scheduled")).is_some());
+        assert!(rt.find(&format!("broadcast-tanda-{a}/broadcast-choose")).is_some());
+        let mut reopened = App::new(catalog::open(&path));
+        let (_, settings) = reopened.catalog.as_mut().unwrap();
+        let queue = &mut reopened.audio.broadcast;
+        assert!(queue.entries.iter().filter(|e| e.active).map(|e| e.id).eq([intro,b,end,d]));
+        assert!(!queue.edit(settings, Edit::Alternative { ids: &HashSet::from([d]), target: a }));
+        queue.transport = Transport::Preparing(intro);
+        assert_eq!(queue.next().unwrap().id, b);
+        assert!(queue.edit(settings, Edit::Choose(c)));
+        assert_eq!(queue.next().unwrap().id, c);
+        settings.db.execute("UPDATE playlist_tracks SET broadcast_played=1 WHERE rowid=?1", [intro]).unwrap();
+        queue.refresh(settings);
+        queue.transport = Transport::Preparing(c);
+        assert!(!queue.edit(settings, Edit::Choose(a)));
+        assert_eq!(queue.previous(), Some(intro));
+        assert_eq!(queue.next().unwrap().id, end);
+        assert!(queue.edit(settings, Edit::Move {
+            ids: &HashSet::from([a]), anchor: d, after: true, whole_tanda: true,
+        }));
+        assert!(queue.entries.iter().filter(|e| e.active).map(|e| e.id).eq([intro,c,end,d,a]));
+    }
+
+    #[test]
     fn graph_groups_moves_and_saves_tandas_from_the_broadcast_queue() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("graph.sqlite");
-        fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[]).unwrap();
         let mut app = App::new(catalog::open(&path));
         let (_, settings) = app.catalog.as_mut().unwrap();
         settings.set_language(crate::i18n::Language::French).unwrap();
         settings.db.execute_batch(
             "INSERT INTO orchestras (id, name) VALUES (9000, 'D’Arienzo'), (9001, 'Biagi');
              INSERT INTO track_orchestras (track_id, orchestra_id) VALUES (1, 9000), (2, 9000), (3, 9001);
-             UPDATE tracks SET is_cortina = (id = 6) WHERE id BETWEEN 1 AND 7;
-             UPDATE tracks SET musical_type_id = 1, primary_orchestra_id = 9000 WHERE id = 1;
-             UPDATE tracks SET musical_type_id = 2, primary_orchestra_id = 9000 WHERE id = 2;
-             UPDATE tracks SET musical_type_id = 2, primary_orchestra_id = 9001 WHERE id = 3;",
+             UPDATE builtin_tracks SET is_cortina = (id = 6) WHERE id BETWEEN 1 AND 7;
+             UPDATE builtin_tracks SET musical_type_id = 1, primary_orchestra_id = 9000 WHERE id = 1;
+             UPDATE builtin_tracks SET musical_type_id = 2, primary_orchestra_id = 9000 WHERE id = 2;
+             UPDATE builtin_tracks SET musical_type_id = 2, primary_orchestra_id = 9001 WHERE id = 3;",
         ).unwrap();
         let source = [6, 1, 1, 2, 3, 3, 6, 6, 4, 5, 6, 7, 6];
         for track in source {
@@ -1854,13 +2004,12 @@ mod tests {
         assert!((sidebar_height - (height - 32.0)).abs() <= 1.0);
         assert!((sidebar_top - top - 16.0).abs() <= 1.0);
         assert!(player_x + player_width < sidebar_x);
-        assert!(rt.find(&first).is_none());
+        assert!(rt.find("broadcast-graph-view").is_none());
         let opening_cortina = format!("broadcast-card-{}", ids[0]);
         click(&mut rt, &format!("{opening_cortina}/broadcast-cortina-down"));
         assert_eq!(rt.state.audio.broadcast.entries[5].id, ids[0]);
         click(&mut rt, &format!("{opening_cortina}/broadcast-cortina-up"));
         assert!(rt.state.audio.broadcast.entries.iter().map(|entry| entry.id).eq(ids.iter().copied()));
-        click(&mut rt, "broadcast-graph-view");
         assert!(rt.find(&first).is_some());
         assert!(rt.find(&second).is_some());
         click(&mut rt, &format!("{first}/broadcast-tanda-down"));
@@ -1889,6 +2038,8 @@ mod tests {
         assert!(rt.find(&first_track).is_some());
         click(&mut rt, &collapse);
         assert!(rt.find(&first_track).is_none());
+        // Let the cards finish moving before measuring the drop target.
+        rt.frame(1.0);
         let (x, y) = rt.find(&format!("{first}/broadcast-drag-tanda")).unwrap();
         let (target_x, target_y) = rt.find(&cortina).unwrap();
         rt.pointer_move(x, y);
@@ -2015,7 +2166,6 @@ mod tests {
         );
         assert_eq!(tanda_count(&rt.state), baseline + 2);
         let reopened = App::new(catalog::open(&path));
-        assert!(reopened.audio.broadcast.graph_view);
         assert_eq!(reopened.audio.broadcast.entries.len(), 11);
 
         let (_, settings) = rt.state.catalog.as_mut().unwrap();
@@ -2087,7 +2237,7 @@ mod tests {
     fn broadcast_moves_selected_occurrences_together_without_moving_the_playing_track() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("broadcast.sqlite");
-        fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[]).unwrap();
         let audio_file = directory.path().join("track.flac");
         fs::write(&audio_file, []).unwrap();
         let mut app = App::new(catalog::open(&path));
@@ -2175,7 +2325,7 @@ mod tests {
     fn broadcast_previous_requeues_played_tracks_after_the_restarted_track() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("broadcast.sqlite");
-        fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[]).unwrap();
         let audio_file = directory.path().join("track.wav");
         fs::write(&audio_file, include_bytes!("test_audio/tone.wav")).unwrap();
         let mut app = App::new(catalog::open(&path));
@@ -2296,14 +2446,14 @@ mod tests {
     fn broadcast_queue_persists_but_past_sets_only_mark_matches_in_the_session() {
         let directory = tempfile::tempdir().unwrap();
         let db_path = directory.path().join("broadcast.sqlite");
-        fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&db_path, &[1]).unwrap();
         let local_file = directory.path().join("recording.flac");
         fs::write(&local_file, []).unwrap();
         let (_, mut settings) = catalog::open(&db_path).unwrap();
         settings.set_show_track_colors(true).unwrap();
         let db = &settings.db;
         db.execute(
-            "UPDATE tracks SET is_user_track = 1, is_local = 1, title = 'Café du bal', file_path = ?1,
+            "UPDATE tracks SET is_local = 1, title = 'Café du bal', file_path = ?1,
                     rating = 4, comments = 'Broadcast cortina comment'
              WHERE id = 1",
             [local_file.to_str().unwrap()],
@@ -2440,6 +2590,9 @@ mod tests {
         assert!(runtime.state.audio.broadcast.auto_cortina);
         assert_eq!(runtime.state.audio.broadcast.seconds[2], 31);
         assert!(runtime.state.audio.broadcast.trim_silence);
+        let (x, y) = runtime.find("broadcast-sidebar").unwrap();
+        runtime.wheel(x, y, -140.0);
+        runtime.frame(0.3);
         click(&mut runtime, "broadcast-trim-silence");
         assert!(!runtime.state.audio.broadcast.trim_silence);
 
@@ -2474,7 +2627,7 @@ mod tests {
         let alternate = directory.path().join("alternate.flac");
         fs::write(&alternate, []).unwrap();
         db.execute(
-            "UPDATE tracks SET is_cortina = 1, artist = 'Artiste de la cortina' WHERE id = 2",
+            "UPDATE builtin_tracks SET is_cortina = 1, artist = 'Artiste de la cortina' WHERE id = 2",
             [],
         )
         .unwrap();

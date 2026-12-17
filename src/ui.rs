@@ -28,6 +28,8 @@ use std::{
 
 mod review;
 mod search_select;
+#[cfg(target_os = "macos")]
+pub(crate) mod updates;
 pub(crate) use search_select::{search_name_select, search_select, search_select_with_state};
 
 const PORTRAITS: &[(i64, &[u8])] = include!("../assets/portraits.rs");
@@ -38,6 +40,16 @@ const CLASSIC_NAMED_PORTRAITS: &[(&str, &[u8])] = &[(
 const MODERN_PORTRAITS: &[(&str, &[u8])] = include!("../assets/modern-orchestras/portraits.rs");
 const BANDONEON: &[u8] = include_bytes!("../assets/modern-orchestras/bandoneon.jpg");
 const CREDITS: &str = include_str!("../assets/credits.tsv");
+
+#[derive(Clone, Copy)]
+enum Credits {
+    Photos,
+    Data,
+}
+
+fn data_source_label(lang: Language) -> &'static str {
+    lang.tr("Data sources", "Source des données", "Fuentes de los datos")
+}
 const GALLERY: &str = "gallery-scroll";
 const RESULTS: &str = "results-scroll";
 pub(crate) const TAB_CONTENT_INSET: f32 = 16.0;
@@ -332,11 +344,13 @@ pub struct App {
     results: Vec<usize>,
     results_revision: u64,
     discovery_files: Option<HashMap<i64, DiscoveryFiles>>,
-    credits: bool,
+    credits: Option<Credits>,
     pub(crate) error: Option<(&'static str, String)>,
     scope: Option<Option<i64>>,
     #[cfg(target_os = "macos")]
     windowed: Option<crate::fullscreen_macos::WindowedState>,
+    #[cfg(target_os = "macos")]
+    updates: Option<updates::Updates>,
 }
 
 struct DiscoveryFiles {
@@ -601,11 +615,13 @@ impl App {
             results: Vec::new(),
             results_revision: 0,
             discovery_files: None,
-            credits: false,
+            credits: None,
             error: None,
             scope: None,
             #[cfg(target_os = "macos")]
             windowed: None,
+            #[cfg(target_os = "macos")]
+            updates: None,
         };
         music_ui::load_playlists(&mut app);
         app
@@ -614,6 +630,10 @@ impl App {
     fn setup(&mut self, waker: Waker) {
         self.language().apply_to_toolkit();
         self.audio.waker = Some(waker.clone());
+        #[cfg(target_os = "macos")]
+        if self.updates.is_some() {
+            waker();
+        }
         if let Ok((_, settings)) = &self.catalog {
             let database = settings.database_path().to_owned();
             if let Err(error) = std::thread::Builder::new()
@@ -833,7 +853,7 @@ impl App {
         &mut self,
         section: Option<crate::reference_ui::SettingsSection>,
     ) {
-        self.credits = false;
+        self.credits = None;
         self.error = None;
         self.open_select = None;
         crate::track_edit::close(self);
@@ -886,11 +906,18 @@ impl App {
         let restoration_changed = crate::track_edit::restore::poll(self,tx);
         let eq_diagnostic_changed = crate::track_edit::eq_diagnostic::poll(self);
         let notices_changed = self.audio.operation_notices.poll(tx);
+        #[cfg(target_os = "macos")]
+        let notices_changed = updates::poll(self, tx) || notices_changed;
         let track_details_changed = self.music.poll_track_details(now, tx);
         let Ok((db, settings)) = &mut self.catalog else {
             return notices_changed;
         };
         let audio_changed = self.audio.poll(db, settings, tx);
+        let broadcast = &mut self.audio.broadcast;
+        let monitoring_changed = broadcast.monitor.poll(
+            self.active_tab == Tab::Broadcast,
+            &broadcast.playback, settings, tx,
+        );
         let preview_changed = self.music.sync_preview(self.audio.active_preview(), db);
         let scan_finished = self.audio.poll_library_scan(settings, db);
         let bpm_scan_changed = self.audio.poll_bpm_scan(settings, db, tx);
@@ -969,6 +996,7 @@ impl App {
             }
         }
         tab_changed
+            || monitoring_changed
             || restoration_changed
             || eq_diagnostic_changed
             || discovery_changed
@@ -1332,8 +1360,8 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 page = page.child(player);
             }
             app.audio.dialog(app, settings, window_size, &mut layers);
-            if app.credits {
-                credits(&app.dialog_kit(), lang, &mut layers);
+            if let Some(page) = app.credits {
+                credits(page, &app.dialog_kit(), lang, &mut layers);
             }
             page
         }
@@ -1366,8 +1394,10 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
         .audio
         .bpm_scan_toast(lang, &notice_kit)
         .into_iter()
-        .chain(app.audio.operation_notices.toasts(lang, &notice_kit, &warning_kit))
-        .collect::<Vec<_>>();
+        .chain(app.audio.operation_notices.toasts(lang, &notice_kit, &warning_kit));
+    #[cfg(target_os = "macos")]
+    let toasts = toasts.chain(updates::notice(app, &notice_kit));
+    let toasts = toasts.collect::<Vec<_>>();
     if !toasts.is_empty() {
         layers.push(
             col()
@@ -1673,13 +1703,22 @@ fn gallery(app: &App, db: &Catalog, cx: &Cx<App>) -> El {
                 ))
                 .child(cards)
                 .child(
-                    row().child(
-                        action(lang.tr("Photo credits", "Crédits photo", "Créditos de fotos"))
-                            .variant(ButtonVariant::Ghost)
-                            .on_press(|s: &mut App| s.credits = true)
-                            .build(kit)
-                            .key("photo-credits"),
-                    ),
+                    row()
+                        .gap(4.0)
+                        .child(
+                            action(lang.tr("Photo credits", "Crédits photo", "Créditos de fotos"))
+                                .variant(ButtonVariant::Ghost)
+                                .on_press(|s: &mut App| s.credits = Some(Credits::Photos))
+                                .build(kit)
+                                .key("photo-credits"),
+                        )
+                        .child(
+                            action(data_source_label(lang))
+                                .variant(ButtonVariant::Ghost)
+                                .on_press(|s: &mut App| s.credits = Some(Credits::Data))
+                                .build(kit)
+                                .key("data-sources"),
+                        ),
                 ),
         );
     let viewport = app.tab_scroll(GALLERY, viewport);
@@ -2782,14 +2821,14 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         }))
 }
 
-fn credits(kit: &Kit, lang: Language, layers: &mut Vec<El>) {
+fn credits(page: Credits, kit: &Kit, lang: Language, layers: &mut Vec<El>) {
     let link = |label: &str, url: &str| {
         let url = url.to_owned();
         action(label)
             .variant(ButtonVariant::Ghost)
             .on_press(move |s: &mut App| {
                 if let Err(error) = webbrowser::open(&url) {
-                    s.credits = false;
+                    s.credits = None;
                     s.browser_error(error.to_string());
                 }
             })
@@ -2820,43 +2859,135 @@ fn credits(kit: &Kit, lang: Language, layers: &mut Vec<El>) {
                 .key(id),
         )
     });
-    let content = col()
-        .min_h(0.0)
-        .grow(1.0)
-        .padding(12.0)
-        .gap(8.0)
-        .children(entries);
+    let (id, title, description, content) = match page {
+        Credits::Photos => (
+            "credits",
+            lang.tr("Photo credits", "Crédits photographiques", "Créditos de fotos"),
+            lang.tr(
+                "Sources and licenses for the orchestra thumbnails.",
+                "Sources et licences des vignettes des orchestres.",
+                "Fuentes y licencias de las miniaturas de las orquestas.",
+            ),
+            col().padding(12.0).gap(8.0).children(entries),
+        ),
+        Credits::Data => (
+            "data-credits",
+            data_source_label(lang),
+            lang.tr(
+                "How we compiled the Discover catalogue.",
+                "Comment nous avons constitué le catalogue de Découverte.",
+                "Cómo recopilamos los datos del catálogo de Descubrir.",
+            ),
+            data_sources(kit, lang, link),
+        ),
+    };
     let viewport = col()
-        .key("credits-scroll")
+        .key(format!("{id}-scroll"))
         .min_h(0.0)
         .grow(1.0)
         .scroll(ScrollSpec::default())
         .child(content);
-    Dialog::new(
-        "credits",
-        lang.tr(
-            "Photo credits",
-            "Crédits photographiques",
-            "Créditos de fotos",
-        ),
-    )
-    .open(true)
-    .width(600.0)
-    .description(lang.tr(
-        "Sources and licenses for the orchestra thumbnails.",
-        "Sources et licences des vignettes des orchestres.",
-        "Fuentes y licencias de las miniaturas de las orquestas.",
-    ))
-    .close_label(lang.close())
-    .child(kit.scroll_bar(viewport).min_h(0.0).grow(1.0))
-    .on_close(|s: &mut App| s.credits = false)
-    .build(kit, layers);
+    Dialog::new(id, title)
+        .open(true)
+        .width(600.0)
+        .description(description)
+        .close_label(lang.close())
+        .child(kit.scroll_bar(viewport).min_h(0.0).grow(1.0))
+        .on_close(|s: &mut App| s.credits = None)
+        .build(kit, layers);
+}
+
+fn data_sources(kit: &Kit, lang: Language, link: impl Fn(&str, &str) -> El) -> El {
+    let section = |title: &str, body: &str| {
+        col()
+            .gap(6.0)
+            .child(text(title).font(kit.ty.body_medium).color(kit.c.text_base))
+            .child(copy(body, kit))
+    };
+    col()
+        .padding(12.0)
+        .gap(18.0)
+        .child(
+            section(
+                lang.tr("Classic orchestras", "Orchestres classiques", "Orquestas clásicas"),
+                lang.tr(
+                    "We imported titles, recording dates, genres and vocal credits from Sean Ericson’s Tango Discographies (MIT license). We compared entries with MusicBrainz core data (CC0) by orchestra, title and exact date. Not every recording appears in both sources.",
+                    "Les titres, dates d’enregistrement, genres et crédits vocaux proviennent de Tango Discographies de Sean Ericson (licence MIT). Nous les avons comparés aux données principales de MusicBrainz (CC0) par orchestre, titre et date exacte. Certaines prises ne figurent que dans une des deux sources.",
+                    "Los títulos, fechas de grabación, géneros y créditos vocales proceden de Tango Discographies de Sean Ericson (licencia MIT). Los cotejamos con los datos principales de MusicBrainz (CC0) por orquesta, título y fecha exacta. Algunas grabaciones solo figuran en una de las dos fuentes.",
+                ),
+            )
+            .child(
+                row()
+                    .child(link("Tango Discographies", "https://github.com/sericson0/tango-discographies")
+                        .key("discographies-link"))
+                    .child(link("MusicBrainz", "https://musicbrainz.org/doc/MusicBrainz_Database")
+                        .key("musicbrainz-link")),
+            ),
+        )
+        .child(section(
+            lang.tr("Different takes", "Distinguer les prises", "Cómo distinguimos las tomas"),
+            lang.tr(
+                "The same title may appear several times. Different matrix numbers can identify separate takes, even on the same day. We set aside incomplete or conflicting classic entries. A missing singer credit alone does not mean a track is instrumental.",
+                "Un même titre peut apparaître plusieurs fois. Des numéros de matrice différents permettent de distinguer deux prises enregistrées le même jour. Nous avons écarté les fiches classiques incomplètes ou contradictoires. L’absence de chanteur crédité ne suffit pas à conclure qu’un morceau est instrumental.",
+                "Un título puede aparecer varias veces. Los números de matriz permiten distinguir tomas incluso del mismo día. Dejamos aparte las fichas clásicas incompletas o contradictorias. La falta de un crédito vocal no basta para considerar instrumental una grabación.",
+            ),
+        ))
+        .child(section(
+            lang.tr("Modern orchestras", "Orchestres modernes", "Orquestas modernas"),
+            lang.tr(
+                "We compiled track lists and credits from artists, labels and album pages on Apple Music, Bandcamp, Deezer and Spotify. The date indicates the earliest documented release, not necessarily the recording session. Some genres were inferred from the title or the classic repertoire.",
+                "Nous avons relevé les titres et les crédits dans les discographies des artistes et des labels, ainsi que sur les pages d’albums d’Apple Music, Bandcamp, Deezer et Spotify. La date indique la première sortie documentée, pas forcément la séance d’enregistrement. Certains genres ont été déduits du titre ou du répertoire classique.",
+                "Recopilamos títulos y créditos de las discografías de artistas y sellos y de las páginas de álbumes de Apple Music, Bandcamp, Deezer y Spotify. La fecha indica la primera publicación documentada, no necesariamente la sesión de grabación. Algunos géneros se dedujeron del título o del repertorio clásico.",
+            ),
+        ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rune::color::hex;
+
+    #[test]
+    fn gallery_sources_open_beside_photo_credits_and_close_with_escape() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sources.sqlite");
+        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        let (catalog, mut settings) = catalog::open(&path).unwrap();
+        settings.set_language(Language::French).unwrap();
+        let mut rt = rune::App::new(spec())
+            .init(move || App::new(Ok((catalog, settings))))
+            .headless_runtime((640.0, 480.0), rune::Env::default());
+        rt.frame(0.0);
+        let click = |rt: &mut rune::Runtime<App>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+        };
+        click(&mut rt, "t-database");
+        rt.update(|_, tx| tx.scroll_to_bottom_instant(GALLERY));
+        rt.frame(0.3);
+        let (x, y) = rt.find("photo-credits").unwrap();
+        let (sx, sy) = rt.find("data-sources").unwrap();
+        assert!(sx > x && (sy - y).abs() < 1.0);
+        click(&mut rt, "data-sources");
+        assert!(rt.find("discographies-link").is_some());
+        assert!(rt.find("musicbrainz-link").is_some());
+        rt.update(|_, tx| tx.scroll_to_bottom_instant("data-credits-scroll"));
+        rt.frame(0.3);
+        assert!(rt.elements().iter().any(|el| {
+            el.visible[3] > 0.0
+                && el.text.as_deref().is_some_and(|s| s.contains("première sortie documentée"))
+        }));
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.3);
+        assert!(rt.state.credits.is_none());
+        click(&mut rt, "photo-credits");
+        assert!(rt.find("credits-scroll").is_some());
+    }
 
     #[test]
     fn operation_notices_are_centered_readable_and_expire_independently() {
@@ -2926,7 +3057,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalogue.sqlite");
         let audio = directory.path().join("my-track.wav");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        catalog::seed_user_tracks(&path, &[]).unwrap();
         std::fs::write(&audio, b"audio file").unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         settings.set_language(Language::French).unwrap();
@@ -2941,10 +3072,10 @@ mod tests {
              INSERT INTO singers (id, name) VALUES (9000, 'My singer');
              INSERT INTO musical_types (id, name) VALUES (9000, 'My type');
              INSERT INTO tags (id, name) VALUES (9000, 'My tag');
-             INSERT INTO tracks (id, title, musical_type_id, primary_orchestra_id, is_user_track, is_local)
-             VALUES (30000, 'My track', 9000, 9000, 1, 1);
+             INSERT INTO tracks (id, title, musical_type_id, primary_orchestra_id, is_local)
+             VALUES (30000, 'My track', 9000, 9000, 1);
              INSERT INTO track_orchestras VALUES (30000, 9000), (1, 9000);
-             UPDATE tracks SET musical_type_id = 9000, primary_orchestra_id = 9000 WHERE id = 1;
+             UPDATE builtin_tracks SET musical_type_id = 9000, primary_orchestra_id = 9000 WHERE id = 1;
              INSERT INTO track_singers VALUES (1, 9000), (30000, 9000);
              INSERT INTO track_tags VALUES (1, 9000), (30000, 9000);
              INSERT INTO playlists (id, name) VALUES (9000, 'My playlist');
@@ -2965,7 +3096,7 @@ mod tests {
         )
         .unwrap();
         let count = |sql: &str| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
-        let catalogue_count = count("SELECT count(*) FROM tracks WHERE NOT is_user_track");
+        let catalogue_count = count("SELECT count(*) FROM builtin_tracks");
         let singer_count = count("SELECT count(*) FROM singers WHERE is_builtin");
         let mut rt = rune::App::new(spec())
             .init(move || App::new(catalog::open(&path)))
@@ -3015,7 +3146,7 @@ mod tests {
         assert!(shows(&rt, "Elle videra aussi la file de diffusion."));
         assert!(shows(&rt, "Vos fichiers audio resteront sur votre disque."));
         click(&mut rt, "cancel-reset");
-        assert_eq!(count("SELECT count(*) FROM tracks WHERE is_user_track"), 1);
+        assert_eq!(count("SELECT count(*) FROM tracks"), 1);
         assert_eq!(rt.state.audio.broadcast.entries.len(), 1);
 
         db.execute_batch(
@@ -3028,7 +3159,7 @@ mod tests {
         click(&mut rt, "reset-application");
         click(&mut rt, "confirm-reset");
         assert!(shows(&rt, "Impossible de réinitialiser l’application"));
-        assert_eq!(count("SELECT count(*) FROM tracks WHERE is_user_track"), 1);
+        assert_eq!(count("SELECT count(*) FROM tracks"), 1);
         assert_eq!(count("SELECT count(*) FROM tandas"), 1);
         assert_eq!(rt.state.audio.broadcast.entries.len(), 1);
         db.execute_batch("DROP TRIGGER block_reset;").unwrap();
@@ -3042,7 +3173,7 @@ mod tests {
         assert!(settings.dark_mode());
         assert_eq!(settings.music_directory(), Some(directory.path()));
         assert_eq!(std::fs::read(audio).unwrap(), b"audio file");
-        assert_eq!(count("SELECT count(*) FROM tracks"), catalogue_count);
+        assert_eq!(count("SELECT count(*) FROM builtin_tracks"), catalogue_count);
         assert_eq!(count("SELECT count(*) FROM singers"), singer_count);
         assert_eq!(
             count("SELECT count(*) FROM playlists WHERE is_system AND name = 'broadcast'"),
@@ -3236,18 +3367,25 @@ mod tests {
         let audio = directory.path().join("Julio De Caro - Quejas de bandoneón.mp3");
         std::fs::write(&audio, []).unwrap();
         std::fs::write(audio.with_extension("flac"), []).unwrap();
-        let connection = catalog::connect(&path).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        let connection = settings.db;
         connection
             .execute(
-                "UPDATE tracks SET file_path = ?1 WHERE id = 4232",
+                "UPDATE builtin_tracks SET file_path = ?1 WHERE id = -2016700",
                 [audio.file_name().unwrap().to_str().unwrap()],
             )
             .unwrap();
         let report = crate::library::scan(&path, directory.path(), Language::English).unwrap();
         assert_eq!((report.added, report.marked_local), (2, 1));
         connection
-            .execute("UPDATE tracks SET is_local = 0 WHERE id = 4232", [])
+            .execute("UPDATE builtin_tracks SET is_local = 0 WHERE id = -2016700", [])
             .unwrap();
+        // Keep both a local and a remote result inside the virtualized viewport.
+        connection.execute_batch(
+            "UPDATE builtin_tracks SET title='Bandoneón fixture', instrumental_override=0 WHERE id=-2024095;
+             UPDATE builtin_tracks SET title='Other' WHERE id NOT IN (-2016700,-2024095)
+               AND title LIKE '%bandone%n%';",
+        ).unwrap();
         connection
             .execute(
                 "INSERT INTO orchestras (name, ranking) VALUES ('Empty test orchestra', 5)",
@@ -3256,7 +3394,7 @@ mod tests {
             .unwrap();
         let music_id: i64 = connection
             .query_row(
-                "SELECT id FROM tracks WHERE is_user_track = 1 AND file_path LIKE '%.mp3'",
+                "SELECT id FROM tracks WHERE file_path LIKE '%.mp3'",
                 [],
                 |row| row.get(0),
             )
@@ -3389,7 +3527,7 @@ mod tests {
         ] {
             assert!(has_label(&rt, label), "Missing control: {label}");
         }
-        for (id, local) in [(4232, true), (7933, false)] {
+        for (id, local) in [(-2016700, true), (-2024095, false)] {
             let db = &rt.state.catalog.as_ref().unwrap().0;
             let index = db.tracks.iter().position(|track| track.id == id).unwrap();
             let row_path = format!("/track-{index}/");
@@ -3457,7 +3595,7 @@ mod tests {
                 assert_eq!(added, music_id);
                 click(&mut rt, &format!("catalog-track-actions-{index}-trigger/rating-stars/star-4"));
                 let rating: u8 = connection
-                    .query_row("SELECT rating FROM tracks WHERE id = 4232", [], |row| row.get(0))
+                    .query_row("SELECT rating FROM builtin_tracks WHERE id = -2016700", [], |row| row.get(0))
                     .unwrap();
                 assert_eq!(rating, 4);
             }
@@ -3636,7 +3774,7 @@ mod tests {
         });
         rt.frame(0.3);
         let (db, _) = rt.state.catalog.as_ref().unwrap();
-        let remote = db.tracks.iter().position(|track| track.id == 7933).unwrap();
+        let remote = db.tracks.iter().position(|track| track.id == -2024095).unwrap();
         assert!(rt.find(&format!("track-{remote}/listen-youtube")).is_none());
         let (spotify_x, _) = rt.find(&format!("track-{remote}/listen-spotify")).unwrap();
         let (deezer_x, _) = rt.find(&format!("track-{remote}/listen-deezer")).unwrap();
@@ -3680,7 +3818,7 @@ mod tests {
         assert!(!rt.state.gallery_active());
         assert_eq!(rt.state.results.len(), 1);
         let db = &rt.state.catalog.as_ref().unwrap().0;
-        assert_eq!(db.tracks[rt.state.results[0]].id, 4232);
+        assert_eq!(db.tracks[rt.state.results[0]].id, -2016700);
         let local = rt.state.results[0];
         let local_row = format!("track-{local}");
         let local_actions = format!("catalog-track-actions-{local}-trigger");
@@ -3872,15 +4010,17 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("track-rows.sqlite");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2]).unwrap();
         let (_, settings) = catalog::open(&path).unwrap();
         settings
             .db
             .execute_batch(
                 "BEGIN;
                  UPDATE tracks SET title = 'Tempo example', bpm = 123.5, added_at = '2024-06-03 15:00:00',
-                     comments = 'First note' || char(10) || 'Second note' WHERE id IN (1, 2, 3);
-                  UPDATE tracks SET is_user_track = 1, is_local = 1, is_cortina = (id = 2),
+                     comments = 'First note' || char(10) || 'Second note' WHERE id IN (1, 2);
+                 UPDATE builtin_tracks SET title = 'Tempo example', bpm = 123.5, added_at = '2024-06-03 15:00:00',
+                     comments = 'First note' || char(10) || 'Second note' WHERE id = 3;
+                  UPDATE tracks SET is_local = 1, is_cortina = (id = 2),
                       playback_speed = 120 WHERE id IN (1, 2);
                   UPDATE tracks SET artist = 'Cortina artist', date = NULL, genre = 'Cortina genre'
                   WHERE id = 2;

@@ -778,11 +778,11 @@ mod tests {
         let database = work.path().join("library.sqlite");
         let source = work.path().join("sample.wav");
         fs::write(&source, []).unwrap();
-        fs::write(&database, catalog::SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&database, &[1]).unwrap();
         let (_, mut settings) = catalog::open(&database).unwrap();
         let restored = work.path().join("sample - restored.wav");
         fs::write(&restored, []).unwrap();
-        settings.db.execute("UPDATE tracks SET is_local=1,is_user_track=1,file_path=?1,restored_file_path=?2 WHERE id=1",
+        settings.db.execute("UPDATE tracks SET is_local=1,file_path=?1,restored_file_path=?2 WHERE id=1",
             [source.to_str(), restored.to_str()]).unwrap();
         for lang in Language::ALL {
             settings.set_language(lang).unwrap();
@@ -933,7 +933,7 @@ mod tests {
         let database = work.path().join("library.sqlite");
         let source = work.path().join("Tango.wav");
         let copy = work.path().join("Tango - restored.mp3");
-        fs::write(&database, include_bytes!("../../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&database, &[1]).unwrap();
         let samples: Vec<_> = (0..16000)
             .flat_map(|i| ((i as f32 * 0.3).sin().mul_add(8000., 0.) as i16).to_le_bytes())
             .collect();
@@ -948,7 +948,7 @@ mod tests {
         settings
             .db
             .execute(
-                "UPDATE tracks SET is_local=1,is_user_track=1,file_path=?1 WHERE id=1",
+                "UPDATE tracks SET is_local=1,file_path=?1 WHERE id=1",
                 [source.to_str()],
             )
             .unwrap();

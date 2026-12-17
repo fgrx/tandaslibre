@@ -1,18 +1,23 @@
 use super::{drag_entries, edit_queue, TitleKey};
+use crate::appearance::{readable_ink, IconButton, Role};
 use crate::{
     audio_ui::{queue_duration_label, sum_durations},
-    broadcast::{graph_groups, graph_tandas, Broadcast, BroadcastTanda, Edit, Entry, QueueDrag, Removal},
+    broadcast::{
+        graph_groups, graph_tandas, Broadcast, BroadcastTanda, Edit, Entry, QueueDrag, Removal,
+    },
     i18n::Language,
     music_ui::TRASH_ICON,
-    tandas,
-    track_color,
+    tandas, track_color,
     ui::{self, App},
 };
-use crate::appearance::{IconButton, Role};
-use rune::{col, el, icon, row, text, Cursor, El, Icon, Live, TextStyle};
-use rune_kit::IconButtonVariant;
+use rune::{col, el, icon, row, text, Color, Cursor, El, Icon, Live, TextStyle};
+use rune_kit::{ButtonVariant, Dialog, IconButtonVariant};
 use std::collections::HashSet;
 
+const SCHEDULED: Icon = Icon::svg(
+    "broadcast-scheduled",
+    r#"<svg viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m7.5 12 3 3 6-6"/></g></svg>"#,
+);
 const CONNECTOR: Icon = Icon::svg(
     "broadcast-graph-connector",
     r#"<svg viewBox="0 0 24 24"><path d="M12 0v19m-4-4 4 5 4-5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
@@ -36,6 +41,74 @@ pub(super) struct CardDrop {
     rect: Live<[f32; 4]>,
 }
 
+pub(super) struct AlternativeDrop(pub i64);
+
+pub(super) struct SlotDrop {
+    target: i64,
+    rect: Live<[f32; 4]>,
+}
+
+impl SlotDrop {
+    pub fn side_target(&self, x: f32, y: f32) -> Option<i64> {
+        let [left, top, width, height] = self.rect.get();
+        (x >= left + width * 0.72 && (top..=top + height).contains(&y)).then_some(self.target)
+    }
+}
+
+fn add_label(lang: Language) -> &'static str {
+    lang.tr(
+        "Add a parallel tanda",
+        "Ajouter une tanda en parallèle",
+        "Añadir una tanda en paralelo",
+    )
+}
+
+pub(super) fn picker(app: &App, target: i64, layers: &mut Vec<El>) {
+    let lang = app.language();
+    let kit = &app.dialog_kit();
+    let choices = tandas::broadcast_choices(app);
+    let empty = choices.is_empty();
+    let mut popup = Vec::new();
+    let close = |app: &mut App| {
+        app.open_select = None;
+        app.audio.broadcast.alternative_picker = None;
+    };
+    let select = ui::search_select(
+        app,
+        "broadcast-alternative-choice",
+        "Tanda",
+        choices.iter().map(|(_, label)| label.clone()).collect(),
+        None,
+        lang.tr("Choose a tanda", "Choisir une tanda", "Elegir una tanda"),
+        move |app, index| {
+            if let Some(&(id, _)) = choices.get(index) {
+                close(app);
+                tandas::enqueue_tanda(app, id, Some(target));
+            }
+        },
+    )
+    .fill()
+    .build(kit, &mut popup);
+    Dialog::new("broadcast-alternative-picker", add_label(lang))
+        .open(true).width(460.0).fit()
+        .description(if empty {
+            lang.tr(
+                "No saved tandas. Drag a tanda by its title to the right of another, or drop tracks on “Add a parallel tanda”.",
+                "Aucune tanda enregistrée. Glisse une tanda par son titre à droite d’une autre, ou dépose des morceaux sur « Ajouter une tanda en parallèle ».",
+                "No hay tandas guardadas. Arrastra una tanda por el título a la derecha de otra o suelta temas en « Añadir una tanda en paralelo ».",
+            )
+        } else { lang.tr(
+            "Choose a saved tanda or drag a tanda by its title to the right of another in the graph.",
+            "Choisis une tanda enregistrée ou glisse une tanda par son titre à droite d’une autre dans le graphe.",
+            "Elige una tanda guardada o arrastra una tanda por el título a la derecha de otra en el gráfico.",
+        ) })
+        .close_label(lang.close()).on_close(close)
+        .child(col().padding(12.0).gap(12.0).children((!empty).then_some(select))
+            .child(row().justify_end().child(ui::action(lang.close()).on_press(close).build(kit))))
+        .build(kit, layers);
+    layers.extend(popup);
+}
+
 impl CardDrop {
     pub fn anchor(&self, y: f32) -> (i64, bool) {
         let [_, top, _, height] = self.rect.get();
@@ -57,6 +130,9 @@ pub(super) fn can_drop_tanda(
 }
 
 fn can_move_tanda(queue: &Broadcast, source: i64, anchor: i64, after: bool) -> bool {
+    if queue.entries.iter().any(|e| e.id == source && !e.active) {
+        return true;
+    }
     let active = queue.current().and_then(|current| {
         graph_groups(&queue.entries).find(|group| group.iter().any(|entry| entry.id == current))
     });
@@ -65,7 +141,9 @@ fn can_move_tanda(queue: &Broadcast, source: i64, anchor: i64, after: bool) -> b
     let position = |id| queue.entries.iter().position(|entry| entry.id == id);
     let first = position(active[0].id).unwrap();
     let last = first + active.len() - 1;
-    let (Some(source), Some(anchor)) = (position(source), position(anchor)) else { return false };
+    let (Some(source), Some(anchor)) = (position(source), position(anchor)) else {
+        return false;
+    };
     (source < first && (anchor < first || (anchor == first && !after)))
         || (source > last && (anchor > last || (anchor == last && after)))
 }
@@ -77,35 +155,154 @@ pub(super) fn view(
     render_track: impl Fn(&Entry, &TitleKey) -> El,
 ) -> El {
     let queue = &app.audio.broadcast;
-    let graph = queue.graph_view;
     let groups: Vec<_> = graph_groups(&queue.entries).collect();
+    let slots: Vec<_> = groups
+        .chunk_by(|a, b| a[0].slot.is_some() && a[0].slot == b[0].slot)
+        .collect();
     let mut offset = 0;
-    col()
-        .key(if graph { "broadcast-graph" } else { "broadcast-queue-groups" })
-        .w_full()
-        .items_center()
-        .gap(if graph { 0.0 } else { 4.0 })
-        .children(
-            groups.iter().enumerate().flat_map(|(index, group)| {
-                let connector = (graph && offset != 0).then(|| {
-                    row().w_full().justify_center().child(
-                        icon(&CONNECTOR, 24.0)
-                            .color(app.kit.c.text_muted)
-                            .a11y_hidden(),
-                    )
-                });
-                let group_keys = &keys[offset..offset + group.len()];
-                offset += group.len();
-                let neighbors = [
-                    index.checked_sub(1).map(|previous| groups[previous][0].id),
-                    groups.get(index + 1).and_then(|group| group.last()).map(|entry| entry.id),
-                ];
-                let card = card(app, group, group_keys, neighbors, compact, &render_track);
-                [connector, Some(card)]
-                    .into_iter()
-                    .flatten()
-            }),
-        )
+    let parallel_drag = queue.drag.as_ref().filter(|drag| {
+        drag.whole_tanda
+            && !queue
+                .entries
+                .iter()
+                .any(|e| drag.ids.contains(&e.id) && e.played)
+    });
+    let mut graph = col().key("broadcast-graph").w_full().items_center();
+    for (index, slot) in slots.iter().enumerate() {
+        let neighbors = [
+            index.checked_sub(1).map(|i| slots[i][0][0].id),
+            slots
+                .get(index + 1)
+                .and_then(|s| s.last()?.last())
+                .map(|e| e.id),
+        ];
+        if index != 0 {
+            graph = graph.child(
+                row().w_full().justify_center().child(
+                    icon(&CONNECTOR, 24.0)
+                        .color(app.kit.c.text_muted)
+                        .a11y_hidden(),
+                ),
+            );
+        }
+        let mut cards = Vec::new();
+        let locked = slot
+            .iter()
+            .flat_map(|group| group.iter())
+            .any(|e| e.played || Some(e.id) == queue.current());
+        for group in *slot {
+            let group_keys = &keys[offset..offset + group.len()];
+            offset += group.len();
+            cards.push(card(
+                app,
+                group,
+                group_keys,
+                neighbors,
+                compact,
+                slot.len(),
+                locked,
+                &render_track,
+            ));
+        }
+        let content = if cards.len() == 1 {
+            cards.pop().unwrap()
+        } else {
+            let path = app.kit.c.text_base;
+            let muted = path.alpha(0.32);
+            let rail = || {
+                row()
+                    .w_frac(1.0 - 1.0 / slot.len() as f32)
+                    .center_y()
+                    .children([slot.first(), slot.last()].into_iter().flatten().map(|g| {
+                        el().w_frac(0.5)
+                            .h(if g[0].active { 4.0 } else { 1.0 })
+                            .fill(if g[0].active { path } else { muted })
+                    }))
+            };
+            let legs = || {
+                row().w_full().children(slot.iter().map(|g| {
+                    let active = g[0].active;
+                    row()
+                        .w_frac(1.0 / slot.len() as f32)
+                        .justify_center()
+                        .child(
+                            el().w(if active { 4.0 } else { 1.0 })
+                                .h(14.0)
+                                .fill(if active { path } else { muted }),
+                        )
+                }))
+            };
+            col()
+                .w_full()
+                .items_center()
+                .child(rail())
+                .child(legs())
+                .child(row().w_full().items_stretch().children(cards))
+                .child(legs())
+                .child(rail())
+        };
+        if locked || slot.len() >= 3 || slot[0][0].cortina {
+            graph = graph.child(content);
+            continue;
+        }
+        // Include the margin outside a centered card. The overlay never
+        // changes card positions while the pointer is moving.
+        let target = slot.iter().find(|g| g[0].active).unwrap_or(&slot[0])[0].id;
+        let rect = Live::new([0.0; 4]);
+        let dragging =
+            parallel_drag.filter(|drag| !slot.iter().any(|g| drag.ids.contains(&g[0].id)));
+        graph = graph.child(
+            col()
+                .key(format!("broadcast-slot-{}", slot[0][0].id))
+                .w_full()
+                .items_center()
+                .hit()
+                .drawn_rect_into(&rect)
+                .data(SlotDrop { target, rect })
+                .child(content)
+                .children(dragging.map(|drag| {
+                    let over = drag.alternative == Some(target);
+                    let ink = app.kit.c.text_base;
+                    let paper = readable_ink(Color::WHITE, ink);
+                    let lang = app.language();
+                    let label = if over {
+                        lang.tr("Drop here", "Déposer ici", "Soltar aquí")
+                    } else {
+                        lang.tr("In parallel", "En parallèle", "En paralelo")
+                    };
+                    row()
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .justify_end()
+                        .child(
+                            col()
+                                .key("broadcast-parallel-drop")
+                                .w_frac(0.28)
+                                .h_full()
+                                .hit()
+                                .data(AlternativeDrop(target))
+                                .items_center()
+                                .justify_center()
+                                .gap(4.0)
+                                .padding(6.0)
+                                .radius(8.0)
+                                .border(if over { 4.0 } else { 2.0 }, ink)
+                                .fill(if over { ink } else { paper.alpha(0.94) })
+                                .children(["+", label].into_iter().map(|s| {
+                                    text(s)
+                                        .font(TextStyle::new(
+                                            if s == "+" { 26.0 } else { 15.0 },
+                                            700.0,
+                                        ))
+                                        .color(if over { paper } else { ink })
+                                        .wrap()
+                                })),
+                        )
+                })),
+        );
+    }
+    graph
 }
 
 fn card(
@@ -114,10 +311,13 @@ fn card(
     keys: &[TitleKey],
     neighbors: [Option<i64>; 2],
     compact: bool,
+    count: usize,
+    locked: bool,
     render_track: &impl Fn(&Entry, &TitleKey) -> El,
 ) -> El {
     let queue = &app.audio.broadcast;
-    let graph = queue.graph_view;
+    let branched = count > 1;
+    let active = entries[0].active;
     let lang = app.language();
     let first = entries[0].id;
     let last = entries[entries.len() - 1].id;
@@ -138,12 +338,17 @@ fn card(
     let card_color = if cortina {
         cortina_color
     } else {
-        track_color::most_common(entries.iter().filter_map(|entry| {
-            app.track_color(entry.color, &entry.musical_type, false)
-        }))
+        track_color::most_common(
+            entries
+                .iter()
+                .filter_map(|entry| app.track_color(entry.color, &entry.musical_type, false)),
+        )
     };
-    let background = card_color
-        .unwrap_or_else(|| app.palette().color(Role::Cards).unwrap_or(app.kit.c.layer_01));
+    let background = card_color.unwrap_or_else(|| {
+        app.palette()
+            .color(Role::Cards)
+            .unwrap_or(app.kit.c.layer_01)
+    });
     let kit = &app.surface_kit(background);
     let border = if cortina_color.is_some() {
         app.broadcast_colors.cortina_border
@@ -179,8 +384,14 @@ fn card(
                 .wrap(),
         )
         .children(tanda.then(|| {
-            let duration = sum_durations(entries.iter().map(|entry| app.audio.broadcast_duration(entry)));
-            let estimated = entries.iter().any(|entry| app.audio.broadcast_duration_estimated(entry));
+            let duration = sum_durations(
+                entries
+                    .iter()
+                    .map(|entry| app.audio.broadcast_duration(entry)),
+            );
+            let estimated = entries
+                .iter()
+                .any(|entry| app.audio.broadcast_duration_estimated(entry));
             text(queue_duration_label(duration, estimated))
                 .key("broadcast-tanda-duration")
                 .font(kit.ty.ui)
@@ -188,8 +399,7 @@ fn card(
         }))
         .children(playing.filter(|_| collapsed).map(|entry| {
             let label = lang.tr("On air", "En cours de diffusion", "En reproducción");
-            ui::copy(format!("{label} : {}", entry.title(lang)), kit)
-                .color(kit.c.text_accent)
+            ui::copy(format!("{label} : {}", entry.title(lang)), kit).color(kit.c.text_accent)
         }));
     let heading = if tanda && playing.is_none() {
         let moving = queue
@@ -199,9 +409,9 @@ fn card(
         heading
             .key("broadcast-drag-tanda")
             .help(lang.tr(
-                "Drag to move the tanda",
-                "Faire glisser pour déplacer la tanda",
-                "Arrastra para mover la tanda",
+                "Drag up or down to reorder, or to the right of another tanda to add it in parallel",
+                "Glisser vers le haut ou le bas pour déplacer la tanda, ou à droite d’une autre pour la mettre en parallèle",
+                "Arrastra hacia arriba o abajo para mover la tanda, o a la derecha de otra para ponerla en paralelo",
             ))
             .cursor(if moving {
                 Cursor::Grabbing
@@ -212,129 +422,264 @@ fn card(
     } else {
         heading
     };
-    let header = row()
+    let header = if branched { col() } else { row().center_y() }
         .w_full()
-        .center_y()
         .gap(6.0)
         .child(heading)
-        .children(neighbors.into_iter().zip([false, true]).map(|(anchor, down)| {
-            let (glyph, label, key) = match (cortina, down) {
-                (true, false) => (&MOVE_UP, lang.tr("Move cortina up", "Monter la cortina", "Subir la cortina"), "broadcast-cortina-up"),
-                (true, true) => (&MOVE_DOWN, lang.tr("Move cortina down", "Descendre la cortina", "Bajar la cortina"), "broadcast-cortina-down"),
-                (false, false) => (&MOVE_UP, lang.tr("Move tanda up", "Monter la tanda", "Subir la tanda"), "broadcast-tanda-up"),
-                (false, true) => (&MOVE_DOWN, lang.tr("Move tanda down", "Descendre la tanda", "Bajar la tanda"), "broadcast-tanda-down"),
-            };
-            let anchor = anchor.filter(|&anchor| can_move_tanda(queue, first, anchor, down));
-            IconButton::new(glyph)
-                .variant(IconButtonVariant::Ghost)
-                .label(label)
-                .help(label)
-                .disabled(anchor.is_none())
-                .on_press(move |app: &mut App| {
-                    let Some(anchor) = anchor else { return };
-                    let queue = &app.audio.broadcast;
-                    if !can_move_tanda(queue, first, anchor, down) {
-                        return;
-                    }
-                    let Some(group) = graph_groups(&queue.entries).find(|group| group[0].id == first) else {
-                        return;
+        .child(
+            row()
+                .center_y()
+                .gap(4.0)
+                .flex_wrap()
+                .children(
+                    neighbors
+                        .into_iter()
+                        .zip([false, true])
+                        .map(|(anchor, down)| {
+                            let (glyph, label, key) = match (cortina, down) {
+                                (true, false) => (
+                                    &MOVE_UP,
+                                    lang.tr(
+                                        "Move cortina up",
+                                        "Monter la cortina",
+                                        "Subir la cortina",
+                                    ),
+                                    "broadcast-cortina-up",
+                                ),
+                                (true, true) => (
+                                    &MOVE_DOWN,
+                                    lang.tr(
+                                        "Move cortina down",
+                                        "Descendre la cortina",
+                                        "Bajar la cortina",
+                                    ),
+                                    "broadcast-cortina-down",
+                                ),
+                                (false, false) => (
+                                    &MOVE_UP,
+                                    lang.tr("Move tanda up", "Monter la tanda", "Subir la tanda"),
+                                    "broadcast-tanda-up",
+                                ),
+                                (false, true) => (
+                                    &MOVE_DOWN,
+                                    lang.tr(
+                                        "Move tanda down",
+                                        "Descendre la tanda",
+                                        "Bajar la tanda",
+                                    ),
+                                    "broadcast-tanda-down",
+                                ),
+                            };
+                            let anchor =
+                                anchor.filter(|&anchor| can_move_tanda(queue, first, anchor, down));
+                            IconButton::new(glyph)
+                                .variant(IconButtonVariant::Ghost)
+                                .label(label)
+                                .help(label)
+                                .disabled(anchor.is_none())
+                                .on_press(move |app: &mut App| {
+                                    let Some(anchor) = anchor else { return };
+                                    let queue = &app.audio.broadcast;
+                                    if !can_move_tanda(queue, first, anchor, down) {
+                                        return;
+                                    }
+                                    let Some(group) = graph_groups(&queue.entries)
+                                        .find(|group| group[0].id == first)
+                                    else {
+                                        return;
+                                    };
+                                    let ids: HashSet<_> =
+                                        group.iter().map(|entry| entry.id).collect();
+                                    edit_queue(
+                                        app,
+                                        Edit::Move {
+                                            ids: &ids,
+                                            anchor,
+                                            after: down,
+                                            whole_tanda: true,
+                                        },
+                                    );
+                                })
+                                .build(kit)
+                                .key(key)
+                        }),
+                )
+                .children(tanda.then(|| {
+                    let label = lang.tr("Save tanda", "Enregistrer la tanda", "Guardar la tanda");
+                    IconButton::new(&SAVE_TANDA)
+                        .variant(IconButtonVariant::Ghost)
+                        .label(label)
+                        .help(label)
+                        .on_press(move |app: &mut App| {
+                            let lang = app.language();
+                            let draft = graph_tandas(&app.audio.broadcast.entries)
+                                .find(|group| group[0].id == first)
+                                .map(|group| draft(group, lang));
+                            if let Some(draft) = draft {
+                                tandas::open_broadcast(app, draft);
+                            }
+                        })
+                        .build(kit)
+                        .key("broadcast-save-tanda")
+                }))
+                .child({
+                    let (label, removal, key) = if cortina {
+                        (
+                            lang.tr("Remove cortina", "Retirer la cortina", "Quitar la cortina"),
+                            Removal::Track(first),
+                            "broadcast-remove-cortina",
+                        )
+                    } else {
+                        (
+                            lang.tr("Remove tanda", "Retirer la tanda", "Quitar la tanda"),
+                            Removal::Tanda(first),
+                            "broadcast-remove-tanda",
+                        )
                     };
-                    let ids: HashSet<_> = group.iter().map(|entry| entry.id).collect();
-                    edit_queue(app, Edit::Move { ids: &ids, anchor, after: down, whole_tanda: true });
+                    IconButton::new(&TRASH_ICON)
+                        .variant(IconButtonVariant::Ghost)
+                        .label(label)
+                        .help(label)
+                        .disabled(playing.is_some() || (branched && locked && active))
+                        .on_press(move |app: &mut App| {
+                            app.audio.broadcast.pending_removal = Some(removal);
+                        })
+                        .build(kit)
+                        .key(key)
                 })
-                .build(kit)
-                .key(key)
-        }))
-        .children(tanda.then(|| {
-            let label = lang.tr("Save tanda", "Enregistrer la tanda", "Guardar la tanda");
-            IconButton::new(&SAVE_TANDA)
-                .variant(IconButtonVariant::Ghost)
-                .label(label)
-                .help(label)
-                .on_press(move |app: &mut App| {
-                    let lang = app.language();
-                    let draft = graph_tandas(&app.audio.broadcast.entries)
-                        .find(|group| group[0].id == first)
-                        .map(|group| draft(group, lang));
-                    if let Some(draft) = draft {
-                        tandas::open_broadcast(app, draft);
-                    }
-                })
-                .build(kit)
-                .key("broadcast-save-tanda")
-        }))
-        .child({
-            let (label, removal, key) = if cortina {
-                (
-                    lang.tr("Remove cortina", "Retirer la cortina", "Quitar la cortina"),
-                    Removal::Track(first),
-                    "broadcast-remove-cortina",
-                )
-            } else {
-                (
-                    lang.tr("Remove tanda", "Retirer la tanda", "Quitar la tanda"),
-                    Removal::Tanda(first),
-                    "broadcast-remove-tanda",
-                )
-            };
-            IconButton::new(&TRASH_ICON)
-                .variant(IconButtonVariant::Ghost)
-                .label(label)
-                .help(label)
-                .disabled(playing.is_some())
-                .on_press(move |app: &mut App| {
-                    app.audio.broadcast.pending_removal = Some(removal);
-                })
-                .build(kit)
-                .key(key)
-        })
-        .children(tanda.then(|| {
-            let label = if collapsed {
-                lang.tr("Expand tanda", "Déplier la tanda", "Expandir la tanda")
-            } else {
-                lang.tr("Collapse tanda", "Replier la tanda", "Plegar la tanda")
-            };
-            IconButton::new(if collapsed {
-                kit.glyph.caret_right
-            } else {
-                kit.glyph.chevron_down
-            })
-            .variant(IconButtonVariant::Ghost)
-            .label(label)
-            .help(label)
-            .on_press(move |app: &mut App| {
-                let collapsed = &mut app.audio.broadcast.collapsed_tandas;
-                if !collapsed.remove(&first) {
-                    collapsed.insert(first);
+                .children(tanda.then(|| {
+                    let label = if collapsed {
+                        lang.tr("Expand tanda", "Déplier la tanda", "Expandir la tanda")
+                    } else {
+                        lang.tr("Collapse tanda", "Replier la tanda", "Plegar la tanda")
+                    };
+                    IconButton::new(if collapsed {
+                        kit.glyph.caret_right
+                    } else {
+                        kit.glyph.chevron_down
+                    })
+                    .variant(IconButtonVariant::Ghost)
+                    .label(label)
+                    .help(label)
+                    .on_press(move |app: &mut App| {
+                        let collapsed = &mut app.audio.broadcast.collapsed_tandas;
+                        if !collapsed.remove(&first) {
+                            collapsed.insert(first);
+                        }
+                    })
+                    .build(kit)
+                    .expanded(!collapsed)
+                    .key("broadcast-collapse-tanda")
+                })),
+        );
+    let path = app.kit.c.text_base;
+    let choice = branched.then(|| {
+        if active || locked {
+            let label = match (active, locked) {
+                (false, _) => lang.tr("Not played", "Non jouée", "No reproducida"),
+                (true, true) if playing.is_none() && entries.iter().all(|e| e.played) => {
+                    lang.tr("Played", "Jouée", "Reproducida")
                 }
+                (true, true) if playing.is_some() => {
+                    lang.tr("On air", "En diffusion", "En reproducción")
+                }
+                (true, true) => lang.tr("Selected", "Retenue", "Elegida"),
+                _ => lang.tr("Will play", "Sera diffusée", "Se reproducirá"),
+            };
+            let ink = if active {
+                readable_ink(Color::WHITE, path)
+            } else {
+                kit.c.text_base
+            };
+            row()
+                .key(if active {
+                    "broadcast-scheduled"
+                } else {
+                    "broadcast-skipped"
+                })
+                .w_full()
+                .min_h(34.0)
+                .center_y()
+                .justify_center()
+                .gap(7.0)
+                .radius(5.0)
+                .fill(if active { path } else { ink.alpha(0.08) })
+                .children(active.then(|| icon(&SCHEDULED, 20.0).color(ink).a11y_hidden()))
+                .child(
+                    text(label)
+                        .font(TextStyle::new(15.0, 720.0))
+                        .color(ink)
+                        .wrap(),
+                )
+        } else {
+            ui::action(lang.tr(
+                "Choose this tanda",
+                "Choisir cette tanda",
+                "Elegir esta tanda",
+            ))
+            .variant(ButtonVariant::Outline)
+            .on_press(move |app: &mut App| edit_queue(app, Edit::Choose(first)))
+            .build(kit)
+            .min_h(34.0)
+            .key("broadcast-choose")
+        }
+    });
+    let accepts_alternative = tanda && !locked && count < 3 && active;
+    let add = accepts_alternative.then(|| {
+        let hovered = queue.drag.as_ref().and_then(|d| d.alternative) == Some(first);
+        ui::action(&format!("+ {}", add_label(lang)))
+            .variant(if hovered {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Ghost
+            })
+            .on_press(move |app: &mut App| {
+                tandas::load(app);
+                app.audio.broadcast.alternative_picker = Some(first);
             })
             .build(kit)
-            .expanded(!collapsed)
-            .key("broadcast-collapse-tanda")
-        }));
+            .key("broadcast-add-alternative")
+            .data(AlternativeDrop(first))
+    });
     col()
         .key(if tanda {
-            if graph {
-                format!("broadcast-tanda-{first}")
-            } else {
-                format!("broadcast-list-tanda-{first}")
-            }
+            format!("broadcast-tanda-{first}")
         } else {
             format!("broadcast-card-{first}")
         })
         .hit()
         .drawn_rect_into(&rect)
         .data(CardDrop { first, last, rect })
-        .w_frac(if graph && !compact { 0.8 } else { 1.0 })
+        .w_frac(if branched {
+            1.0 / count as f32
+        } else if !compact {
+            0.8
+        } else {
+            1.0
+        })
+        .min_w(0.0)
+        .px(if branched { 3.0 } else { 0.0 })
+        .opacity(if locked && !active { 0.68 } else { 1.0 })
         .child(line(first, false))
         .child(
             col()
                 .w_full()
+                .grow(1.0)
                 .padding(6.0)
                 .gap(4.0)
                 .radius(8.0)
-                .border(if graph { 1.0 } else { 0.0 }, border)
+                .border(
+                    if branched && active { 4.0 } else { 1.0 },
+                    if branched && active {
+                        path
+                    } else if active {
+                        border
+                    } else {
+                        kit.c.text_muted
+                    },
+                )
                 .fill(background)
+                .children(choice)
                 .child(header)
                 .children(
                     entries
@@ -342,7 +687,8 @@ fn card(
                         .zip(keys)
                         .filter(|_| !collapsed)
                         .map(|(entry, key)| render_track(entry, key)),
-                ),
+                )
+                .children(add),
         )
         .child(line(last, true))
 }

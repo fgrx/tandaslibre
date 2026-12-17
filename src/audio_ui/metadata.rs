@@ -370,7 +370,7 @@ mod tests {
         ));
         let (catalog, _) = rt.state.catalog.as_ref().unwrap();
         let known = catalog.find_track(known_id).unwrap();
-        assert_eq!(known.title, "Tu melodía");
+        assert_eq!(known.title, "Tu Melodía");
         assert_eq!(known.primary_orchestra_id, 2);
         assert_eq!(known.orchestras, [2]);
         assert_eq!(known.singers, ["Jorge Ortiz"]);

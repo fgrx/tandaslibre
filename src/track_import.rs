@@ -726,8 +726,8 @@ fn model_choice(app: &mut App, enabled: bool) {
 fn existing_paths(db: &Connection) -> rusqlite::Result<HashMap<PathBuf, ExistingTrack>> {
     let mut statement = db.prepare(
         "SELECT path, CASE WHEN is_user_track THEN id END, is_cortina FROM
-         (SELECT file_path AS path, * FROM tracks WHERE file_path IS NOT NULL
-          UNION ALL SELECT restored_file_path, * FROM tracks WHERE restored_file_path IS NOT NULL)
+         (SELECT file_path AS path, * FROM all_tracks WHERE file_path IS NOT NULL
+          UNION ALL SELECT restored_file_path, * FROM all_tracks WHERE restored_file_path IS NOT NULL)
          ORDER BY is_user_track DESC, is_local DESC, id",
     )?;
     let mut paths = HashMap::new();
@@ -3797,7 +3797,7 @@ mod tests {
             "D’Arienzo CON Fiorentíno - Vals.mp3",
             "Biagi_Milonga_Fiorentíno_(INSTRUMENTAL).flac",
             "Piste sans indications.mp3",
-            "Tanturi - Dos que se aman (1948-06-25).mp3",
+            "Biagi - Adoración (1951-10-04).mp3",
         ]
         .map(|name| temp.path().join(name));
         for path in &paths {
@@ -3841,13 +3841,13 @@ mod tests {
             "Juan D'ARIENZO/Vals",
             "Rodolfo BIAGI/Milonga",
             "Orchestre _ invité/Tango",
-            "Ricardo TANTURI/Vals",
+            "Rodolfo BIAGI/Vals",
         ];
         let names = [
             "D’Arienzo CON Fiorentíno - Vals.mp3",
             "Biagi_Milonga_Fiorentíno_(INSTRUMENTAL).flac",
             "Titre corrigé - prise 2 - Orchestre - invité - Tango - Inconnu - Inconnu.mp3",
-            "Tanturi - Dos que se aman (1948-06-25).mp3",
+            "Biagi - Adoración (1951-10-04).mp3",
         ];
         let tracks = std::array::from_fn::<_, 4, _>(|index| {
             let copied = library.join(folders[index]).join(names[index]);
@@ -3870,18 +3870,18 @@ mod tests {
         assert_eq!(tracks[2].track_type, "Tango");
         assert!(tracks[2].singers.is_empty());
         assert!(!tracks[2].is_instrumental());
-        assert_eq!(tracks[3].primary, "Ricardo TANTURI");
+        assert_eq!(tracks[3].primary, "Rodolfo BIAGI");
         assert_eq!(tracks[3].track_type, "Vals");
-        assert_eq!(tracks[3].date, "1948-06-25");
+        assert_eq!(tracks[3].date, "1951-10-04");
         assert_eq!(tracks[3].singers.len(), 2);
         assert!(tracks[3]
             .singers
             .iter()
-            .any(|singer| singer == "Osvaldo Ribo"));
+            .any(|singer| singer == "Carlos Heredia"));
         assert!(tracks[3]
             .singers
             .iter()
-            .any(|singer| singer == "Roberto Videla"));
+            .any(|singer| singer == "Hugo Duval"));
     }
 
     #[test]
@@ -4084,10 +4084,10 @@ mod tests {
     fn catalog_recording_wins_over_competing_metadata_and_model_results() {
         let temp = tempfile::tempdir().unwrap();
         let database = temp.path().join("catalog.sqlite");
-        fs::write(&database, catalog::SHIPPED_DATABASE).unwrap();
+        catalog::seed_user_tracks(&database, &[]).unwrap();
         let (_, settings) = catalog::open(&database).unwrap();
         settings.db.execute_batch(
-            "UPDATE tracks SET file_path = 'Reference test.mp3', date = '1940',
+            "UPDATE builtin_tracks SET file_path = 'Reference test.mp3', date = '1940',
                  instrumental_override = 1, musical_type_id = (SELECT id FROM musical_types WHERE name = 'Milonga')
              WHERE id = 1;",
         ).unwrap();
@@ -4131,7 +4131,7 @@ mod tests {
                 settings
                     .db
                     .query_row(
-                        "SELECT primary_orchestra_id FROM tracks WHERE id = 1",
+                        "SELECT primary_orchestra_id FROM builtin_tracks WHERE id = 1",
                         [],
                         |row| row.get::<_, i64>(0)
                     )
@@ -4170,7 +4170,7 @@ mod tests {
         assert!(!requests[1].1.detect_voice);
         assert_eq!(
             review.rows[0].as_ref().unwrap().catalog_dates,
-            ["1941-03-04", "1952"]
+            ["1941-03-04", "1952-09-11"]
         );
         review.apply_analysis(
             0,
@@ -4183,7 +4183,7 @@ mod tests {
         let mano_brava = review.rows[0].as_ref().unwrap();
         let tinta_verde = review.rows[1].as_ref().unwrap();
         assert_eq!(mano_brava.title.text, "Mano Brava");
-        assert_eq!(mano_brava.date.text, "1952");
+        assert_eq!(mano_brava.date.text, "1952-09-11");
         assert_eq!(tinta_verde.title.text, "Tinta Verde");
         assert!(tinta_verde.date.text.is_empty());
         assert_eq!(tinta_verde.catalog_dates, ["1938-03-07", "1970-11-23"]);

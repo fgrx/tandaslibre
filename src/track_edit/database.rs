@@ -303,12 +303,12 @@ mod tests {
     fn selects_a_builtin_recording_and_waits_for_save() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("database-tab.sqlite");
-        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[3682]).unwrap();
         let (_, settings) = catalog::open(&path).unwrap();
         settings
             .db
             .execute_batch(
-                "UPDATE tracks SET is_user_track = 1, is_local = 1,
+                "UPDATE tracks SET is_local = 1,
                      title = '04 - Juan D-Arienzo con Alberto Echague - Paciéncia_Instrumental_1951-09-14 (remaster (HQ))',
                      date = '1950', bpm = 120, rating = 4, comments = 'Keep this comment'
                  WHERE id = 3682;",
@@ -357,7 +357,7 @@ mod tests {
         runtime.frame(0.3);
         assert!(runtime.find("track-database-recording-3682").is_none());
         assert!(runtime.find("track-database-apply").is_none());
-        click(&mut runtime, "track-database-recording-3555");
+        click(&mut runtime, "track-database-recording--2015203");
         let (x, y) = runtime.find("music-track-database-scroll").unwrap();
         runtime.wheel(x, y, -1000.0);
         runtime.frame(0.3);

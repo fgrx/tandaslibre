@@ -118,7 +118,7 @@ pub(crate) fn export_broadcast(
 ) -> Result<(String, String), Box<dyn Error>> {
     let name = lang.tr("Broadcast", "Diffusion", "Difusión");
     let mut contents = format!("#EXTM3U\n#PLAYLIST:{name}\n");
-    for entry in entries {
+    for entry in entries.iter().filter(|entry| entry.active) {
         let file = entry.path.as_deref().and_then(Path::to_str);
         append_m3u_track(&mut contents, file, entry.title(lang), lang)?;
     }
@@ -384,7 +384,7 @@ fn add_track(db: &Connection, playlist: i64, track: i64) -> rusqlite::Result<usi
          ), 0) + 1
          FROM playlists p CROSS JOIN tracks t
          WHERE p.id = ?1 AND p.is_system = 0 AND t.id = ?2
-             AND t.is_user_track = 1 AND t.is_local = 1
+             AND t.is_local = 1
              AND NOT EXISTS (
                  SELECT 1 FROM playlist_tracks WHERE playlist_id = p.id AND track_id = t.id
              )",
@@ -506,7 +506,7 @@ fn classify_cortina_playlist(db: &Connection, playlist: i64) -> rusqlite::Result
         "UPDATE playlists SET is_cortina = 1 WHERE id = ?1
          AND EXISTS (SELECT 1 FROM playlist_tracks WHERE playlist_id = ?1)
          AND NOT EXISTS (
-             SELECT 1 FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id
+             SELECT 1 FROM playlist_tracks pt JOIN all_tracks t ON t.id = pt.track_id
              WHERE pt.playlist_id = ?1 AND t.is_cortina = 0
          )",
         [playlist],
@@ -522,8 +522,8 @@ pub(crate) struct MusicFile {
 pub(crate) fn music_files(db: &Connection) -> rusqlite::Result<HashMap<String, MusicFile>> {
     let mut tracks = HashMap::new();
     let mut select = db.prepare(
-        "SELECT id, file_path, is_local FROM tracks WHERE is_user_track AND file_path IS NOT NULL
-         UNION ALL SELECT id, restored_file_path, is_local FROM tracks WHERE is_user_track AND restored_file_path IS NOT NULL
+        "SELECT id, file_path, is_local FROM tracks WHERE file_path IS NOT NULL
+         UNION ALL SELECT id, restored_file_path, is_local FROM tracks WHERE restored_file_path IS NOT NULL
          ORDER BY is_local DESC, id",
     )?;
     for row in select.query_map([], |row| {
@@ -565,13 +565,13 @@ pub(crate) fn save_broadcast_track(
     }
     let id = db.query_row(
         "INSERT INTO tracks (title, date, musical_type_id, rating, primary_orchestra_id,
-                             bpm, file_path, is_local, is_user_track, artist, is_cortina,
+                             bpm, file_path, is_local, artist, is_cortina,
                                 genre, comments, display_color, playback_start_ms, playback_end_ms,
                                 instrumental_override)
          SELECT title, date, musical_type_id, rating, primary_orchestra_id,
-                   bpm, ?2, 1, 1, artist, is_cortina, genre, comments, display_color,
+                   bpm, ?2, 1, artist, is_cortina, genre, comments, display_color,
                     playback_start_ms, playback_end_ms, instrumental_override
-          FROM tracks WHERE id = ?1
+          FROM all_tracks WHERE id = ?1
          RETURNING id",
         params![entry.track, file],
         |row| row.get::<_, i64>(0),
@@ -885,7 +885,7 @@ impl Settings {
         let mut files = HashSet::new();
         {
             let mut find = tx.prepare(
-                "SELECT file_path FROM tracks WHERE id = ?1 AND is_user_track = 1 AND is_local = 1",
+                "SELECT file_path FROM tracks WHERE id = ?1 AND is_local = 1",
             )?;
             for (id, expected_path) in selected {
                 let path: String = find.query_row([id], |row| row.get(0))?;
@@ -919,7 +919,7 @@ impl Settings {
         }
         if !files.is_empty() {
             let mut query = tx.prepare(
-                "SELECT id, file_path FROM tracks WHERE is_user_track = 1 AND file_path IS NOT NULL",
+                "SELECT id, file_path FROM tracks WHERE file_path IS NOT NULL",
             )?;
             for other in query.query_map([], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
@@ -1101,7 +1101,7 @@ impl Settings {
         {
             let mut query = tx.prepare(
                 "SELECT t.file_path, t.title FROM playlist_tracks pt
-                 JOIN tracks t ON t.id = pt.track_id
+                 JOIN all_tracks t ON t.id = pt.track_id
                  WHERE pt.playlist_id = ?1 ORDER BY pt.position",
             )?;
             let mut rows = query.query([playlist])?;
@@ -1145,10 +1145,10 @@ impl Settings {
         {
             let mut link = tx.prepare(
                 "INSERT INTO playlist_tracks
-                     (playlist_id, track_id, position, is_cortina, broadcast_tanda_start,
+                     (playlist_id, track_id, position, is_cortina, broadcast_tanda_start, broadcast_slot, broadcast_active,
                       broadcast_speed, has_broadcast_speed_override,
                       broadcast_eq_bass, broadcast_eq_mid, broadcast_eq_treble)
-                 SELECT ?1, ?2, ?3, is_cortina, broadcast_tanda_start,
+                 SELECT ?1, ?2, ?3, is_cortina, broadcast_tanda_start, broadcast_slot, broadcast_active,
                          broadcast_speed, has_broadcast_speed_override,
                          broadcast_eq_bass, broadcast_eq_mid, broadcast_eq_treble
                  FROM playlist_tracks WHERE rowid = ?4",
@@ -1211,7 +1211,7 @@ mod tests {
     fn importing_into_cortinas_sets_existing_and_new_tracks_to_other() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("music.sqlite");
-        fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&database, &[1, 2]).unwrap();
         let (_, mut settings) = catalog::open(&database).unwrap();
         let tango = directory.path().join("tango.mp3");
         let cortina = directory.path().join("cortina.mp3");
@@ -1221,7 +1221,7 @@ mod tests {
         settings
             .db
             .execute(
-                "UPDATE tracks SET is_user_track = 1, is_local = 1,
+                "UPDATE tracks SET is_local = 1,
                      is_cortina = (id = 2), file_path = CASE id WHEN 1 THEN ?1 ELSE ?2 END
                  WHERE id IN (1, 2)",
                 [tango.to_str(), cortina.to_str()],
@@ -1287,14 +1287,14 @@ mod tests {
     fn track_deletion_preserves_shared_files_and_restores_files_when_the_commit_fails() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("music.sqlite");
-        fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
+        crate::catalog::seed_user_tracks(&database, &[1, 2]).unwrap();
         let file = directory.path().join("recording.flac");
         let second = directory.path().join("second.flac");
         fs::write(&file, b"recording").unwrap();
         fs::write(&second, b"second").unwrap();
         let db = catalog::connect(&database).unwrap();
         db.execute(
-            "UPDATE tracks SET is_local = 1, is_user_track = 1, file_path = ?1 WHERE id IN (1, 2)",
+            "UPDATE tracks SET is_local = 1, file_path = ?1 WHERE id IN (1, 2)",
             [file.to_str().unwrap()],
         )
         .unwrap();

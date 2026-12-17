@@ -358,7 +358,7 @@ mod tests {
         let database = work.path().join("library.sqlite");
         let original = work.path().join("original.wav");
         let restored = work.path().join("restored.wav");
-        fs::write(&database, catalog::SHIPPED_DATABASE).unwrap();
+        crate::catalog::seed_user_tracks(&database, &[1]).unwrap();
         fs::write(&original, b"original").unwrap();
         fs::write(&restored, b"restored").unwrap();
         let mut app = App::new(catalog::open(&database));
@@ -368,7 +368,7 @@ mod tests {
         settings
             .db
             .execute(
-                "UPDATE tracks SET is_local = 1, is_user_track = 1, file_path = ?1,
+                "UPDATE tracks SET is_local = 1, file_path = ?1,
                     restored_file_path = ?2, prefer_restored = 1, eq_bass = 4,
                     eq_mid = 1, eq_treble = -5, playback_gain_db = 3 WHERE id = 1",
                 [original.to_str(), restored.to_str()],

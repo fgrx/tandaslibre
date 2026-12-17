@@ -165,7 +165,7 @@ pub(crate) fn check(database: &Path) -> rusqlite::Result<Vec<Issue>> {
     let mut statement = db.prepare(&format!(
         "SELECT r.path, coalesce(t.title, ''), coalesce(t.artist, ''),
                 coalesce(o.name, ''), f.size, f.hash
-         FROM ({REFERENCES}) r JOIN tracks t ON t.id = r.track
+         FROM ({REFERENCES}) r JOIN all_tracks t ON t.id = r.track
          LEFT JOIN orchestras o ON o.id = t.primary_orchestra_id
          LEFT JOIN audio_fingerprints f ON f.path = r.path"
     ))?;
@@ -571,6 +571,7 @@ mod tests {
         db.execute_batch(
             "CREATE TABLE tracks (id INTEGER PRIMARY KEY, title TEXT, file_path TEXT,
                                   artist TEXT, primary_orchestra_id INTEGER);
+             CREATE VIEW all_tracks AS SELECT * FROM tracks;
              CREATE TABLE orchestras (id INTEGER PRIMARY KEY, name TEXT);
              CREATE TABLE playlists (id INTEGER PRIMARY KEY, name TEXT, is_system INTEGER);
              CREATE TABLE playlist_tracks (playlist_id INTEGER, track_id INTEGER, broadcast_path TEXT);
