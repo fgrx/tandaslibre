@@ -13,8 +13,10 @@ La version locale `0.1.0` ne correspond pas à une publication GitHub existante.
 - [x] Vérifier la cible Windows x64 MSVC depuis macOS avec `cargo xwin check --locked --target x86_64-pc-windows-msvc`.
 - [x] Ajouter le workflow manuel de vérification des plateformes.
 - [x] Connecter GitHub CLI et vérifier les droits d'écriture (`fgrx`, ADMIN).
-- [ ] Générer la paire de signature, sauvegarder la clé privée et versionner la clé publique.
-- [ ] Exécuter le workflow sur GitHub, confirmer Windows MSVC et Ubuntu x64.
+- [x] Générer la paire de signature et versionner la clé publique `DC95D1F87D0F0E72`.
+- [ ] Conserver une copie de secours de la clé privée chiffrée hors du Mac.
+- [x] Confirmer Windows MSVC et Ubuntu x64 sur [GitHub Actions](https://github.com/fgrx/tandaslibre/actions/runs/50120218774).
+- [ ] Confirmer les deux cibles macOS sur GitHub Actions.
 
 ### Initialisation sur le Mac de publication
 
