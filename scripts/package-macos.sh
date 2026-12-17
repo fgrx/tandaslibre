@@ -17,6 +17,7 @@ trap 'rm -r "$work"' EXIT
 app="$work/image/Tandas Libre.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/TangoDB"
+cp LICENSE "$app/Contents/Resources/LICENSE.txt"
 cp src/restoration/beats/LICENSE "$app/Contents/Resources/BEATs-LICENSE.txt"
 cp discography/classics/LICENSE-Tango-Discographies.txt "$app/Contents/Resources/"
 

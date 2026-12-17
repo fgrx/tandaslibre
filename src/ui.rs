@@ -26,8 +26,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod about;
 mod review;
 mod search_select;
+mod support;
 #[cfg(target_os = "macos")]
 pub(crate) mod updates;
 pub(crate) use search_select::{search_name_select, search_select, search_select_with_state};
@@ -345,6 +347,10 @@ pub struct App {
     results_revision: u64,
     discovery_files: Option<HashMap<i64, DiscoveryFiles>>,
     credits: Option<Credits>,
+    support: support::State,
+    about_open: bool,
+    #[cfg(target_os = "macos")]
+    menu_handle: Option<rune::AppHandle<App>>,
     pub(crate) error: Option<(&'static str, String)>,
     scope: Option<Option<i64>>,
     #[cfg(target_os = "macos")]
@@ -616,6 +622,10 @@ impl App {
             results_revision: 0,
             discovery_files: None,
             credits: None,
+            support: Default::default(),
+            about_open: false,
+            #[cfg(target_os = "macos")]
+            menu_handle: None,
             error: None,
             scope: None,
             #[cfg(target_os = "macos")]
@@ -696,6 +706,8 @@ impl App {
 
     pub(crate) fn language_changed(&mut self) {
         self.language().apply_to_toolkit();
+        #[cfg(target_os = "macos")]
+        self.update_app_menu();
         if let Ok((_,settings)) = &self.catalog {self.audio.broadcast.refresh(settings);}
         self.results_revision += 1;
         self.music.revision += 1;
@@ -1360,6 +1372,9 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 page = page.child(player);
             }
             app.audio.dialog(app, settings, window_size, &mut layers);
+            if app.support.open {
+                support::dialog(app, &mut layers);
+            }
             if let Some(page) = app.credits {
                 credits(page, &app.dialog_kit(), lang, &mut layers);
             }
@@ -1376,6 +1391,9 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             .child(copy(error, kit))
             .child(row().child(export_log_button(lang, kit))),
     };
+    if app.about_open {
+        about::dialog(app, &mut layers);
+    }
     if let Some((heading, message)) = &app.error {
         Dialog::new("app-error", *heading)
             .open(true)
@@ -1571,9 +1589,15 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
         .children(app.logo.iter().map(|logo| {
             el().size(36.0, 36.0)
                 .pixels_fit(logo.pixels(), SurfaceFit::Fill)
-                .a11y_hidden()
+                .key("about")
+                .role("button")
+                .label(about::title(lang))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .on_press(about::open)
         }))
         .child(tabs)
+        .child(support::button(lang, kit, background))
         .child(
             IconButton::new(&SETTINGS_ICON)
                 .control_size(ControlSize::Large)

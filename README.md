@@ -1,5 +1,21 @@
 # Tandas Libre
 
+[![Licence : GNU GPL v3 ou ultérieure](https://img.shields.io/badge/licence-GPL--3.0--or--later-blue)](LICENSE)
+
+[♡ Soutenir Tandas Libre sur Ko-fi](https://ko-fi.com/fabiengrignoux)
+
+Si Tandas Libre vous accompagne en milonga, votre soutien m’aide à enrichir le catalogue et à améliorer les outils de musicalisation. Le montant est libre, ponctuel ou mensuel. Tandas Libre restera gratuit pour tous. Merci ! — Fabien
+
+La fenêtre de soutien s’ouvre au premier lancement de chaque mois. Cochez **Ne plus afficher au démarrage** pour désactiver ce rappel. Les cœurs près des paramètres permettent de rouvrir la fenêtre et de réactiver le rappel en décochant la case. Cliquez sur **Soutenir sur Ko-fi** pour choisir votre montant dans le navigateur.
+
+## Licence
+
+© 2026 Fabien Grignoux. Le code de Tandas Libre est distribué sous la [GNU GPL version 3](LICENSE) ou, à votre choix, toute version ultérieure, sans aucune garantie. Les composants tiers, les photographies et les données du catalogue conservent leurs licences respectives.
+
+Cliquez sur le logo de l’application ou, sur macOS, choisissez **Tandas Libre → À propos de Tandas Libre** pour consulter la version, la licence et le lien vers le code source.
+
+## Utilisation
+
 Catalogue de tango en Rust (Rune, `rune-kit` et SQLite). Ouvrir `dist/Tandas Libre.app` sur le Mac de développement, ou copier cette application dans le dossier Applications. La base et les vignettes sont intégrées au binaire. Le bouton **Photo credits**, en bas de la grille des orchestres, donne accès aux crédits et aux licences.
 
 Le catalogue se trouve dans l’onglet **Découverte** (**Discover** en anglais). L’application s’ouvre sur **Tangos**. L’ordre par défaut est **Tangos**, **Cortinas**, **Tandas**, **Diffusion**, **Découverte**. Faire glisser les onglets pour changer leur ordre ; Tandas Libre le mémorise. L’interface démarre en anglais par défaut. Dans **Settings → Language**, choisir **Français**, **English** ou **Español**.
@@ -54,6 +70,8 @@ L’app vérifie les mises à jour au lancement, puis toutes les 24 heures si el
 
 1. Augmentez la version dans `Cargo.toml`, mettez à jour `Cargo.lock` (`cargo check`) et lancez `sh scripts/package-macos.sh`. Le script génère `dist/Tandas Libre.app` et `dist/Tandas-Libre-<version>-macos-<architecture>.dmg` pour l’architecture compilée. Pour publier les deux architectures, construisez aussi le fichier sur l’autre architecture.
 2. Créez un brouillon de release sur `fgrx/tandaslibre`, avec le tag `v<version>` sur le commit correspondant. Ajoutez les `.dmg` produits en conservant leurs noms, puis publiez comme **dernière version stable**. Les mises à jour sont proposées seulement si cette release contient le `.dmg` de l’architecture utilisée par l’app. Incluez donc les deux fichiers si vous distribuez sur les deux architectures.
+
+À la fin des notes de version, ajoutez : `Si Tandas Libre vous accompagne en milonga, vous pouvez [soutenir son développement sur Ko-fi](https://ko-fi.com/fabiengrignoux).`
 
 ## Compilation
 

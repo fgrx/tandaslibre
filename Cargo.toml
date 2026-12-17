@@ -2,6 +2,9 @@
 name = "tangodb"
 version = "0.1.0"
 edition = "2021"
+authors = ["Fabien Grignoux"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/fgrx/tandaslibre"
 
 [dependencies]
 anyhow = "1"

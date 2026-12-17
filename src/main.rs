@@ -53,13 +53,16 @@ fn main() {
         Ok(_) => diagnostics::info("catalog", "Catalog opened"),
         Err(error) => diagnostics::failure("catalog", "Catalog open failed", error.as_ref()),
     }
-    let app = ui::App::new(catalog);
+    let app = ui::App::new(catalog).with_support_reminder();
     #[cfg(target_os = "macos")]
-    let app = app.with_macos_updates();
+    let mut app = app.with_macos_updates();
     if rune::set_app_icon(APP_LOGO).is_err() {
         diagnostics::error("app", "Could not load the app icon");
     }
-    rune::App::new(ui::spec())
+    let runtime = rune::App::new(ui::spec());
+    #[cfg(target_os = "macos")]
+    let runtime = app.install_app_menu(runtime);
+    runtime
         .color_scheme(app.color_scheme())
         .chrome(rune::Chrome {
             full_size_content: false,
