@@ -6993,7 +6993,7 @@ mod tests {
                 track.title.as_str()
             })
             .collect();
-        assert_eq!(titles, ["cafe", "vals", "cafe"]);
+        assert_eq!(titles, ["Café & tango", "Vals", "Café & tango"]);
         assert_eq!(playlists[1].tracks.len(), 1);
         assert!(matches!(
             &rt.state.music.import_dialog,

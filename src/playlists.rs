@@ -613,7 +613,7 @@ fn file_key(path: &str) -> String {
 #[derive(Default)]
 pub(crate) struct ImportAudio {
     tags: audio::TrackTags,
-    bpm: Option<FileBpm>,
+    bpm: FileBpm,
 }
 
 pub(crate) fn analyze_import_audio(
@@ -636,6 +636,7 @@ pub(crate) fn analyze_import_audio(
             let bpm = FileBpm::detect(
                 path,
                 entry.mixxx.as_ref().and_then(|meta| meta.bpm).or(tags.bpm),
+                true,
             );
             ImportAudio { tags, bpm }
         });
@@ -683,23 +684,19 @@ fn insert_imported_track(
 ) -> rusqlite::Result<i64> {
     let file = &entry.file;
     let path = Path::new(file);
-    let (stem, mut classification, _) =
+    let identified =
         credits.identify(path, directory, &[&entry.tags, &audio.tags], cortinas_only);
+    let mut classification = identified.classification;
     classification.is_cortina =
         cortinas_only || entry.mixxx.as_ref().is_some_and(|meta| meta.is_cortina);
     if classification.is_cortina {
         classification.orchestra = None;
     }
-    let title = if entry.mixxx.is_some() {
-        entry.tags.title.as_deref().unwrap_or(stem)
-    } else {
-        stem
-    };
     let bpm = entry.mixxx.as_ref().and_then(|meta| meta.bpm).or_else(|| {
         let style = credits.tempo_style(&classification);
-        audio.bpm.as_ref().map(|bpm| bpm.value(style))
+        audio.bpm.value(style)
     });
-    let id = writer.insert(db, file, title, classification, bpm)?;
+    let id = writer.insert(db, file, &identified.title, classification, bpm)?;
     let Some(meta) = &entry.mixxx else {
         return Ok(id);
     };

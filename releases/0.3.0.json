@@ -1,0 +1,20 @@
+{
+  "fr": [
+    "Amélioration de la reconnaissance des morceaux à l’import et de la détection du tempo selon le type de danse.",
+    "Rangement de la bibliothèque avec vérification des doublons et sauvegarde ZIP.",
+    "Défilement plus fluide des longues playlists en diffusion.",
+    "Recherche unifiée des mises à jour de l’application et du catalogue."
+  ],
+  "en": [
+    "Improved track identification during import and tempo detection based on dance style.",
+    "Library organization with duplicate checking and ZIP backup.",
+    "Smoother scrolling through long playlists during playback.",
+    "Unified update checks for the app and catalogue."
+  ],
+  "es": [
+    "Mejor identificación de temas al importar y detección del tempo según el tipo de baile.",
+    "Organización de la biblioteca con detección de duplicados y copia de seguridad en ZIP.",
+    "Desplazamiento más fluido por listas largas durante la difusión.",
+    "Búsqueda conjunta de actualizaciones de la aplicación y del catálogo."
+  ]
+}

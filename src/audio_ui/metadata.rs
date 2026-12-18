@@ -96,9 +96,9 @@ impl Scan {
             .child(text(lang.tr("Track information", "Informations des morceaux", "Información de los temas"))
                 .font(kit.ty.body_medium).color(kit.c.text_base))
             .child(copy(lang.tr(
-                "Look for titles, orchestras, singers and recording dates, and identify instrumentals using file names, audio tags and the built-in catalog.",
-                "Retrouvez les titres, les orchestres, les chanteurs et les dates d’enregistrement, et identifiez les instrumentaux à partir des noms de fichiers, des tags audio et du catalogue intégré.",
-                "Busca títulos, orquestas, cantantes y fechas de grabación, e identifica temas instrumentales a partir de los nombres de archivo, las etiquetas de audio y el catálogo integrado.",
+                "Look for titles, orchestras, singers, track types and recording dates, and identify instrumentals using file names, audio tags and the built-in catalog.",
+                "Retrouvez les titres, les orchestres, les chanteurs, les types de danse et les dates d’enregistrement, et identifiez les instrumentaux à partir des noms de fichiers, des tags audio et du catalogue intégré.",
+                "Busca títulos, orquestas, cantantes, tipos de baile y fechas de grabación, e identifica temas instrumentales a partir de los nombres de archivo, las etiquetas de audio y el catálogo integrado.",
             ), kit).wrap())
             .child(row().child(
                 action(lang.tr("Guess track information", "Deviner les informations des morceaux", "Deducir la información de los temas"))
@@ -160,9 +160,9 @@ pub(super) fn confirmation(app: &App, kit: &Kit, lang: Language, layers: &mut Ve
     .on_close(cancel)
     .child(col().padding(16.0).gap(12.0)
         .child(copy(lang.tr(
-            "This will modify the database. Detected titles, credits and dates may replace existing values, including manual edits. Saved voice choices are kept. Tracks identified as instrumental lose their singer credits.",
-            "Cette opération modifiera la base de données. Les titres, crédits et dates détectés pourront écraser les valeurs existantes, y compris les corrections manuelles. Les choix de voix enregistrés sont conservés. Les crédits de chant des morceaux identifiés comme instrumentaux seront retirés.",
-            "Esta operación modificará la base de datos. Los títulos, créditos y fechas detectados pueden sustituir los valores existentes, incluidas las correcciones manuales. Se conservan las opciones de voz guardadas. Se quitarán los créditos de cantantes de los temas identificados como instrumentales.",
+            "This will modify the database. Detected titles, credits, track types and dates may replace existing values, including manual edits. Saved voice choices are kept. Tracks identified as instrumental lose their singer credits.",
+            "Cette opération modifiera la base de données. Les titres, crédits, types de danse et dates détectés pourront écraser les valeurs existantes, y compris les corrections manuelles. Les choix de voix enregistrés sont conservés. Les crédits de chant des morceaux identifiés comme instrumentaux seront retirés.",
+            "Esta operación modificará la base de datos. Los títulos, créditos, tipos de baile y fechas detectados pueden sustituir los valores existentes, incluidas las correcciones manuales. Se conservan las opciones de voz guardadas. Se quitarán los créditos de cantantes de los temas identificados como instrumentales.",
         ), kit).wrap())
         .child(copy(lang.tr(
             "Before continuing, we recommend using “Back up database only” in Management. Only imported tracks with linked audio are affected, excluding cortinas. Audio files will stay unchanged.",

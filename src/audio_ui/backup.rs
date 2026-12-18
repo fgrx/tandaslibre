@@ -124,21 +124,18 @@ impl Backup {
                         .on_press_tx(|app, tx| choose_destination(app, tx, Scope::Database))
                         .build(kit)
                         .key("backup-database"),
+                    )
+                    .child(
+                        action(lang.tr(
+                            "Restore database",
+                            "Restaurer la base de données",
+                            "Restaurar la base de datos",
+                        ))
+                        .disabled(busy || !app.audio.can_reset(app))
+                        .on_press_tx(choose_restore_file)
+                        .build(kit)
+                        .key("restore-database"),
                     ),
-            )
-            .child(
-                row().child(
-                    action(lang.tr(
-                        "Restore database",
-                        "Restaurer la base de données",
-                        "Restaurar la base de datos",
-                    ))
-                    .variant(ButtonVariant::Outline)
-                    .disabled(busy || !app.audio.can_reset(app))
-                    .on_press_tx(choose_restore_file)
-                    .build(kit)
-                    .key("restore-database"),
-                ),
             );
         match &self.status {
             Some(Status::Running(_)) => {

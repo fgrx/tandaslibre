@@ -236,31 +236,40 @@ fn can_move_tanda(queue: &Broadcast, source: i64, anchor: i64, after: bool) -> b
 
 pub(super) fn view(
     app: &App,
-    keys: &[TitleKey],
+    keys: Vec<TitleKey>,
     compact: bool,
-    render_track: impl Fn(&Entry, &TitleKey) -> El,
+    render_track: impl Fn(&App, &Entry, &TitleKey) -> El + 'static,
 ) -> El {
     let queue = &app.audio.broadcast;
     let groups: Vec<_> = graph_groups(&queue.entries).collect();
+    // Keep parallel alternatives together: their tallest card sets the row height.
+    let mut offset = 0;
     let slots: Vec<_> = groups
         .chunk_by(|a, b| a[0].slot.is_some() && a[0].slot == b[0].slot)
+        .map(|slot| {
+            let start = offset;
+            offset += slot.iter().map(|group| group.len()).sum::<usize>();
+            start..offset
+        })
         .collect();
-    let mut offset = 0;
-    let parallel_drag = queue.drag.as_ref().filter(|drag| {
-        drag.whole_tanda
-            && !queue
-                .entries
-                .iter()
-                .any(|e| drag.ids.contains(&e.id) && e.played)
-    });
-    let mut graph = col().key("broadcast-graph").w_full().items_center();
-    for (index, slot) in slots.iter().enumerate() {
+    let heads: Vec<_> = slots
+        .iter()
+        .map(|range| queue.entries[range.start].id)
+        .collect();
+    let build = move |app: &App, index: usize| {
+        let queue = &app.audio.broadcast;
+        let entries = &queue.entries;
+        let range = slots[index].clone();
+        let mut offset = range.start;
+        let groups: Vec<_> = graph_groups(&entries[range]).collect();
+        let slot = groups.as_slice();
+        let parallel_drag = queue.drag.as_ref().filter(|drag| {
+            drag.whole_tanda && !entries.iter().any(|e| drag.ids.contains(&e.id) && e.played)
+        });
+        let mut graph = col().w_full().items_center();
         let neighbors = [
-            index.checked_sub(1).map(|i| slots[i][0][0].id),
-            slots
-                .get(index + 1)
-                .and_then(|s| s.last()?.last())
-                .map(|e| e.id),
+            index.checked_sub(1).map(|i| entries[slots[i].start].id),
+            slots.get(index + 1).map(|next| entries[next.end - 1].id),
         ];
         if index != 0 {
             graph = graph.child(
@@ -276,7 +285,7 @@ pub(super) fn view(
             .iter()
             .flat_map(|group| group.iter())
             .any(|e| e.played || Some(e.id) == queue.current());
-        for group in *slot {
+        for group in slot {
             let group_keys = &keys[offset..offset + group.len()];
             offset += group.len();
             cards.push(card(
@@ -287,7 +296,7 @@ pub(super) fn view(
                 compact,
                 slot,
                 locked,
-                &render_track,
+                &|entry, key| render_track(app, entry, key),
             ));
         }
         let content = if cards.len() == 1 {
@@ -328,8 +337,7 @@ pub(super) fn view(
                 .child(rail())
         };
         if locked || slot.len() >= 3 {
-            graph = graph.child(content);
-            continue;
+            return graph.child(content);
         }
         // Include the margin outside a centered card. The overlay never
         // changes card positions while the pointer is moving.
@@ -342,7 +350,7 @@ pub(super) fn view(
                     .iter()
                     .any(|e| e.id == drag.source && e.cortina == slot[0][0].cortina)
         });
-        graph = graph.child(
+        graph.child(
             col()
                 .key(format!("broadcast-slot-{}", slot[0][0].id))
                 .w_full()
@@ -391,9 +399,24 @@ pub(super) fn view(
                                 })),
                         )
                 })),
-        );
+        )
+    };
+    let graph = col().key("broadcast-graph").w_full();
+    // Short lists don't benefit from windowing or animated height estimates.
+    if heads.len() <= 10 {
+        return graph.children(heads.iter().enumerate().map(|(index, id)| {
+            build(app, index).key(format!("broadcast-row-{id}"))
+        }));
     }
     graph
+        .growth(rune::GrowthSpec::default())
+        .virtual_rows(
+            heads.len(),
+            if compact { 320.0 } else { 240.0 },
+            move |_: &App, index| format!("broadcast-row-{}", heads[index]).into(),
+            build,
+        )
+        .virtual_overscan(0.75, 0.5)
 }
 
 fn card(

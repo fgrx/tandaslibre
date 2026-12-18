@@ -68,7 +68,7 @@ Chaque orchestre est testé avec un modèle entraîné sans ses morceaux. Le rap
 
 ### Mises à jour sur macOS, Windows et Linux
 
-Dans les versions installées, ouvrez **Paramètres → Gestion → Mises à jour de l’application**. Par défaut, Tandas Libre recherche les versions stables au démarrage puis toutes les 24 h. Vous pouvez désactiver cette recherche, la lancer manuellement ou activer **Inclure les versions bêta**. Les deux canaux utilisent la même bibliothèque. Désactiver les bêta attend la prochaine stable plus récente sans rétrograder.
+Dans les versions installées, ouvrez **Paramètres → Général → Mises à jour de l’application**. Par défaut, Tandas Libre recherche les versions stables au démarrage puis toutes les 24 h. Vous pouvez désactiver cette recherche automatique ou lancer une vérification avec **Rechercher des mises à jour**.
 
 L’alerte attend la fin de la diffusion. Choisissez **Télécharger la mise à jour**, puis **Installer et redémarrer** après vérification du fichier. **Plus tard** masque l’alerte ; **Ignorer cette version** mémorise le choix. Les réglages restent accessibles. Avant de quitter, Tandas Libre sauvegarde la base dans `backups/before-update.sqlite` à côté de la bibliothèque. Une seconde copie `backups/before-migration.sqlite` protège la bibliothèque par défaut au premier lancement d’une nouvelle version.
 
@@ -76,7 +76,7 @@ Le paquet DEB demande une autorisation système. Sur Mac, placez l’app dans Ap
 
 ### Actualiser le catalogue Découverte
 
-Dans **Paramètres → Gestion**, utilisez **Vérifier le catalogue**, puis **Télécharger le catalogue**. La recherche automatique suit le réglage de l’application. Les versions installées sur la bibliothèque par défaut vérifient la signature du catalogue téléchargé et l’appliquent au lancement suivant, sans réinstaller le logiciel.
+La recherche de mises à jour de l’application vérifie aussi le catalogue. Si une nouvelle version est disponible, choisissez **Télécharger le catalogue**. Les versions installées sur la bibliothèque par défaut vérifient la signature du catalogue téléchargé et l’appliquent au lancement suivant, sans réinstaller le logiciel.
 
 Tandas Libre conserve vos modifications personnelles et vos playlists. Avant la fusion, une copie de la base est enregistrée dans `backups/before-catalogue.sqlite` à côté de la bibliothèque. Si la fusion échoue, les changements sont annulés. Vous pouvez relancer la recherche depuis les paramètres.
 

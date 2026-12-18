@@ -224,16 +224,13 @@ fn beats_code() -> Result<tempfile::TempDir> {
 pub(crate) struct MusicTrack {
     pub path: PathBuf,
     pub detect_type: bool,
-    pub detect_bpm: bool,
     pub detect_voice: bool,
-    pub detect_genre: bool,
     pub duration: Option<f64>,
 }
 
 #[derive(Default, Deserialize)]
 pub(crate) struct MusicAnalysis {
     pub kind: Option<String>,
-    pub bpm: Option<f64>,
     pub instrumental: Option<bool>,
     pub female_voice: Option<bool>,
     pub genre: Option<String>,

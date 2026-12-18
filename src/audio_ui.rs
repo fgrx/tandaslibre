@@ -1187,14 +1187,10 @@ impl AudioUi {
                     },
                     |path| path.display().to_string(),
                 );
-                let body = col()
+                let mut body = col()
                     .padding(16.0)
                     .gap(8.0)
-                    .w_full();
-                let body = body.children(crate::ui::updates::settings(app, kit).map(|updates| {
-                    col().gap(8.0).child(updates).child(app.divider(kit, Divider::horizontal()))
-                }));
-                let mut body = body
+                    .w_full()
                     .child(
                         text(lang.tr(
                             "Music library folder",
@@ -1290,6 +1286,16 @@ impl AudioUi {
                     .child(app.divider(kit, Divider::horizontal()))
                     .child(self.metadata_scan.view(lang, kit, self.can_organize(app)))
                     .child(app.divider(kit, Divider::horizontal()))
+                    .child(self.bpm_scan.view(lang, kit, can_reset))
+                    .child(app.divider(kit, Divider::horizontal()))
+                    .child(self.repair.view(app, settings, can_reset))
+                    .child(app.divider(kit, Divider::horizontal()))
+                    .child(self.organize.section(
+                        lang,
+                        kit,
+                        settings.music_directory().is_some() && self.can_organize(app),
+                    ))
+                    .child(app.divider(kit, Divider::horizontal()))
                     .child(
                         text(lang.tr("Reset", "Réinitialisation", "Restablecimiento"))
                             .font(kit.ty.body_medium)
@@ -1314,16 +1320,6 @@ impl AudioUi {
                         .on_press(|app: &mut App| set_reset_confirmation(app, true))
                         .build(kit)
                         .key("reset-application"),
-                    ))
-                    .child(app.divider(kit, Divider::horizontal()))
-                    .child(self.bpm_scan.view(lang, kit, can_reset))
-                    .child(app.divider(kit, Divider::horizontal()))
-                    .child(self.repair.view(app, settings, can_reset))
-                    .child(app.divider(kit, Divider::horizontal()))
-                    .child(self.organize.section(
-                        lang,
-                        kit,
-                        settings.music_directory().is_some() && self.can_organize(app),
                     ));
                 settings_window(app, kit, references, body.into(), error.as_deref(), window_size)
             }
@@ -1339,6 +1335,9 @@ impl AudioUi {
                     .gap(8.0)
                     .w_full()
                     .child(language_picker(app, kit, lang, &mut select_layers))
+                    .children(crate::ui::updates::settings(app, kit).map(|updates| {
+                        col().gap(8.0).child(app.divider(kit, Divider::horizontal())).child(updates)
+                    }))
                     .child(app.divider(kit, Divider::horizontal()));
                 let devices = match outputs {
                     Ok(devices) => devices.as_slice(),

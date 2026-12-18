@@ -33,13 +33,14 @@ pub(super) enum Organize {
         receiver: Receiver<Update>,
         progress: Option<usize>,
         total: usize,
+        with_backup: bool,
     },
-    Finished(Result<(PathBuf, Report), String>),
+    Finished(Result<(Option<PathBuf>, Report), String>),
 }
 
 pub(super) enum Update {
     Progress(usize),
-    Finished(Result<(PathBuf, Report), String>),
+    Finished(Result<(Option<PathBuf>, Report), String>),
 }
 
 impl Organize {
@@ -108,13 +109,22 @@ impl Organize {
         }
     }
 
+    fn move_warning(lang: Language, kit: &Kit) -> El {
+        copy(lang.tr(
+            "Organizing the library will move audio files. Links to their old locations in other apps will break.",
+            "Le rangement déplacera vos fichiers audio. Les liens vers leurs anciens emplacements dans d’autres applications ne fonctionneront plus.",
+            "Al organizar la biblioteca se moverán los archivos de audio. Los enlaces a sus ubicaciones anteriores en otras aplicaciones dejarán de funcionar.",
+        ), kit)
+    }
+
     pub(super) fn section(&self, lang: Language, kit: &Kit, enabled: bool) -> El {
         col().gap(8.0)
             .child(text(title(lang)).font(kit.ty.body_medium).color(kit.c.text_base))
+            .child(Self::move_warning(lang, kit))
             .child(copy(lang.tr(
-                "Preview the new paths and review duplicates before backing up and organizing your audio files.",
-                "Vérifiez les nouveaux chemins et les doublons avant de sauvegarder et de ranger vos fichiers audio.",
-                "Revisa las nuevas rutas y los duplicados antes de guardar una copia y organizar tus archivos de audio.",
+                "Preview the new paths and review duplicates before organizing your audio files.",
+                "Vérifiez les nouveaux chemins et les doublons avant de ranger vos fichiers audio.",
+                "Revisa las nuevas rutas y los duplicados antes de organizar tus archivos de audio.",
             ), kit))
             .child(row().child(action(lang.tr("Organize library", "Ranger la bibliothèque", "Organizar biblioteca"))
                 .disabled(!enabled).on_press(start).build(kit).key("organize-library")))
@@ -162,10 +172,10 @@ impl Organize {
                     .count();
                 let versions = plan.files.iter().filter(|item| item.versioned).count();
                 let skipped = plan.skipped.len();
-                body = body.child(copy(lang.tr(
-                    "Save a new ZIP outside the music folder first. It includes the database and the entire music folder. Then Tandas Libre will move and rename files, rewrite their tags, and update the database, playlists, tandas and broadcast queue.",
-                    "Enregistrez d’abord un nouveau ZIP hors du dossier musique. Il contiendra la base et tout le dossier musique. Ensuite, Tandas Libre déplacera et renommera les fichiers, réécrira leurs tags et actualisera la base, les playlists, les tandas et la file de diffusion.",
-                    "Guarda primero un ZIP nuevo fuera de la carpeta de música. Incluye la base de datos y toda la carpeta de música. Luego, Tandas Libre moverá y renombrará los archivos, reescribirá sus etiquetas y actualizará la base, las listas, las tandas y la cola de difusión.",
+                body = body.child(Self::move_warning(lang, kit)).child(copy(lang.tr(
+                    "Tandas Libre will rename files, rewrite their tags, and update the database, playlists, tandas and broadcast queue.",
+                    "Tandas Libre renommera les fichiers, réécrira leurs tags et actualisera la base, les playlists, les tandas et la file de diffusion.",
+                    "Tandas Libre renombrará los archivos, reescribirá sus etiquetas y actualizará la base, las listas, las tandas y la cola de difusión.",
                 ), kit)).child(copy(lang.tr(
                         "Files with matching track details, format and size are merged. The newest copy goes to the Trash. Other versions are numbered. Playback stops when you start organizing.",
                         "Les fichiers de même morceau, format et taille sont fusionnés. Le dernier ajouté part à la corbeille. Les autres versions sont numérotées. La lecture s’arrête au lancement du rangement.",
@@ -175,6 +185,13 @@ impl Organize {
                     Language::French => format!("{moved} déplacements ou renommages · {tagged} fichiers à retaguer · {duplicates} fusions · {versions} versions numérotées · {skipped} ignorés"),
                     Language::Spanish => format!("{moved} movimientos o renombrados · {tagged} archivos por etiquetar · {duplicates} fusiones · {versions} versiones numeradas · {skipped} omitidos"),
                 }, kit));
+                if tagged > 0 {
+                    body = body.child(copy(lang.tr(
+                        "We recommend backing up the database and music folder to a new ZIP outside the music folder before organizing.",
+                        "Avant le rangement, nous vous conseillons de sauvegarder la base et le dossier musique dans un nouveau ZIP hors de ce dossier.",
+                        "Antes de organizar, te recomendamos guardar la base de datos y la carpeta de música en un ZIP nuevo fuera de esa carpeta.",
+                    ), kit));
+                }
                 if let Some(error) = error {
                     body = body.child(copy(error, kit).color(kit.c.danger.fg));
                 }
@@ -266,6 +283,27 @@ impl Organize {
                 if tagged > 0 {
                     footer = footer.child(
                         action(lang.tr(
+                            "Organize without backup",
+                            "Ranger sans sauvegarde",
+                            "Organizar sin copia",
+                        ))
+                        .variant(ButtonVariant::Outline)
+                        .disabled(*choosing)
+                        .on_press(|app: &mut App| {
+                            if let Self::Review {
+                                plan,
+                                choosing: false,
+                                ..
+                            } = &app.audio.organize
+                            {
+                                run(app, Arc::clone(plan), None);
+                            }
+                        })
+                        .build(kit)
+                        .key("organize-without-backup"),
+                    );
+                    footer = footer.child(
+                        action(lang.tr(
                             "Back up and organize",
                             "Sauvegarder et ranger",
                             "Guardar copia y organizar",
@@ -278,9 +316,20 @@ impl Organize {
                 }
             }
             Self::Running {
-                progress, total, ..
+                progress,
+                total,
+                with_backup,
+                ..
             } => {
                 body = body.child(match progress {
+                    None if !with_backup => spinner(
+                        kit,
+                        lang.tr(
+                            "Checking files…",
+                            "Vérification des fichiers…",
+                            "Comprobando archivos…",
+                        ),
+                    ),
                     None => spinner(
                         kit,
                         lang.tr(
@@ -313,6 +362,7 @@ impl Organize {
                 match result {
                     Ok((backup, report)) => {
                         let Report {
+                            unchanged,
                             renamed,
                             tagged,
                             merged,
@@ -323,7 +373,17 @@ impl Organize {
                                 Language::English => format!("Library organized: {renamed} moved or renamed, {tagged} retagged, {merged} merged, {trashed} sent to Trash."),
                                 Language::French => format!("Bibliothèque rangée : {renamed} fichiers déplacés ou renommés, {tagged} retagués, {merged} fusions, {trashed} envois à la corbeille."),
                                 Language::Spanish => format!("Biblioteca organizada: {renamed} archivos movidos o renombrados, {tagged} etiquetados, {merged} fusionados y {trashed} enviados a la papelera."),
-                        }, kit)).child(copy(format!("{} : {}", lang.tr("Backup", "Sauvegarde", "Copia de seguridad"), backup.display()), kit));
+                        }, kit));
+                        if let Some(backup) = backup {
+                            body = body.child(copy(
+                                format!(
+                                    "{} : {}",
+                                    lang.tr("Backup", "Sauvegarde", "Copia de seguridad"),
+                                    backup.display()
+                                ),
+                                kit,
+                            ));
+                        }
                         if let Some(path) = recovery {
                             body = body.child(copy(
                                 format!("{} : {}", lang.tr(
@@ -333,6 +393,17 @@ impl Organize {
                             ), path.display()),
                                 kit,
                             ));
+                        }
+                        if !unchanged.is_empty() {
+                            let count = unchanged.len();
+                            body = body.child(copy(match lang {
+                                Language::English => format!("Tags could not be written. These files and their duplicates were left in place ({count}):"),
+                                Language::French => format!("Impossible d’écrire certains tags. Ces fichiers et leurs doublons sont restés à leur emplacement d’origine ({count}) :"),
+                                Language::Spanish => format!("No se pudieron escribir algunas etiquetas. Estos archivos y sus duplicados siguen en su ubicación original ({count}):"),
+                            }, kit).color(kit.c.danger.fg));
+                            for path in unchanged {
+                                body = body.child(copy(path.display().to_string(), kit));
+                            }
                         }
                     }
                     Err(error) => {
@@ -501,7 +572,7 @@ fn confirm(app: &mut App, tx: &mut Tx) {
             };
             *choosing = false;
             match result {
-                Ok(Some(path)) => run(app, Arc::clone(&plan), path),
+                Ok(Some(path)) => run(app, Arc::clone(&plan), Some(path)),
                 Ok(None) => {}
                 Err(failure) => *error = Some(failure.to_string()),
             }
@@ -509,7 +580,7 @@ fn confirm(app: &mut App, tx: &mut Tx) {
     );
 }
 
-fn run(app: &mut App, plan: Arc<Plan>, destination: PathBuf) {
+fn run(app: &mut App, plan: Arc<Plan>, destination: Option<PathBuf>) {
     let Ok((_, settings)) = &app.catalog else {
         return;
     };
@@ -519,26 +590,26 @@ fn run(app: &mut App, plan: Arc<Plan>, destination: PathBuf) {
     app.audio.broadcast.stop();
     let wake = app.audio.waker.clone();
     let total = plan.files.len();
+    let with_backup = destination.is_some();
     let (sender, receiver) = mpsc::channel();
     app.audio.organize = match thread::Builder::new()
         .name("library-organize".into())
         .spawn(move || {
-            let mut saved = false;
+            let mut saved = None;
             let result = library_organize::run(
                 &database,
                 &plan,
-                &destination,
+                destination.as_deref(),
                 |path| {
                     backup::create_new(&database, &plan.root, path, lang)?;
-                    saved = true;
+                    saved = Some(path.to_owned());
                     Ok(())
                 },
                 |done| publish(&sender, &wake, Update::Progress(done)),
             )
-            .map(|report| (destination.clone(), report))
             .map_err(|error| {
                 diagnostics::failure("library", "Could not organize library", error.as_ref());
-                if saved {
+                if let Some(destination) = saved {
                     format!(
                         "{error}\n{} : {}",
                         lang.tr("Backup", "Sauvegarde", "Copia de seguridad"),
@@ -547,13 +618,15 @@ fn run(app: &mut App, plan: Arc<Plan>, destination: PathBuf) {
                 } else {
                     error.to_string()
                 }
-            });
+            })
+            .map(|report| (destination, report));
             publish(&sender, &wake, Update::Finished(result));
         }) {
         Ok(_) => Organize::Running {
             receiver,
             progress: None,
             total,
+            with_backup,
         },
         Err(error) => Organize::Finished(Err(error.to_string())),
     };
@@ -586,6 +659,86 @@ mod tests {
         bytes.extend(size.to_le_bytes());
         bytes.resize(bytes.len() + size as usize, 0);
         fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn organization_skips_unwritable_tags_and_duplicates_in_a_large_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("music");
+        fs::create_dir(&library).unwrap();
+        let database = dir.path().join("live.sqlite");
+        fs::write(&database, crate::catalog::SHIPPED_DATABASE).unwrap();
+        crate::catalog::open(&database).unwrap();
+        let db = crate::catalog::connect(&database).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        tx.execute(
+            "INSERT INTO orchestras (id, name) VALUES (-1, 'Test Orchestra')",
+            [],
+        )
+        .unwrap();
+        // The extension allows reading ID3, but the writer cannot verify the audio format.
+        let invalid = b"ID3\x04\0\0\0\0\0\0"
+            .iter()
+            .copied()
+            .chain([0; 128])
+            .collect::<Vec<_>>();
+        for id in 1..=50 {
+            let (path, title) = if matches!(id, 25 | 26) {
+                let path = library.join(format!("{id}.mp3"));
+                fs::write(&path, &invalid).unwrap();
+                (path, "Bad recording".to_owned())
+            } else {
+                let path = library.join(format!("{id}.wav"));
+                wave(&path, 800);
+                (path, format!("Song {id}"))
+            };
+            tx.execute(
+                "INSERT INTO tracks (id, title, musical_type_id, primary_orchestra_id, file_path, is_local)
+                 VALUES (?1, ?2, (SELECT id FROM musical_types WHERE name = 'Tango' COLLATE NOCASE), -1, ?3, 1)",
+                rusqlite::params![-id, title, path.to_str().unwrap()],
+            ).unwrap();
+            tx.execute("INSERT INTO track_orchestras VALUES (?1, -1)", [-id])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        let plan = library_organize::preview(&database, &library).unwrap();
+        assert_eq!(plan.files.len(), 50);
+        assert_eq!(
+            plan.files
+                .iter()
+                .filter(|item| item.duplicate_of.is_some())
+                .count(),
+            1
+        );
+        let report = library_organize::run(
+            &database,
+            &plan,
+            None,
+            |_| panic!("Backup was not requested"),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.tagged, 48);
+        assert_eq!(report.merged, 0);
+        assert_eq!(report.unchanged.len(), 2);
+        for id in [25, 26] {
+            let path = library.join(format!("{id}.mp3"));
+            assert!(report.unchanged.contains(&path));
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+            let saved: String = db
+                .query_row("SELECT file_path FROM tracks WHERE id = ?1", [-id], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(Path::new(&saved), path);
+        }
+        assert_eq!(
+            plan.files
+                .iter()
+                .filter(|item| item.target.is_file())
+                .count(),
+            48
+        );
     }
 
     #[test]
@@ -670,6 +823,7 @@ mod tests {
         runtime.frame(0.3);
         assert_eq!(fs::read(&first).unwrap(), original);
         assert!(!planned.files[0].target.exists());
+        assert!(runtime.find("organize-without-backup").is_some());
         drop(runtime);
 
         let save = |path: &Path| backup::create_new(&database, &library, path, Language::English);
@@ -679,16 +833,22 @@ mod tests {
         )
         .unwrap();
         let rejected_zip = dir.path().join("rejected.zip");
-        let error = library_organize::run(&database, &planned, &rejected_zip, save, |_| {})
+        let error = library_organize::run(&database, &planned, Some(&rejected_zip), save, |_| {})
             .err()
             .expect("the trigger must reject the commit");
+        assert!(error.to_string().contains("test rollback"), "{error}");
+        assert_eq!(fs::read(&first).unwrap(), original);
+        assert!(second.is_file() && !planned.files[0].target.exists());
+        let error = library_organize::run(&database, &planned, None, save, |_| {})
+            .err()
+            .expect("rollback must also work without a ZIP");
         assert!(error.to_string().contains("test rollback"), "{error}");
         assert_eq!(fs::read(&first).unwrap(), original);
         assert!(second.is_file() && !planned.files[0].target.exists());
         db.execute_batch("DROP TRIGGER reject_move").unwrap();
 
         let archive_path = dir.path().join("backup.zip");
-        library_organize::run(&database, &planned, &archive_path, save, |_| {}).unwrap();
+        library_organize::run(&database, &planned, Some(&archive_path), save, |_| {}).unwrap();
         let mut archive = zip::ZipArchive::new(fs::File::open(archive_path).unwrap()).unwrap();
         let mut backed_up = Vec::new();
         archive

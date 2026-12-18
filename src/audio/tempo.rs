@@ -8,9 +8,9 @@ const TARGET_RATE: f64 = 11_025.0;
 const FRAME: usize = 1024;
 const HOP: usize = 128;
 const BANDS: usize = 40;
-const MIN_BPM: f64 = 50.0;
+const MIN_BPM: f64 = 40.0;
 const MAX_BPM: f64 = 240.0;
-// Long enough to compare eight beats at the slowest tempo used for refinement.
+// Compare up to eight pulses, or four bars at 40 BPM.
 const MAX_LAG_SECONDS: f64 = 6.0;
 // The strongest pulse is found with a loose preference for the style's range.
 const PULSE_SPREAD: f64 = 0.8;
@@ -46,18 +46,21 @@ impl Style {
     fn prior(self) -> (f64, f64) {
         match self {
             Self::Tango => (125.0, 0.3),
-            Self::Vals => (195.0, 0.25),
+            Self::Vals => (65.0, 0.25),
             Self::Milonga => (110.0, 0.3),
             Self::Other => (120.0, 0.5),
         }
     }
 
-    fn multiples(self) -> &'static [f64] {
-        match self {
-            // A waltz pulse may be heard once per bar or every second beat.
-            Self::Vals => &[1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0, 1.5, 2.0, 3.0],
-            _ => &[0.25, 0.5, 1.0, 2.0, 4.0],
-        }
+    // Tags may count every waltz beat, or two subdivisions per dance step.
+    pub(crate) fn dance_bpm(self, bpm: f64) -> f64 {
+        let divisor = match self {
+            Self::Vals if bpm >= 150.0 => 3.0,
+            Self::Vals if bpm >= 100.0 => 2.0,
+            Self::Tango | Self::Milonga if bpm >= 180.0 => 2.0,
+            _ => return bpm,
+        };
+        (bpm * 10.0 / divisor).round() / 10.0
     }
 
     fn weight(self, bpm: f64, spread: f64) -> f64 {
@@ -65,14 +68,44 @@ impl Style {
     }
 }
 
-/// Periodicity of the note onsets in a recording, independent of its style.
+/// Keep compact estimates for each style: the same file can occur in several
+/// catalog entries and the style may only be known after decoding.
 pub(crate) struct Tempo {
+    passages: Vec<[Option<f64>; 4]>,
+}
+
+impl Tempo {
+    pub(crate) fn bpm(&self, style: Style) -> Option<f64> {
+        let mut values: Vec<_> = self
+            .passages
+            .iter()
+            .filter_map(|p| p[style as usize])
+            .collect();
+        values.sort_by(f64::total_cmp);
+        // A majority must agree within ±5%. Each passage gets one vote,
+        // independent of loudness or the strength of the accompaniment.
+        let mut best = &values[..0];
+        for (i, &low) in values.iter().enumerate() {
+            let count = values[i..].partition_point(|&bpm| bpm <= low * 1.05 / 0.95);
+            if count > best.len() {
+                best = &values[i..i + count];
+            }
+        }
+        if best.len() * 2 <= self.passages.len() {
+            return None;
+        }
+        let middle = (best[(best.len() - 1) / 2] + best[best.len() / 2]) / 2.0;
+        Some((middle * 10.0).round() / 10.0)
+    }
+}
+
+struct Passage {
     frames_per_second: f64,
     correlation: Vec<f64>,
 }
 
-impl Tempo {
-    pub(crate) fn bpm(&self, style: Style) -> f64 {
+impl Passage {
+    fn estimates(&self) -> [Option<f64>; 4] {
         const STEP: f64 = 0.1;
         let steps = ((MAX_BPM - MIN_BPM) / STEP).round() as usize;
         let scores: Vec<_> = (0..=steps)
@@ -90,18 +123,25 @@ impl Tempo {
             })
             .map(|i| scores[i])
             .collect();
+        [Style::Tango, Style::Vals, Style::Milonga, Style::Other]
+            .map(|style| self.estimate(style, &peaks))
+    }
+
+    fn estimate(&self, style: Style, peaks: &[(f64, f64)]) -> Option<f64> {
         let pick = |candidates: &mut dyn Iterator<Item = (f64, f64)>, spread| {
             candidates
                 .map(|(bpm, score)| (bpm, score * style.weight(bpm, spread)))
                 .max_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(bpm, _)| bpm)
         };
-        let Some(pulse) = pick(&mut peaks.iter().copied(), PULSE_SPREAD) else {
-            return style.prior().0;
+        let pulse = pick(&mut peaks.iter().copied(), PULSE_SPREAD)?;
+        let multiples: &[f64] = match style {
+            Style::Vals => &[1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0, 1.5, 2.0, 3.0],
+            _ => &[0.25, 0.5, 1.0, 2.0, 4.0],
         };
         // Then choose how to count that pulse, considering only related tempos.
         let best = pick(
-            &mut style.multiples().iter().filter_map(|multiple| {
+            &mut multiples.iter().filter_map(|multiple| {
                 let target = pulse * multiple;
                 peaks
                     .iter()
@@ -123,15 +163,19 @@ impl Tempo {
             }
             bpm += 0.01;
         }
-        (refined.0 * 10.0).round() / 10.0
+        // Weak periodicity after removing the noise floor is not a beat.
+        (refined.1 >= 0.06).then(|| style.dance_bpm(refined.0))
     }
 
     fn score(&self, bpm: f64, beats: usize) -> f64 {
         let period = 60.0 * self.frames_per_second / bpm;
-        let values: Vec<_> = (1..=beats)
-            .map_while(|beat| self.correlation_at(period * beat as f64))
-            .collect();
-        values.iter().sum::<f64>() / values.len().max(1) as f64
+        let mut sum = 0.0;
+        let mut count = 0;
+        for value in (1..=beats).map_while(|beat| self.correlation_at(period * beat as f64)) {
+            sum += value;
+            count += 1;
+        }
+        sum / count.max(1) as f64
     }
 
     fn correlation_at(&self, lag: f64) -> Option<f64> {
@@ -171,6 +215,25 @@ fn from_samples(samples: &[f32], rate: f64) -> Option<Tempo> {
     if (onsets.len() as f64) < MIN_SECONDS * frames_per_second {
         return None;
     }
+    let count = (onsets.len() as f64 / frames_per_second / 24.0)
+        .round()
+        .max(1.0) as usize;
+    let passages: Vec<_> = (0..count)
+        .map(|i| {
+            let segment = &onsets[i * onsets.len() / count..(i + 1) * onsets.len() / count];
+            passage(segment, frames_per_second).map_or([None; 4], |p| p.estimates())
+        })
+        .collect();
+    passages
+        .iter()
+        .flatten()
+        .any(Option::is_some)
+        .then_some(Tempo { passages })
+}
+
+fn passage(onsets: &[f64], frames_per_second: f64) -> Option<Passage> {
+    let mean = onsets.iter().sum::<f64>() / onsets.len() as f64;
+    let onsets: Vec<_> = onsets.iter().map(|x| x - mean).collect();
     let max_lag = ((MAX_LAG_SECONDS * frames_per_second) as usize).min(onsets.len() / 2);
     let correlation: Vec<_> = (0..=max_lag)
         .map(|lag| {
@@ -186,7 +249,7 @@ fn from_samples(samples: &[f32], rate: f64) -> Option<Tempo> {
     if !power.is_finite() || power <= 1e-12 {
         return None;
     }
-    Some(Tempo {
+    Some(Passage {
         frames_per_second,
         correlation: correlation.into_iter().map(|value| value / power).collect(),
     })
@@ -298,13 +361,38 @@ mod tests {
     #[test]
     fn tempo_follows_the_style_range_for_the_same_pulse() {
         let tango = from_samples(&clicks(124.0, 2, 60.0), TARGET_RATE).unwrap();
-        assert!((tango.bpm(Style::Tango) - 124.0).abs() < 0.6);
+        assert!((tango.bpm(Style::Tango).unwrap() - 124.0).abs() < 0.6);
 
         let vals = from_samples(&clicks(192.0, 3, 60.0), TARGET_RATE).unwrap();
-        assert!((vals.bpm(Style::Vals) - 192.0).abs() < 0.6);
+        assert!((vals.bpm(Style::Vals).unwrap() - 64.0).abs() < 0.6);
 
         let milonga = from_samples(&clicks(108.0, 2, 60.0), TARGET_RATE).unwrap();
-        assert!((milonga.bpm(Style::Milonga) - 108.0).abs() < 0.6);
+        assert!((milonga.bpm(Style::Milonga).unwrap() - 108.0).abs() < 0.6);
+    }
+
+    #[test]
+    fn dance_tempo_counts_bars_and_steps_even_with_faster_subdivisions() {
+        for (style, pulse, accent, expected) in [
+            (Style::Vals, 225.0, 3, 75.0),
+            (Style::Tango, 220.0, 2, 110.0),
+        ] {
+            let tempo = from_samples(&clicks(pulse, accent, 24.0), TARGET_RATE).unwrap();
+            assert!((tempo.bpm(style).unwrap() - expected).abs() < 0.6);
+            assert_eq!(style.dance_bpm(pulse), expected);
+            assert_eq!(style.dance_bpm(expected), expected);
+            assert_eq!(Style::Other.dance_bpm(pulse), pulse);
+        }
+    }
+
+    #[test]
+    fn tempo_requires_agreement_and_ignores_a_conflicting_intro() {
+        let mut samples = clicks(148.0, 2, 24.0);
+        samples.extend(clicks(111.0, 2, 24.0));
+        let split = from_samples(&samples, TARGET_RATE).unwrap();
+        assert_eq!(split.bpm(Style::Tango), None);
+        samples.extend(clicks(113.0, 2, 24.0));
+        let majority = from_samples(&samples, TARGET_RATE).unwrap();
+        assert!((majority.bpm(Style::Tango).unwrap() - 112.0).abs() < 0.6);
     }
 
     #[test]
@@ -345,7 +433,7 @@ mod tests {
                     let Some((path, reference, style)) = rows.get(index) else {
                         break;
                     };
-                    let bpm = analyze(Path::new(path)).map(|tempo| tempo.bpm(*style));
+                    let bpm = analyze(Path::new(path)).and_then(|tempo| tempo.bpm(*style));
                     results
                         .lock()
                         .unwrap()

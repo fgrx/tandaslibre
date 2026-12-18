@@ -10,7 +10,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
 };
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::{NamedTempFile, TempDir, TempPath};
 use unicode_normalization::UnicodeNormalization;
 
 mod tags;
@@ -98,7 +98,9 @@ fn plan(db: &Connection, root: &Path) -> Result<Plan> {
                 .filter(|name| !name.trim().is_empty() && !catalog::instrumental_label(name))
                 .collect::<Vec<_>>()
                 .join(" & ");
-            let instrumental = row.get::<_, Option<bool>>(12)?.unwrap_or(singers.is_empty());
+            let instrumental = row
+                .get::<_, Option<bool>>(12)?
+                .unwrap_or(singers.is_empty());
             if instrumental {
                 singers.clear();
             }
@@ -327,6 +329,7 @@ fn path_key(path: &Path) -> String {
 }
 
 pub(crate) struct Report {
+    pub unchanged: Vec<PathBuf>,
     pub renamed: usize,
     pub tagged: usize,
     pub merged: usize,
@@ -337,35 +340,43 @@ pub(crate) struct Report {
 pub(crate) fn run(
     database: &Path,
     approved: &Plan,
-    backup: &Path,
+    backup: Option<&Path>,
     save_backup: impl FnOnce(&Path) -> Result<()>,
     mut progress: impl FnMut(usize),
 ) -> Result<Report> {
-    let parent = backup
-        .parent()
-        .ok_or("Missing backup folder")?
-        .canonicalize()?;
-    let backup = parent.join(backup.file_name().ok_or("Missing backup filename")?);
-    if backup.starts_with(&approved.root) || backup.symlink_metadata().is_ok() {
-        return Err("Choose a new ZIP file outside the library".into());
-    }
     let mut db = catalog::connect(database)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if plan(&tx, &approved.root)? != *approved {
         return Err("The library changed after the preview. Analyze it again.".into());
     }
-    save_backup(&backup)?;
-    let mut archive = zip::ZipArchive::new(File::open(&backup)?)?;
-    io::copy(
-        &mut archive.by_name("tandas-libre.sqlite")?,
-        &mut io::sink(),
-    )?;
+    let mut archive = if let Some(path) = backup {
+        let parent = path
+            .parent()
+            .ok_or("Missing backup folder")?
+            .canonicalize()?;
+        let path = parent.join(path.file_name().ok_or("Missing backup filename")?);
+        if path.starts_with(&approved.root) || path.symlink_metadata().is_ok() {
+            return Err("Choose a new ZIP file outside the library".into());
+        }
+        save_backup(&path)?;
+        let mut archive = zip::ZipArchive::new(File::open(path)?)?;
+        io::copy(
+            &mut archive.by_name("tandas-libre.sqlite")?,
+            &mut io::sink(),
+        )?;
+        Some(archive)
+    } else {
+        None
+    };
     let staging = tempfile::Builder::new()
         .prefix(".tandas-rangement-")
         .tempdir_in(&approved.root)?;
     let mut manifest = File::create(staging.path().join("paths.txt"))?;
-    writeln!(manifest, "ZIP\t{backup:?}")?;
+    if let Some(backup) = backup {
+        writeln!(manifest, "ZIP\t{backup:?}")?;
+    }
     let mut outputs = Vec::new();
+    let mut failed = HashSet::new();
     let mut merged_ratings = HashMap::new();
     for item in &approved.files {
         let rating = merged_ratings
@@ -374,41 +385,84 @@ pub(crate) fn run(
         *rating = (*rating).max(item.track.rating);
     }
     for (index, item) in approved.files.iter().enumerate() {
-        let relative = item.source.strip_prefix(&approved.root)?;
-        let entry = format!(
-            "library/{}",
-            relative
-                .to_str()
-                .ok_or("Non-UTF-8 path")?
-                .replace(std::path::MAIN_SEPARATOR, "/")
-        );
-        let mut digest = blake3::Hasher::new();
-        let size = io::copy(&mut archive.by_name(&entry)?, &mut digest)?;
-        if size != item.fingerprint.size as u64
-            || digest.finalize().as_bytes() != &item.fingerprint.hash
-        {
-            return Err(format!("Backup does not match {}", item.source.display()).into());
+        if let Some(archive) = &mut archive {
+            let relative = item.source.strip_prefix(&approved.root)?;
+            let entry = format!(
+                "library/{}",
+                relative
+                    .to_str()
+                    .ok_or("Non-UTF-8 path")?
+                    .replace(std::path::MAIN_SEPARATOR, "/")
+            );
+            let mut digest = blake3::Hasher::new();
+            let size = io::copy(&mut archive.by_name(&entry)?, &mut digest)?;
+            if size != item.fingerprint.size as u64
+                || digest.finalize().as_bytes() != &item.fingerprint.hash
+            {
+                return Err(format!("Backup does not match {}", item.source.display()).into());
+            }
         }
-        writeln!(manifest, "{index}\t{:?}\t{:?}", item.source, item.target)?;
         if item.duplicate_of.is_none() {
-            let staged = NamedTempFile::new_in(staging.path())?;
+            let staged = tempfile::Builder::new()
+                .suffix(&format!(
+                    ".{}",
+                    item.source.extension().unwrap().to_string_lossy()
+                ))
+                .tempfile_in(staging.path())?;
             fs::copy(&item.source, staged.path())?;
             if library_repair::fingerprint(staged.path()) != Some(item.fingerprint) {
                 return Err(format!("File changed: {}", item.source.display()).into());
             }
-            tags::write(staged.path(), &item.track, merged_ratings[&item.track.id])
-                .map_err(|error| format!("{}: {error}", item.source.display()))?;
-            staged.as_file().sync_all()?;
-            outputs.push((item, staged));
+            match tags::write(staged.path(), &item.track, merged_ratings[&item.track.id]) {
+                Ok(()) => {
+                    staged.as_file().sync_all()?;
+                    // Keep the cleanup guard, but release the descriptor before the next track.
+                    outputs.push((item, staged.into_temp_path()));
+                }
+                Err(error) => {
+                    let mut cause = error.as_ref();
+                    while let Some(source) = cause.source() {
+                        cause = source;
+                    }
+                    if let Some(io) = cause.downcast_ref::<io::Error>() {
+                        if !matches!(
+                            io.kind(),
+                            io::ErrorKind::InvalidData
+                                | io::ErrorKind::UnexpectedEof
+                                | io::ErrorKind::PermissionDenied
+                        ) {
+                            return Err(format!("{}: {cause}", item.source.display()).into());
+                        }
+                    }
+                    failed.insert(item.track.id);
+                }
+            }
         }
         progress(index + 1);
+    }
+    // A duplicate must never be merged into a track whose staged copy was discarded.
+    let mut unchanged = Vec::new();
+    let mut ready = Vec::new();
+    for item in &approved.files {
+        if failed.contains(&item.duplicate_of.unwrap_or(item.track.id)) {
+            unchanged.push(PathBuf::from(&item.track.path));
+        } else {
+            writeln!(
+                manifest,
+                "{}\t{:?}\t{:?}",
+                ready.len(),
+                item.source,
+                item.target
+            )?;
+            ready.push(item);
+        }
     }
     manifest.sync_all()?;
     drop(manifest);
     // Keep originals on disk even if the process quits between filesystem changes and the commit.
     let mut changes = Changes::new(staging);
     let result: Result<()> = (|| {
-        for (index, item) in approved.files.iter().enumerate() {
+        for (index, &item) in ready.iter().enumerate() {
             if !item
                 .source
                 .symlink_metadata()
@@ -430,7 +484,7 @@ pub(crate) fn run(
             }
             changes.publish(staged, &item.target)?;
         }
-        update_database(&tx, approved)?;
+        update_database(&tx, &ready)?;
         tx.commit()?;
         Ok(())
     })();
@@ -440,7 +494,7 @@ pub(crate) fn run(
             Err(recovery) => Err(format!("{error}\n{recovery}").into()),
         };
     }
-    Ok(changes.finish(&approved.root))
+    Ok(changes.finish(&approved.root, unchanged))
 }
 
 struct Changes<'a> {
@@ -467,7 +521,7 @@ impl<'a> Changes<'a> {
         Ok(())
     }
 
-    fn publish(&mut self, staged: NamedTempFile, target: &Path) -> Result<()> {
+    fn publish(&mut self, staged: TempPath, target: &Path) -> Result<()> {
         let missing: Vec<_> = target
             .ancestors()
             .skip(1)
@@ -505,7 +559,7 @@ impl<'a> Changes<'a> {
         }
     }
 
-    fn finish(self, root: &Path) -> Report {
+    fn finish(self, root: &Path, unchanged: Vec<PathBuf>) -> Report {
         let tagged = self.published.len();
         let merged = self.originals.len() - tagged;
         let renamed = self
@@ -560,6 +614,7 @@ impl<'a> Changes<'a> {
             let _ = fs::remove_dir(folder);
         }
         Report {
+            unchanged,
             renamed,
             tagged,
             merged,
@@ -583,11 +638,11 @@ fn restore(saved: &Path, source: &Path) -> Result<()> {
     Ok(())
 }
 
-fn update_database(db: &Connection, plan: &Plan) -> Result<()> {
+fn update_database(db: &Connection, files: &[&Move]) -> Result<()> {
     db.execute_batch(
         "CREATE TEMP TABLE organized_paths (old TEXT PRIMARY KEY, new TEXT NOT NULL)",
     )?;
-    for item in &plan.files {
+    for item in files {
         let target = item.target.to_str().ok_or("Non-UTF-8 target")?;
         db.execute(
             "INSERT INTO organized_paths VALUES (?1, ?2)",
@@ -627,7 +682,7 @@ fn update_database(db: &Connection, plan: &Plan) -> Result<()> {
         "UPDATE tracks SET file_path = p.new FROM organized_paths p WHERE file_path = p.old;
          UPDATE playlist_tracks SET broadcast_path = p.new FROM organized_paths p WHERE broadcast_path = p.old;",
     )?;
-    for item in plan.files.iter().filter(|item| item.duplicate_of.is_none()) {
+    for item in files.iter().filter(|item| item.duplicate_of.is_none()) {
         let fingerprint = library_repair::fingerprint(&item.target)
             .ok_or_else(|| format!("Cannot read {}", item.target.display()))?;
         library_repair::save_fingerprint(
@@ -692,15 +747,7 @@ mod tests {
                 }
             });
         let tx = db.unchecked_transaction().unwrap();
-        update_database(
-            &tx,
-            &Plan {
-                root: dir.path().into(),
-                files: files.into(),
-                skipped: Vec::new(),
-            },
-        )
-        .unwrap();
+        update_database(&tx, &files.each_ref()).unwrap();
         tx.commit().unwrap();
         let state = db.query_row(
             "SELECT t.file_path, t.rating, t.play_count, t.last_played_at, p.broadcast_path,

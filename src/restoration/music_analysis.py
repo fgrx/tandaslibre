@@ -29,6 +29,29 @@ GENRES = {
     "Classical": "/m/0ggq0m", "Electronic": "/m/02lkt", "Salsa": "/m/0ln16",
     "Blues": "/m/0155w",
 }
+SUBGENRES = {
+    "Hip-hop": ("/m/04j_h4", "/m/0n8zsc8"),  # Grime, trap
+    "Rock": ("/m/03lty", "/m/05r6t", "/m/0dls3", "/m/0dl5d", "/m/07sbbz2", "/m/05w3f"),
+    "Electronic": ("/m/03mb9", "/m/07gxw", "/m/07s72n", "/m/029h7y", "/m/0283d",
+                   "/m/0m0jc", "/m/08cyft", "/m/0fd3y", "/m/07lnk", "/m/0bmfpc"),
+}
+
+
+def estimate_genre(probabilities, genre_columns):
+    if len(genre_columns) < 2:
+        return None
+    # Count a style and its subgenres only once per clip.
+    scores = np.stack([probabilities[:, indices].max(axis=1)
+                       for indices in genre_columns.values()], axis=1)
+    medians = np.median(scores, axis=0)
+    best, second = np.argsort(medians)[-2:][::-1]
+    score = medians[best]
+    margin = score - medians[second]
+    # Accept weaker evidence only if the same style leads across the track.
+    consistent = len(scores) >= 3 and np.mean(scores.argmax(axis=1) == best) >= 0.75
+    if (score >= 0.2 and margin >= 0.08) or (consistent and score >= 0.05 and margin >= 0.03):
+        return list(genre_columns)[best]
+    return None
 
 
 def read_clip(path, offset, minimum=SECONDS):
@@ -83,22 +106,6 @@ def meter_features(beats, downbeats):
     return np.r_[meter, normalize(tempo), np.median(irregularity), np.mean(irregularity > 0.2)]
 
 
-def estimate_bpm(grids):
-    estimates = []
-    for beats, _ in grids:
-        periods = np.diff(beats)
-        if len(periods) < 8:
-            return None
-        typical = np.median(periods)
-        if typical <= 0 or np.mean(np.abs(periods / typical - 1) <= 0.12) < 0.8:
-            return None
-        estimates.append(60 / typical)
-    middle = np.median(estimates)
-    if 45 <= middle <= 240 and max(estimates) - min(estimates) <= 0.08 * middle:
-        return round(float(middle), 1)
-    return None
-
-
 def estimate_type(clips, grids, encoder, head):
     frames, _ = encoder.extract_features(torch.stack(clips))
     timbre = normalize(frames.mean(dim=(0, 1)).numpy())
@@ -144,14 +151,7 @@ def audio_events(track, encoder, predictor, columns, genre_columns, voice_column
         male, female = probabilities[singing_evidence][:, voice_columns].mean(axis=0)
         if max(male, female) >= 0.1 and abs(male - female) >= 0.07:
             result["female_voice"] = bool(female > male)
-    if track["detect_genre"] and len(genre_columns) >= 2:
-        ranked = sorted(
-            ((float(np.median(probabilities[:, index])), genre)
-             for genre, index in genre_columns.items()),
-            reverse=True,
-        )
-        if ranked[0][0] >= 0.2 and ranked[0][0] - ranked[1][0] >= 0.08:
-            result["genre"] = ranked[0][1]
+    result["genre"] = estimate_genre(probabilities, genre_columns)
     instrumental = None
     if track["detect_voice"]:
         # AudioSet singing scores on old orchestral transfers are often low,
@@ -172,16 +172,13 @@ def audio_events(track, encoder, predictor, columns, genre_columns, voice_column
 
 def analyze(track, tracker, encoder, predictor, columns, head, genre_columns, voice_columns):
     result = audio_events(track, encoder, predictor, columns, genre_columns, voice_columns)
-    if track["detect_bpm"] or track["detect_type"]:
+    if track["detect_type"]:
         clips = [clip for offset in (12, 45) if (clip := read_clip(track["path"], offset)) is not None]
         if not clips and (clip := read_clip(track["path"], 0)) is not None:
             clips = [clip]
         if clips:
             grids = [tracker(clip.numpy(), RATE) for clip in clips]
-            if track["detect_bpm"]:
-                result["bpm"] = estimate_bpm(grids)
-            if track["detect_type"]:
-                result["kind"] = estimate_type(clips, grids, encoder, head)
+            result["kind"] = estimate_type(clips, grids, encoder, head)
     return result
 
 
@@ -194,12 +191,15 @@ head["coefficients"] = np.asarray(head["coefficients"])
 
 with torch.inference_mode():
     tracker = None
-    if any(track["detect_bpm"] or track["detect_type"] for track in tracks):
+    if any(track["detect_type"] for track in tracks):
         tracker = Audio2Beats(checkpoint_path=beat_this_weights, device="cpu")
     checkpoint = torch.load(beats_weights, map_location="cpu", weights_only=True)
     columns = event_columns(checkpoint["label_dict"])
     by_id = {label: index for index, label in checkpoint["label_dict"].items()}
-    genre_columns = {genre: by_id[label] for genre, label in GENRES.items() if label in by_id}
+    genre_columns = {
+        genre: [by_id[label]] + [by_id[sub] for sub in SUBGENRES.get(genre, ()) if sub in by_id]
+        for genre, label in GENRES.items() if label in by_id
+    }
     voice_ids = ("/t/dd00003", "/t/dd00004")
     voice_columns = [by_id[label] for label in voice_ids] if all(
         label in by_id for label in voice_ids

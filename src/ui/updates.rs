@@ -93,7 +93,6 @@ impl Catalogue {
 pub(super) struct Updates {
     platform: Platform,
     automatic: bool,
-    beta: bool,
     ignored: String,
     next: Instant,
     events: Option<Receiver<Event>>,
@@ -127,7 +126,6 @@ impl App {
                     }),
                 platform,
                 automatic: read("updates_auto").as_deref() != Some("false"),
-                beta: read("updates_beta").as_deref() == Some("true"),
                 ignored: read("updates_ignore").unwrap_or_default(),
                 next: Instant::now(),
                 state: State::Idle,
@@ -175,9 +173,8 @@ impl Updates {
         self.available = None;
         self.state = State::Checking;
         let platform = self.platform.clone();
-        let beta = self.beta;
         self.run(waker, move |_, _| {
-            Ok(Event::Checked(update::check(&platform, beta)?))
+            Ok(Event::Checked(update::check(&platform, false)?))
         });
     }
 
@@ -332,7 +329,6 @@ fn preference(app: &mut App, key: &'static str) {
     };
     let value = match key {
         "updates_auto" => (!u.automatic).to_string(),
-        "updates_beta" => (!u.beta).to_string(),
         _ => u
             .available
             .as_ref()
@@ -349,13 +345,6 @@ fn preference(app: &mut App, key: &'static str) {
             if u.automatic {
                 u.next = Instant::now();
             }
-        }
-        "updates_beta" => {
-            u.beta = !u.beta;
-            u.available = None;
-            u.events = None;
-            u.state = State::Idle;
-            u.next = Instant::now();
         }
         _ => {
             u.ignored = value;
@@ -573,30 +562,6 @@ fn catalogue_panel(c: &Catalogue, lang: Language, kit: &Kit, toast: bool) -> El 
                 })
                 .build(kit),
         );
-    } else {
-        buttons = buttons.child(
-            Button::new(lang.tr(
-                "Check catalogue",
-                "Vérifier le catalogue",
-                "Comprobar catálogo",
-            ))
-            .variant(ButtonVariant::Outline)
-            .disabled(matches!(
-                c.state,
-                CatalogueState::Pending
-                    | CatalogueState::Checking(_)
-                    | CatalogueState::Downloading(_)
-            ))
-            .on_press(|app: &mut App| {
-                if let (Some(c), Some(wake)) = (
-                    app.updates.as_mut().and_then(|u| u.catalogue.as_mut()),
-                    app.audio.waker.clone(),
-                ) {
-                    c.check(wake)
-                }
-            })
-            .build(kit),
-        );
     }
     body.child(buttons).into()
 }
@@ -672,29 +637,13 @@ pub(crate) fn settings(app: &App, kit: &Kit) -> Option<El> {
                     .on_toggle(|app| preference(app, "updates_auto"))
                     .build(kit),
             )
-            .child(
-                Switch::new(u.beta)
-                    .label(lang.tr(
-                        "Include beta versions",
-                        "Inclure les versions bêta",
-                        "Incluir versiones beta",
-                    ))
-                    .standard()
-                    .disabled(matches!(
-                        u.state,
-                        State::Preparing | State::Downloading(_) | State::Ready(_)
-                    ))
-                    .on_toggle(|app| preference(app, "updates_beta"))
-                    .build(kit),
-            )
             .child(content(app, u, kit, false))
-            .child(
-                Button::new(lang.tr(
+            .child(row().child(
+                super::action(lang.tr(
                     "Check for updates",
                     "Rechercher des mises à jour",
                     "Buscar actualizaciones",
                 ))
-                .variant(ButtonVariant::Outline)
                 .disabled(
                     u.events.is_some() || matches!(u.state, State::Ready(_) | State::Preparing),
                 )
@@ -703,11 +652,22 @@ pub(crate) fn settings(app: &App, kit: &Kit) -> Option<El> {
                         u.check(waker.clone());
                     }
                 })
-                .build(kit),
-            )
+                .build(kit)
+                .key("check-updates"),
+            ))
             .children(
                 u.catalogue
                     .as_ref()
+                    .filter(|c| {
+                        c.previous_failure
+                            || matches!(
+                                c.state,
+                                CatalogueState::Available(_)
+                                    | CatalogueState::Downloading(_)
+                                    | CatalogueState::Pending
+                                    | CatalogueState::Failed
+                            )
+                    })
                     .map(|c| catalogue_panel(c, lang, kit, false)),
             )
             .into(),
@@ -728,7 +688,6 @@ mod tests {
             app.updates = Some(Updates {
                 platform,
                 automatic: false,
-                beta: false,
                 ignored: String::new(),
                 next: Instant::now(),
                 events: None,

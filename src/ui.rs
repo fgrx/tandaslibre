@@ -3172,6 +3172,12 @@ mod tests {
             .find(|item| item.key.as_deref() == Some("audio-settings-dialog"))
             .unwrap();
         assert!(dialog.rect[2] >= 800.0 && dialog.rect[3] >= 580.0);
+        click(&mut rt, "t-management");
+        let backup_y = rt.find("backup-with-files").unwrap().1;
+        assert_eq!(rt.find("backup-database").unwrap().1, backup_y);
+        assert_eq!(rt.find("restore-database").unwrap().1, backup_y);
+        assert!(rt.find("organize-library").unwrap().1 < rt.find("reset-application").unwrap().1);
+        click(&mut rt, "t-general");
         rt.set_viewport((640.0, 480.0), 1.0);
         rt.frame(0.3);
         assert!(rt.find("reset-application").is_none());

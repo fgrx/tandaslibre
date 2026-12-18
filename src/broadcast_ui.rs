@@ -59,13 +59,13 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     );
     let mut titles = HashMap::new();
     let mut past_titles = Vec::new();
-    for (_, set) in &queue.history.sets {
-        for track in &set.tracks {
+    for (set_index, (_, set)) in queue.history.sets.iter().enumerate() {
+        for (track_index, track) in set.tracks.iter().enumerate() {
             past_titles.push((
                 TitleKey::new(&track.title),
                 track.unsplit_title.as_deref().map(TitleKey::new),
-                set.name.as_str(),
-                track,
+                set_index,
+                track_index,
             ));
         }
     }
@@ -76,7 +76,7 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         .collect();
     for key in &keys {
         if !key.full.is_empty() {
-            *titles.entry(&key.full).or_insert(0) += 1;
+            *titles.entry(key.full.clone()).or_insert(0) += 1;
         }
     }
     if let Some(step) = queue.monitor.dialog {
@@ -90,19 +90,22 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
             history_dialog(app, set, layers);
         }
     }
-    let render_track = |entry: &Entry, key: &TitleKey| {
+    let render_track = move |app: &App, entry: &Entry, key: &TitleKey| {
         let mut matches: Vec<PastMatch<'_>> = Vec::new();
-        for (candidate, unsplit, name, track) in &past_titles {
-            if (key.similar(candidate) || unsplit.as_ref().is_some_and(|other| key.similar(other)))
-                && !matches.iter().any(|seen| {
-                    seen.set == *name
-                        && seen.track.title == track.title
-                        && seen.track.artist == track.artist
-                        && seen.track.orchestra_id == track.orchestra_id
-                })
-            {
+        for (candidate, unsplit, set_index, track_index) in &past_titles {
+            if !key.similar(candidate) && !unsplit.as_ref().is_some_and(|other| key.similar(other)) {
+                continue;
+            }
+            let set = &app.audio.broadcast.history.sets[*set_index].1;
+            let track = &set.tracks[*track_index];
+            if !matches.iter().any(|seen| {
+                seen.set == set.name
+                    && seen.track.title == track.title
+                    && seen.track.artist == track.artist
+                    && seen.track.orchestra_id == track.orchestra_id
+            }) {
                 matches.push(PastMatch {
-                    set: name,
+                    set: &set.name,
                     track,
                     same_title_and_orchestra: track.orchestra_id == Some(entry.orchestra_id)
                         && key.same_title(candidate),
@@ -133,7 +136,7 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
             kit,
         ))
     } else {
-        graph::view(app, &keys, compact, render_track)
+        graph::view(app, keys, compact, render_track)
     };
     let viewport = queue.viewport.bind(
         col()
@@ -141,6 +144,12 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
             .min_h(0.0)
             .child(content),
     );
+    // Continue a drag when its source leaves the mounted window.
+    let viewport = viewport.on_drag(|app: &mut App, drag, tx| {
+        if let Some(state) = &app.audio.broadcast.drag {
+            drag_entries(app, state.source, state.whole_tanda, drag, tx);
+        }
+    });
     let viewport = app.tab_scroll(LIST, viewport);
     row()
         .key("broadcast-tab-content")
@@ -1813,6 +1822,41 @@ mod tests {
             .unwrap(),
             3,
         );
+    }
+
+    #[test]
+    fn broadcast_scroll_mounts_only_nearby_tandas() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("broadcast.sqlite");
+        crate::catalog::seed_user_tracks(&path, &[]).unwrap();
+        let mut app = App::new(catalog::open(&path));
+        let (_, settings) = app.catalog.as_ref().unwrap();
+        let queue = &mut app.audio.broadcast;
+        let file = directory.path().join("track.flac");
+        fs::write(&file, []).unwrap();
+        queue.add(settings, 4660, &file).unwrap();
+        let template = queue.entries[0].clone();
+        queue.entries = (1..=200)
+            .map(|id| {
+                let mut entry = template.clone();
+                entry.id = id;
+                entry.cortina = id % 5 == 0;
+                entry
+            })
+            .collect();
+        app.active_tab = catalog::Tab::Broadcast;
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || app)
+            .headless_runtime((1080.0, 740.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("broadcast-track-1").is_some());
+        assert!(rt.find("broadcast-track-200").is_none());
+        rt.update(|_, tx| tx.scroll_to_instant(LIST, 0.0, 100_000.0));
+        for _ in 0..5 {
+            rt.frame(0.1);
+        }
+        assert!(rt.find("broadcast-track-200").is_some());
+        assert!(rt.find("broadcast-track-1").is_none());
     }
 
     #[test]

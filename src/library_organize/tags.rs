@@ -12,10 +12,15 @@ use lofty::{
 };
 use std::path::Path;
 
+// Some encoders leave padding outside the ID3 tag before the first MPEG frame.
+fn parse_options() -> ParseOptions {
+    ParseOptions::new().max_junk_bytes(64 * 1024)
+}
+
 fn read(path: &Path) -> Result<lofty::file::TaggedFile> {
     Ok(Probe::open(path)?
+        .options(parse_options().read_properties(false))
         .guess_file_type()?
-        .options(ParseOptions::new().read_properties(false))
         .read()?)
 }
 
@@ -92,9 +97,42 @@ pub(super) fn write(path: &Path, track: &Track, rating: Option<u8>) -> Result<()
             };
             let rating = stars.map(|stars| Popularimeter::musicbee(stars, 0).to_string());
             set(&mut tag, ItemKey::Popularimeter, rating.as_deref());
-            tag.save_to_path(path, WriteOptions::default())?;
+            let options = WriteOptions::new().parse_options(parse_options());
+            tag.save_to_path(path, options)?;
         }
         _ => return Err("Unsupported audio tag format".into()),
     }
     Ok(())
+}
+
+#[test]
+fn rewrites_id3_with_padding_before_mpeg_frames() {
+    let tmp = tempfile::Builder::new().suffix(".mp3").tempfile().unwrap();
+    let mut bytes = b"ID3\x04\0\0\0\0\0\0".to_vec();
+    bytes.resize(10 + 1862, 0);
+    let mut frame = [0; 417];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+    bytes.extend(frame.repeat(4));
+    std::fs::write(tmp.path(), &bytes).unwrap();
+    let track = Track {
+        id: 1,
+        path: String::new(),
+        title: "Song".into(),
+        artist: "Orchestra".into(),
+        genre: "Tango".into(),
+        singers: String::new(),
+        instrumental: true,
+        date: None,
+        bpm: None,
+        rating: None,
+        comment: None,
+        cortina: false,
+        user: true,
+    };
+    assert!(supported(tmp.path()));
+    write(tmp.path(), &track, None).unwrap();
+    let tagged = read(tmp.path()).unwrap();
+    let tag = tagged.primary_tag().unwrap();
+    assert_eq!(tag.get_string(ItemKey::TrackTitle), Some("Song"));
+    assert!(std::fs::read(tmp.path()).unwrap().ends_with(&bytes[10..]));
 }
