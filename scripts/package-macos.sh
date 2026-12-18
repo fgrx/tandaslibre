@@ -58,8 +58,18 @@ codesign --verify --strict "$app"
 
 dmg="Tandas-Libre-$version-macos-$arch.dmg"
 ln -s /Applications "$work/image/Applications"
-hdiutil create -quiet -volname "Tandas Libre" -srcfolder "$work/image" -format UDZO "$work/$dmg"
-hdiutil verify -quiet "$work/$dmg"
+# A runner may briefly keep the temporary disk image busy.
+for attempt in 1 2 3; do
+    echo "Creating $dmg (attempt $attempt/3)"
+    if hdiutil create -volname "Tandas Libre" -srcfolder "$work/image" \
+        -format UDZO "$work/$attempt.dmg"; then
+        mv "$work/$attempt.dmg" "$work/$dmg"
+        break
+    fi
+    [ "$attempt" -lt 3 ] || exit 1
+    sleep "$((attempt * 5))"
+done
+hdiutil verify "$work/$dmg"
 mkdir -p dist
 ditto "$app" "dist/Tandas Libre.app"
 mv "$work/$dmg" "dist/$dmg"
