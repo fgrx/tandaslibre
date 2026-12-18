@@ -1,6 +1,6 @@
 use super::*;
 use crate::monitoring::MicDialog;
-use crate::{audio_ui::VOLUME_ICON, ui::SETTINGS_ICON};
+use crate::ui::SETTINGS_ICON;
 
 macro_rules! symbol {
     ($name:literal,$path:literal) => {
@@ -165,20 +165,6 @@ pub(super) fn panel(app: &App) -> El {
             .color(kit.c.danger.fg),
         );
     }
-    panel = panel.child(
-        gauge(
-            &VOLUME_ICON,
-            lang.tr("Output", "Sortie", "Salida"),
-            m.peak,
-            "dBFS",
-            Some(0.0),
-        )
-        .help(lang.tr(
-            "Broadcast peak before the system volume",
-            "Crête de diffusion avant le volume système",
-            "Pico de emisión antes del volumen del sistema",
-        )),
-    );
     let stats = &m.stats;
     let metric = |glyph: &'static Icon, label: &str, value: Option<f32>, unit: &str| {
         row()

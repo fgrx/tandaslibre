@@ -37,6 +37,10 @@ const PLAYER_HORIZONTAL_INSET: f32 = 10.0;
 const PLAYER_RADIUS: f32 = 16.0;
 const PLAYER_ARTWORK_WIDTH: f32 = 104.0;
 const PLAYER_MIN_BODY_WIDTH: f32 = 260.0;
+const RESET_ICON: Icon = Icon::svg(
+    "broadcast-reset-icon",
+    r#"<svg viewBox="0 0 24 24"><path d="M3 4v6h6M3.3 10a9 9 0 1 1 2 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
+);
 const STOP_ICON: Icon = Icon::svg(
     "broadcast-stop-icon",
     r#"<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></svg>"#,
@@ -292,6 +296,7 @@ fn sidebar(app: &App) -> El {
                         "Réinitialiser la lecture",
                         "Restablecer la reproducción",
                     ))
+                    .icon(&RESET_ICON)
                     .help(lang.tr(
                         "Stop playback and mark all tracks as unplayed",
                         "Arrêter la lecture et marquer tous les morceaux comme non lus",
@@ -313,6 +318,22 @@ fn sidebar(app: &App) -> El {
                     .build(&button_kit)
                     .w_full()
                     .key("broadcast-reset-playback"),
+                )
+                .child(
+                    Button::new(lang.tr(
+                        "Clear broadcast list",
+                        "Vider la liste de diffusion",
+                        "Vaciar la lista de difusión",
+                    ))
+                    .icon(&TRASH_ICON)
+                    .variant(ButtonVariant::Outline)
+                    .disabled(!can_load || queue.entries.is_empty())
+                    .on_press(|app: &mut App| {
+                        app.audio.broadcast.pending_removal = Some(Removal::All);
+                    })
+                    .build(&button_kit)
+                    .w_full()
+                    .key("broadcast-clear-list"),
                 ),
         )
         .child(seconds_field(
@@ -1183,7 +1204,7 @@ fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut
     if drag.phase == Phase::Down {
         let ids = if whole_tanda {
             let Some(group) =
-                crate::broadcast::graph_tandas(&queue.entries).find(|group| group[0].id == id)
+                crate::broadcast::graph_groups(&queue.entries).find(|group| group[0].id == id)
             else {
                 return;
             };
@@ -1237,7 +1258,13 @@ fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut
                         if !state.whole_tanda { return None; }
                         hit.data::<graph::SlotDrop>()?.side_target(x, y)
                     })?;
-                (!state.ids.contains(&target)).then_some(target)
+                let destination = queue.entries.iter().find(|e| e.id == target)?;
+                (!state.ids.contains(&target)
+                    && (!destination.cortina || state.ids.len() == 1)
+                    && queue.entries.iter().filter(|e| state.ids.contains(&e.id)).all(|e| {
+                        e.cortina == destination.cortina && !e.played
+                            && (e.slot.is_none() || e.slot != destination.slot)
+                    })).then_some(target)
             });
             let target = hit.filter(|_| alternative.is_none()).and_then(|hit| {
                 let track = hit.data::<TrackDrop>();
@@ -1450,7 +1477,10 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
                 "Fais glisser pour réordonner. Coche les morceaux pour les déplacer ensemble.",
                 "Arrastra para reordenar. Marca los temas para moverlos juntos.",
             ))
-            .on_drag(move |app: &mut App, drag, tx| drag_entries(app, id, false, drag, tx))
+            .on_drag(move |app: &mut App, drag, tx| {
+                let whole_card = cortina && !app.audio.broadcast.selected.contains(&id);
+                drag_entries(app, id, whole_card, drag, tx)
+            })
     };
     let summary = row()
         .grow(1.0)
@@ -1572,6 +1602,20 @@ fn removal_dialog(app: &App, removal: Removal, layers: &mut Vec<El>) {
     let queue = &app.audio.broadcast;
     let remove = lang.tr("Remove", "Retirer", "Quitar");
     let (title, description, confirm, disabled) = match removal {
+        Removal::All => (
+            lang.tr(
+                "Clear broadcast list?",
+                "Vider la liste de diffusion ?",
+                "¿Vaciar la lista de difusión?",
+            ),
+            lang.tr(
+                "All tracks will be removed from the list and kept in the library.",
+                "Tous les morceaux seront retirés de la liste et conservés dans la bibliothèque.",
+                "Se quitarán todos los temas de la lista y se conservarán en la biblioteca.",
+            ).to_owned(),
+            lang.tr("Clear", "Vider", "Vaciar"),
+            !matches!(queue.transport, Transport::Idle) || queue.entries.is_empty(),
+        ),
         Removal::Track(id) => {
             let Some(entry) = queue.entries.iter().find(|entry| entry.id == id) else {
                 return;
@@ -1641,6 +1685,10 @@ pub(crate) fn edit_queue(app: &mut App, edit: Edit<'_>) {
         return;
     }
     let title = match edit {
+        Edit::Remove(Removal::All) => {
+            app.audio.clear_broadcast_preview();
+            lang.tr("Broadcast list cleared", "Liste de diffusion vidée", "Lista de difusión vaciada")
+        }
         Edit::Choose(_) => return,
         Edit::Alternative { .. } | Edit::Move { .. } | Edit::Cortina(..) => lang.tr(
             "Broadcast list updated",
@@ -1859,6 +1907,98 @@ mod tests {
     }
 
     #[test]
+    fn broadcast_parallel_cortinas_use_one_track_and_leave_the_tanda_choice_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cortinas.sqlite");
+        catalog::seed_user_tracks(&path, &[3]).unwrap();
+        let saved = directory.path().join("saved.flac");
+        let file = directory.path().join("queue.flac");
+        fs::write(&saved, []).unwrap();
+        fs::write(&file, []).unwrap();
+        {
+            let (_, settings) = catalog::open(&path).unwrap();
+            settings.db.execute(
+                "UPDATE tracks SET is_local=1, is_cortina=1, file_path=?1 WHERE id=3",
+                [saved.to_str().unwrap()],
+            ).unwrap();
+        }
+        let mut app = App::new(catalog::open(&path));
+        let (_, settings) = app.catalog.as_mut().unwrap();
+        settings.db.execute_batch(
+            "UPDATE builtin_tracks SET is_cortina=(id IN (1,2)) WHERE id BETWEEN 1 AND 5"
+        ).unwrap();
+        let queue = &mut app.audio.broadcast;
+        for id in [1, 4, 5, 2] {
+            queue.add_tanda(settings, &[(id, &file)], None).unwrap();
+        }
+        let [a, first, second, b] = std::array::from_fn(|i| queue.entries[i].id);
+        assert!(!queue.edit(settings, Edit::Alternative { ids: &HashSet::from([first]), target: a }));
+        assert!(queue.edit(settings, Edit::Alternative { ids: &HashSet::from([second]), target: first }));
+        assert!(queue.edit(settings, Edit::Choose(second)));
+        let mut rt = rune::App::new(ui::spec()).init(move || app)
+            .headless_runtime((1260.0, 1400.0), Env::default());
+        rt.frame(0.0);
+        let click = |rt: &mut Runtime<App>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+        };
+        click(&mut rt, "t-broadcast");
+        rt.frame(1.0);
+        let ([left, top, _, height], _) = rt.presented(&format!("broadcast-track-{b}")).unwrap();
+        for (x, y) in [
+            rt.find(&format!("broadcast-card-{b}/broadcast-drag-cortina")).unwrap(),
+            (left + 3.0, top + height / 2.0),
+        ] {
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.frame(0.05);
+            assert_eq!(rt.state.audio.broadcast.drag.as_ref().map(|d| d.source), Some(b));
+            rt.pointer_up(x, y);
+            rt.frame(0.05);
+        }
+        // Start in the card padding, outside both the heading and track title.
+        let ([x, y, _, h], _) = rt.presented(&format!("broadcast-card-{b}")).unwrap();
+        let (x, y) = (x + 4.0, y + h / 2.0);
+        let ([left,top,width,height], _) = rt.presented(&format!("broadcast-card-{a}")).unwrap();
+        let (dx,dy) = (left + width + 10.0, top + height / 2.0);
+        rt.pointer_move(x,y);
+        rt.pointer_down(x,y);
+        rt.frame(0.05);
+        rt.pointer_move(dx,dy);
+        rt.frame(0.05);
+        assert_eq!(rt.state.audio.broadcast.drag.as_ref().unwrap().alternative, Some(a));
+        rt.pointer_up(dx,dy);
+        rt.frame(0.3);
+        rt.frame(1.0);
+        click(&mut rt, &format!("broadcast-card-{a}/broadcast-add-alternative"));
+        click(&mut rt, "broadcast-alternative-choice-value-trigger");
+        let option = rt.elements().into_iter()
+            .find_map(|el| el.key.filter(|k| k.starts_with("broadcast-alternative-choice-option-")))
+            .unwrap();
+        click(&mut rt, &option);
+        rt.frame(1.0);
+        let c = rt.state.audio.broadcast.entries.iter().find(|e| e.track == 3).unwrap().id;
+        click(&mut rt, &format!("broadcast-card-{c}/broadcast-choose"));
+        assert!(rt.find(&format!("broadcast-card-{c}/broadcast-scheduled")).is_some());
+        let mut reopened = App::new(catalog::open(&path));
+        let (_, settings) = reopened.catalog.as_mut().unwrap();
+        let queue = &mut reopened.audio.broadcast;
+        assert!(queue.entries.iter().filter(|e| e.active).map(|e| e.id).eq([c, second]));
+        queue.transport = Transport::Preparing(c);
+        assert!(!queue.edit(settings, Edit::Choose(b)));
+        assert_eq!(queue.next().unwrap().id, second);
+        assert!(queue.edit(settings, Edit::Choose(first)));
+        assert_eq!(queue.next().unwrap().id, first);
+        queue.transport = Transport::Idle;
+        assert!(queue.edit(settings, Edit::Remove(Removal::Track(c))));
+        assert_eq!(queue.next().unwrap().id, a);
+        assert!(queue.edit(settings, Edit::Remove(Removal::Track(b))));
+        assert!(queue.entries[0].slot.is_none());
+    }
+
+    #[test]
     fn broadcast_alternatives_follow_the_live_choice_and_rejoin_the_cortina() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("alternatives.sqlite");
@@ -1930,6 +2070,10 @@ mod tests {
         assert!(rt.find(&add).is_none());
         rt.frame(1.0);
         let cards = [a,b,c].map(|id| rt.presented(&format!("broadcast-tanda-{id}")).unwrap().0);
+        for (id, [left, _, width, _]) in [a, b, c].into_iter().zip(cards) {
+            let ([x, _, w, _], _) = rt.presented(&format!("broadcast-tanda-{id}/broadcast-collapse-tanda")).unwrap();
+            assert!((left + width - x - w).abs() <= 16.0);
+        }
         for pair in cards.windows(2) {
             assert!((pair[0][1] - pair[1][1]).abs() < 1.0);
             assert!(pair[0][0] + pair[0][2] <= pair[1][0] + 1.0, "{cards:?}");
@@ -1938,6 +2082,14 @@ mod tests {
         click(&mut rt, &format!("broadcast-tanda-{b}/broadcast-choose"));
         assert!(rt.find(&format!("broadcast-tanda-{b}/broadcast-scheduled")).is_some());
         assert!(rt.find(&format!("broadcast-tanda-{a}/broadcast-choose")).is_some());
+        for (head, expanded) in [(c, false), (b, true)] {
+            rt.frame(1.0);
+            click(&mut rt, &format!("broadcast-tanda-{head}/broadcast-collapse-tanda"));
+            for id in [a, b, c] {
+                assert_eq!(rt.find(&format!("broadcast-tanda-{id}/broadcast-track-{id}")).is_some(), expanded);
+            }
+            assert!(rt.find(&format!("broadcast-tanda-{d}/broadcast-track-{d}")).is_some());
+        }
         let mut reopened = App::new(catalog::open(&path));
         let (_, settings) = reopened.catalog.as_mut().unwrap();
         let queue = &mut reopened.audio.broadcast;
@@ -2225,6 +2377,11 @@ mod tests {
             )
             .unwrap();
         assert!(!was_last_played);
+        click(&mut rt, "broadcast-clear-list");
+        assert_eq!(rt.state.audio.broadcast.entries.len(), order.len());
+        click(&mut rt, "broadcast-remove-confirm");
+        assert!(rt.state.audio.broadcast.entries.is_empty());
+        assert!(App::new(catalog::open(&path)).audio.broadcast.entries.is_empty());
         assert_eq!(tanda_count(&rt.state), baseline + 2);
     }
 

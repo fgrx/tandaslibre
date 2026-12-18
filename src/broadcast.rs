@@ -51,8 +51,8 @@ pub(crate) struct Entry {
     pub path: Option<PathBuf>,
     pub cortina: bool,
     tanda_start: bool,
-    // Consecutive tandas sharing a slot are alternatives. Only the chosen
-    // tanda's tracks are active; skipped alternatives are never marked played.
+    // Consecutive groups sharing a slot are alternatives. Only the chosen
+    // group's tracks are active; skipped alternatives are never marked played.
     pub slot: Option<i64>,
     pub active: bool,
     catalog_cortina: bool,
@@ -156,6 +156,7 @@ pub(crate) enum Edit<'a> {
 pub(crate) enum Removal {
     Track(i64),
     Tanda(i64),
+    All,
 }
 
 #[derive(Default)]
@@ -591,14 +592,34 @@ impl Broadcast {
         })
     }
 
+    fn collapse_finished_tandas(&mut self, finished_track: Option<i64>) {
+        // Only collapse the newly finished slot during playback, so manually
+        // expanded earlier tandas stay open. On startup restore all slots.
+        let mut finished_slots = HashSet::new();
+        for group in graph_tandas(&self.entries) {
+            if group[0].active
+                && finished_track.is_none_or(|id| group.iter().any(|e| e.id == id))
+                && group.iter().all(|e| e.played)
+            {
+                self.collapsed_tandas.insert(group[0].id);
+                if let Some(slot) = group[0].slot {
+                    finished_slots.insert(slot);
+                }
+            }
+        }
+        if !finished_slots.is_empty() {
+            self.collapsed_tandas.extend(
+                graph_tandas(&self.entries)
+                    .filter(|g| g[0].slot.is_some_and(|slot| finished_slots.contains(&slot)))
+                    .map(|g| g[0].id),
+            );
+        }
+    }
+
     pub fn load(&mut self, settings: &Settings) {
         self.monitor.load(settings);
         self.refresh(settings);
-        self.collapsed_tandas.extend(
-            graph_tandas(&self.entries)
-                .filter(|group| group.iter().all(|entry| entry.played))
-                .map(|group| group[0].id),
-        );
+        self.collapse_finished_tandas(None);
         for (key, enabled, default) in [
             (AUTO_CORTINA_KEY, &mut self.auto_cortina, false),
             (TRIM_SILENCE_KEY, &mut self.trim_silence, true),
@@ -809,9 +830,9 @@ impl Broadcast {
         if let Some(target) = alternative {
             if !alternatives::attach(&tx, &added, target, self.current()).map_err(|e| e.to_string())? {
                 return Err(settings.language().tr(
-                    "This slot cannot accept another tanda.",
-                    "Ce créneau ne peut plus recevoir de tanda.",
-                    "Este espacio no admite otra tanda.",
+                    "This slot cannot accept another choice.",
+                    "Ce créneau ne peut plus recevoir de choix supplémentaire.",
+                    "Este espacio no admite otra opción.",
                 ).into());
             }
         }
@@ -926,7 +947,7 @@ impl Broadcast {
         let current = self.current();
         // A started branch owns its slot until the next reset. Removing it
         // must never promote an unplayed alternative into the live queue.
-        for group in graph_tandas(&self.entries).filter(|g| g[0].slot.is_some() && g[0].active) {
+        for group in graph_groups(&self.entries).filter(|g| g[0].slot.is_some() && g[0].active) {
             if group.iter().any(|e| e.played || Some(e.id) == current) {
                 match edit {
                     Edit::Remove(Removal::Tanda(id)) if id == group[0].id => return false,
@@ -965,6 +986,19 @@ impl Broadcast {
                     params![id, value],
                 )
                 .map(|changed| changed > 0),
+            Edit::Remove(Removal::All) => {
+                if !matches!(self.transport, Transport::Idle) {
+                    return false;
+                }
+                settings
+                    .db
+                    .execute(
+                        "DELETE FROM playlist_tracks WHERE playlist_id =
+                         (SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1)",
+                        [],
+                    )
+                    .map(|changed| changed > 0)
+            }
             Edit::Remove(Removal::Track(id)) => {
                 let next_head = graph_tandas(&self.entries)
                     .find(|group| group[0].id == id && group[0].tanda_start)
@@ -984,6 +1018,10 @@ impl Broadcast {
             }
         };
         match result {
+            Ok(changed) if matches!(edit, Edit::Remove(Removal::All)) => {
+                self.reset_queue();
+                changed
+            }
             Ok(changed) => {
                 self.pending_removal = None;
                 self.refresh(settings);
@@ -1315,12 +1353,7 @@ impl Broadcast {
                 if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
                     entry.played = true;
                 }
-                if let Some(group) = graph_tandas(&self.entries)
-                    .find(|group| group.iter().any(|entry| entry.id == id))
-                    .filter(|group| group.iter().all(|entry| entry.played))
-                {
-                    self.collapsed_tandas.insert(group[0].id);
-                }
+                self.collapse_finished_tandas(Some(id));
                 true
             }
             Err(error) => {
@@ -1576,6 +1609,8 @@ fn move_entries(
     if ids.contains(&anchor) || ids.is_empty() {
         return Ok(false);
     }
+    // A cortina is always one whole card; no track can join its branch.
+    let whole_tanda = whole_tanda || (destination.cortina && destination.slot.is_some());
     if !whole_tanda && destination.slot.is_some()
         && previous.iter().any(|e| ids.contains(&e.id) && e.cortina)
     {

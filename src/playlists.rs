@@ -112,13 +112,17 @@ pub(crate) struct Destination {
     pub beside: Option<(i64, bool)>, // (playlist, insert after)
 }
 
+fn broadcast_playlist_entries(entries: &[broadcast::Entry]) -> impl Iterator<Item = &broadcast::Entry> {
+    entries.iter().filter(|entry| entry.played || entry.active)
+}
+
 pub(crate) fn export_broadcast(
     entries: &[broadcast::Entry],
     lang: Language,
 ) -> Result<(String, String), Box<dyn Error>> {
     let name = lang.tr("Broadcast", "Diffusion", "Difusión");
     let mut contents = format!("#EXTM3U\n#PLAYLIST:{name}\n");
-    for entry in entries.iter().filter(|entry| entry.active) {
+    for entry in broadcast_playlist_entries(entries) {
         let file = entry.path.as_deref().and_then(Path::to_str);
         append_m3u_track(&mut contents, file, entry.title(lang), lang)?;
     }
@@ -1131,7 +1135,8 @@ impl Settings {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let entries = broadcast::read_entries(&tx)?;
-        if entries.is_empty() {
+        let mut entries = broadcast_playlist_entries(&entries).peekable();
+        if entries.peek().is_none() {
             return Err(lang
                 .tr(
                     "Broadcast is empty.",
@@ -1145,15 +1150,15 @@ impl Settings {
         {
             let mut link = tx.prepare(
                 "INSERT INTO playlist_tracks
-                     (playlist_id, track_id, position, is_cortina, broadcast_tanda_start, broadcast_slot, broadcast_active,
+                     (playlist_id, track_id, position, is_cortina, broadcast_tanda_start,
                       broadcast_speed, has_broadcast_speed_override,
                       broadcast_eq_bass, broadcast_eq_mid, broadcast_eq_treble)
-                 SELECT ?1, ?2, ?3, is_cortina, broadcast_tanda_start, broadcast_slot, broadcast_active,
+                 SELECT ?1, ?2, ?3, is_cortina, broadcast_tanda_start,
                          broadcast_speed, has_broadcast_speed_override,
                          broadcast_eq_bass, broadcast_eq_mid, broadcast_eq_treble
                  FROM playlist_tracks WHERE rowid = ?4",
             )?;
-            for (position, entry) in entries.iter().enumerate() {
+            for (position, entry) in entries.enumerate() {
                 let track = save_broadcast_track(&tx, &mut tracks_by_file, entry, lang)?;
                 link.execute(params![playlist, track, position as i64 + 1, entry.id])?;
             }
@@ -1169,6 +1174,46 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broadcast_exports_only_played_and_scheduled_tracks_in_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("export.sqlite");
+        catalog::seed_user_tracks(&database, &[1, 2, 3, 4, 5]).unwrap();
+        let (_, mut settings) = catalog::open(&database).unwrap();
+        let db = &settings.db;
+        db.execute_batch(
+            "UPDATE tracks SET file_path='/music/' || id || '.flac', is_local=1,
+                 is_cortina=id IN (3,4) WHERE id BETWEEN 1 AND 5;
+             INSERT INTO playlist_tracks
+                 (playlist_id, track_id, position, is_system, is_cortina, broadcast_tanda_start,
+                  broadcast_slot, broadcast_active, broadcast_played)
+             SELECT p.id, t.id, t.id, 1, t.is_cortina, NOT t.is_cortina,
+                    CASE WHEN t.id <= 2 THEN 1 WHEN t.id <= 4 THEN 2 END,
+                    t.id IN (2,4,5), t.id=2
+             FROM playlists p CROSS JOIN tracks t
+             WHERE p.name='broadcast' AND p.is_system=1 AND t.id BETWEEN 1 AND 5;",
+        ).unwrap();
+        let queue = broadcast::read_entries(db).unwrap();
+        let (_, m3u) = export_broadcast(&queue, Language::French).unwrap();
+        assert!(m3u.lines().filter(|line| !line.starts_with('#'))
+            .eq(["/music/2.flac", "/music/4.flac", "/music/5.flac"]));
+
+        let (_, playlist, _) = settings.save_broadcast_playlist("Bal", None, None).unwrap();
+        let saved = settings.db.prepare(
+            "SELECT position, track_id, is_cortina, broadcast_slot, broadcast_active
+             FROM playlist_tracks WHERE playlist_id=?1 ORDER BY position",
+        ).unwrap().query_map([playlist], |r| Ok((
+            r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?,
+            r.get::<_, Option<i64>>(3)?, r.get::<_, bool>(4)?,
+        ))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(saved, [
+            (1, 2, false, None, true),
+            (2, 4, true, None, true),
+            (3, 5, false, None, true),
+        ]);
+        assert_eq!(broadcast::read_entries(&settings.db).unwrap().len(), 5);
+    }
 
     #[test]
     fn imports_credits_from_playlist_filenames_catalog_and_extended_labels() {
