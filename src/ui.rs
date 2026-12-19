@@ -479,7 +479,7 @@ pub(crate) fn notification_card(
         .max_w(420.0)
         .radius(kit.radius.md)
         .fill(kit.c.layer_01)
-        .border(1.0, kit.c.text_base.alpha(0.20))
+        .border(1.0, kit.c.text_base.alpha(0.65))
         .padding(12.0)
         .child(
             row()
@@ -1343,6 +1343,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
     let kit = &app.kit;
     let lang = app.language();
     let mut layers = Vec::new();
+    let mut toast_bottom = 24.0;
     let base = match &app.catalog {
         Ok((db, settings)) => {
             let content = if app.active_tab == Tab::Database && app.review.open {
@@ -1380,7 +1381,9 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                         .label(tab_label(app.active_tab, lang)),
                 );
             if let Some(player) = app.audio.preview_player(app, cx, &mut layers) {
-                page = page.child(player);
+                // Reserve space even on the first frame, before the player is measured.
+                toast_bottom = 16.0 + cx.layout_size("preview-player").map_or(64.0, |size| size[1]);
+                page = page.child(player.key("preview-player"));
             }
             app.audio.dialog(app, settings, window_size, &mut layers);
             if app.support.open {
@@ -1418,7 +1421,9 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             .build(&app.dialog_kit(), &mut layers);
     }
     track_import::view(app, &mut layers);
-    let notice_kit = app.panel_kit(Role::Surface);
+    let notice_background = rune::color::hex("#FFE69C").unwrap();
+    let mut notice_kit = app.surface_kit(notice_background);
+    notice_kit.c.layer_01 = notice_background;
     let warning_background = rune::color::hex("#A9212E").unwrap();
     let mut warning_kit = app.surface_kit(warning_background);
     warning_kit.c.layer_01 = warning_background;
@@ -1435,7 +1440,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 .key("toast-region")
                 .role("region")
                 .label(lang.tr("Notifications", "Notifications", "Notificaciones"))
-                .pin(Some(16.0), None, Some(16.0), Some(24.0))
+                .pin(Some(16.0), None, Some(16.0), Some(toast_bottom))
                 .items_center()
                 .gap(8.0)
                 .children(toasts),
@@ -3063,7 +3068,7 @@ mod tests {
         let [left, top, width, height] = card.rect;
         assert!((left + width / 2.0 - 320.0).abs() < 1.0, "{:?}", card.rect);
         assert!(top >= 0.0 && top + height <= 456.0, "{:?}", card.rect);
-        assert_eq!(card.fill, hex("#2e2463").unwrap());
+        assert!(crate::appearance::contrast(card.fill, hex("#2e2463").unwrap()) >= 4.5);
         for label in ["12 morceaux ajoutés à la playlist", "Osvaldo Pugliese"] {
             let line = elements
                 .iter()
@@ -3176,6 +3181,7 @@ mod tests {
         let backup_y = rt.find("backup-with-files").unwrap().1;
         assert_eq!(rt.find("backup-database").unwrap().1, backup_y);
         assert_eq!(rt.find("restore-database").unwrap().1, backup_y);
+        assert!(rt.find("reveal-database").unwrap().1 > backup_y);
         assert!(rt.find("organize-library").unwrap().1 < rt.find("reset-application").unwrap().1);
         click(&mut rt, "t-general");
         rt.set_viewport((640.0, 480.0), 1.0);
@@ -3412,8 +3418,8 @@ mod tests {
         let path = directory.path().join("catalogue.sqlite");
         std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
         let audio = directory.path().join("Julio De Caro - Quejas de bandoneón.mp3");
-        std::fs::write(&audio, []).unwrap();
-        std::fs::write(audio.with_extension("flac"), []).unwrap();
+        std::fs::write(&audio, b"mp3").unwrap();
+        std::fs::write(audio.with_extension("flac"), b"flac").unwrap();
         let (_, settings) = catalog::open(&path).unwrap();
         let connection = settings.db;
         connection
@@ -3743,9 +3749,15 @@ mod tests {
         assert!(general.1 < management.1 && management.1 < appearance.1);
         assert_eq!(general.0, management.0);
         click(&mut rt, "t-management");
-        for label in ["Music library folder", "Scan library"] {
+        for label in ["Music library folder", "Choose a folder", "Scan library"] {
             assert!(has_label(&rt, label), "Missing control: {label}");
         }
+        let music = tempfile::tempdir().unwrap();
+        rt.update(|app, _| {
+            app.catalog.as_mut().unwrap().1.set_music_directory(music.path().to_owned()).unwrap();
+        });
+        rt.frame(0.3);
+        assert!(has_label(&rt, "Change folder"));
         rt.update(|_, tx| tx.scroll_into_view("reset-application"));
         rt.frame(0.3);
         assert!(has_label(&rt, "Reset application"));

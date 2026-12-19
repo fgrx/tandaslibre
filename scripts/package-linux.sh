@@ -22,6 +22,7 @@ Type=Application
 Name=Tandas Libre
 Exec=tandaslibre
 Icon=tandaslibre
+StartupWMClass=tandaslibre
 Terminal=false
 Categories=AudioVideo;Audio;Music;
 EOF

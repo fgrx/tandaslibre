@@ -594,7 +594,7 @@ pub(super) fn notice(app: &App, kit: &Kit) -> Option<El> {
         .padding(12.0)
         .radius(kit.radius.md)
         .fill(kit.c.layer_01)
-        .border(1.0, kit.c.text_base.alpha(0.20))
+        .border(1.0, kit.c.text_base.alpha(0.65))
         .child(panel);
     Some(kit.elevate(card, &kit.elevation.floating))
 }

@@ -9,6 +9,8 @@ use std::{
 use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
 
+pub(crate) mod relocation;
+
 #[derive(Clone)]
 pub(crate) struct Issue {
     pub path: String,

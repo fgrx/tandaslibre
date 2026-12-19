@@ -1414,10 +1414,14 @@ mod tests {
                 range: Some(Duration::from_secs(1)..Duration::from_secs(2)),
             },
         );
+        runtime.state.notify("Morceau ajouté à la tanda");
         runtime.frame(0.3);
         completed.recv_timeout(Duration::from_secs(5)).unwrap();
         runtime.frame(0.3);
 
+        let ([_, player_top, _, _], _) = runtime.presented("preview-player").unwrap();
+        let ([_, top, _, height], _) = runtime.presented("operation-1").unwrap();
+        assert!(top + height <= player_top - 15.0);
         let ([art_x, art_y, art_width, art_height], _) =
             runtime.presented("preview-player-artwork").unwrap();
         let ([wave_x, wave_y, wave_width, wave_height], _) =

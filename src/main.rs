@@ -17,6 +17,8 @@ mod library;
 mod library_organize;
 mod library_repair;
 mod library_repair_ui;
+#[cfg(any(target_os = "linux", test))]
+mod linux_icon;
 mod mixxx;
 mod music_ui;
 mod playlist_import;
@@ -56,6 +58,8 @@ fn main() {
     let path = args
         .next_if(|arg| !arg.to_string_lossy().starts_with("--"))
         .map(std::path::PathBuf::from);
+    #[cfg(target_os = "linux")]
+    rune::set_app_id(linux_icon::desktop_id());
     let catalog = catalog::load(path);
     match &catalog {
         Ok(_) => diagnostics::info("catalog", "Catalog opened"),

@@ -40,9 +40,14 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo build --locked --release
           $env:APP_VERSION = (python scripts/release.py status | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Force target | Out-Null
           magick assets/tands-libre.png -define icon:auto-resize=256,128,64,48,32,16 target/app.ico
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          '1 ICON "target/app.ico"' | Set-Content -Encoding ascii target/app.rc
+          & $rc.FullName /nologo /fo target/app.res target/app.rc
+          cargo rustc --locked --release --bin tangodb -- -C "link-arg=$PWD\target\app.res"
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" scripts/package-windows.iss
           $exe = Resolve-Path "dist/Tandas-Libre-$env:APP_VERSION-windows-x64.exe"
           $dir = "$env:RUNNER_TEMP\install"
@@ -50,6 +55,13 @@ jobs:
           if ($proc.ExitCode -ne 0) { throw "Installation failed: $($proc.ExitCode)" }
           if ((Get-FileHash "$dir\Tandas Libre.exe").Hash -ne (Get-FileHash target/release/tangodb.exe).Hash) {
             throw 'Unexpected installed executable'
+          }
+          Add-Type -Name Icons -Namespace Win32 -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+          public static extern uint ExtractIconEx(string file, int index, IntPtr large, IntPtr small, uint count);
+          '@
+          if ([Win32.Icons]::ExtractIconEx("$dir\Tandas Libre.exe", -1, [IntPtr]::Zero, [IntPtr]::Zero, 0) -ne 1) {
+            throw 'Expected one icon group in the installed executable'
           }
       - uses: actions/upload-artifact@v4
         with:

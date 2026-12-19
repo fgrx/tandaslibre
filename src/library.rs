@@ -2,6 +2,7 @@ use crate::{
     audio::{self, CreditName, Name, Tempo, TempoStyle, TrackTags},
     catalog::{self, Catalog, Settings},
     i18n::Language,
+    library_repair::{self, Fingerprint},
     reference_data,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -38,8 +39,32 @@ pub(crate) fn mark_imported_cortina(db: &Connection, id: i64) -> rusqlite::Resul
 pub struct ScanReport {
     pub added: usize,
     pub existing: usize,
+    pub duplicates: usize,
     pub marked_local: usize,
     pub skipped: usize,
+}
+
+// Only files linked to a track count. The fingerprint cache can also contain
+// deleted tracks and unrelated files discovered during earlier operations.
+fn linked_fingerprints(db: &Connection) -> rusqlite::Result<HashMap<String, Option<Fingerprint>>> {
+    let restored = if catalog::has_track_column(db, "restored_file_path")? {
+        "UNION SELECT restored_file_path FROM tracks"
+    } else {
+        ""
+    };
+    let mut statement = db.prepare(&format!(
+        "WITH paths(path) AS (SELECT file_path FROM tracks {restored})
+         SELECT p.path, f.size, f.hash FROM paths p
+         LEFT JOIN audio_fingerprints f ON f.path = p.path WHERE trim(p.path) != ''"
+    ))?;
+    let rows = statement.query_map([], |row| {
+        let key = match row.get::<_, Option<i64>>(1)? {
+            Some(size) => Some(Fingerprint { size, hash: row.get(2)? }),
+            None => None,
+        };
+        Ok((row.get(0)?, key))
+    })?;
+    rows.collect()
 }
 
 pub fn scan(
@@ -76,20 +101,35 @@ pub fn scan(
             report.skipped += 1;
             continue;
         };
+        let Some(key) = library_repair::fingerprint(entry.path()).filter(|key| key.size > 0) else {
+            report.skipped += 1;
+            continue;
+        };
         let tags = audio::track_tags(entry.path());
         files.push((
             path.to_owned(),
             FileBpm::detect(entry.path(), tags.bpm, true),
             tags,
-            crate::library_repair::fingerprint(entry.path()),
+            key,
         ));
     }
 
     let mut db = catalog::connect(database)?;
+    library_repair::migrate(&db)?;
+    // Include legacy tracks outside the scanned folder without holding a write lock.
+    let mut measured: HashMap<_, _> = files.iter()
+        .map(|(path, _, _, key)| (path.clone(), *key))
+        .collect();
+    for (path, known) in linked_fingerprints(&db)? {
+        if known.is_none() && !measured.contains_key(&path) {
+            if let Some(key) = library_repair::fingerprint(Path::new(&path)) {
+                measured.insert(path, key);
+            }
+        }
+    }
     // Keep decoding outside the transaction; resolve and write every association atomically.
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     catalog::migrate_track_voice(&tx)?;
-    crate::library_repair::migrate(&tx)?;
     let credits = FileCredits::load(&tx)?;
     let mut writer = TrackWriter::default();
     let existing_files: HashMap<_, _> = named_ids(
@@ -102,12 +142,19 @@ pub fn scan(
     .map(|(id, path)| (path, id))
     .collect();
 
-    let restored_files = if catalog::has_track_column(&tx, "restored_file_path")? {
-        tx.prepare("SELECT restored_file_path FROM tracks WHERE restored_file_path IS NOT NULL")?
-            .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?
-    } else {HashSet::new()};
+    // Seed before inserting anything: a copy may sort before the original.
+    let linked = linked_fingerprints(&tx)?;
+    let mut seen = HashSet::new();
+    for (path, stored) in &linked {
+        if let Some(key) = measured.get(path).copied().or(*stored) {
+            seen.insert(key);
+            if Some(key) != *stored {
+                library_repair::save_fingerprint(&tx, path, Some(key))?;
+            }
+        }
+    }
     for (file, file_bpm, tags, fingerprint) in files {
-        if restored_files.contains(&file) {
+        if linked.contains_key(&file) && !existing_files.contains_key(&file) {
             report.existing += 1;
             continue;
         }
@@ -117,13 +164,16 @@ pub fn scan(
             report.skipped += 1;
             continue;
         }
+        if !linked.contains_key(&file) && !seen.insert(fingerprint) {
+            report.duplicates += 1;
+            continue;
+        }
         let identified = credits.identify(path, Some(&directory), &[&tags], false);
         let mut classification = identified.classification;
         let bpm = file_bpm.value(credits.tempo_style(&classification));
         if classification.is_cortina {
             classification.orchestra = None;
         }
-        crate::library_repair::save_fingerprint(&tx, &file, fingerprint)?;
         if let Some(id) = existing_files.get(&file) {
             tx.prepare_cached(
                 "UPDATE tracks SET is_local = 1, bpm = coalesce(bpm, ?2) WHERE id = ?1",
@@ -131,6 +181,7 @@ pub fn scan(
             .execute(params![id, bpm])?;
             report.existing += 1;
         } else {
+            library_repair::save_fingerprint(&tx, &file, Some(fingerprint))?;
             writer.insert(&tx, &file, &identified.title, classification, bpm)?;
             report.added += 1;
         }
@@ -1587,6 +1638,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn scan_ignores_identical_copies_even_when_the_original_is_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("catalog.sqlite");
+        fs::write(&database, catalog::SHIPPED_DATABASE).unwrap();
+        let (_, settings) = catalog::open(&database).unwrap();
+        let music = temp.path().join("Music");
+        fs::create_dir_all(music.join("Z")).unwrap();
+        let original = music.join("Z/Tango.mp3");
+        let copy = music.join("Z/Version.mp3");
+        fs::write(&original, b"recording A").unwrap();
+        fs::copy(&original, &copy).unwrap();
+        let run = || scan(&database, &music, Language::English).unwrap();
+        let first = run();
+        assert_eq!((first.added, first.duplicates), (1, 1));
+        let db = &settings.db;
+        let track = || db.query_row("SELECT id, file_path FROM tracks ORDER BY id LIMIT 1", [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))).unwrap();
+        let before = track();
+        assert_eq!(Path::new(&before.1), original.canonicalize().unwrap());
+        db.execute_batch("DELETE FROM audio_fingerprints").unwrap();
+        fs::copy(&original, music.join("A.mp3")).unwrap();
+        let restored = temp.path().join("restored.wav");
+        fs::write(&restored, b"restoration").unwrap();
+        db.execute("UPDATE tracks SET restored_file_path = ?1", [restored.to_str()]).unwrap();
+        fs::copy(&restored, music.join("B.wav")).unwrap();
+        // Same name and size as the original, but a different recording.
+        fs::write(music.join("Tango.mp3"), b"recording B").unwrap();
+        fs::write(music.join("Empty.mp3"), []).unwrap();
+        let second = run();
+        assert_eq!((second.added, second.existing, second.duplicates, second.skipped), (1, 1, 3, 1));
+        fs::remove_file(original).unwrap();
+        let again = run();
+        assert_eq!((again.added, again.existing, again.duplicates), (0, 1, 3));
+        assert_eq!(track(), before);
+        assert_eq!(db.query_row("SELECT count(*) FROM tracks", [], |row| row.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
     fn imports_a_library_and_only_marks_unambiguous_catalog_recordings() {
         let temp = tempfile::tempdir().unwrap();
         let database = temp.path().join("catalog.sqlite");
@@ -1609,7 +1698,7 @@ pub(crate) mod tests {
             music.join("Inconnu.aiff"),
             music.join("cover.png"),
         ] {
-            fs::write(path, []).unwrap();
+            fs::write(&path, path.file_name().unwrap().as_encoded_bytes()).unwrap();
         }
         write_click_track(fs::File::create(album.join("01 - La Cumparsita (1943).wav")).unwrap());
 

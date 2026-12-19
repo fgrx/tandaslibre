@@ -7,6 +7,7 @@ use crate::{
     diagnostics,
     i18n::Language,
     library::{self, ScanReport},
+    library_repair::relocation::Plan as FolderPlan,
     library_repair_ui::Repair,
     music_ui,
     reference_ui::{self, SettingsSection},
@@ -159,6 +160,10 @@ fn preview_volume_button(app: &App, layers: &mut Vec<El>) -> El {
 enum LibraryScan {
     Running(Receiver<Result<ScanReport, String>>),
     Finished(Result<ScanReport, String>),
+    Checking(Receiver<Result<FolderPlan, String>>),
+    Review(FolderPlan),
+    FolderError(String),
+    FolderChanged,
 }
 
 enum AudioDialog {
@@ -535,6 +540,20 @@ impl AudioUi {
     }
 
     pub(crate) fn poll_library_scan(&mut self, settings: &Settings, catalog: &mut Catalog) -> bool {
+        if let Some(LibraryScan::Checking(receiver)) = &self.scan {
+            self.scan = Some(match receiver.try_recv() {
+                Err(TryRecvError::Empty) => return false,
+                Err(error) => LibraryScan::FolderError(error.to_string()),
+                Ok(Err(error)) => LibraryScan::FolderError(error),
+                Ok(Ok(plan)) => LibraryScan::Review(plan),
+            });
+            return true;
+        }
+        if matches!(self.scan, Some(LibraryScan::FolderChanged)) {
+            self.scan = settings.refresh_local_tracks(catalog).err()
+                .map(|error| LibraryScan::FolderError(error.to_string()));
+            return true;
+        }
         let Some(LibraryScan::Running(receiver)) = &self.scan else {
             return false;
         };
@@ -563,8 +582,8 @@ impl AudioUi {
             diagnostics::info(
                 "library",
                 format_args!(
-                    "Scan complete: added={}, existing={}, marked_local={}, skipped={}",
-                    report.added, report.existing, report.marked_local, report.skipped,
+                    "Scan complete: added={}, existing={}, duplicates={}, marked_local={}, skipped={}",
+                    report.added, report.existing, report.duplicates, report.marked_local, report.skipped,
                 ),
             );
             Ok(report)
@@ -1175,7 +1194,7 @@ impl AudioUi {
                     },
                 ..
             }) => {
-                let scanning = matches!(self.scan, Some(LibraryScan::Running(_)));
+                let scanning = self.library_busy();
                 let directory = settings.music_directory().map_or_else(
                     || {
                         lang.tr(
@@ -1206,12 +1225,14 @@ impl AudioUi {
                             .gap(8.0)
                             .flex_wrap()
                             .child(
-                                action(lang.tr(
+                                action(if settings.music_directory().is_some() {
+                                    lang.tr("Change folder", "Changer de dossier", "Cambiar carpeta")
+                                } else { lang.tr(
                                     "Choose a folder",
                                     "Choisir un dossier",
                                     "Elegir una carpeta",
-                                ))
-                                .disabled(scanning || self.repair.busy())
+                                ) })
+                                .disabled(!self.can_pick_folder(app))
                                 .on_press_tx(pick_folder)
                                 .build(kit),
                             )
@@ -1233,6 +1254,56 @@ impl AudioUi {
                             ),
                     );
                 match &self.scan {
+                    Some(LibraryScan::Checking(_)) => {
+                        body = body.child(row().gap(8.0).center_y()
+                            .child(Spinner::new().build(kit))
+                            .child(copy(lang.tr("Checking files", "Vérification des fichiers", "Verificando archivos"), kit)));
+                    }
+                    Some(LibraryScan::Review(plan)) => {
+                        let (found, missing, conflicts) = (plan.count(), plan.missing, plan.conflicts);
+                        let summary = match lang {
+                            Language::French => format!("Fichiers à relier : {found} · Introuvables : {missing} · Conflits : {conflicts}"),
+                            Language::English => format!("Files to relink: {found} · Missing: {missing} · Conflicts: {conflicts}"),
+                            Language::Spanish => format!("Archivos para vincular: {found} · No encontrados: {missing} · Conflictos: {conflicts}"),
+                        };
+                        body = body.child(copy(plan.directory.display().to_string(), kit).wrap_anywhere())
+                            .child(copy(summary, kit));
+                        if plan.by_path_only > 0 {
+                            let label = lang.tr(
+                                "Matched by folder and filename only",
+                                "Correspondances par dossier et nom de fichier uniquement",
+                                "Coincidencias solo por carpeta y nombre de archivo",
+                            );
+                            body = body.child(copy(format!("{label} : {}", plan.by_path_only), kit));
+                        }
+                        if let Some(path) = &plan.example {
+                            let message = lang.tr(
+                                "Check this file before changing folders",
+                                "Vérifiez ce fichier avant de changer de dossier",
+                                "Verifica este archivo antes de cambiar de carpeta",
+                            );
+                            body = body.child(copy(format!("{message} : {path}"), kit).wrap_anywhere().color(kit.c.danger.fg));
+                        } else if missing > 0 {
+                            body = body.child(copy(lang.tr(
+                                "Missing files will keep their previous paths.",
+                                "Les fichiers introuvables conserveront leur ancien chemin.",
+                                "Los archivos no encontrados conservarán su ruta anterior.",
+                            ), kit));
+                        }
+                        body = body.child(row().gap(8.0).flex_wrap()
+                            .child(action(if plan.previous == plan.directory {
+                                lang.tr("Relink files", "Rétablir les liens", "Volver a vincular archivos")
+                            } else {
+                                lang.tr("Use this folder", "Utiliser ce dossier", "Usar esta carpeta")
+                            })
+                                .disabled(conflicts > 0 || (plan.previous == plan.directory && found == 0))
+                                .on_press(confirm_folder).build(kit))
+                            .child(action(lang.cancel()).on_press(|app: &mut App| app.audio.scan = None).build(kit)));
+                    }
+                    Some(LibraryScan::FolderError(error)) => {
+                        body = body.child(copy(error.clone(), kit).wrap_anywhere().color(kit.c.danger.fg));
+                    }
+                    Some(LibraryScan::FolderChanged) => {}
                     Some(LibraryScan::Running(_)) => {
                         body = body.child(
                             row()
@@ -1253,18 +1324,19 @@ impl AudioUi {
                         let ScanReport {
                             added,
                             existing,
+                            duplicates,
                             marked_local,
                             skipped,
                         } = report;
                         let summary = match lang {
                             Language::English => format!(
-                                "Scan complete. Tracks added: {added} · Already imported: {existing} · Catalogue tracks marked local: {marked_local} · Entries skipped: {skipped}"
+                                "Scan complete. Tracks added: {added} · Already imported: {existing} · Duplicate files ignored: {duplicates} · Catalogue tracks marked local: {marked_local} · Entries skipped: {skipped}"
                             ),
                             Language::French => format!(
-                                "Scan terminé. Pistes ajoutées : {added} · Déjà importées : {existing} · Pistes du catalogue marquées comme locales : {marked_local} · Entrées ignorées : {skipped}"
+                                "Scan terminé. Pistes ajoutées : {added} · Déjà importées : {existing} · Doublons ignorés : {duplicates} · Pistes du catalogue marquées comme locales : {marked_local} · Entrées ignorées : {skipped}"
                             ),
                             Language::Spanish => format!(
-                                "Escaneo completado. Temas añadidos: {added} · Ya importados: {existing} · Temas del catálogo marcados como locales: {marked_local} · Entradas omitidas: {skipped}"
+                                "Escaneo completado. Temas añadidos: {added} · Ya importados: {existing} · Duplicados ignorados: {duplicates} · Temas del catálogo marcados como locales: {marked_local} · Entradas omitidas: {skipped}"
                             ),
                         };
                         body = body.child(copy(summary, kit));
@@ -2091,8 +2163,12 @@ impl AudioUi {
         }
     }
 
+    fn library_busy(&self) -> bool {
+        matches!(self.scan, Some(LibraryScan::Running(_) | LibraryScan::Checking(_) | LibraryScan::Review(_) | LibraryScan::FolderChanged))
+    }
+
     pub(crate) fn can_reset(&self, app: &App) -> bool {
-        !matches!(self.scan, Some(LibraryScan::Running(_)))
+        !self.library_busy()
             && !self.bpm_scan.running()
             && !self.metadata_scan.running()
             && !self.repair.busy()
@@ -2127,6 +2203,15 @@ impl AudioUi {
 
     fn can_organize(&self, app: &App) -> bool {
         self.can_reset(app) && !self.backup.busy()
+    }
+
+    fn can_pick_folder(&self, app: &App) -> bool {
+        // A pending import opens Settings to configure the first folder.
+        if app.catalog.as_ref().is_ok_and(|(_, settings)| settings.music_directory().is_none()) {
+            !self.library_busy() && !self.repair.busy() && !self.backup.busy()
+        } else {
+            self.can_organize(app)
+        }
     }
 
     pub(crate) fn organization_open(&self) -> bool {
@@ -2715,6 +2800,9 @@ fn settings_window(
 }
 
 pub(crate) fn close_dialog(app: &mut App) {
+    if matches!(app.audio.scan, Some(LibraryScan::Review(_) | LibraryScan::Checking(_))) {
+        app.audio.scan = None;
+    }
     app.audio.stop_candidate_preview();
     app.audio.backup.cancel_restore();
     app.audio.local_models.clear_confirmation();
@@ -2820,7 +2908,7 @@ fn language_picker(app: &App, kit: &Kit, lang: Language, layers: &mut Vec<El>) -
 }
 
 fn scan_library(app: &mut App) {
-    if matches!(app.audio.scan, Some(LibraryScan::Running(_)))
+    if app.audio.library_busy()
         || app.audio.repair.busy()
         || app.audio.bpm_scan.running()
         || app.audio.metadata_scan.running()
@@ -2859,6 +2947,18 @@ fn scan_library(app: &mut App) {
     });
 }
 
+fn confirm_folder(app: &mut App) {
+    let Ok((_, settings)) = &mut app.catalog else { return };
+    let Some(LibraryScan::Review(plan)) = app.audio.scan.take() else { return };
+    app.audio.scan = Some(match settings.relocate_music(plan) {
+        Ok(()) => {
+            app.audio.repair = Repair::default();
+            LibraryScan::FolderChanged
+        }
+        Err(error) => LibraryScan::FolderError(error.to_string()),
+    });
+}
+
 fn pick_folder(app: &mut App, tx: &mut Tx) {
     let Ok((_, settings)) = &app.catalog else {
         return;
@@ -2873,11 +2973,11 @@ fn pick_folder(app: &mut App, tx: &mut Tx) {
                     "Elegir la biblioteca musical",
                 )
                 .into(),
-            directory: settings.music_directory().map(PathBuf::from),
+            directory: settings.music_directory().filter(|path| path.is_dir()).map(PathBuf::from),
             ..Default::default()
         },
         |s: &mut App, result, _| {
-            if s.audio.repair.busy() {
+            if !s.audio.can_pick_folder(s) {
                 return;
             }
             let Ok((_, settings)) = &mut s.catalog else {
@@ -2886,12 +2986,26 @@ fn pick_folder(app: &mut App, tx: &mut Tx) {
             let lang = settings.language();
             let failure = match result {
                 Ok(None) => return,
-                Ok(Some(path)) => match settings.set_music_directory(path) {
+                Ok(Some(path)) if settings.music_directory().is_some() => {
+                    let old = settings.music_directory().unwrap().to_owned();
+                    let database = settings.database_path().to_owned();
+                    let wake = s.audio.waker.clone();
+                    let (sender, receiver) = mpsc::channel();
+                    s.audio.scan = Some(match thread::Builder::new().name("library-folder".into()).spawn(move || {
+                        let result = FolderPlan::prepare(&database, &old, &path)
+                            .map_err(|error| format!("{}: {error}", path.display()));
+                        let _ = sender.send(result);
+                        if let Some(wake) = wake { wake(); }
+                    }) {
+                        Ok(_) => LibraryScan::Checking(receiver),
+                        Err(error) => LibraryScan::FolderError(error.to_string()),
+                    });
+                    None
+                }
+                Ok(Some(path)) => match path.canonicalize().map_err(Into::into).and_then(|path| settings.set_music_directory(path)) {
                     Ok(()) => {
                         s.audio.repair = Repair::default();
-                        if !matches!(s.audio.scan, Some(LibraryScan::Running(_))) {
-                            s.audio.scan = None;
-                        }
+                        s.audio.scan = None;
                         None
                     }
                     Err(err) => {

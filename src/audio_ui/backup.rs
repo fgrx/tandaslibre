@@ -27,6 +27,7 @@ const ARCHIVED_DATABASE: &str = "tandas-libre.sqlite";
 pub(super) struct Backup {
     status: Option<Status>,
     restore: Option<PathBuf>,
+    reveal_error: Option<String>,
 }
 
 enum Status {
@@ -197,6 +198,37 @@ impl Backup {
                 section = section.child(message.wrap_anywhere());
             }
             _ => {}
+        }
+        section = section.child(
+            row().child(
+                action(lang.tr(
+                    "Open database folder",
+                    "Ouvrir le dossier de la base de données",
+                    "Abrir la carpeta de la base de datos",
+                ))
+                .on_press(|app: &mut App| {
+                    if let Ok((_, settings)) = &app.catalog {
+                        app.audio.backup.reveal_error =
+                            crate::audio::reveal(settings.database_path(), settings.language())
+                                .err()
+                                .map(|error| error.to_string());
+                    }
+                })
+                .build(kit)
+                .key("reveal-database"),
+            ),
+        );
+        if let Some(error) = &self.reveal_error {
+            let label = lang.tr(
+                "Could not open the database folder",
+                "Impossible d’ouvrir le dossier de la base de données",
+                "No se pudo abrir la carpeta de la base de datos",
+            );
+            section = section.child(
+                copy(format!("{label}: {error}"), kit)
+                    .wrap_anywhere()
+                    .color(kit.c.danger.fg),
+            );
         }
         section.into()
     }

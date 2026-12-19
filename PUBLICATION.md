@@ -242,7 +242,7 @@ avant `python3 scripts/publication.py publish TAG --confirm ID` (ID numérique
 du brouillon donné par le statut). La commande contrôle le commit, les notes,
 la signature et les fichiers avant publication. Contrôler ensuite les assets,
 le canal et le lien GitHub ; vérifier les cinq liens et les notes sur la page
-`/fr/#download` du site pour l’application. Un catalogue reste distinct des
+https://tandaslibre.netlify.app/fr/#download pour l’application. Un catalogue reste distinct des
 téléchargements logiciels. Si le site est inaccessible, le signaler sans republier.
 
 **Annulation.** Faire confirmer la cible exacte et les conséquences. Pour un
@@ -264,7 +264,8 @@ Ne pas supprimer de tag, de commit ni de version publique.
   (`../tandaslibre-site`, configuration Netlify). Le navigateur interroge
   les releases publiques à chaque chargement. Aucun jeton ni push du site
   n’est nécessaire à chaque nouvelle version.
-- [ ] Confirmer le déploiement, les DNS et HTTPS pour `tandaslibre.com`.
+- [x] Site en ligne : https://tandaslibre.netlify.app/ — cinq liens de téléchargement
+  et notes en français vérifiés pour `v0.3.0`.
 - [ ] FR/EN/ES, anglais par défaut. Accueil, fonctionnalités, téléchargements,
   nouveautés, documentation, FAQ, Ko-fi, projet, licence et crédits.
 - [x] Synchroniser automatiquement les publications GitHub validées, afficher

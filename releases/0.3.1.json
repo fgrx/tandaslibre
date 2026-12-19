@@ -1,0 +1,23 @@
+{
+  "fr": [
+    "Après avoir déplacé votre dossier musical, vous pouvez rétablir les liens vers les fichiers retrouvés en conservant vos tandas, playlists et modifications de morceaux.",
+    "L’analyse de la bibliothèque ignore désormais les copies de fichiers identiques et indique combien de doublons ont été écartés.",
+    "Un bouton permet d’ouvrir le dossier de la base de données depuis les réglages.",
+    "Les notifications sont plus visibles et ne recouvrent plus le lecteur de préécoute.",
+    "L’icône de l’application s’affiche correctement dans l’exécutable Windows et sur davantage de bureaux Linux."
+  ],
+  "en": [
+    "After moving your music folder, you can relink the files the app finds and keep your tandas, playlists, and track edits.",
+    "The library scan now skips identical copies and reports how many duplicates it skipped.",
+    "You can open the database folder from Settings.",
+    "Notifications are easier to see and no longer cover the preview player.",
+    "The app icon now displays correctly in the Windows executable and on more Linux desktops."
+  ],
+  "es": [
+    "Después de mover tu carpeta de música, puedes volver a vincular los archivos encontrados y conservar tus tandas, listas de reproducción y cambios en los temas.",
+    "El escaneo de la biblioteca ahora omite las copias idénticas e indica cuántos duplicados se han omitido.",
+    "Puedes abrir la carpeta de la base de datos desde los ajustes.",
+    "Las notificaciones son más visibles y ya no tapan el reproductor de escucha previa.",
+    "El icono de la aplicación se muestra correctamente en el ejecutable de Windows y en más escritorios de Linux."
+  ]
+}

@@ -734,6 +734,28 @@ impl Settings {
         &self.database_path
     }
 
+    pub(crate) fn relocate_music(&mut self, plan: crate::library_repair::relocation::Plan) -> Result<(), Box<dyn Error>> {
+        let lang = self.language();
+        std::fs::read_dir(&plan.directory)?;
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: String = tx.query_row(
+            "SELECT value FROM settings WHERE key = 'music_directory'", [], |row| row.get(0),
+        )?;
+        if Path::new(&current) != plan.previous || !plan.current(&tx)? {
+            return Err(lang.tr(
+                "The library changed. Choose the folder again.",
+                "La bibliothèque a changé. Sélectionnez à nouveau le dossier.",
+                "La biblioteca ha cambiado. Vuelve a elegir la carpeta.",
+            ).into());
+        }
+        plan.write(&tx)?;
+        tx.execute("UPDATE settings SET value = ?1 WHERE key = 'music_directory'",
+            [plan.directory.to_str().ok_or("Invalid UTF-8 path")?])?;
+        tx.commit()?;
+        self.music_directory = Some(plan.directory);
+        Ok(())
+    }
+
     pub fn set_music_directory(&mut self, directory: PathBuf) -> Result<(), Box<dyn Error>> {
         let value = directory.to_str().ok_or(self.language.tr(
             "The path is not valid UTF-8.",
