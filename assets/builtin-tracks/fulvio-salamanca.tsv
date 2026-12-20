@@ -1,7 +1,7 @@
 id	orchestra	release	date	position	title	type	singers	note
--57001	Fulvio Salamanca	Archives radiophoniques — CdT	1957		Alma en pena	Tango	Andrés Peyró;Jorge Garré	https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_7_1957_1985_Tomas_Radiales_CdT-129985.html ; https://tango.info/track/FulviSalam/work.alma_en_pena
--57002	Fulvio Salamanca	Archives radiophoniques — CdT	1957		Nueve puntos	Tango		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_7_1957_1985_Tomas_Radiales_CdT-129985.html ; https://tango.info/track/FulviSalam/work.nueve_puntos
--57003	Fulvio Salamanca	Archives radiophoniques — CdT	1957		Patoteros	Tango	Jorge Garré	https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_7_1957_1985_Tomas_Radiales_CdT-129985.html ; https://tango.info/track/FulviSalam/work.patoteros
+-57001	Fulvio Salamanca	Archives radiophoniques — CdT	1957		Alma en pena	Tango	Andrés Peyró;Jorge Garré	https://tango.info/track/FulviSalam/work.alma_en_pena
+-57002	Fulvio Salamanca	Archives radiophoniques — CdT	1957		Nueve puntos	Tango		https://tango.info/track/FulviSalam/work.nueve_puntos
+-57003	Fulvio Salamanca	Archives radiophoniques — CdT	1957		Patoteros	Tango	Jorge Garré	https://tango.info/track/FulviSalam/work.patoteros
 -57004	Fulvio Salamanca	Odeón	1957-05-31		Alma en pena	Tango	Jorge Garré;Andrés Peyró	https://cavalieritdj.es/discos/tema.php?id=17048
 -57005	Fulvio Salamanca	Odeón	1957-05-31		Chiqué	Tango		https://cavalieritdj.es/discos/tema.php?id=17047
 -57006	Fulvio Salamanca	Odeón	1957-08-14		La polquita	Milonga		https://cavalieritdj.es/discos/tema.php?id=17049
@@ -55,7 +55,7 @@ id	orchestra	release	date	position	title	type	singers	note
 -57054	Fulvio Salamanca	Music Hall	1964		Chiclana	Tango		https://cavalieritdj.es/discos/tema.php?id=17096
 -57055	Fulvio Salamanca	Music Hall	1964		Don Goyo	Tango		https://cavalieritdj.es/discos/tema.php?id=17097
 -57056	Fulvio Salamanca	Music Hall	1964		El choclo	Tango		https://cavalieritdj.es/discos/tema.php?id=17098
--57057	Fulvio Salamanca	Archives radiophoniques — CdT	1964		El último café	Tango	Julio Rodolfo	https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_7_1957_1985_Tomas_Radiales_CdT-129985.html ; https://tango.info/track/FulviSalam/work.el_ultimo_cafe
+-57057	Fulvio Salamanca	Archives radiophoniques — CdT	1964		El último café	Tango	Julio Rodolfo	https://tango.info/track/FulviSalam/work.el_ultimo_cafe
 -57058	Fulvio Salamanca	Music Hall	1964		La mamma	Tango	Luis Roca	https://cavalieritdj.es/discos/tema.php?id=17099
 -57059	Fulvio Salamanca	Music Hall	1964		Maipo	Tango		https://cavalieritdj.es/discos/tema.php?id=17100
 -57060	Fulvio Salamanca	Music Hall	1964		Mariposita	Tango	Julio Rodolfo	https://cavalieritdj.es/discos/tema.php?id=17101
@@ -65,7 +65,7 @@ id	orchestra	release	date	position	title	type	singers	note
 -57064	Fulvio Salamanca	Music Hall	1964		Organito del amor	Milonga	Carlos Nogués	https://cavalieritdj.es/discos/tema.php?id=17105
 -57065	Fulvio Salamanca	Music Hall	1964		Una canción para mi pueblo	Tango	Julio Rodolfo	https://cavalieritdj.es/discos/tema.php?id=17106
 -57066	Fulvio Salamanca	Music Hall	1964		Una vez	Tango	Luis Roca	https://cavalieritdj.es/discos/tema.php?id=17107
--57067	Fulvio Salamanca	Archives radiophoniques — CdT	1964		¡Qué falta que me hacés!	Tango	Luis Roca	https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_7_1957_1985_Tomas_Radiales_CdT-129985.html ; https://tango.info/track/FulviSalam/work.que_falta_que_me_haces
+-57067	Fulvio Salamanca	Archives radiophoniques — CdT	1964		¡Qué falta que me hacés!	Tango	Luis Roca	https://tango.info/track/FulviSalam/work.que_falta_que_me_haces
 -57068	Fulvio Salamanca	Music Hall	1965		Carmen	Milonga	Alberto Hidalgo	https://cavalieritdj.es/discos/tema.php?id=17109 ; https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html
 -57069	Fulvio Salamanca	Music Hall	1965		Cero al as	Tango	Julio Rodolfo	https://cavalieritdj.es/discos/tema.php?id=17111
 -57070	Fulvio Salamanca	Music Hall	1965		Delantal	Tango	Alberto Hidalgo	https://cavalieritdj.es/discos/tema.php?id=17113
@@ -113,25 +113,25 @@ id	orchestra	release	date	position	title	type	singers	note
 -57112	Fulvio Salamanca	Music Hall	1967		Mamá, yo quiero un novio	Tango		https://cavalieritdj.es/discos/tema.php?id=17140
 -57113	Fulvio Salamanca	Music Hall	1967		Yira, yira	Tango		https://cavalieritdj.es/discos/tema.php?id=17141
 -57114	Fulvio Salamanca	King Records	1968		Aizu Bandaisan	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html ; https://www.todotango.com/english/artists/biography/769/Fulvio-Salamanca
--57115	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Al separarnos	Vals	Julio Rodolfo	https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_6_1968_1969_CdT-129983.html ; https://tango.info/track/FulviSalam/work.al_separarnos
--57116	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Aquel tapado de armiño	Tango		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_6_1968_1969_CdT-129983.html ; https://tango.info/track/FulviSalam/work.aquel_tapado_de_armino
--57117	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Callao once	Tango		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_6_1968_1969_CdT-129983.html ; https://tango.info/track/FulviSalam/work.callao_once
--57118	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Camino del recreo	Milonga		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_6_1968_1969_CdT-129983.html ; https://tango.info/track/FulviSalam/work.camino_del_recreo
--57119	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Cautivo	Tango	Julio Rodolfo	https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_6_1968_1969_CdT-129983.html ; https://tango.info/track/FulviSalam/work.cautivo
--57120	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Como rosas prendidas	Tango	Julio Rodolfo	https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_6_1968_1969_CdT-129983.html ; https://tango.info/track/FulviSalam/work.como_rosas_prendidas
--57121	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Cómo aprender a quererte	Tango	Julio Rodolfo	https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_6_1968_1969_CdT-129983.html ; https://tango.info/track/FulviSalam/work.como_aprender_a_quererte
+-57115	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Al separarnos	Vals	Julio Rodolfo	https://tango.info/track/FulviSalam/work.al_separarnos
+-57116	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Aquel tapado de armiño	Tango		https://tango.info/track/FulviSalam/work.aquel_tapado_de_armino
+-57117	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Callao once	Tango		https://tango.info/track/FulviSalam/work.callao_once
+-57118	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Camino del recreo	Milonga		https://tango.info/track/FulviSalam/work.camino_del_recreo
+-57119	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Cautivo	Tango	Julio Rodolfo	https://tango.info/track/FulviSalam/work.cautivo
+-57120	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Como rosas prendidas	Tango	Julio Rodolfo	https://tango.info/track/FulviSalam/work.como_rosas_prendidas
+-57121	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Cómo aprender a quererte	Tango	Julio Rodolfo	https://tango.info/track/FulviSalam/work.como_aprender_a_quererte
 -57122	Fulvio Salamanca	King Records	1968		Defune	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html ; https://www.todotango.com/english/artists/biography/769/Fulvio-Salamanca
--57123	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Dibujos	Tango		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_6_1968_1969_CdT-129983.html ; https://tango.info/track/FulviSalam/work.dibujos
+-57123	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Dibujos	Tango		https://tango.info/track/FulviSalam/work.dibujos
 -57124	Fulvio Salamanca	King Records	1968		Hanayome ningyō	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html ; https://www.todotango.com/english/artists/biography/769/Fulvio-Salamanca
 -57125	Fulvio Salamanca	King Records	1968		Itsuki no komoriuta	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html ; https://www.todotango.com/english/artists/biography/769/Fulvio-Salamanca
 -57126	Fulvio Salamanca	King Records	1968		Jōgashima no ame	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html ; https://www.todotango.com/english/artists/biography/769/Fulvio-Salamanca
 -57127	Fulvio Salamanca	King Records	1968		Kago no tori	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html ; https://www.todotango.com/english/artists/biography/769/Fulvio-Salamanca
 -57128	Fulvio Salamanca	King Records	1968		Konpira fune fune	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html ; https://www.todotango.com/english/artists/biography/769/Fulvio-Salamanca
 -57129	Fulvio Salamanca	King Records	1968		Kōjō no tsuki	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html ; https://www.todotango.com/english/artists/biography/769/Fulvio-Salamanca
--57130	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Los despojos	Tango	Julio Rodolfo	https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_6_1968_1969_CdT-129983.html ; https://tango.info/track/FulviSalam/work.los_despojos
--57131	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Matraca	Tango		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_6_1968_1969_CdT-129983.html ; https://tango.info/track/FulviSalam/work.matraca
--57132	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Milongueracha	Milonga		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_6_1968_1969_CdT-129983.html ; https://tango.info/track/FulviSalam/work.milongueracha
--57133	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Nostalgias	Tango		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_6_1968_1969_CdT-129983.html ; https://tango.info/track/FulviSalam/work.nostalgias
+-57130	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Los despojos	Tango	Julio Rodolfo	https://tango.info/track/FulviSalam/work.los_despojos
+-57131	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Matraca	Tango		https://tango.info/track/FulviSalam/work.matraca
+-57132	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Milongueracha	Milonga		https://tango.info/track/FulviSalam/work.milongueracha
+-57133	Fulvio Salamanca	Fulvio Salamanca Vol. 6 — CdT	1968		Nostalgias	Tango		https://tango.info/track/FulviSalam/work.nostalgias
 -57134	Fulvio Salamanca	King Records	1968		Oedo Nihonbashi	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html ; https://www.todotango.com/english/artists/biography/769/Fulvio-Salamanca
 -57135	Fulvio Salamanca	King Records	1968		Sado okesa	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html ; https://www.todotango.com/english/artists/biography/769/Fulvio-Salamanca
 -57136	Fulvio Salamanca	King Records	1968		Sakura	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html ; https://www.todotango.com/english/artists/biography/769/Fulvio-Salamanca
@@ -149,9 +149,9 @@ id	orchestra	release	date	position	title	type	singers	note
 -57148	Fulvio Salamanca	Music Hall	1969		Payadora	Milonga		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html ; https://tango.info/track/FulviSalam/work.payadora
 -57149	Fulvio Salamanca	Music Hall	1969		Pedacito de cielo	Vals		https://cavalieritdj.es/discos/tema.php?id=17150
 -57150	Fulvio Salamanca	Victor (Japon)	1975		A media luz	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html ; https://tango.info/track/FulviSalam/work.a_media_luz
--57151	Fulvio Salamanca	Victor (Japon)	1975		Adiós, muchachos	Tango		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_y_su_Orquesta_VICTOR_MUSICAL_IND_VDP_1193-159977.html
+-57151	Fulvio Salamanca	Victor (Japon)	1975		Adiós, muchachos	Tango		
 -57152	Fulvio Salamanca	Victor (Japon)	1975		Adiós, pampa mía	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html ; https://tango.info/track/FulviSalam/work.adios_pampa_mia
--57153	Fulvio Salamanca	Victor (Japon)	1975		Canaro en París	Tango		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_y_su_Orquesta_VICTOR_MUSICAL_IND_VDP_1193-159977.html
+-57153	Fulvio Salamanca	Victor (Japon)	1975		Canaro en París	Tango		
 -57154	Fulvio Salamanca	Victor (Japon)	1975		Chiclana	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html
 -57155	Fulvio Salamanca	Victor (Japon)	1975		Chiqué	Tango		https://cavalieritdj.es/discos/tema.php?id=17152
 -57156	Fulvio Salamanca	Victor (Japon)	1975		Dibujos	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html ; https://tango.info/track/FulviSalam/work.dibujos
@@ -160,7 +160,7 @@ id	orchestra	release	date	position	title	type	singers	note
 -57159	Fulvio Salamanca	Victor (Japon)	1975		El huracán	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html
 -57160	Fulvio Salamanca	Victor (Japon)	1975		El mareo	Tango		https://cavalieritdj.es/discos/tema.php?id=17153
 -57161	Fulvio Salamanca	Victor (Japon)	1975		El taita	Tango		https://cavalieritdj.es/discos/tema.php?id=17154
--57162	Fulvio Salamanca	Victor (Japon)	1975		Felicia	Tango		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_y_su_Orquesta_VICTOR_MUSICAL_IND_VDP_1193-159977.html
+-57162	Fulvio Salamanca	Victor (Japon)	1975		Felicia	Tango		
 -57163	Fulvio Salamanca	Victor (Japon)	1975		Gallo ciego	Tango		https://cavalieritdj.es/discos/tema.php?id=17155
 -57164	Fulvio Salamanca	Victor (Japon)	1975		La cumparsita	Tango		https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html ; https://tango.info/track/FulviSalam/work.la_cumparsita
 -57165	Fulvio Salamanca	Victor (Japon)	1975		La rayuela	Tango		https://cavalieritdj.es/discos/tema.php?id=17156
@@ -172,13 +172,13 @@ id	orchestra	release	date	position	title	type	singers	note
 -57171	Fulvio Salamanca	Victor (Japon)	1975		Quejas de bandoneón	Tango		https://cavalieritdj.es/discos/tema.php?id=17159
 -57172	Fulvio Salamanca	Victor (Japon)	1975		Recuerdo	Tango		https://cavalieritdj.es/discos/tema.php?id=17160
 -57173	Fulvio Salamanca	Victor (Japon)	1975		Rodríguez Peña	Tango		https://cavalieritdj.es/discos/tema.php?id=17161
--57174	Fulvio Salamanca	Archives radiophoniques — CdT	1985		Aquel tapado de armiño	Tango		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_7_1957_1985_Tomas_Radiales_CdT-129985.html ; https://tango.info/track/FulviSalam/work.aquel_tapado_de_armino
--57175	Fulvio Salamanca	Archives radiophoniques — CdT	1985		El abrojito	Tango	Julio Rodolfo	https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_7_1957_1985_Tomas_Radiales_CdT-129985.html ; https://tango.info/track/FulviSalam/work.el_abrojito
--57176	Fulvio Salamanca	Archives radiophoniques — CdT	1985		La cautiva	Tango		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_7_1957_1985_Tomas_Radiales_CdT-129985.html ; https://tango.info/track/FulviSalam/work.la_cautiva
--57177	Fulvio Salamanca	Archives radiophoniques — CdT	1985		La trampera	Milonga		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_7_1957_1985_Tomas_Radiales_CdT-129985.html ; https://tango.info/track/FulviSalam/work.la_trampera
--57178	Fulvio Salamanca	Archives radiophoniques — CdT	1985		Mariposita	Tango		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_7_1957_1985_Tomas_Radiales_CdT-129985.html ; https://tango.info/track/FulviSalam/work.mariposita
--57179	Fulvio Salamanca	Archives radiophoniques — CdT	1985		Tinta roja	Tango	Julio Rodolfo	https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_7_1957_1985_Tomas_Radiales_CdT-129985.html ; https://tango.info/track/FulviSalam/work.tinta_roja
--57180	Fulvio Salamanca	Archives radiophoniques — CdT	1985		Toda mi vida	Tango	Julio Rodolfo	https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_7_1957_1985_Tomas_Radiales_CdT-129985.html ; https://tango.info/track/FulviSalam/work.toda_mi_vida
+-57174	Fulvio Salamanca	Archives radiophoniques — CdT	1985		Aquel tapado de armiño	Tango		https://tango.info/track/FulviSalam/work.aquel_tapado_de_armino
+-57175	Fulvio Salamanca	Archives radiophoniques — CdT	1985		El abrojito	Tango	Julio Rodolfo	https://tango.info/track/FulviSalam/work.el_abrojito
+-57176	Fulvio Salamanca	Archives radiophoniques — CdT	1985		La cautiva	Tango		https://tango.info/track/FulviSalam/work.la_cautiva
+-57177	Fulvio Salamanca	Archives radiophoniques — CdT	1985		La trampera	Milonga		https://tango.info/track/FulviSalam/work.la_trampera
+-57178	Fulvio Salamanca	Archives radiophoniques — CdT	1985		Mariposita	Tango		https://tango.info/track/FulviSalam/work.mariposita
+-57179	Fulvio Salamanca	Archives radiophoniques — CdT	1985		Tinta roja	Tango	Julio Rodolfo	https://tango.info/track/FulviSalam/work.tinta_roja
+-57180	Fulvio Salamanca	Archives radiophoniques — CdT	1985		Toda mi vida	Tango	Julio Rodolfo	https://tango.info/track/FulviSalam/work.toda_mi_vida
 -57181	Fulvio Salamanca	Almalí	1987		Al separarnos	Vals	Julio Rodolfo	https://cavalieritdj.es/discos/tema.php?id=17162 ; https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html
 -57182	Fulvio Salamanca	Almalí	1987		Aquel tapado de armiño	Tango		https://cavalieritdj.es/discos/tema.php?id=17163
 -57183	Fulvio Salamanca	Almalí	1987		Callao once	Tango		https://cavalieritdj.es/discos/tema.php?id=17164
@@ -201,7 +201,7 @@ id	orchestra	release	date	position	title	type	singers	note
 -57200	Fulvio Salamanca				Yoake no uta	review		Édition et dates non confirmées ; https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html
 -57201	Fulvio Salamanca				Yoru no platform	review		Édition et dates non confirmées ; https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html
 -57202	Fulvio Salamanca				Yume sarinu	review		Édition et dates non confirmées ; https://tangoradioymashistorias.blogspot.com/2016/09/fulvio-salamanca-8-de-setiembre-de-2016.html
--57203	Fulvio Salamanca	Archives radiophoniques — CdT	1964		Chiclana	Tango		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_7_1957_1985_Tomas_Radiales_CdT-129985.html
--57204	Fulvio Salamanca	Archives radiophoniques — CdT	1964		Organito del amor	Milonga	Carlos Nogués	https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_7_1957_1985_Tomas_Radiales_CdT-129985.html
--57205	Fulvio Salamanca	Archives radiophoniques — CdT	1964		Rodríguez Peña	Tango		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_7_1957_1985_Tomas_Radiales_CdT-129985.html
--57206	Fulvio Salamanca	Archives radiophoniques — CdT	1964		El choclo	Tango		https://www.tango-dj.at/archive/albums/Fulvio_Salamanca_Vol_7_1957_1985_Tomas_Radiales_CdT-129985.html
+-57203	Fulvio Salamanca	Archives radiophoniques — CdT	1964		Chiclana	Tango		
+-57204	Fulvio Salamanca	Archives radiophoniques — CdT	1964		Organito del amor	Milonga	Carlos Nogués	
+-57205	Fulvio Salamanca	Archives radiophoniques — CdT	1964		Rodríguez Peña	Tango		
+-57206	Fulvio Salamanca	Archives radiophoniques — CdT	1964		El choclo	Tango		

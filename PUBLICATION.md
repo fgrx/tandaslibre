@@ -210,13 +210,18 @@ retrouver le commit du brouillon ou de la préparation, puis le run avec
    `git diff TAG` et les fichiers non suivis. Sans tag, faire une synthèse de
    première diffusion. Ne pas déduire une fonctionnalité du seul titre d’un commit.
 2. Proposer le numéro (première bêta `0.2.0-beta.1`, puis incrément de `N`,
-   stable sans suffixe, catalogue `AAAA.M.N`). Demander à Fabien le numéro et les
-   corrections à apporter à la synthèse française des changements utiles aux DJ.
-   Si déjà fournis, en tenir compte. Pour le catalogue, vérifier le minimum client.
-3. Rédiger les traductions anglaise et espagnole. Montrer FR/EN/ES, le tag
-   complet `vVERSION` ou `catalogue-vVERSION`, le canal, les commits à pousser,
-   les fichiers locaux inclus et la cible du site. Obtenir l'accord de préparation
-   **avant** de modifier les fichiers ou de pousser. Ne jamais inclure les clés,
+   stable sans suffixe, catalogue `AAAA.M.N`). Reprendre le numéro et les indications
+   de Fabien s’ils sont fournis. Pour le catalogue, vérifier le minimum client.
+   Rédiger directement la synthèse utile aux DJ en français, anglais et espagnol.
+3. **Un seul accord de préparation.** Présenter ensemble le tag complet `vVERSION`
+   ou `catalogue-vVERSION`, le canal, les notes FR/EN/ES, les commits à pousser,
+   les fichiers locaux inclus et la cible du site. Proposer de corriger ou
+   d’approuver en une fois les notes, le numéro, les fichiers, le commit, les
+   tests, le push et les compilations éventuelles. Ne pas faire valider le français
+   séparément. Obtenir cet accord **avant** de modifier les fichiers ou de pousser.
+   Si Fabien approuve avec des corrections précises, les appliquer dans les trois
+   langues et poursuivre sans redemander son accord. Ne rouvrir la question qu’en
+   cas d’ambiguïté ou de changement de périmètre non autorisé. Ne jamais inclure les clés,
    bases personnelles, artefacts ou fichiers hors périmètre. Si des modifications
    doivent rester locales, isoler la préparation dans un worktree propre.
 4. Écrire `releases/VERSION.json` ou `releases/catalogue-VERSION.json` (format
@@ -235,10 +240,16 @@ retrouver le commit du brouillon ou de la préparation, puis le run avec
    `python3 scripts/distribute.py draft RUN` ou `python3 scripts/catalogue.py draft VERSION`.
    C’est lui qui saisit le mot de passe Minisign localement. Après son retour,
    vérifier le brouillon, fournir les liens de test et le répertoire local.
+   Indiquer comment valider en un message après les essais, avec le vrai tag.
    **S’arrêter au brouillon**. L'autorisation de préparer ne vaut pas validation.
 
-**Validation.** Confirmer les essais et l’accord explicite de Fabien pour **ce tag**
-avant `python3 scripts/publication.py publish TAG --confirm ID` (ID numérique
+**Validation.** Vérifier que Fabien a confirmé les essais réussis et autorisé
+explicitement la publication du **tag exact** du brouillon vérifié. Un seul
+message suffit, par exemple « Essais réussis, publie v0.3.2 ». Si ces éléments
+sont déjà fournis pour ce brouillon, poursuivre sans nouvelle question. Sinon,
+demander uniquement ce qui manque en une seule question. Un « go » seul ne
+confirme pas les essais. Après validation, exécuter
+`python3 scripts/publication.py publish TAG --confirm ID` (ID numérique
 du brouillon donné par le statut). La commande contrôle le commit, les notes,
 la signature et les fichiers avant publication. Contrôler ensuite les assets,
 le canal et le lien GitHub ; vérifier les cinq liens et les notes sur la page

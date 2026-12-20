@@ -47,20 +47,17 @@ fn title(app: &App) -> &'static str {
         .tr("To classify", "À classer", "Por clasificar")
 }
 
+pub(super) fn requested(query: &str) -> bool {
+    let query = query.trim();
+    query.eq_ignore_ascii_case("classifier") || query.eq_ignore_ascii_case("classification")
+}
+
 pub(super) fn open_button(app: &App) -> El {
     Button::new(title(app))
         .variant(ButtonVariant::Outline)
         .on_press_tx(|app: &mut App, tx| {
-            let orchestra = app.catalog.as_ref().ok().and_then(|(db, _)| {
-                db.orchestras
-                    .iter()
-                    .find(|orchestra| Some(orchestra.id) == app.browsed_orchestra)
-            });
             app.review = State {
                 open: true,
-                query: TextEdit::new(
-                    orchestra.map_or(app.query.text.as_str(), |orchestra| orchestra.name.as_str()),
-                ),
                 ..State::default()
             };
             app.open_select = None;
@@ -369,7 +366,20 @@ mod tests {
         };
         let id = -1_032_006;
         click(&mut rt, "t-database");
+        assert!(rt.find("open-review").is_none());
+        assert!(rt.find("open-likes").is_some());
+        for (query, visible) in [
+            ("Classifier", true),
+            ("classifier tango", false),
+            (" classification ", true),
+        ] {
+            rt.update(|app, _| app.query = TextEdit::new(query));
+            rt.frame(0.3);
+            assert_eq!(rt.find("open-review").is_some(), visible);
+            assert_eq!(rt.find("open-likes").is_some(), !visible);
+        }
         click(&mut rt, "open-review");
+        assert!(rt.state.review.query.text.is_empty());
         rt.update(|app, _| app.review.query = TextEdit::new("tipica messiez bochinche"));
         rt.frame(0.3);
         for service in ["youtube", "spotify", "apple-music", "custom"] {

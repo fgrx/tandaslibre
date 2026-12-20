@@ -9,9 +9,9 @@ use crate::{
     ui::{self, App},
 };
 use rune::{col, row, text, Cx, El, FileDialogOptions, Icon, ScrollSpec, TextEdit, Tx};
-use crate::appearance::{contrasting_tint, Button, IconButton, Role};
+use crate::appearance::{Button, IconButton, Role};
 use rune_kit::{
-    ButtonVariant, Dialog, Divider, IconButtonVariant, Kit, ScrollBar, ScrollBarStyle,
+    ButtonVariant, Dialog, Divider, Kit, ScrollBar, ScrollBarStyle,
     SelectAppearance, Switch, TextArea, TextInput,
 };
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -28,6 +28,7 @@ const TYPE_SELECT: &str = "music-track-type";
 const SINGER_SELECT: &str = "music-track-singers";
 const TAG_SELECT: &str = "music-track-tags";
 const DIALOG_WIDTH: f32 = 760.0;
+const NAV_WIDTH: f32 = 212.0;
 const FIELDS_HEIGHT: f32 = 500.0;
 const FIELDS_PADDING: f32 = 12.0;
 const WIDE_MENU_WIDTH: f32 = DIALOG_WIDTH - 2.0 * FIELDS_PADDING;
@@ -73,24 +74,24 @@ impl SettingsTab {
     }
 }
 
-fn settings_tabs(
+fn settings_panel(
     app: &App,
+    kit: &Kit,
     active: SettingsTab,
     single: bool,
     compact: bool,
+    content: El,
     select: impl Fn(&mut App, SettingsTab) + Copy + 'static,
 ) -> El {
     let lang = app.language();
-    let mut kit = app.dialog_kit();
-    kit.c.border_muted = kit.c.border_base;
-    kit.c.bg_button_neutral = contrasting_tint(kit.c.bg_button_neutral, kit.c.layer_01, 3.0);
-    row()
-        .key("track-settings-tabs")
-        .role("tablist")
-        .label(settings_label(lang))
-        .focus_group()
-        .px(FIELDS_PADDING)
-        .gap(8.0)
+    let width = if compact {
+        ui::COMPACT_SECTION_WIDTH
+    } else if single {
+        NAV_WIDTH
+    } else {
+        ui::SECTION_WIDTH
+    };
+    let list = ui::section_list("track-settings-tabs", settings_label(lang), width)
         .children([
             (SettingsTab::Information, "track-tab-information"),
             (SettingsTab::Database, "track-tab-database"),
@@ -114,30 +115,12 @@ fn settings_tabs(
                 app.open_select = None;
                 select(app, tab);
             };
-            let button = if compact {
-                IconButton::new(icon)
-                    .label(label)
-                    .help(label)
-                    .variant(if selected {
-                        IconButtonVariant::Neutral
-                    } else {
-                        IconButtonVariant::Ghost
-                    })
-                    .on_press(on_press)
-                    .build(&kit)
-            } else {
-                Button::new(label)
-                    .icon(icon)
-                    .variant(if selected {
-                        ButtonVariant::Neutral
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .on_press(on_press)
-                    .build(&kit)
-            };
-            button.key(key).role("tab").focus_selected(selected)
-        }))
+            ui::section_button(kit, label, icon, selected, compact, on_press).key(key)
+        }));
+    ui::section_layout(
+        app, kit, FIELDS_HEIGHT, width, "track-navigation-scroll", list,
+        content.grow(1.0).min_h(0.0).shrink(),
+    )
 }
 
 #[derive(Default)]
@@ -1422,7 +1405,7 @@ pub(crate) fn dialog(
 ) {
     let kit = &app.dialog_kit();
     let lang = app.language();
-    let compact = cx.layout_size("app-page").is_some_and(|[width, _]| width < 560.0);
+    let compact = ui::compact_sections(cx);
     let mut select_layers = Vec::new();
     let fields = match form.tab {
         SettingsTab::Restoration => restore::fields(app, form, cx),
@@ -1436,7 +1419,8 @@ pub(crate) fn dialog(
             };
             track_audio_ui::track_fields(
                 app, &form.playback, optional(&form.title), bpm, restore::version_field(app,form),
-                eq_diagnostic::controls(app, form), compact,
+                eq_diagnostic::controls(app, form),
+                cx.layout_size("app-page").is_some_and(|[width, _]| width < 560.0 + NAV_WIDTH),
             )
         }
     };
@@ -1454,26 +1438,24 @@ pub(crate) fn dialog(
     let heading = if restored {format!("{} · {}",settings_label(lang),crate::restoration::badge(lang))} else {settings_label(lang).into()};
     Dialog::new("music-track-edit", heading)
         .open(true)
-        .width(DIALOG_WIDTH)
+        .width(DIALOG_WIDTH + NAV_WIDTH)
         .fit()
         .close_label(lang.close())
         .on_close(|app| {
             TrackExit::Close.request(app);
         })
-        .child(settings_tabs(app, form.tab, true, compact, |app, tab| {
-            if let Some(form) = &mut app.music.track_form {
-                if form.tab != tab {
-                    form.database_selection = None;
+        .child(settings_panel(
+            app, kit, form.tab, true, compact,
+            viewport.scroll_bar_styled(ScrollBarStyle::from_kit(kit).always_visible()),
+            |app, tab| {
+                if let Some(form) = &mut app.music.track_form {
+                    if form.tab != tab {
+                        form.database_selection = None;
+                    }
+                    form.tab = tab;
                 }
-                form.tab = tab;
-            }
-        }))
-        .child(
-            viewport
-                .scroll_bar_styled(ScrollBarStyle::from_kit(kit).always_visible())
-                .shrink()
-                .min_h(0.0),
-        )
+            },
+        ))
         .child(
             col()
                 .padding(FIELDS_PADDING)

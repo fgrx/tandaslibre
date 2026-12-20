@@ -18,12 +18,12 @@ id	orchestra	release	date	position	title	type	singers	note
 -53017	Miguel Villasboas				Bataraz	Tango		https://tango.info/performance/MigueVilla
 -53018	Miguel Villasboas		1997		Buen amigo	Tango		https://tango.info/performance/MigueVilla
 -53019	Miguel Villasboas				Campo afuera	Milonga		https://tango.info/performance/MigueVilla
--53020	Miguel Villasboas		2001		Canaro en París	Tango		https://tango.info/performance/MigueVilla ; https://www.el-recodo.com/music?T=Canaro%20en%20Par%C3%ADs&lang=fr
+-53020	Miguel Villasboas		2001		Canaro en París	Tango		https://tango.info/performance/MigueVilla
 -53021	Miguel Villasboas				Caserón de tejas	Vals		https://tango.info/performance/MigueVilla
 -53022	Miguel Villasboas				Chamberguito criollo / Chamberguito de los gauchos	Milonga		https://tango.info/performance/MigueVilla
 -53023	Miguel Villasboas		1979		Champagne tango	Tango		https://tango.info/performance/MigueVilla
 -53024	Miguel Villasboas		1997		Charamusca	Tango		https://tango.info/performance/MigueVilla
--53025	Miguel Villasboas		2001		Clínicas	Tango		https://tango.info/performance/MigueVilla ; https://www.el-recodo.com/music?T=Cl%C3%ADnicas&lang=fr
+-53025	Miguel Villasboas		2001		Clínicas	Tango		https://tango.info/performance/MigueVilla
 -53026	Miguel Villasboas				Comme il faut / Como debe ser	Tango		https://tango.info/performance/MigueVilla
 -53027	Miguel Villasboas				Copos de espuma	Vals		https://tango.info/performance/MigueVilla
 -53028	Miguel Villasboas		2001		Corazón de oro	Vals		https://tango.info/performance/MigueVilla
@@ -40,9 +40,9 @@ id	orchestra	release	date	position	title	type	singers	note
 -53039	Miguel Villasboas				Didí	Tango		https://tango.info/performance/MigueVilla
 -53040	Miguel Villasboas				Dieciseis / El dieciseis	Tango		https://tango.info/performance/MigueVilla
 -53041	Miguel Villasboas				Diez de mayo	Milonga		https://tango.info/performance/MigueVilla
--53042	Miguel Villasboas		2001		Don Esteban	Tango		https://tango.info/performance/MigueVilla ; https://www.el-recodo.com/music?T=Don%20Esteban&lang=fr
+-53042	Miguel Villasboas		2001		Don Esteban	Tango		https://tango.info/performance/MigueVilla
 -53043	Miguel Villasboas				Don Juan	Tango		https://tango.info/performance/MigueVilla
--53044	Miguel Villasboas		2001		Duelo criollo	Tango		https://tango.info/performance/MigueVilla ; https://www.el-recodo.com/music?T=Duelo%20criollo&lang=fr
+-53044	Miguel Villasboas		2001		Duelo criollo	Tango		https://tango.info/performance/MigueVilla
 -53045	Miguel Villasboas		1997		El aeroplano	Vals		https://tango.info/performance/MigueVilla
 -53046	Miguel Villasboas		1964		El alacrán	Tango		https://tango.info/performance/MigueVilla
 -53047	Miguel Villasboas				El amanecer	Tango		https://tango.info/performance/MigueVilla
@@ -50,7 +50,7 @@ id	orchestra	release	date	position	title	type	singers	note
 -53049	Miguel Villasboas				El apache argentino	Tango		https://tango.info/performance/MigueVilla
 -53050	Miguel Villasboas		1997		El apronte	Milonga		https://tango.info/performance/MigueVilla
 -53051	Miguel Villasboas				El arroyito	Tango		https://tango.info/performance/MigueVilla
--53052	Miguel Villasboas		2001		El arroyito	Tango		https://tango.info/performance/MigueVilla ; https://www.el-recodo.com/music?T=El%20arroyito&lang=fr
+-53052	Miguel Villasboas		2001		El arroyito	Tango		https://tango.info/performance/MigueVilla
 -53053	Miguel Villasboas				El Bisturí	Tango		https://tango.info/performance/MigueVilla
 -53054	Miguel Villasboas				El brocal	Tango		https://tango.info/performance/MigueVilla
 -53055	Miguel Villasboas				El caburé	Tango		https://tango.info/performance/MigueVilla
@@ -81,11 +81,11 @@ id	orchestra	release	date	position	title	type	singers	note
 -53080	Miguel Villasboas				El porteñito	Milonga		https://tango.info/performance/MigueVilla
 -53081	Miguel Villasboas		1997		El potro	Milonga		https://tango.info/performance/MigueVilla
 -53082	Miguel Villasboas		1971		El rápido	Tango		https://tango.info/performance/MigueVilla
--53083	Miguel Villasboas		2001		El Talar	Tango		https://tango.info/performance/MigueVilla ; https://www.el-recodo.com/music?T=El%20Talar&lang=fr
+-53083	Miguel Villasboas		2001		El Talar	Tango		https://tango.info/performance/MigueVilla
 -53084	Miguel Villasboas				El talento	Tango		https://tango.info/performance/MigueVilla
 -53085	Miguel Villasboas				El tapial	Tango		https://tango.info/performance/MigueVilla
 -53086	Miguel Villasboas				El tío soltero	Tango		https://tango.info/performance/MigueVilla
--53087	Miguel Villasboas		2001		El tío soltero	Tango		https://tango.info/performance/MigueVilla ; https://www.el-recodo.com/music?T=El%20t%C3%ADo%20soltero&lang=fr
+-53087	Miguel Villasboas		2001		El tío soltero	Tango		https://tango.info/performance/MigueVilla
 -53088	Miguel Villasboas				El tite	Tango		https://tango.info/performance/MigueVilla
 -53089	Miguel Villasboas				El torito	Milonga		https://tango.info/performance/MigueVilla
 -53090	Miguel Villasboas				El toto	Tango		https://tango.info/performance/MigueVilla
@@ -100,8 +100,8 @@ id	orchestra	release	date	position	title	type	singers	note
 -53099	Miguel Villasboas		1960-02-12		Flor de fango	Tango		https://tango.info/performance/MigueVilla
 -53100	Miguel Villasboas		1997		Flor de suburbio	Milonga		https://tango.info/performance/MigueVilla
 -53101	Miguel Villasboas		1972-01-21		Francia	Vals		https://tango.info/performance/MigueVilla
--53102	Miguel Villasboas		2001		Fuegos artificiales	Tango		https://tango.info/performance/MigueVilla ; https://www.el-recodo.com/music?T=Fuegos%20artificiales&lang=fr
--53103	Miguel Villasboas		2001		Gallo ciego	Tango		https://tango.info/performance/MigueVilla ; https://www.el-recodo.com/music?T=Gallo%20ciego&lang=fr
+-53102	Miguel Villasboas		2001		Fuegos artificiales	Tango		https://tango.info/performance/MigueVilla
+-53103	Miguel Villasboas		2001		Gallo ciego	Tango		https://tango.info/performance/MigueVilla
 -53104	Miguel Villasboas				Germaine	Tango		https://tango.info/performance/MigueVilla
 -53105	Miguel Villasboas				Gota de lluvia	Vals		https://tango.info/performance/MigueVilla
 -53106	Miguel Villasboas				Gran Hotel Victoria / Hotel Victoria	Tango		https://tango.info/performance/MigueVilla
@@ -145,13 +145,13 @@ id	orchestra	release	date	position	title	type	singers	note
 -53144	Miguel Villasboas				Madre	Tango		https://tango.info/performance/MigueVilla
 -53145	Miguel Villasboas				Madreselva	Tango		https://tango.info/performance/MigueVilla
 -53146	Miguel Villasboas	Miguel Villasboas y Su Sexteto Típico	1965		Malevaje	Tango		https://music.apple.com/us/artist/miguel-villasboas-y-su-sexteto-t%C3%ADpico/1711081634
--53147	Miguel Villasboas		2001		Malevaje	Tango		https://tango.info/performance/MigueVilla ; https://www.el-recodo.com/music?T=Malevaje&lang=fr
+-53147	Miguel Villasboas		2001		Malevaje	Tango		https://tango.info/performance/MigueVilla
 -53148	Miguel Villasboas				Marianito	Tango		https://tango.info/performance/MigueVilla
 -53149	Miguel Villasboas				Matasano	Tango		https://tango.info/performance/MigueVilla
 -53150	Miguel Villasboas				Mate amargo	Tango		https://tango.info/performance/MigueVilla
 -53151	Miguel Villasboas				Me gusta bailar milonga	Milonga		https://tango.info/performance/MigueVilla
 -53152	Miguel Villasboas		1997		Mi pebeta	Tango		https://tango.info/performance/MigueVilla
--53153	Miguel Villasboas		2001		Milonga de mis amores	Milonga		https://tango.info/performance/MigueVilla ; https://www.el-recodo.com/music?T=Milonga%20de%20mis%20amores&lang=fr
+-53153	Miguel Villasboas		2001		Milonga de mis amores	Milonga		https://tango.info/performance/MigueVilla
 -53154	Miguel Villasboas		1997		Milonga del 38	Milonga		https://tango.info/performance/MigueVilla
 -53155	Miguel Villasboas				Milonga del corazón	Milonga		https://tango.info/performance/MigueVilla
 -53156	Miguel Villasboas				Milonga del novecientos	Milonga		https://tango.info/performance/MigueVilla

@@ -1,16 +1,21 @@
 use rune::{Color, El, Icon, TextStyle, Tx};
 use rune_kit::{ButtonVariant, ControlSize, IconButtonVariant, Kit, State};
 
-use super::{feedback_ink, readable_ink, readable_tint};
+use super::{feedback_ink, readable_ink};
 
-// Rune uses the surrounding text color for neutral buttons. Resolve their ink
-// separately, since the user's button and panel backgrounds can be opposites.
-fn neutral_kit(kit: &Kit) -> Kit {
+// Rune gives these variants the same fill. Put status colors on the button
+// surface and resolve its ink independently of the surrounding panel.
+fn neutral_kit(kit: &Kit, variant: ButtonVariant) -> Kit {
     let mut kit = kit.clone();
     let c = &mut kit.c;
+    c.bg_button_neutral = match variant {
+        ButtonVariant::Danger => c.danger.fg,
+        ButtonVariant::Warning => c.warning.fg,
+        _ => c.bg_button_neutral,
+    };
     c.text_base = readable_ink(c.text_base, c.bg_button_neutral);
-    c.danger.fg = readable_tint(c.danger.fg, c.bg_button_neutral);
-    c.warning.fg = readable_tint(c.warning.fg, c.bg_button_neutral);
+    c.danger.fg = c.text_base;
+    c.warning.fg = c.text_base;
     let feedback = feedback_ink(c.text_base, c.bg_button_neutral);
     c.hover = feedback.alpha(0.06);
     c.pressed = feedback.alpha(0.10);
@@ -80,7 +85,7 @@ impl Button {
             self.variant,
             ButtonVariant::Neutral | ButtonVariant::Danger | ButtonVariant::Warning
         ) {
-            self.inner.build(&neutral_kit(kit))
+            self.inner.build(&neutral_kit(kit, self.variant))
         } else if self.variant == ButtonVariant::Contrast {
             let mut kit = kit.clone();
             if kit.c.text_contrast.luminance() > kit.c.bg_contrast.luminance() {
@@ -120,9 +125,43 @@ impl IconButton {
 
     pub fn build(self, kit: &Kit) -> El {
         if matches!(self.variant, IconButtonVariant::Neutral) {
-            self.inner.build(&neutral_kit(kit))
+            self.inner.build(&neutral_kit(kit, ButtonVariant::Neutral))
         } else {
             self.inner.build(kit)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::appearance::{contrast, Palette};
+
+    #[test]
+    fn status_buttons_use_a_contrasting_label_on_the_status_fill() {
+        for dark in [false, true] {
+            for palette in [
+                Palette::default().with_defaults(dark),
+                Palette::read("secondary=#2e2772,alert=#767676,tabs=#ffffff,text=#ffffff"),
+            ] {
+                let (kit, _) = palette.build(dark);
+                for (variant, status) in [
+                    (ButtonVariant::Danger, kit.c.danger.fg),
+                    (ButtonVariant::Warning, kit.c.warning.fg),
+                ] {
+                    let button = neutral_kit(&kit, variant);
+                    let fill = button.c.bg_button_neutral;
+                    let ink = match variant {
+                        ButtonVariant::Danger => button.c.danger.fg,
+                        _ => button.c.warning.fg,
+                    };
+                    assert_eq!(fill, status);
+                    assert!(contrast(ink, fill) >= 4.5);
+                    for overlay in [button.c.hover, button.c.pressed] {
+                        assert!(contrast(ink, fill.mix(overlay.alpha(1.0), overlay.a)) >= 4.5);
+                    }
+                }
+            }
         }
     }
 }

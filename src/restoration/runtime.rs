@@ -18,14 +18,7 @@ fn interpreter(venv: &Path) -> PathBuf {
 }
 
 pub fn python() -> Result<PathBuf> {
-    // Reuse an existing PerfectSound environment when available.
-    for directory in ["analysis-runtime-v1", "demucs-v1"] {
-        let python = interpreter(&model_directory(directory)?.join("venv"));
-        if python.is_file() {
-            return Ok(python);
-        }
-    }
-    anyhow::bail!("Local analysis runtime unavailable")
+    installed_python(ANALYSIS_RUNTIME)
 }
 
 pub(super) fn verified(python: &Path, file: &Path, expected: &str) -> bool {
@@ -51,11 +44,18 @@ pub fn run(cmd: &mut Command, context: &str) -> Result<std::process::Output> {
     Ok(result)
 }
 
-const MUSIC_RUNTIME: &str = "music-analysis-v1";
+// Keep sharing model weights with PerfectSound, but use our own updated environments.
+const ANALYSIS_RUNTIME: &str = "tandas-libre-analysis-v2";
+const MUSIC_RUNTIME: &str = "tandas-libre-music-analysis-v2";
+const PYTORCH: [&str; 2] = ["torch==2.16.0", "torchaudio==2.11.1"];
 
 pub(super) fn music_python() -> Result<PathBuf> {
-    let python = interpreter(&model_directory(MUSIC_RUNTIME)?.join("venv"));
-    anyhow::ensure!(python.is_file(), "Local music analysis runtime unavailable");
+    installed_python(MUSIC_RUNTIME)
+}
+
+fn installed_python(directory: &str) -> Result<PathBuf> {
+    let python = interpreter(&model_directory(directory)?.join("venv"));
+    anyhow::ensure!(python.is_file(), "Local analysis runtime unavailable");
     Ok(python)
 }
 
@@ -68,15 +68,15 @@ pub(super) fn install_music() -> Result<()> {
 }
 
 fn install_runtime(music: bool) -> Result<()> {
-    let current = if music { music_python() } else { python() };
-    if current.is_ok_and(|path| runtime_works(&path, music)) {
-        return Ok(());
-    }
-    let destination = model_directory(if music {
+    let directory = if music {
         MUSIC_RUNTIME
     } else {
-        "analysis-runtime-v1"
-    })?;
+        ANALYSIS_RUNTIME
+    };
+    if installed_python(directory).is_ok_and(|path| runtime_works(&path, music)) {
+        return Ok(());
+    }
+    let destination = model_directory(directory)?;
     let parent = destination.parent().unwrap();
     fs::create_dir_all(parent)?;
     let staging = tempfile::Builder::new()
@@ -86,13 +86,11 @@ fn install_runtime(music: bool) -> Result<()> {
     let mut candidates: Vec<PathBuf> = [
         "/opt/homebrew/bin/python3.12",
         "/opt/homebrew/bin/python3.11",
-        "/opt/homebrew/bin/python3.10",
         "/opt/homebrew/bin/python3.13",
         "/usr/local/bin/python3",
         "/usr/bin/python3",
         "python3.12",
         "python3.11",
-        "python3.10",
         "python3.13",
         "python3",
         "python",
@@ -103,11 +101,7 @@ fn install_runtime(music: bool) -> Result<()> {
     if let Some(home) = directories::BaseDirs::new() {
         candidates.push(home.home_dir().join(".local/bin/python3.11"));
     }
-    let version_check = if music {
-        "import sys; sys.exit(not ((3, 10) <= sys.version_info[:2] <= (3, 13)))"
-    } else {
-        "import sys; sys.exit(not ((3, 9) <= sys.version_info[:2] <= (3, 13)))"
-    };
+    let version_check = "import sys; sys.exit(not ((3, 11) <= sys.version_info[:2] <= (3, 13)))";
     let system_python = candidates
         .into_iter()
         .find(|program| {
@@ -116,26 +110,27 @@ fn install_runtime(music: bool) -> Result<()> {
                 .output()
                 .is_ok_and(|output| output.status.success())
         })
-        .context("A compatible Python installation is required (3.10–3.13 for music analysis)")?;
+        .context("A compatible Python installation is required (3.11–3.13)")?;
     run(
         Command::new(system_python).args(["-m", "venv"]).arg(&venv),
         "Could not create the local Python environment",
     )?;
     let python = interpreter(&venv);
-    if music && !cfg!(target_os = "macos") {
+    if !cfg!(target_os = "macos") {
         run(
-            Command::new(&python).args([
-                "-m",
-                "pip",
-                "--isolated",
-                "--disable-pip-version-check",
-                "install",
-                "--no-input",
-                "--index-url",
-                "https://download.pytorch.org/whl/cpu",
-                "torch==2.8.0",
-                "torchaudio==2.8.0",
-            ]),
+            Command::new(&python)
+                .args([
+                    "-m",
+                    "pip",
+                    "--isolated",
+                    "--disable-pip-version-check",
+                    "install",
+                    "--no-input",
+                    "--no-deps",
+                    "--index-url",
+                    "https://download.pytorch.org/whl/cpu",
+                ])
+                .args(PYTORCH),
             "Could not install the CPU version of PyTorch",
         )?;
     }
@@ -149,15 +144,14 @@ fn install_runtime(music: bool) -> Result<()> {
         "--no-input",
         "--index-url",
         "https://pypi.org/simple",
-        "torch==2.8.0",
-        "torchaudio==2.8.0",
         "numpy",
-    ]);
+    ])
+    .args(PYTORCH);
     if music {
         pip.args([
             "beat-this==1.1.0",
             "rotary-embedding-torch==0.9.2",
-            "imageio-ffmpeg==0.6.0",
+            "imageio-ffmpeg==0.8.2",
         ]);
     }
     run(&mut pip, "Could not install local analysis dependencies")?;
@@ -188,7 +182,7 @@ fn runtime_works(python: &Path, music: bool) -> bool {
     let imports = if music {
         "import imageio_ffmpeg; from beat_this.inference import Audio2Beats"
     } else {
-        "import numpy, torch, torchaudio"
+        "import numpy, torch; from torchaudio.models import squim_objective_base"
     };
     run(
         Command::new(python).args(["-I", "-c", imports]),

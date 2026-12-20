@@ -64,7 +64,7 @@ impl Role {
         let name = name.trim();
         if name.eq_ignore_ascii_case("Tango") {
             Self::TangoTrack
-        } else if name.eq_ignore_ascii_case("Vals") {
+        } else if name.eq_ignore_ascii_case("Vals") || name.eq_ignore_ascii_case("Valse") {
             Self::ValsTrack
         } else if name.eq_ignore_ascii_case("Milonga") {
             Self::MilongaTrack

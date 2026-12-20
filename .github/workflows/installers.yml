@@ -22,7 +22,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: rustup default stable
@@ -63,7 +63,7 @@ jobs:
           if ([Win32.Icons]::ExtractIconEx("$dir\Tandas Libre.exe", -1, [IntPtr]::Zero, [IntPtr]::Zero, 0) -ne 1) {
             throw 'Expected one icon group in the installed executable'
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: package-${{ matrix.target }}
           path: dist/Tandas-Libre-*

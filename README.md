@@ -34,13 +34,15 @@ La roue dentée ouvre les paramètres (⌘, sur macOS). Choisir le dossier de la
 
 Dans **Diffusion**, faire glisser les pistes pour ordonner la file. Le bouton **Actions de la piste** permet de marquer les cortinas en bleu et de retirer une piste après confirmation. La piste en cours ne peut être ni déplacée ni retirée. Les titres en double sont signalés en rouge et les morceaux joués en gris. Les commandes de lecture sont au centre du lecteur. L’icône de haut-parleur à droite du lecteur ouvre le volume de diffusion. Dans le panneau de droite, régler le fondu et la pause entre les morceaux, ou enregistrer la file comme nouvelle playlist dans **Tangos**. La pause entre les morceaux s’applique aux fins naturelles ; les commandes de changement de piste l’ignorent.
 
-Dans le panneau **Sets précédents**, charger une ou plusieurs playlists M3U, M3U8, PLS, XSPF ou WPL. Les titres identiques ou similaires sont signalés en orange, avec la playlist précédente, l’artiste et le titre. Les playlists de comparaison sont conservées uniquement pendant la session.
+Pour importer une playlist **foobar2000**, choisir **Importer des playlists** et sélectionner le fichier `.fpl` exporté ou un fichier `.fplite` du dossier `playlists-v2.0`. L’ordre et les répétitions sont conservés. Si le format FPL est incompatible, exporter la playlist en M3U8 depuis foobar2000. Les chemins Windows ne sont pas automatiquement convertis en chemins macOS.
+
+Dans le panneau **Sets précédents**, charger une ou plusieurs playlists M3U, M3U8, PLS, XSPF, WPL, FPL ou FPLITE. Les titres identiques ou similaires sont signalés en orange, avec la playlist précédente, l’artiste et le titre. Les playlists de comparaison sont conservées uniquement pendant la session.
 
 Dans **Diffusion**, cliquer ou faire glisser le curseur du lecteur pour changer la position de lecture. Le bouton casque de chaque piste préécoute sa version sur la sortie d’écoute. Le réglage **Fondu auto des cortinas**, désactivé par défaut, peut déclencher un fondu à une position réglable dans les cortinas (30 secondes par défaut).
 
 ## Amélioration du son
 
-La restauration locale se trouve dans **Réglages de la piste → Amélioration du son** et nécessite `ffmpeg` et `ffprobe` (sur macOS : `brew install ffmpeg`). **Analyser le signal** propose trois préréglages ajustables. **Télécharger et installer les modèles IA** ajoute le diagnostic IA (BEATs et SQUIM). L’installation nécessite Internet et Python 3.9 à 3.13 ; ensuite, l’analyse reste sur la machine. Les modèles déjà installés par PerfectSound sont réutilisés. **Créer les rendus Fidèle et Moderne** ouvre le lecteur de comparaison : choisir un passage puis basculer entre Original, Fidèle, Moderne et Bruit retiré sans perdre sa position. Le volume des aperçus est ajusté pour la comparaison ; l’export conserve le niveau du master. La copie restaurée peut être enregistrée en **MP3 à 320 kb/s** ou en **WAV 24 bits** à côté de l’original. **Remplacer l’original** conserve son format et demande confirmation. Dans **Lecture**, choisir la version pour ce morceau. Le réglage global **Toujours prendre les morceaux restaurés** donne priorité aux restaurations disponibles sans effacer ces choix individuels.
+La restauration locale se trouve dans **Réglages de la piste → Amélioration du son** et nécessite `ffmpeg` et `ffprobe` (sur macOS : `brew install ffmpeg`). **Analyser le signal** propose trois préréglages ajustables. **Télécharger et installer les modèles IA** ajoute le diagnostic IA (BEATs et SQUIM). L’installation des dépendances IA nécessite Internet et Python 3.11 à 3.13 ; sur Mac, elle nécessite aussi macOS 14 ou ultérieur et un processeur Apple Silicon. Après mise à jour, relancer l’installation des modèles pour installer le nouvel environnement Python. Les poids déjà installés, y compris par PerfectSound, sont réutilisés après vérification ; l’analyse reste sur la machine. **Créer les rendus Fidèle et Moderne** ouvre le lecteur de comparaison : choisir un passage puis basculer entre Original, Fidèle, Moderne et Bruit retiré sans perdre sa position. Le volume des aperçus est ajusté pour la comparaison ; l’export conserve le niveau du master. La copie restaurée peut être enregistrée en **MP3 à 320 kb/s** ou en **WAV 24 bits** à côté de l’original. **Remplacer l’original** conserve son format et demande confirmation. Dans **Lecture**, choisir la version pour ce morceau. Le réglage global **Toujours prendre les morceaux restaurés** donne priorité aux restaurations disponibles sans effacer ces choix individuels.
 
 ## Prototype de classification audio
 
@@ -50,13 +52,13 @@ Après installation des modèles IA de restauration et de `ffmpeg`, lancer depui
 
 ```sh
 ps_dir="$HOME/Library/Application Support/PerfectSound"
-"$ps_dir/analysis-runtime-v1/venv/bin/python" -B scripts/evaluate-track-types.py \
+"$ps_dir/tandas-libre-analysis-v2/venv/bin/python" -B scripts/evaluate-track-types.py \
   --weights "$ps_dir/models-v2/beats.pt" \
   --db "$HOME/Library/Application Support/TangoDB/tangodb.sqlite" \
   --labels /chemin/vers/types-verifies.tsv
 ```
 
-Si l’installation réutilise l’environnement Demucs de PerfectSound, remplacer `analysis-runtime-v1` par `demucs-v1`. Le TSV facultatif a trois colonnes séparées par une tabulation, `path`, `artist` et `type`. Il permet d’ajouter des fichiers ou de corriger les étiquettes du catalogue pour le test. Préciser le même nom d’artiste ou d’orchestre pour toutes ses pistes, utiliser `Outside` pour les exemples hors des quatre types et fournir au moins trois artistes distincts par type. Pour écarter les pistes non vérifiées d’un orchestre, répéter `--exclude-orchestra NOM`. `--cache DOSSIER` conserve localement les caractéristiques dérivées pour accélérer une nouvelle mesure.
+Le TSV facultatif a trois colonnes séparées par une tabulation, `path`, `artist` et `type`. Il permet d’ajouter des fichiers ou de corriger les étiquettes du catalogue pour le test. Préciser le même nom d’artiste ou d’orchestre pour toutes ses pistes, utiliser `Outside` pour les exemples hors des quatre types et fournir au moins trois artistes distincts par type. Pour écarter les pistes non vérifiées d’un orchestre, répéter `--exclude-orchestra NOM`. `--cache DOSSIER` conserve localement les caractéristiques dérivées pour accélérer une nouvelle mesure.
 
 Chaque orchestre est testé avec un modèle entraîné sans ses morceaux. Le rapport indique les confusions entre types et, pour plusieurs seuils, la proportion de morceaux qui reçoivent une suggestion, la part de suggestions correctes et les suggestions faites sur des morceaux hors répertoire.
 

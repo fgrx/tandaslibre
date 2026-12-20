@@ -461,9 +461,10 @@ mod tests {
         };
         click(&mut runtime, "t-tandas");
         click(&mut runtime, "tanda-10/edit");
-        let (information, _) = runtime.find("tanda-tab-information").unwrap();
-        let (inspiration, _) = runtime.find("tanda-tab-inspiration").unwrap();
-        assert!(information < inspiration);
+        let information = runtime.find("tanda-tab-information").unwrap();
+        let inspiration = runtime.find("tanda-tab-inspiration").unwrap();
+        assert_eq!(information.0, inspiration.0);
+        assert!(information.1 < inspiration.1);
         click(&mut runtime, "tanda-tab-inspiration");
 
         assert!(runtime.find("tanda-inspiration-local-1").is_none());

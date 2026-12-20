@@ -148,6 +148,7 @@ impl Track {
 }
 
 pub struct Catalog {
+    pub(crate) liked_tracks: HashSet<i64>,
     pub orchestras: Vec<Orchestra>,
     pub tracks: Vec<Track>,
     pub music_tracks: Vec<Track>,
@@ -381,7 +382,8 @@ impl Settings {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
-            "DELETE FROM playlist_folders;
+            "DELETE FROM liked_tracks;
+             DELETE FROM playlist_folders;
              DELETE FROM playlists WHERE NOT is_system;
              DELETE FROM playlist_tracks WHERE playlist_id IN (
                  SELECT id FROM playlists WHERE is_system AND name = 'broadcast'
@@ -428,6 +430,18 @@ impl Settings {
         let catalog = read(&tx)?;
         tx.commit()?;
         Ok(catalog)
+    }
+
+    pub(crate) fn set_liked(&self, id: i64, liked: bool) -> rusqlite::Result<()> {
+        self.db.execute(
+            if liked {
+                "INSERT INTO liked_tracks(track_id) VALUES (?1) ON CONFLICT DO NOTHING"
+            } else {
+                "DELETE FROM liked_tracks WHERE track_id = ?1"
+            },
+            [id],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn set_track_rating(
@@ -952,7 +966,7 @@ fn protect_migration(path: &Path) -> Result<bool, Box<dyn Error>> {
     let directory = path.parent().ok_or("Missing library directory")?.join("backups");
     fs::create_dir_all(&directory)?;
     let file = tempfile::NamedTempFile::new_in(&directory)?;
-    db.backup(rusqlite::MAIN_DB, file.path(), None)?;
+    db.backup(rusqlite::MAIN_DB, file.path(), None::<fn(_)>)?;
     file.persist(directory.join("before-migration.sqlite"))?;
     Ok(true)
 }
@@ -1455,6 +1469,11 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
         transaction
     };
     builtin_tracks::migrate(&transaction)?;
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS liked_tracks (
+            track_id INTEGER PRIMARY KEY REFERENCES builtin_tracks(id) ON DELETE CASCADE
+        )",
+    )?;
     transaction.commit()
 }
 
@@ -1489,6 +1508,10 @@ pub(crate) fn read(db: &Connection) -> rusqlite::Result<Catalog> {
     let years = tracks.iter().filter_map(|t| t.year);
     let range = (years.clone().min().unwrap_or(0), years.max().unwrap_or(0));
     Ok(Catalog {
+        liked_tracks: db
+            .prepare("SELECT track_id FROM liked_tracks")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?,
         orchestras,
         pending_review: review::pending(&tracks),
         tracks,

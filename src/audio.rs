@@ -326,6 +326,7 @@ fn identify_orchestra(
     Some(first.full == expected && found.next().is_none())
 }
 
+#[derive(Clone)]
 pub(crate) struct TrackAnalysis {
     pub duration: Duration,
     pub envelope: Arc<[WaveformWindow]>,
@@ -421,8 +422,15 @@ pub(crate) fn analyze_track(
     range: Option<Range<Duration>>,
     cancelled: &AtomicBool,
 ) -> Option<TrackAnalysis> {
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
+    let key = waveform::CacheKey::new(path, trim_silence, range.clone());
+    if let Some(analysis) = key.as_ref().and_then(waveform::CacheKey::lookup) {
+        return Some(analysis);
+    }
     let decoder = decoder_at(path, Duration::ZERO, range.as_ref()).ok()?;
-    if let Some(range) = range {
+    let analysis = if let Some(range) = range {
         waveform_envelope(
             decoder.take_duration(range.end - range.start),
             false,
@@ -430,7 +438,11 @@ pub(crate) fn analyze_track(
         )
     } else {
         waveform_envelope(decoder, trim_silence, cancelled)
+    }?;
+    if let Some(key) = key {
+        key.store(&analysis);
     }
+    Some(analysis)
 }
 
 fn waveform_envelope(
@@ -1284,6 +1296,9 @@ mod tests {
 
         let cancelled = AtomicBool::new(false);
         let full = analyze_track(file.path(), false, None, &cancelled).unwrap();
+        let replay = analyze_track(file.path(), false, None, &cancelled).unwrap();
+        assert!(Arc::ptr_eq(&full.envelope, &replay.envelope));
+        assert!(analyze_track(file.path(), false, None, &AtomicBool::new(true)).is_none());
         assert!(full.range.is_none());
         assert_eq!(full.envelope[10].peak(), 0.0);
         let trimmed = analyze_track(file.path(), true, None, &cancelled).unwrap();
@@ -1295,6 +1310,9 @@ mod tests {
         assert_eq!(trimmed.envelope[10].peak(), 0.5);
         assert_eq!(trimmed.envelope[trimmed.envelope.len() / 2].peak(), 0.0);
         assert_eq!(trimmed.envelope[trimmed.envelope.len() - 10].peak(), 0.5);
+        file.write_all(&[0; 2]).unwrap();
+        let changed = analyze_track(file.path(), false, None, &cancelled).unwrap();
+        assert!(!Arc::ptr_eq(&full.envelope, &changed.envelope));
 
         let (mixer, mut samples) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(8000));
         let mut playing = Playing {
@@ -2248,6 +2266,12 @@ mod tests {
             runtime.frame(0.3);
         };
         click(&mut runtime, "broadcast-pause");
+        let elements = runtime.elements();
+        let menu = elements.iter()
+            .find(|el| el.key.as_deref() == Some("broadcast-pause-options-menu"))
+            .unwrap();
+        let player = runtime.state.panel_kit(crate::appearance::Role::Surface);
+        assert!(crate::appearance::contrast(menu.fill, player.c.layer_01) >= 4.5);
         click(&mut runtime, "broadcast-pause-after-track");
         assert_eq!(runtime.state.audio.broadcast.pause_after, Some(last));
         click(&mut runtime, "broadcast-pause");

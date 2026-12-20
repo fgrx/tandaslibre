@@ -1,16 +1,62 @@
 use super::{analyze_track, TrackAnalysis};
 use rune::{Tx, Waker};
 use std::{
+    collections::VecDeque,
     ops::Range,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
-        Arc,
+        Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
+
+// Duration scans, preview and broadcast can all request the same recording.
+// Share the finished envelopes, never holding the lock while decoding audio.
+#[derive(PartialEq, Eq)]
+pub(super) struct CacheKey {
+    path: PathBuf,
+    modified: SystemTime,
+    bytes: u64,
+    trim: bool,
+    range: Option<Range<Duration>>,
+}
+
+static CACHE: Mutex<VecDeque<(CacheKey, TrackAnalysis)>> = Mutex::new(VecDeque::new());
+
+impl CacheKey {
+    pub fn new(path: &Path, trim: bool, range: Option<Range<Duration>>) -> Option<Self> {
+        let file = path.metadata().ok()?;
+        Some(Self {
+            path: path.to_owned(),
+            modified: file.modified().ok()?,
+            bytes: file.len(),
+            trim,
+            range,
+        })
+    }
+
+    pub fn lookup(&self) -> Option<TrackAnalysis> {
+        let mut cache = CACHE.lock().ok()?;
+        let index = cache.iter().position(|(key, _)| key == self)?;
+        let entry = cache.remove(index)?;
+        let result = entry.1.clone();
+        cache.push_back(entry);
+        Some(result)
+    }
+
+    pub fn store(self, analysis: &TrackAnalysis) {
+        if let Ok(mut cache) = CACHE.lock() {
+            cache.retain(|(key, _)| *key != self);
+            if cache.len() >= 128 {
+                cache.pop_front();
+            }
+            cache.push_back((self, analysis.clone()));
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WaveformWindow {

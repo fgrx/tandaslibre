@@ -601,8 +601,8 @@ impl AudioUi {
         self.bpm_scan.poll(settings, catalog, tx)
     }
 
-    pub(crate) fn bpm_scan_toast(&self, lang: Language, kit: &Kit) -> Option<El> {
-        self.bpm_scan.toast(lang, kit)
+    pub(crate) fn bpm_scan_toast(&self, lang: Language, app: &App) -> Option<El> {
+        self.bpm_scan.toast(lang, app)
     }
 
     fn poll_search(&mut self, settings: &Settings) -> bool {
@@ -2229,7 +2229,11 @@ impl AudioUi {
     pub(crate) fn poll_metadata_scan(&mut self, settings: &Settings, catalog: &mut Catalog) -> Option<bool> {
         let refreshed = self.metadata_scan.poll(settings, catalog)?;
         if let Some((title, detail)) = self.metadata_scan.completion(settings.language()) {
-            self.operation_notices.push(title, Some(detail));
+            let kind = match self.metadata_scan {
+                metadata::Scan::Finished(Err(_)) => crate::ui::NoticeKind::Error,
+                _ => crate::ui::NoticeKind::Success,
+            };
+            self.operation_notices.push_notice(title.into(), Some(detail), kind);
         }
         Some(refreshed)
     }
@@ -2464,9 +2468,9 @@ fn reset_confirmation(app: &App, error: Option<&str>, layers: &mut Vec<El>) {
         .gap(12.0)
         .child(copy(
             lang.tr(
-                "This will permanently delete your imported tracks, playlists, playlist folders, tandas, custom musical types and tags, and any orchestras and singers you added. It will also clear the broadcast queue.",
-                "Cette action supprimera définitivement vos morceaux importés, vos playlists, vos dossiers de playlists, vos tandas, vos types musicaux et tags personnalisés, ainsi que les orchestres et les chanteurs que vous avez ajoutés. Elle videra aussi la file de diffusion.",
-                "Se eliminarán definitivamente tus temas importados, listas de reproducción, carpetas de listas, tandas, tipos musicales y etiquetas personalizados, y las orquestas y cantantes que hayas añadido. También se vaciará la cola de difusión.",
+                "This will permanently delete your imported tracks, playlists, playlist folders, tandas, custom musical types and tags, and any orchestras and singers you added. It will also clear your liked tracks list and the broadcast queue.",
+                "Cette action supprimera définitivement vos morceaux importés, vos playlists, vos dossiers de playlists, vos tandas, vos types musicaux et tags personnalisés, ainsi que les orchestres et les chanteurs que vous avez ajoutés. Elle videra aussi la liste des morceaux likés et la file de diffusion.",
+                "Se eliminarán definitivamente tus temas importados, listas de reproducción, carpetas de listas, tandas, tipos musicales y etiquetas personalizados, y las orquestas y cantantes que hayas añadido. También se vaciarán la lista de temas que te gustan y la cola de difusión.",
             ),
             kit,
         ))
@@ -2753,30 +2757,14 @@ fn settings_window(
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(body);
-    let pane = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .child(kit.scroll_bar(viewport).grow(1.0).min_h(0.0).shrink());
-    let navigation = col()
-        .key("settings-navigation-scroll")
-        .w(166.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .child(references.navigation(lang, kit));
     let mut dialog = Dialog::new("audio-settings", lang.settings())
         .width(width)
         .fit()
-        .child(
-            row()
-                .w_full()
-                .h(viewport_height)
-                .shrink()
-                .min_h(0.0)
-                .child(kit.scroll_bar(navigation))
-                .child(app.divider(kit, Divider::vertical()))
-                .child(pane),
-        );
+        .child(ui::section_layout(
+            app, kit, viewport_height, ui::SECTION_WIDTH, "settings-navigation-scroll",
+            references.navigation(lang, kit),
+            kit.scroll_bar(viewport).grow(1.0).min_h(0.0).shrink(),
+        ));
     if let Some(error) = error {
         dialog = dialog.child(
             col()

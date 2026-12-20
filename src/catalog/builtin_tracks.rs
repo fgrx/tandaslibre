@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension, MAIN_DB};
 use std::collections::HashMap;
 
 const REVISION_KEY: &str = "builtin_tracks_revision";
-const REVISION: u32 = 11;
+const REVISION: u32 = 12;
 const CLASSIC_OFFSET: i64 = -2_000_000;
 pub(super) const TRACK_ID_OFFSET: i64 = -1_000_000;
 
@@ -360,17 +360,22 @@ mod tests {
             .deserialize_bytes(MAIN_DB, SHIPPED_DATABASE)
             .unwrap();
         assert_eq!(count(&db), count(&shipped));
-        let berretin_count: usize = db
-            .query_row(
+        for (name, expected) in [
+            ("Conjunto Berretín", 40),
+            ("DeLeones Tango Orquesta", 12),
+            ("Roulotte Tango", 74),
+        ] {
+            let count: usize = db.query_row(
                 "SELECT count(*) FROM builtin_tracks t
                  JOIN orchestras o ON o.id = t.primary_orchestra_id
-                 WHERE o.name = 'Conjunto Berretín' AND o.is_builtin AND o.is_modern
+                 WHERE o.name = ?1 AND o.is_builtin AND o.is_modern
                    AND NOT t.is_local",
-                [],
+                [name],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(berretin_count, 40);
+            assert_eq!(count, expected, "{name}");
+        }
         let classic_counts = db
             .prepare(
                 "SELECT o.name, count(*) FROM orchestras o

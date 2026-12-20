@@ -264,6 +264,7 @@ pub(crate) const MODERN_ORCHESTRAS: &[(&str, &[&str])] = &[
     ("Color Tango", &[]),
     ("Conjunto Berretín", &["Tango Berretín"]),
     ("Cuarteto SolTango", &["Sol Tango"]),
+    ("DeLeones Tango Orquesta", &[]),
     ("El Cachivache Quinteto", &["El Cachivache"]),
     ("Hyperion Ensemble", &[]),
     ("La Chicana", &[]),
@@ -304,6 +305,10 @@ pub(crate) const MODERN_ORCHESTRAS: &[(&str, &[&str])] = &[
     ),
     ("Quinteto Negro La Boca", &[]),
     ("Romántica Milonguera", &["Orquesta Romántica Milonguera"]),
+    (
+        "Roulotte Tango",
+        &["Collectif Roulotte Tango", "Típica Roulotte Tango"],
+    ),
     ("Sexteto Fantasma", &[]),
     ("Sexteto Milonguero", &[]),
     ("Sexteto Visceral", &[]),

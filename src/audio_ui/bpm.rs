@@ -4,7 +4,7 @@ use crate::{
     diagnostics,
     i18n::Language,
     library::{self, BpmScanReport},
-    ui::{notification_card, App, NOTIFICATION_DURATION},
+    ui::{notification_card, App, NoticeKind, NOTIFICATION_DURATION},
 };
 use rune::{col, row, text, Tx};
 use std::{
@@ -113,7 +113,7 @@ impl Scan {
         Some(refreshed)
     }
 
-    pub(super) fn toast(&self, lang: Language, kit: &Kit) -> Option<El> {
+    pub(super) fn toast(&self, lang: Language, app: &App) -> Option<El> {
         let Self::Finished {
             operation,
             result,
@@ -123,12 +123,13 @@ impl Scan {
             return None;
         };
         let (title, detail) = completion_message(*operation, result, lang);
+        let kind = if result.is_err() { NoticeKind::Error } else { NoticeKind::Success };
         Some(notification_card(
             "bpm-scan-completion",
             title,
             Some(&detail),
             lang,
-            kit,
+            &kind.kit(app),
             None,
             |app| {
                 if let Self::Finished { toast_until, .. } = &mut app.audio.bpm_scan {

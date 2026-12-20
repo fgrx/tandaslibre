@@ -259,8 +259,8 @@ fn install(app: &mut App, music: bool) {
 
 fn install_error(lang: Language) -> &'static str {
     lang.tr(
-        "Installation failed. Check your internet connection and Python installation (3.10–3.13 for music analysis).",
-        "Échec de l’installation. Vérifie la connexion Internet et l’installation de Python (3.10 à 3.13 pour l’analyse musicale).",
-        "Falló la instalación. Comprueba la conexión a Internet y la instalación de Python (3.10 a 3.13 para el análisis musical).",
+        "Installation failed. Check your internet connection and your Python installation (3.11–3.13).",
+        "Échec de l’installation. Vérifie la connexion Internet et l’installation de Python (3.11 à 3.13).",
+        "Falló la instalación. Comprueba la conexión a Internet y la instalación de Python (3.11 a 3.13).",
     )
 }

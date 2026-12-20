@@ -10,7 +10,9 @@ use std::{
 use url::Url;
 use walkdir::WalkDir;
 
-pub(crate) const EXTENSIONS: &[&str] = &["m3u", "m3u8", "pls", "xspf", "wpl"];
+mod foobar;
+
+pub(crate) const EXTENSIONS: &[&str] = &["m3u", "m3u8", "pls", "xspf", "wpl", "fpl", "fplite"];
 const XSPF: &str = "http://xspf.org/ns/0/";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
 
@@ -394,15 +396,35 @@ fn parse(path: &Path, lang: Language) -> Result<Parsed, Box<dyn Error>> {
     if !EXTENSIONS.contains(&extension.as_str()) && extension != "vdjfolder" {
         return Err(lang
             .tr(
-                "Supported playlist formats: M3U, M3U8, PLS, XSPF and WPL.",
-                "Formats de playlist pris en charge : M3U, M3U8, PLS, XSPF et WPL.",
-                "Formatos de lista compatibles: M3U, M3U8, PLS, XSPF y WPL.",
+                "Supported playlist formats: M3U, M3U8, PLS, XSPF, WPL, FPL and FPLITE.",
+                "Formats de playlist pris en charge : M3U, M3U8, PLS, XSPF, WPL, FPL et FPLITE.",
+                "Formatos de lista compatibles: M3U, M3U8, PLS, XSPF, WPL, FPL y FPLITE.",
             )
             .into());
     }
     let path = std::path::absolute(path)?;
     let directory = path.parent().unwrap_or(Path::new("."));
     let data = fs::read(&path)?;
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut playlist = Parsed {
+        name: name.trim().to_owned(),
+        entries: Vec::new(),
+    };
+    if playlist.name.is_empty() {
+        playlist.name = lang
+            .tr("Imported playlist", "Playlist importée", "Lista importada")
+            .into();
+    }
+    if extension == "fpl" {
+        playlist.entries = foobar::binary(directory, &data).ok_or_else(|| {
+            lang.tr(
+                "Invalid or unsupported FPL file. Try exporting as M3U8 from foobar2000.",
+                "Fichier FPL invalide ou incompatible. Essayez un export M3U8 depuis foobar2000.",
+                "Archivo FPL no válido o incompatible. Prueba a exportar en M3U8 desde foobar2000.",
+            )
+        })?;
+        return Ok(playlist);
+    }
     let text = if let Some((encoding, bom)) = Encoding::for_bom(&data) {
         encoding.decode_without_bom_handling_and_without_replacement(&data[bom..])
     } else if matches!(extension.as_str(), "m3u" | "pls") {
@@ -428,17 +450,14 @@ fn parse(path: &Path, lang: Language) -> Result<Parsed, Box<dyn Error>> {
             "El archivo no es una lista válida en el formato seleccionado.",
         )
     };
-    let name = path.file_stem().unwrap_or_default().to_string_lossy();
-    let mut playlist = Parsed {
-        name: name.trim().to_owned(),
-        entries: Vec::new(),
-    };
-    if playlist.name.is_empty() {
-        playlist.name = lang
-            .tr("Imported playlist", "Playlist importée", "Lista importada")
-            .into();
-    }
     match extension.as_str() {
+        "fplite" => {
+            playlist.entries = text
+                .lines()
+                .filter_map(nonempty)
+                .map(|line| foobar::reference(directory, line))
+                .collect();
+        }
         "m3u" | "m3u8" => {
             let mut label = None;
             let mut virtual_dj_metadata = None;

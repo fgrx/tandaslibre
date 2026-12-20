@@ -27,6 +27,7 @@ use std::{
 };
 
 mod about;
+mod likes;
 mod review;
 mod search_select;
 mod support;
@@ -34,10 +35,13 @@ pub(crate) mod updates;
 pub(crate) use search_select::{search_name_select, search_select, search_select_with_state};
 
 pub(crate) const PORTRAITS: &[(i64, &[u8])] = include!("../assets/portraits.rs");
-pub(crate) const CLASSIC_NAMED_PORTRAITS: &[(&str, &[u8])] = &[(
-    "Fulvio Salamanca",
-    include_bytes!("../assets/fulvio-salamanca.jpg"),
-)];
+pub(crate) const CLASSIC_NAMED_PORTRAITS: &[(&str, &[u8])] = &[
+    ("Fulvio Salamanca", include_bytes!("../assets/fulvio-salamanca.jpg")),
+    ("Juan Cambareri", include_bytes!("../assets/juan-cambareri.jpg")),
+    ("Julio Pollero", include_bytes!("../assets/julio-pollero.jpg")),
+    ("Miguel Villasboas", include_bytes!("../assets/miguel-villasboas.jpg")),
+    ("Rafael Canaro", include_bytes!("../assets/rafael-canaro.jpg")),
+];
 pub(crate) const MODERN_PORTRAITS: &[(&str, &[u8])] = include!("../assets/modern-orchestras/portraits.rs");
 const BANDONEON: &[u8] = include_bytes!("../assets/modern-orchestras/bandoneon.jpg");
 pub(crate) const CREDITS: &str = include_str!("../assets/credits.tsv");
@@ -340,6 +344,7 @@ pub struct App {
     filters: TrackFilters,
     discovery_advanced: bool,
     review: review::State,
+    liked_only: bool,
     browsed_orchestra: Option<i64>,
     last: Option<Filters>,
     results_dirty: bool,
@@ -369,25 +374,49 @@ pub(crate) struct OperationNotices {
     visible: Vec<OperationNotice>,
 }
 
+const NOTICE_RADIUS: f32 = 12.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoticeKind {
+    Success,
+    Warning,
+    Error,
+    Info,
+}
+
+impl NoticeKind {
+    pub(crate) fn kit(self, app: &App) -> Kit {
+        let background = rune::color::hex(match self {
+            Self::Success => "#65D995",
+            Self::Warning => "#FFA047",
+            Self::Error => "#B42332",
+            Self::Info => "#FFE69C",
+        }).unwrap();
+        let mut kit = app.surface_kit(background);
+        kit.c.layer_01 = background;
+        kit
+    }
+}
+
 struct OperationNotice {
     id: u64,
     title: String,
     detail: Option<String>,
     expires: Instant,
-    warning: bool,
+    kind: NoticeKind,
 }
 
 impl OperationNotices {
     pub(crate) fn push(&mut self, title: impl Into<String>, detail: Option<String>) {
-        self.push_notice(title.into(), detail, false);
+        self.push_notice(title.into(), detail, NoticeKind::Success);
     }
 
     pub(crate) fn warn_duplicate(&mut self, title: String) {
-        self.visible.retain(|notice| !notice.warning);
-        self.push_notice(title, None, true);
+        self.visible.retain(|notice| notice.kind != NoticeKind::Warning);
+        self.push_notice(title, None, NoticeKind::Warning);
     }
 
-    fn push_notice(&mut self, title: String, detail: Option<String>, warning: bool) {
+    pub(crate) fn push_notice(&mut self, title: String, detail: Option<String>, kind: NoticeKind) {
         if self.visible.len() == 3 {
             self.visible.remove(0);
         }
@@ -397,7 +426,7 @@ impl OperationNotices {
             title,
             detail,
             expires: Instant::now() + NOTIFICATION_DURATION,
-            warning,
+            kind,
         });
     }
 
@@ -411,24 +440,24 @@ impl OperationNotices {
         self.visible.len() != previous
     }
 
-    fn toasts<'a>(&'a self, lang: Language, kit: &'a Kit, warning_kit: &'a Kit) -> impl Iterator<Item = El> + 'a {
+    fn toasts<'a>(&'a self, lang: Language, app: &'a App) -> impl Iterator<Item = El> + 'a {
         const WARNING: Icon = Icon::svg(
             "broadcast-duplicate-warning-icon",
             r#"<svg viewBox="0 0 24 24"><path d="M10.3 4.7 2.8 18a1.8 1.8 0 0 0 1.6 2.7h15.2a1.8 1.8 0 0 0 1.6-2.7L13.7 4.7a2 2 0 0 0-3.4 0zM12 9v4m0 3v.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
         );
         self.visible.iter().map(move |notice| {
             let id = notice.id;
-            let (key, kit, glyph) = if notice.warning {
-                ("broadcast-duplicate-warning".to_owned(), warning_kit, Some(&WARNING))
+            let (key, glyph) = if notice.kind == NoticeKind::Warning {
+                ("broadcast-duplicate-warning".to_owned(), Some(&WARNING))
             } else {
-                (format!("operation-{id}"), kit, None)
+                (format!("operation-{id}"), None)
             };
             notification_card(
                 key,
                 &notice.title,
                 notice.detail.as_deref(),
                 lang,
-                kit,
+                &notice.kind.kit(app),
                 glyph,
                 move |app: &mut App| {
                     app.audio.operation_notices.visible.retain(|notice| notice.id != id);
@@ -477,7 +506,7 @@ pub(crate) fn notification_card(
         .description(detail.unwrap_or_default())
         .w_full()
         .max_w(420.0)
-        .radius(kit.radius.md)
+        .radius(NOTICE_RADIUS)
         .fill(kit.c.layer_01)
         .border(1.0, kit.c.text_base.alpha(0.65))
         .padding(12.0)
@@ -615,6 +644,7 @@ impl App {
             },
             discovery_advanced: false,
             review: review::State::default(),
+            liked_only: false,
             browsed_orchestra: None,
             last: None,
             results_dirty: false,
@@ -816,10 +846,19 @@ impl App {
     }
 
     pub(crate) fn menu_kit(&self) -> Kit {
-        let mut kit = self.panel_kit(Role::Surface);
+        // The player uses Surface too. Contrast the entire menu with it.
+        let surface = self.palette().color(Role::Surface).unwrap_or(self.kit.c.layer_01);
+        let background = crate::appearance::readable_ink(self.tab_background(), surface);
+        let mut kit = self.surface_kit(background);
+        kit.c.layer_01 = background;
+        kit.elevation.floating.push(rune::Shadow {
+            spread: 1.0,
+            color: crate::appearance::contrasting_tint(surface, background, 3.0),
+            ..rune::Shadow::default()
+        });
         if let Some(separator) = self.palette().color(Role::Separator) {
-            kit.c.border_muted = separator;
-            kit.c.border_weak = separator;
+            kit.c.border_muted = crate::appearance::contrasting_tint(separator, background, 3.0);
+            kit.c.border_weak = kit.c.border_muted;
         }
         kit
     }
@@ -889,7 +928,7 @@ impl App {
     }
 
     fn gallery_active(&self) -> bool {
-        !self.filters.is_constrained() && self.query.text.trim().is_empty()
+        !self.liked_only && !self.filters.is_constrained() && self.query.text.trim().is_empty()
     }
 
     fn reset_filters(&mut self) {
@@ -1082,6 +1121,7 @@ impl App {
         self.error = None;
         self.query.clear();
         self.review = review::State::default();
+        self.liked_only = false;
         self.browsed_orchestra = None;
         self.filters = TrackFilters {
             bounds: Some(years),
@@ -1159,6 +1199,7 @@ impl App {
         };
 
         let scope = self.browsed_orchestra;
+        let included = |t: &Track| !self.liked_only || db.liked_tracks.contains(&t.id);
         let scope_changed = self.scope != Some(scope);
         let query_changed = self.filters.values.query != self.query.text;
         let criteria_changed =
@@ -1174,7 +1215,7 @@ impl App {
             self.filters.set_scope(
                 db.tracks
                     .iter()
-                    .filter(|t| scope.is_none_or(|o| t.orchestras.contains(&o))),
+                    .filter(|t| included(t) && scope.is_none_or(|o| t.orchestras.contains(&o))),
                 &words,
             );
             self.scope = Some(scope);
@@ -1196,7 +1237,7 @@ impl App {
             .tracks
             .iter()
             .enumerate()
-            .filter(|(_, t)| self.filters.matches(t, &words))
+            .filter(|(_, t)| included(t) && self.filters.matches(t, &words))
             .map(|(index, _)| index)
             .collect();
         self.last = Some(self.filters.values.clone());
@@ -1222,6 +1263,80 @@ pub(crate) fn copy(label: impl Into<String>, kit: &Kit) -> El {
         .color(kit.c.text_muted)
         .wrap()
         .w_full()
+}
+
+pub(crate) const SECTION_WIDTH: f32 = 166.0;
+pub(crate) const COMPACT_SECTION_WIDTH: f32 = 52.0;
+
+pub(crate) fn compact_sections(cx: &Cx<App>) -> bool {
+    cx.layout_size("app-page").is_some_and(|[width, _]| width < 560.0)
+}
+
+pub(crate) fn section_list(key: &'static str, label: &str, width: f32) -> El {
+    col()
+        .key(key)
+        .role("tablist")
+        .label(label)
+        .focus_group()
+        .gap(3.0)
+        .w(width)
+        .padding(8.0)
+}
+
+pub(crate) fn section_button(
+    kit: &Kit,
+    label: &str,
+    icon: &'static Icon,
+    active: bool,
+    compact: bool,
+    select: impl Fn(&mut App) + 'static,
+) -> El {
+    use rune_kit::State;
+    let button = if compact {
+        IconButton::new(icon)
+            .label(label)
+            .help(label)
+            .variant(if active { IconButtonVariant::Neutral } else { IconButtonVariant::Ghost })
+            .on_press(select)
+            .build(kit)
+    } else {
+        Button::new(label)
+            .icon(icon)
+            .control_size(ControlSize::Large)
+            .variant(ButtonVariant::Ghost)
+            .state(if active { State::Pressed } else { State::Rest })
+            .on_press(select)
+            .build(kit)
+            .w_full()
+            .justify_start()
+            .px(8.0)
+    };
+    button.role("tab").focus_selected(active)
+}
+
+pub(crate) fn section_layout(
+    app: &App,
+    kit: &Kit,
+    height: f32,
+    width: f32,
+    scroll_key: &'static str,
+    list: El,
+    content: El,
+) -> El {
+    let navigation = col()
+        .key(scroll_key)
+        .w(width)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(list);
+    row()
+        .w_full()
+        .h(height)
+        .shrink()
+        .min_h(0.0)
+        .child(kit.scroll_bar(navigation))
+        .child(app.divider(kit, Divider::vertical()))
+        .child(col().grow(1.0).min_w(0.0).min_h(0.0).child(content))
 }
 
 pub(crate) fn action(label: &str) -> Button {
@@ -1421,18 +1536,12 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             .build(&app.dialog_kit(), &mut layers);
     }
     track_import::view(app, &mut layers);
-    let notice_background = rune::color::hex("#FFE69C").unwrap();
-    let mut notice_kit = app.surface_kit(notice_background);
-    notice_kit.c.layer_01 = notice_background;
-    let warning_background = rune::color::hex("#A9212E").unwrap();
-    let mut warning_kit = app.surface_kit(warning_background);
-    warning_kit.c.layer_01 = warning_background;
     let toasts = app
         .audio
-        .bpm_scan_toast(lang, &notice_kit)
+        .bpm_scan_toast(lang, app)
         .into_iter()
-        .chain(app.audio.operation_notices.toasts(lang, &notice_kit, &warning_kit));
-    let toasts = toasts.chain(updates::notice(app, &notice_kit));
+        .chain(app.audio.operation_notices.toasts(lang, app));
+    let toasts = toasts.chain(updates::notice(app));
     let toasts = toasts.collect::<Vec<_>>();
     if !toasts.is_empty() {
         layers.push(
@@ -1868,14 +1977,18 @@ fn repertoire(app: &App, db: &Catalog) -> El {
         .orchestras
         .iter()
         .find(|o| Some(o.id) == app.browsed_orchestra);
-    let title = orchestra.map_or(
-        lang.tr(
-            "Catalog search",
-            "Recherche dans le catalogue",
-            "Búsqueda en el catálogo",
-        ),
-        |o| o.name.as_str(),
-    );
+    let title = if app.liked_only {
+        likes::title(app)
+    } else {
+        orchestra.map_or(
+            lang.tr(
+                "Catalog search",
+                "Recherche dans le catalogue",
+                "Búsqueda en el catálogo",
+            ),
+            |o| o.name.as_str(),
+        )
+    };
     let back = IconButton::new(&BACK_ICON)
         .variant(IconButtonVariant::Ghost)
         .help(lang.tr(
@@ -1884,12 +1997,7 @@ fn repertoire(app: &App, db: &Catalog) -> El {
             "Volver a las orquestas",
         ))
         .control_size(ControlSize::Large)
-        .on_press(|s: &mut App| {
-            s.query.clear();
-            s.browsed_orchestra = None;
-            s.open_select = None;
-            s.reset_filters();
-        })
+        .on_press(|s: &mut App| s.show_liked_tracks(false))
         .build(kit)
         .key("back-to-orchestras");
     let title = row().center_y().gap(8.0).shrink().child(back).child(
@@ -1924,6 +2032,9 @@ fn repertoire(app: &App, db: &Catalog) -> El {
         .child(app.divider(kit, Divider::horizontal()));
     if app.results.is_empty() {
         let kit = &app.panel_kit(Role::Cards);
+        if app.liked_only && db.liked_tracks.is_empty() {
+            return view.child(likes::empty(app, kit));
+        }
         return view.child(
             Card::new()
                 .accent(kit.c.bg_accent)
@@ -2204,7 +2315,11 @@ fn discovery_search(app: &App, layers: &mut Vec<El>) -> El {
             )
             .key("discover-advanced-search"),
         )
-        .child(review::open_button(app));
+        .child(if review::requested(&app.query.text) {
+            review::open_button(app)
+        } else {
+            likes::open_button(app)
+        });
     col()
         .w_full()
         .gap(8.0)
@@ -2745,6 +2860,7 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         .px(TRACK_ROW_PADDING)
         .fill(background)
         .children(music_row.map(|row| music_ui::selection_checkbox(app, kit, row, title)))
+        .children((!music).then(|| likes::toggle(app, kit, id, db.liked_tracks.contains(&id))))
         .child(
             col()
                 .key("track-description")
@@ -2994,6 +3110,24 @@ mod tests {
     use rune::color::hex;
 
     #[test]
+    fn menu_background_contrasts_with_the_player() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("menus.sqlite");
+        std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
+        let mut app = App::new(catalog::open(&path));
+        for color in ["#2f2567", "#eeeef8", "#777777"] {
+            let (_, settings) = app.catalog.as_mut().unwrap();
+            settings
+                .set_palette(Palette::read(&format!("surface={color},tabs=#eeeef8")))
+                .unwrap();
+            let menu = app.menu_kit();
+            let player = app.panel_kit(Role::Surface);
+            assert!(crate::appearance::contrast(menu.c.layer_01, player.c.layer_01) >= 4.5);
+            assert!(crate::appearance::contrast(menu.c.text_base, menu.c.layer_01) >= 4.5);
+        }
+    }
+
+    #[test]
     fn gallery_sources_open_beside_photo_credits_and_close_with_escape() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("sources.sqlite");
@@ -3066,6 +3200,8 @@ mod tests {
             .find(|item| item.key.as_deref() == Some("operation-1"))
             .unwrap();
         let [left, top, width, height] = card.rect;
+        assert_eq!(card.fill, hex("#65D995").unwrap());
+        assert_eq!(card.radius, 12.0);
         assert!((left + width / 2.0 - 320.0).abs() < 1.0, "{:?}", card.rect);
         assert!(top >= 0.0 && top + height <= 456.0, "{:?}", card.rect);
         assert!(crate::appearance::contrast(card.fill, hex("#2e2463").unwrap()) >= 4.5);
@@ -3094,6 +3230,21 @@ mod tests {
             .elements()
             .iter()
             .all(|item| item.role != "status" || !item.path.contains("toast-region")));
+
+        rt.update(|app, _| {
+            let notices = &mut app.audio.operation_notices;
+            notices.warn_duplicate("Doublon".into());
+            notices.push_notice("Analyse impossible".into(), None, NoticeKind::Error);
+        });
+        rt.frame(0.3);
+        let elements = rt.elements();
+        for (title, color) in [("Doublon", "#FFA047"), ("Analyse impossible", "#B42332")] {
+            let card = elements.iter().find(|e| e.role == "status" && e.label.as_deref() == Some(title)).unwrap();
+            let line = elements.iter().find(|e| e.text.as_deref() == Some(title)).unwrap();
+            assert_eq!(card.fill, hex(color).unwrap());
+            assert_eq!(card.radius, 12.0);
+            assert!(crate::appearance::contrast(line.text_color.unwrap(), card.fill) >= 4.5);
+        }
     }
 
     #[test]
@@ -3194,9 +3345,14 @@ mod tests {
         rt.frame(0.3);
         assert!(shows(&rt, "Ce bouton ouvre une fenêtre de confirmation."));
         assert!(shows(&rt, "Vos fichiers audio resteront sur le disque."));
+        db.execute(
+            "INSERT INTO liked_tracks SELECT id FROM builtin_tracks LIMIT 1",
+            [],
+        )
+        .unwrap();
         click(&mut rt, "reset-application");
         assert!(shows(&rt, "les orchestres et les chanteurs"));
-        assert!(shows(&rt, "Elle videra aussi la file de diffusion."));
+        assert!(shows(&rt, "la liste des morceaux likés et la file de diffusion."));
         assert!(shows(&rt, "Vos fichiers audio resteront sur votre disque."));
         click(&mut rt, "cancel-reset");
         assert_eq!(count("SELECT count(*) FROM tracks"), 1);
@@ -3212,6 +3368,7 @@ mod tests {
         click(&mut rt, "reset-application");
         click(&mut rt, "confirm-reset");
         assert!(shows(&rt, "Impossible de réinitialiser l’application"));
+        assert_eq!(count("SELECT count(*) FROM liked_tracks"), 1);
         assert_eq!(count("SELECT count(*) FROM tracks"), 1);
         assert_eq!(count("SELECT count(*) FROM tandas"), 1);
         assert_eq!(rt.state.audio.broadcast.entries.len(), 1);
@@ -3221,6 +3378,7 @@ mod tests {
         assert!(shows(&rt, "Réinitialisation terminée"));
         let (updated, settings) = rt.state.catalog.as_ref().unwrap();
         assert!(updated.music_tracks.is_empty());
+        assert!(updated.liked_tracks.is_empty());
         assert!(rt.state.audio.broadcast.entries.is_empty());
         assert_eq!(settings.language(), Language::French);
         assert!(settings.dark_mode());

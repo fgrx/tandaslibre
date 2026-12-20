@@ -253,7 +253,7 @@ fn start(app: &mut App, task: Task) {
             Task::Render => restoration::render(&path, settings).map(Outcome::Render),
         }.map_err(|e|{
             crate::diagnostics::error("audio.restoration",format!("{e:#}"));
-            match task {Task::Install=>lang.tr("Installation failed. Check your internet connection and Python 3.9–3.13. See the log for details.","Échec de l’installation. Vérifiez la connexion Internet et Python 3.9–3.13. Consultez le journal pour les détails.","Error al instalar. Comprueba Internet y Python 3.9–3.13. Consulta el registro para más detalles."), _=>lang.tr("Audio processing failed. Check FFmpeg and the source file. See the log for details.","Échec du traitement audio. Vérifiez FFmpeg et le fichier source. Consultez le journal pour les détails.","Error al procesar el audio. Comprueba FFmpeg y el archivo de origen. Consulta el registro para más detalles.")}.to_owned()
+            match task {Task::Install=>lang.tr("Installation failed. Check your internet connection and Python 3.11–3.13. See the log for details.","Échec de l’installation. Vérifiez la connexion Internet et Python 3.11–3.13. Consultez le journal pour les détails.","Error al instalar. Comprueba Internet y Python 3.11–3.13. Consulta el registro para más detalles."), _=>lang.tr("Audio processing failed. Check FFmpeg and the source file. See the log for details.","Échec du traitement audio. Vérifiez FFmpeg et le fichier source. Consultez le journal pour les détails.","Error al procesar el audio. Comprueba FFmpeg y el archivo de origen. Consulta el registro para más detalles.")}.to_owned()
         });
         let _ = sender.send(result);
         if let Some(wake) = wake {
@@ -906,8 +906,8 @@ mod tests {
                 .iter()
                 .find(|e| e.key.as_deref() == Some("track-restored-version"))
                 .unwrap();
-            assert!(version.rect[0] >= tabs.rect[0] + FIELDS_PADDING - 0.5);
-            assert!(version.rect[1] >= tabs.rect[1] + tabs.rect[3] + FIELDS_PADDING);
+            assert!(version.rect[0] >= tabs.rect[0] + tabs.rect[2] + FIELDS_PADDING - 0.5);
+            assert!(version.rect[1] >= tabs.rect[1]);
 
             click(&mut runtime, "track-tab-restoration");
             let prefer = |runtime: &rune::Runtime<App>| {

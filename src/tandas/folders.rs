@@ -303,6 +303,16 @@ fn remove_from_folder(db: &Connection, tanda: i64, folder: i64) -> rusqlite::Res
     Ok(())
 }
 
+pub(super) fn remove_card_from_folder(app: &mut App, tanda: i64, folder: i64) {
+    if write(app, |db| remove_from_folder(db, tanda, folder)).is_some() {
+        app.notify(app.language().tr(
+            "Tanda removed from the playlist",
+            "Tanda retirée de la playlist",
+            "Tanda quitada de la lista",
+        ));
+    }
+}
+
 fn move_tanda(app: &mut App, tanda: i64, from: Option<i64>, to: i64) -> bool {
     if from == Some(to) {
         return false;

@@ -566,33 +566,40 @@ fn catalogue_panel(c: &Catalogue, lang: Language, kit: &Kit, toast: bool) -> El 
     body.child(buttons).into()
 }
 
-pub(super) fn notice(app: &App, kit: &Kit) -> Option<El> {
+pub(super) fn notice(app: &App) -> Option<El> {
     let u = app.updates.as_ref()?;
     if !matches!(app.audio.broadcast.transport, Transport::Idle) {
         return None;
     }
+    use super::NoticeKind;
+    let kit;
     let panel = if u.available.is_some() && !u.dismissed {
-        content(app, u, kit, true)
+        kit = match u.state {
+            State::Failed => NoticeKind::Error,
+            State::Ready(_) => NoticeKind::Success,
+            _ => NoticeKind::Info,
+        }.kit(app);
+        content(app, u, &kit, true)
     } else {
         let c = u.catalogue.as_ref()?;
-        if c.dismissed
-            || !matches!(
-                c.state,
-                CatalogueState::Available(_)
-                    | CatalogueState::Downloading(_)
-                    | CatalogueState::Pending
-            )
-        {
+        if c.dismissed {
             return None;
         }
-        catalogue_panel(c, app.language(), kit, true)
+        kit = match c.state {
+            CatalogueState::Pending => NoticeKind::Success,
+            CatalogueState::Available(_) | CatalogueState::Downloading(_) => {
+                if c.previous_failure { NoticeKind::Error } else { NoticeKind::Info }
+            }
+            _ => return None,
+        }.kit(app);
+        catalogue_panel(c, app.language(), &kit, true)
     };
     let card = col()
         .key("update-notice")
         .w_full()
         .max_w(440.0)
         .padding(12.0)
-        .radius(kit.radius.md)
+        .radius(super::NOTICE_RADIUS)
         .fill(kit.c.layer_01)
         .border(1.0, kit.c.text_base.alpha(0.65))
         .child(panel);

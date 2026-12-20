@@ -416,7 +416,7 @@ fn restore(
         )?;
     } else {
         let database = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        database.backup(MAIN_DB, &snapshot, None)?;
+        database.backup(MAIN_DB, &snapshot, None::<fn(_)>)?;
     }
     settings.restore_database(&snapshot)
 }
@@ -512,7 +512,7 @@ fn create_archive(
     let mut output = NamedTempFile::new_in(&parent)?;
     let source = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let Some(library) = library else {
-        source.backup(MAIN_DB, output.path(), None)?;
+        source.backup(MAIN_DB, output.path(), None::<fn(_)>)?;
         return publish(output, &destination, replace);
     };
     let library = library
@@ -531,7 +531,7 @@ fn create_archive(
             )
         })?;
     let snapshot = NamedTempFile::new_in(&parent)?;
-    source.backup(MAIN_DB, snapshot.path(), None)?;
+    source.backup(MAIN_DB, snapshot.path(), None::<fn(_)>)?;
     drop(source);
     // The destination may be inside the library. Don't include this backup or a live copy of SQLite.
     excluded.extend([

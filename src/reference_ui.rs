@@ -6,8 +6,8 @@ use crate::{
     ui::{self, action, copy, App},
 };
 use rune::{col, icon, row, text, El, Icon, TextEdit};
-use crate::appearance::{Button, Role};
-use rune_kit::{ButtonVariant, ControlSize, Kit, SelectAppearance, State, TextInput};
+use crate::appearance::Role;
+use rune_kit::{ButtonVariant, Kit, SelectAppearance, TextInput};
 use rusqlite::TransactionBehavior;
 
 const LOCK: Icon = Icon::svg(
@@ -121,22 +121,12 @@ impl Panel {
                 let (label, icon) = reference_tab(kind, lang);
                 (kind.table(), label, icon)
             }));
-        col()
-            .key("settings-navigation")
-            .role("tablist")
-            .label(lang.settings())
-            .focus_group()
-            .gap(3.0)
-            .w(166.0)
-            .padding(8.0)
+        ui::section_list("settings-navigation", lang.settings(), ui::SECTION_WIDTH)
             .children(sections.map(|(id, label, icon)| {
                 let active = id == self.section.id();
-                Button::new(label)
-                    .icon(icon)
-                    .control_size(ControlSize::Large)
-                    .variant(ButtonVariant::Ghost)
-                    .state(if active { State::Pressed } else { State::Rest })
-                    .on_press(move |app: &mut App| {
+                ui::section_button(
+                    kit, label, icon, active, false,
+                    move |app| {
                         if let Some(panel) = app.audio.reference_panel_mut() {
                             if id != panel.section.id() {
                                 let section = match id {
@@ -162,14 +152,9 @@ impl Panel {
                                 app.audio.stop_candidate_preview();
                             }
                         }
-                    })
-                    .build(kit)
-                    .w_full()
-                    .justify_start()
-                    .px(8.0)
-                    .key(format!("t-{id}"))
-                    .role("tab")
-                    .focus_selected(active)
+                    },
+                )
+                .key(format!("t-{id}"))
             }))
             .into()
     }

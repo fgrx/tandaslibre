@@ -334,7 +334,7 @@ impl Package {
             database,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        db.backup(rusqlite::MAIN_DB, snapshot.path(), None)?;
+        db.backup(rusqlite::MAIN_DB, snapshot.path(), None::<fn(_)>)?;
         snapshot.persist(directory.join("before-update.sqlite"))?;
         Ok(())
     }

@@ -81,13 +81,13 @@ impl TrackColor {
     }
 }
 
-pub(crate) fn most_common(colors: impl Iterator<Item = Color>) -> Option<Color> {
-    let mut counts = Vec::<(Color, usize)>::new();
-    for color in colors {
-        if let Some((_, count)) = counts.iter_mut().find(|(seen, _)| *seen == color) {
+pub(crate) fn most_common<T: PartialEq>(values: impl Iterator<Item = T>) -> Option<T> {
+    let mut counts = Vec::<(T, usize)>::new();
+    for value in values {
+        if let Some((_, count)) = counts.iter_mut().find(|(seen, _)| *seen == value) {
             *count += 1;
         } else {
-            counts.push((color, 1));
+            counts.push((value, 1));
         }
     }
     // max_by_key takes the last match; reverse to favor the first track in a tie.
@@ -95,7 +95,7 @@ pub(crate) fn most_common(colors: impl Iterator<Item = Color>) -> Option<Color> 
         .into_iter()
         .rev()
         .max_by_key(|&(_, count)| count)
-        .map(|(color, _)| color)
+        .map(|(value, _)| value)
 }
 
 pub(crate) fn picker(

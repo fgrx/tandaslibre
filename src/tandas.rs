@@ -3,7 +3,7 @@ use crate::{
     broadcast::{BroadcastTanda, Entry},
     catalog::{self, instrumental_label, Catalog, PlaybackMode, Settings, Tab, Track},
     i18n::Language,
-    music_ui::{self, ADD_ICON, DUPLICATE_ICON, EDIT_ICON, INFO_ICON},
+    music_ui::{self, ADD_ICON, DUPLICATE_ICON, EDIT_ICON, INFO_ICON, TRASH_ICON},
     playlists,
     track_audio_ui,
     track_color::{self, TrackColor},
@@ -16,9 +16,9 @@ use rune::{
 };
 use rune_kit::{
     ButtonVariant, Checkbox, ControlSize, Dialog, IconButtonVariant, Menu, MenuItem, Placement,
-    ScrollBar, ScrollBarStyle, SelectAppearance, State, TextArea, TextInput,
+    ScrollBar, ScrollBarStyle, SelectAppearance, TextArea, TextInput,
 };
-use crate::appearance::{Button, IconButton, Role};
+use crate::appearance::{IconButton, Role};
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::{
     borrow::Cow,
@@ -343,6 +343,11 @@ pub(crate) struct CardTrackDrag {
     from: usize,
     track: i64,
     target: Option<CardTrackTarget>,
+}
+
+pub(crate) struct CardDeletion {
+    tanda: i64,
+    folder: Option<i64>,
 }
 
 pub(crate) struct CardTrackRemoval {
@@ -1292,7 +1297,7 @@ fn update(
         return Ok(false);
     }
     if delete {
-        tx.execute("DELETE FROM tandas WHERE id = ?1", [id])?;
+        delete_tanda(&tx, id)?;
     } else {
         let musical_type = form
             .musical_type
@@ -1329,6 +1334,11 @@ fn update(
     }
     tx.commit()?;
     Ok(true)
+}
+
+fn delete_tanda(db: &Connection, id: i64) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM tandas WHERE id = ?1", [id])?;
+    Ok(())
 }
 
 fn write_equalizer(db: &Connection, id: i64, equalizer: Option<[i8; 3]>) -> rusqlite::Result<()> {
@@ -1490,7 +1500,7 @@ pub(crate) fn add_track_dialog(app: &App, form: &AddTrackForm, layers: &mut Vec<
         .build(kit, layers);
 }
 
-pub(crate) fn dialog(app: &App, form: &TandaForm, layers: &mut Vec<El>) {
+pub(crate) fn dialog(app: &App, form: &TandaForm, compact: bool, layers: &mut Vec<El>) {
     if let Some(similar) = &form.similar {
         confirm_similar(
             app,
@@ -1588,23 +1598,20 @@ pub(crate) fn dialog(app: &App, form: &TandaForm, layers: &mut Vec<El>) {
                         ),
                 ),
             };
-            col()
-                .w_full()
-                .h(EDIT_HEIGHT)
-                .shrink()
-                .min_h(0.0)
-                .gap(12.0)
-                .child(editor_tabs(app, edit.tab, heading, editing))
-                .child(
-                    col()
-                        .key("tanda-edit-panel")
-                        .role("tabpanel")
-                        .label(edit.tab.label(lang))
-                        .w_full()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .child(panel.grow(1.0).min_h(0.0)),
-                )
+            let width = if compact { ui::COMPACT_SECTION_WIDTH } else { ui::SECTION_WIDTH };
+            ui::section_layout(
+                app, kit, EDIT_HEIGHT, width, "tanda-navigation-scroll",
+                editor_tabs(app, edit.tab, heading, editing, width, compact),
+                col()
+                    .key("tanda-edit-panel")
+                    .role("tabpanel")
+                    .label(edit.tab.label(lang))
+                    .pl(12.0)
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(panel.grow(1.0).min_h(0.0)),
+            )
         }
         None => kit.scroll_bar(
             col()
@@ -1625,7 +1632,7 @@ pub(crate) fn dialog(app: &App, form: &TandaForm, layers: &mut Vec<El>) {
     };
     Dialog::new(key, heading)
         .open(true)
-        .width(if has_editor { EDIT_WIDTH } else { 600.0 })
+        .width(if has_editor { EDIT_WIDTH + ui::SECTION_WIDTH + 12.0 } else { 600.0 })
         .fit()
         .close_label(lang.close())
         .on_close(close)
@@ -1691,16 +1698,10 @@ pub(crate) fn dialog(app: &App, form: &TandaForm, layers: &mut Vec<El>) {
     layers.extend(popups);
 }
 
-fn editor_tabs(app: &App, active: EditTab, heading: &str, editing: bool) -> El {
+fn editor_tabs(app: &App, active: EditTab, heading: &str, editing: bool, width: f32, compact: bool) -> El {
     let kit = &app.dialog_kit();
     let lang = app.language();
-    row()
-        .key("tanda-edit-tabs")
-        .role("tablist")
-        .label(heading)
-        .focus_group()
-        .flex_wrap()
-        .gap(4.0)
+    ui::section_list("tanda-edit-tabs", heading, width)
         .children(
             [
                 (EditTab::Tracks, "tanda-tab-tracks", &TRACKS_ICON),
@@ -1712,11 +1713,9 @@ fn editor_tabs(app: &App, active: EditTab, heading: &str, editing: bool) -> El {
             .filter(|(tab, _, _)| editing || !matches!(tab, EditTab::Inspiration))
             .map(|(tab, key, icon)| {
                 let selected = active == tab;
-                let button = Button::new(tab.label(lang))
-                    .icon(icon)
-                    .variant(ButtonVariant::Ghost)
-                    .state(if selected { State::Pressed } else { State::Rest })
-                    .on_press(move |app: &mut App| {
+                ui::section_button(
+                    kit, tab.label(lang), icon, selected, compact,
+                    move |app| {
                         if let Some(edit) = app
                             .music
                             .tanda_form
@@ -1727,16 +1726,9 @@ fn editor_tabs(app: &App, active: EditTab, heading: &str, editing: bool) -> El {
                             edit.drag = None;
                             app.open_select = None;
                         }
-                    })
-                    .build(kit)
-                    .key(key)
-                    .role("tab")
-                    .focus_selected(selected);
-                if selected {
-                    button.outline(1.0, -1.0, kit.c.border_base)
-                } else {
-                    button
-                }
+                    },
+                )
+                .key(key)
             }),
         )
 }
@@ -2077,8 +2069,6 @@ pub(crate) fn confirm_similar(
 }
 
 fn confirm_delete(app: &App, layers: &mut Vec<El>) {
-    let lang = app.language();
-    let kit = &app.dialog_kit();
     let cancel = |app: &mut App| {
         if let Some(edit) = app
             .music
@@ -2089,8 +2079,63 @@ fn confirm_delete(app: &App, layers: &mut Vec<El>) {
             edit.confirm_delete = false;
         }
     };
-    let label = delete_label(lang);
-    Dialog::new("tanda-delete", label)
+    delete_dialog(app, layers, None, cancel, |app| save_edit(app, true));
+}
+
+pub(crate) fn card_delete_dialog(app: &App, deletion: &CardDeletion, layers: &mut Vec<El>) {
+    let cancel = |app: &mut App| app.music.tanda_deletion = None;
+    delete_dialog(app, layers, deletion.folder, cancel, |app| {
+        let (Some(deletion), Ok((_, settings))) = (app.music.tanda_deletion.take(), &app.catalog)
+        else {
+            return;
+        };
+        let lang = app.language();
+        match delete_tanda(&settings.db, deletion.tanda) {
+            Ok(()) => {
+                load(app);
+                app.notify(lang.tr("Tanda deleted", "Tanda supprimée", "Tanda eliminada"));
+            }
+            Err(error) => app.error = Some((
+                lang.tr(
+                    "Could not delete the tanda",
+                    "Impossible de supprimer la tanda",
+                    "No se pudo eliminar la tanda",
+                ),
+                error.to_string(),
+            )),
+        }
+    });
+}
+
+fn delete_dialog(
+    app: &App,
+    layers: &mut Vec<El>,
+    folder: Option<i64>,
+    cancel: fn(&mut App),
+    delete: fn(&mut App),
+) {
+    let lang = app.language();
+    let kit = &app.dialog_kit();
+    let (message, label) = if folder.is_some() {
+        (
+            lang.tr(
+                "You can remove this tanda from the current playlist only. Deleting it permanently removes it everywhere, but keeps its tracks in your library.",
+                "Vous pouvez retirer cette tanda de la playlist en cours uniquement. La suppression définitive la retire de partout, mais conserve ses morceaux dans votre bibliothèque.",
+                "Puedes quitar esta tanda solo de la lista actual. Si la eliminas definitivamente, desaparecerá de todas partes, pero sus temas se conservarán en tu biblioteca.",
+            ),
+            lang.tr("Delete permanently", "Supprimer définitivement", "Eliminar definitivamente"),
+        )
+    } else {
+        (
+            lang.tr(
+                "Delete this tanda? Its tracks will stay in your library.",
+                "Supprimer cette tanda ? Ses morceaux resteront dans votre bibliothèque.",
+                "¿Eliminar esta tanda? Sus temas permanecerán en tu biblioteca.",
+            ),
+            delete_label(lang),
+        )
+    };
+    Dialog::new("tanda-delete", delete_label(lang))
         .open(true)
         .fit()
         .close_label(lang.close())
@@ -2099,17 +2144,11 @@ fn confirm_delete(app: &App, layers: &mut Vec<El>) {
             col()
                 .padding(12.0)
                 .gap(12.0)
-                .child(ui::copy(
-                    lang.tr(
-                        "Delete this tanda? Its tracks will stay in your library.",
-                        "Supprimer cette tanda ? Ses morceaux resteront dans votre bibliothèque.",
-                        "¿Eliminar esta tanda? Sus temas permanecerán en tu biblioteca.",
-                    ),
-                    kit,
-                ))
+                .child(ui::copy(message, kit).max_w(460.0))
                 .child(
                     row()
                         .justify_end()
+                        .flex_wrap()
                         .gap(8.0)
                         .child(
                             ui::action(lang.cancel())
@@ -2117,10 +2156,24 @@ fn confirm_delete(app: &App, layers: &mut Vec<El>) {
                                 .build(kit)
                                 .key("tanda-keep"),
                         )
+                        .children(folder.map(|folder| {
+                            ui::action(lang.tr(
+                                "Remove from playlist",
+                                "Retirer de la playlist",
+                                "Quitar de la lista",
+                            ))
+                            .on_press(move |app: &mut App| {
+                                if let Some(deletion) = app.music.tanda_deletion.take() {
+                                    folders::remove_card_from_folder(app, deletion.tanda, folder);
+                                }
+                            })
+                            .build(kit)
+                            .key("tanda-remove-from-playlist")
+                        }))
                         .child(
                             ui::action(label)
                                 .variant(ButtonVariant::Danger)
-                                .on_press(|app| save_edit(app, true))
+                                .on_press(delete)
                                 .build(kit)
                                 .key("tanda-delete-confirm"),
                         ),
@@ -3424,6 +3477,20 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     content
 }
 
+fn card_type<'a>(declared: &'a str, tracks: impl Iterator<Item = (&'a str, bool)>) -> &'a str {
+    let declared = declared.trim();
+    if !declared.is_empty()
+        && !declared.eq_ignore_ascii_case(crate::library::OTHER_TYPE)
+        && !declared.eq_ignore_ascii_case("Unknown")
+    {
+        return declared;
+    }
+    track_color::most_common(tracks.map(|(name, cortina)| {
+        if cortina { "Cortina" } else { name.trim() }
+    }))
+    .unwrap_or(declared)
+}
+
 fn card<'a>(
     app: &App,
     tanda: &Tanda,
@@ -3442,7 +3509,13 @@ fn card<'a>(
             (id, track, color)
         })
         .collect();
-    let color = track_color::most_common(tracks.iter().filter_map(|&(_, _, color)| color));
+    let musical_type = card_type(
+        &tanda.musical_type,
+        tracks.iter().filter_map(|&(_, track, _)| {
+            track.map(|track| (track.track_type.as_str(), track.is_cortina))
+        }),
+    );
+    let color = app.track_color(None, musical_type, musical_type.eq_ignore_ascii_case("Cortina"));
     let kit = &color.map_or_else(|| app.panel_kit(Role::Cards), |color| app.surface_kit(color));
     let id = tanda.id;
     let moving = app.music.tanda_folders.is_dragging(id);
@@ -3561,6 +3634,19 @@ fn card<'a>(
                 .on_press(move |app| duplicate(app, id))
                 .build(kit)
                 .key("duplicate"),
+        )
+        .child(
+            IconButton::new(&TRASH_ICON)
+                .label(delete_label(lang))
+                .help(delete_label(lang))
+                .on_press(move |app: &mut App| {
+                    app.music.tanda_deletion = Some(CardDeletion {
+                        tanda: id,
+                        folder: app.music.tanda_folders.selected_folder(),
+                    });
+                })
+                .build(kit)
+                .key("delete"),
         )
         .child(
             IconButton::new(&ui::BROADCAST_TAB_ICON)
@@ -4700,7 +4786,17 @@ mod tests {
     }
 
     #[test]
-    fn tanda_and_broadcast_cards_use_the_most_common_track_color() {
+    fn card_type_prefers_the_tanda_then_counts_tracks_in_order() {
+        let cortinas = [("Other", true); 3];
+        assert_eq!(card_type("Vals", cortinas.into_iter()), "Vals");
+        assert_eq!(card_type("Other", cortinas.into_iter()), "Cortina");
+        let mixed = [("Tango", false), ("Milonga", false), ("Milonga", false)];
+        assert_eq!(card_type("Other", mixed.into_iter()), "Milonga");
+        assert_eq!(card_type("", mixed.into_iter().take(2)), "Tango");
+    }
+
+    #[test]
+    fn tanda_card_uses_its_type_and_preserves_track_and_broadcast_colors() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("colors.sqlite");
         crate::catalog::seed_user_tracks(&path, &[1, 2, 3]).unwrap();
@@ -4721,7 +4817,7 @@ mod tests {
             .db
             .execute_batch(
                 "BEGIN;
-                 INSERT INTO tandas (id, title, musical_type_id) VALUES (41, 'Example tanda', 1);
+                 INSERT INTO tandas (id, title, musical_type_id) VALUES (41, 'Example tanda', 3);
                  INSERT INTO tanda_tracks (tanda_id, position, track_id)
                  VALUES (41, 1, 1), (41, 2, 2), (41, 3, 3);
                  COMMIT;",
@@ -4750,7 +4846,8 @@ mod tests {
         let tanda_first_track = |path: &str| path.ends_with("/tanda-track-0");
         let tanda_second_track = |path: &str| path.ends_with("/tanda-track-1");
         click(&mut runtime, "t-tandas");
-        assert!(fills(&runtime, &tanda, default));
+        let milonga = runtime.state.track_color(None, "Milonga", false).unwrap();
+        assert!(fills(&runtime, &tanda, milonga));
         assert!(fills(&runtime, &tanda_first_track, assigned));
         assert!(fills(&runtime, &tanda_second_track, default));
 
@@ -4781,6 +4878,72 @@ mod tests {
         assert!(fills(&runtime, &tanda, neutral));
         assert!(!fills(&runtime, &tanda_first_track, assigned));
         assert!(!fills(&runtime, &tanda_second_track, default));
+    }
+
+    #[test]
+    fn deletes_a_tanda_from_the_current_playlist_or_everywhere() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tandas.sqlite");
+        catalog::seed_user_tracks(&path, &[]).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        let db = &settings.db;
+        db.execute_batch(
+            "BEGIN;
+             INSERT INTO tandas (id, title, musical_type_id)
+             SELECT 41, 'Example tanda', min(id) FROM musical_types;
+             INSERT INTO tanda_tracks (tanda_id, position, track_id) VALUES (41, 1, 1);
+             INSERT INTO tanda_folders (id, name) VALUES (10, 'Archives'), (20, 'Favoris');
+             INSERT INTO tanda_folder_tandas (tanda_id, folder_id) VALUES (41, 10), (41, 20);
+             COMMIT;",
+        )
+        .unwrap();
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((640.0, 480.0), Env::default());
+        runtime.frame(0.0);
+        let click = |runtime: &mut Runtime<App>, key| {
+            let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            runtime.pointer_move(x, y);
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.3);
+        };
+        let delete = "tanda-41/delete";
+        let remove = "tanda-remove-from-playlist";
+        let memberships = || {
+            db.prepare("SELECT folder_id FROM tanda_folder_tandas WHERE tanda_id = 41 ORDER BY folder_id")
+                .unwrap()
+                .query_map([], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+
+        click(&mut runtime, "t-tandas");
+        let (duplicate_x, _) = runtime.find("tanda-41/duplicate").unwrap();
+        let (delete_x, _) = runtime.find(delete).unwrap();
+        let (broadcast_x, _) = runtime.find("tanda-41/broadcast").unwrap();
+        assert!(duplicate_x < delete_x && delete_x < broadcast_x);
+        click(&mut runtime, delete);
+        assert!(runtime.find(remove).is_none());
+        click(&mut runtime, "tanda-keep");
+
+        click(&mut runtime, "tanda-folder-10");
+        click(&mut runtime, delete);
+        assert_eq!(memberships(), [10, 20]);
+        click(&mut runtime, remove);
+        assert_eq!(memberships(), [20]);
+        assert_eq!(read(db, Some(41)).unwrap()[0].tracks, [1]);
+        assert!(runtime.find(delete).is_none());
+
+        click(&mut runtime, "tanda-folder-20");
+        click(&mut runtime, delete);
+        click(&mut runtime, "tanda-delete-confirm");
+        assert!(read(db, Some(41)).unwrap().is_empty());
+        assert!(memberships().is_empty());
+        assert!(runtime.find(delete).is_none());
+        db.query_row("SELECT id FROM builtin_tracks WHERE id = 1", [], |_| Ok(()))
+            .unwrap();
     }
 
     #[test]

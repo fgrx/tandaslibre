@@ -337,7 +337,7 @@ fn apply(settings: &mut Settings, data: &Snapshot) -> Result<Option<Catalog>> {
     }
     fs::create_dir_all(&dir)?;
     let backup = tempfile::NamedTempFile::new_in(&dir)?;
-    db.backup(MAIN_DB, backup.path(), None)?;
+    db.backup(MAIN_DB, backup.path(), None::<fn(_)>)?;
     backup.persist(dir.join("before-catalogue.sqlite"))?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if installed(&tx)?.is_some_and(|v| v >= version) {
@@ -549,6 +549,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_embedded_orchestra_has_a_credited_portrait() -> Result<()> {
+        let data = source("2026.12.1".into(), "0.1.0".into())?;
+        for (name, orchestra) in &data.orchestras {
+            assert!(orchestra.photo.is_some(), "Missing portrait: {name}");
+            assert!(
+                data.credits
+                    .lines()
+                    .any(|line| line.split('\t').nth(1) == Some(name.as_str())),
+                "Missing portrait credit: {name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn catalogue_update_merges_fields_preserves_personal_links_and_rolls_back() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("library.sqlite");
@@ -560,6 +575,7 @@ mod tests {
         assert!(installed(&settings.db)?.is_none());
         let mut data = source("2026.12.1".into(), "0.1.0".into())?;
         let id = *data.tracks.keys().next().unwrap();
+        settings.set_liked(id, true)?;
         let record = data.tracks.get_mut(&id).unwrap();
         record.title = "Revised title".into();
         record.date = Some("1942-06-07".into());
@@ -583,7 +599,7 @@ mod tests {
         let bytes = serde_json::to_vec(&data)?;
         assert!(bytes.len() as u64 <= LIMIT);
         let mut data: Snapshot = serde_json::from_slice(&bytes)?;
-        assert!(apply(&mut settings, &data)?.is_some());
+        assert!(apply(&mut settings, &data)?.unwrap().liked_tracks.contains(&id));
         assert!(settings.db.query_row("SELECT title='Personal title' AND rating=5 AND bpm=120 AND play_count=17 AND file_path='/music/a.wav' AND date='1942-06-07' FROM builtin_tracks WHERE id=?1",[id],|r|r.get::<_,bool>(0))?);
         assert!(settings.db.query_row("SELECT count(*)=1 FROM track_singers t JOIN singers s ON s.id=t.singer_id WHERE t.track_id=-3999999 AND s.name='Test singer' AND NOT s.is_builtin",[],|r|r.get::<_,bool>(0))?);
         let (credits, pictures) = artwork(&settings.db)?.unwrap();

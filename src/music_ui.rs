@@ -413,6 +413,7 @@ pub(crate) struct MusicUi {
     pub(crate) expanded_tanda_details: HashSet<i64>,
     pub(crate) tanda_viewport: ui::DragViewport,
     pub(crate) tanda_drag: Option<tandas::CardTrackDrag>,
+    pub(crate) tanda_deletion: Option<tandas::CardDeletion>,
     pub(crate) tanda_track_removal: Option<tandas::CardTrackRemoval>,
     track_menu: Option<TrackMenu>,
     track_details: Option<TrackDetails>,
@@ -724,6 +725,7 @@ impl MusicUi {
         self.tanda_form = None;
         self.tanda_create_menu = false;
         self.tanda_generation = None;
+        self.tanda_deletion = None;
         self.tanda_folders.close_overlays();
         self.add_to_tanda = None;
         self.selection_menu = false;
@@ -1906,6 +1908,8 @@ fn add_track_label(lang: Language) -> &'static str {
 }
 
 pub(crate) fn selection_checkbox(app: &App, kit: &Kit, row: usize, title: &str) -> El {
+    // Use the row's gap for clicks without shifting the checkbox or title.
+    const HIT_PADDING: f32 = 8.0;
     let key = app.music.results[row].key();
     let label = app.language().tr(
         "Select track",
@@ -1918,6 +1922,9 @@ pub(crate) fn selection_checkbox(app: &App, kit: &Kit, row: usize, title: &str) 
             app.music.select_track(row, mods, true);
         })
         .build(kit)
+        .h_full()
+        .px(HIT_PADDING)
+        .mx(-HIT_PADDING)
         .label(format!("{label} : {title}"))
         .key(format!("music-select-track-{row}"))
 }
@@ -3905,13 +3912,16 @@ pub(crate) fn track_overlays(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) {
     track_version_dialog(app, layers);
     dialog(app, layers);
     if let Some(form) = &app.music.tanda_form {
-        tandas::dialog(app, form, layers);
+        tandas::dialog(app, form, ui::compact_sections(cx), layers);
     }
     if let Some(form) = &app.music.tanda_generation {
         tandas::generation_dialog(app, form, layers);
     }
     if let Some(form) = &app.music.add_to_tanda {
         tandas::add_track_dialog(app, form, layers);
+    }
+    if let Some(deletion) = &app.music.tanda_deletion {
+        tandas::card_delete_dialog(app, deletion, layers);
     }
     if let Some(removal) = &app.music.tanda_track_removal {
         tandas::remove_track_dialog(app, removal, layers);
@@ -3923,7 +3933,7 @@ pub(crate) fn track_overlays(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) {
         track_edit::dialog(app, form, cx, layers);
     }
     if let Some(form) = &app.music.bulk_track_form {
-        track_edit::bulk::dialog(app, form, layers);
+        track_edit::bulk::dialog(app, form, ui::compact_sections(cx), layers);
     }
 }
 
@@ -6118,8 +6128,19 @@ mod tests {
 
         click(&mut rt, "t-music", 0.0, plain);
         click(&mut rt, "music-playlist-root-21/select-playlist", 0.0, plain);
+        click(&mut rt, "music-select-track-0", 0.0, plain);
+        click(&mut rt, "music-select-track-2", 15.0, plain);
+        assert_eq!(selected(&rt), [1, 3]);
+        let (x, y) = rt.find("music-select-track-1").unwrap();
+        rt.pointer_down(x - 15.0, y + 22.0);
+        rt.pointer_up(x - 15.0, y + 22.0);
+        rt.frame(0.3);
+        assert_eq!(selected(&rt), [1, 2, 3]);
+        click(&mut rt, "music-select-track-2", -15.0, plain);
+        assert_eq!(selected(&rt), [1, 2]);
         // The text area is immediately to the right of each row's checkbox.
         click(&mut rt, "music-select-track-0", 40.0, plain);
+        assert_eq!(selected(&rt), [1]);
         click(&mut rt, "music-select-track-2", 40.0, toggle);
         assert_eq!(selected(&rt), [1, 3]);
         click(&mut rt, "music-select-track-0", 40.0, toggle);
@@ -6317,6 +6338,11 @@ mod tests {
         click(&mut rt, "music-selection-edit");
         assert!(rt.state.music.bulk_track_form.is_some());
         assert!(rt.find("bulk-genre").is_none());
+        let info = rt.find("track-tab-information").unwrap();
+        let playback = rt.find("track-tab-playback").unwrap();
+        assert_eq!(info.0, playback.0);
+        assert!(info.1 < playback.1);
+        assert!(rt.find("bulk-enable-genre").unwrap().0 > info.0);
         click(&mut rt, "bulk-enable-genre");
         click(&mut rt, "bulk-genre");
         rt.paste("New genre");

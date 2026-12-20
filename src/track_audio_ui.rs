@@ -545,7 +545,8 @@ mod tests {
         assert!(runtime.find("track-tab-information").is_some());
         assert!(runtime.find("music-track-save").is_some());
         let (x, y) = runtime.find("music-track-playback-scroll").unwrap();
-        runtime.wheel(x, y, -150.0);
+        let ([_, speed_y, _, speed_h], _) = runtime.presented("track-audio-speed-value").unwrap();
+        runtime.wheel(x, y, y - (speed_y + speed_h / 2.0));
         runtime.frame(0.3);
         let elements = runtime.elements();
         let rect = |key: &str| {

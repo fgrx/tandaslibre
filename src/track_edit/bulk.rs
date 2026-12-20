@@ -1,5 +1,5 @@
 use super::{
-    names_field, optional, parse_bpm, read_names, same_name, settings_tabs, update_orchestra_link,
+    names_field, optional, parse_bpm, read_names, same_name, settings_panel, update_orchestra_link,
     validate_date, voice_field, Names, SettingsTab, DIALOG_WIDTH, FIELDS_HEIGHT, FIELDS_PADDING,
     WIDE_MENU_WIDTH,
 };
@@ -347,7 +347,7 @@ fn close(app: &mut App) {
     app.music.bulk_track_form = None;
 }
 
-pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
+pub(crate) fn dialog(app: &App, form: &BulkForm, compact: bool, layers: &mut Vec<El>) {
     let kit = &app.dialog_kit();
     let lang = app.language();
     let fields = [
@@ -443,7 +443,7 @@ pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
     };
     Dialog::new("music-bulk-edit", label(lang))
         .open(true)
-        .width(DIALOG_WIDTH)
+        .width(DIALOG_WIDTH + ui::SECTION_WIDTH)
         .fit()
         .close_label(lang.close())
         .on_close(close)
@@ -454,8 +454,8 @@ pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
                 .child(ui::copy(&format!("{count} {summary}"), kit).key("bulk-track-count"))
                 .child(ui::copy(instruction, kit).wrap()),
         )
-        .child(settings_tabs(app, form.tab, false, false, |app, tab| form_mut(app).tab = tab))
-        .child(
+        .child(settings_panel(
+            app, kit, form.tab, false, compact,
             kit.scroll_bar(
                 col()
                     .key(scroll_key)
@@ -467,10 +467,9 @@ pub(crate) fn dialog(app: &App, form: &BulkForm, layers: &mut Vec<El>) {
                     .min_h(0.0)
                     .scroll(ScrollSpec::default())
                     .child(fields),
-            )
-            .shrink()
-            .min_h(0.0),
-        )
+            ),
+            |app, tab| form_mut(app).tab = tab,
+        ))
         .child(
             col()
                 .padding(12.0)
