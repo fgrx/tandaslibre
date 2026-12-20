@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, process::Command, sync::Mutex};
 
-static OPERATIONS: Mutex<()> = Mutex::new(());
+pub(super) static OPERATIONS: Mutex<()> = Mutex::new(());
 
 struct Weights {
     name: &'static str,
@@ -40,33 +40,54 @@ pub(crate) enum Model {
     Beats,
     BeatThis,
     Squim,
+    Speech(super::speech::Speech),
 }
 
 impl Model {
-    pub(crate) const ALL: [Self; 3] = [Self::Beats, Self::BeatThis, Self::Squim];
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Beats,
+        Self::BeatThis,
+        Self::Squim,
+        Self::Speech(super::speech::Speech::Whisper),
+        Self::Speech(super::speech::Speech::French),
+        Self::Speech(super::speech::Speech::English),
+    ];
 
     fn weights(self) -> &'static Weights {
         match self {
             Self::Beats => &BEATS,
             Self::BeatThis => &BEAT_THIS,
             Self::Squim => &SQUIM,
+            Self::Speech(_) => unreachable!("Speech models have multiple files"),
         }
     }
 
     pub(crate) fn name(self) -> &'static str {
+        if let Self::Speech(model) = self {
+            return model.name();
+        }
         self.weights().name
     }
 
     pub(crate) fn download_bytes(self) -> u64 {
+        if let Self::Speech(model) = self {
+            return model.bytes();
+        }
         self.weights().bytes
     }
 
     pub(crate) fn installed_bytes(self) -> Option<u64> {
+        if let Self::Speech(model) = self {
+            return model.installed_bytes();
+        }
         let metadata = fs::metadata(directory().ok()?.join(self.weights().file)).ok()?;
         metadata.is_file().then(|| metadata.len())
     }
 
-    fn ready(self) -> bool {
+    pub(crate) fn ready(self) -> bool {
+        if let Self::Speech(model) = self {
+            return model.ready();
+        }
         self.installed_bytes() == Some(self.download_bytes())
     }
 
@@ -74,6 +95,9 @@ impl Model {
         let _operation = OPERATIONS
             .try_lock()
             .map_err(|_| anyhow::anyhow!("Models are in use"))?;
+        if let Self::Speech(model) = self {
+            return model.remove();
+        }
         match fs::remove_file(directory()?.join(self.weights().file)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             result => Ok(result?),
@@ -105,6 +129,24 @@ pub(crate) enum Stage {
     Model(&'static str, u8),
     Check,
     Ready,
+}
+
+pub(crate) fn prepare_engines(
+    music: bool,
+    restoration: bool,
+    progress: impl Fn(Stage),
+) -> Result<()> {
+    let _operation = OPERATIONS
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Models are unavailable"))?;
+    if music {
+        runtime::install(true, &progress)?;
+    }
+    if restoration {
+        runtime::install(false, &progress)?;
+    }
+    progress(Stage::Ready);
+    Ok(())
 }
 
 pub(crate) fn install(music: bool, progress: impl Fn(Stage)) -> Result<()> {

@@ -967,6 +967,7 @@ fn protect_migration(path: &Path) -> Result<bool, Box<dyn Error>> {
     fs::create_dir_all(&directory)?;
     let file = tempfile::NamedTempFile::new_in(&directory)?;
     db.backup(rusqlite::MAIN_DB, file.path(), None::<fn(_)>)?;
+    remove_legacy_lyrics(&Connection::open(file.path())?)?;
     file.persist(directory.join("before-migration.sqlite"))?;
     Ok(true)
 }
@@ -1155,6 +1156,20 @@ pub(crate) fn migrate_track_voice(db: &Connection) -> rusqlite::Result<()> {
                  CHECK (instrumental_override IN (0, 1))",
             [],
         )?;
+    }
+    Ok(())
+}
+
+fn remove_legacy_lyrics(db: &Connection) -> rusqlite::Result<()> {
+    if db.table_exists(None, "lyric_recordings")? || db.table_exists(None, "lyric_works")? {
+        db.execute_batch(
+            "PRAGMA secure_delete=ON;
+             DROP TABLE IF EXISTS lyric_recordings;
+             DROP TABLE IF EXISTS lyric_works;",
+        )?;
+    }
+    if db.table_exists(None, "settings")? {
+        db.execute("DELETE FROM settings WHERE key='lyrics_version'", [])?;
     }
     Ok(())
 }
@@ -1469,6 +1484,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
         transaction
     };
     builtin_tracks::migrate(&transaction)?;
+    remove_legacy_lyrics(&transaction)?;
     transaction.execute_batch(
         "CREATE TABLE IF NOT EXISTS liked_tracks (
             track_id INTEGER PRIMARY KEY REFERENCES builtin_tracks(id) ON DELETE CASCADE

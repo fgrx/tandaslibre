@@ -106,6 +106,7 @@ pub(super) fn dialog(app: &App, layers: &mut Vec<El>) {
         .child(link(license, "https://www.gnu.org/licenses/gpl-3.0.html", kit).key("about-license"))
         .child(
             Button::new(support::title(lang))
+                .icon(&support::HEARTS)
                 .variant(ButtonVariant::Ghost)
                 .on_press(support::open_kofi)
                 .build(kit)

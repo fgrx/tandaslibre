@@ -81,8 +81,9 @@ utilisateurs connectés pendant 14 jours, y compris avant publication sur ce dé
    fichiers de la version et pousser `main`. Depuis ce commit, lancer
    `gh workflow run installers.yml --ref main`. Conserver le numéro du run.
 2. Ouvrir le résultat avec `gh run view NUMERO`. Une fois les quatre tâches
-   réussies, lancer `python3 scripts/distribute.py draft NUMERO` dans le
-   Terminal du Mac de publication. Entrer le mot de passe Minisign localement.
+   réussies, lancer dans le Terminal du Mac de publication, depuis la racine :
+   `{ command -v cargo >/dev/null || . "$HOME/.cargo/env"; } && python3 scripts/distribute.py draft NUMERO`.
+   Entrer le mot de passe Minisign localement.
    Le script vérifie le dépôt et le commit, récupère les cinq installateurs
    et les deux ZIP Mac, signe `manifest.json` et crée un brouillon GitHub.
    La clé privée ne passe jamais dans GitHub Actions.
@@ -225,7 +226,9 @@ retrouver le commit du brouillon ou de la préparation, puis le run avec
    bases personnelles, artefacts ou fichiers hors périmètre. Si des modifications
    doivent rester locales, isoler la préparation dans un worktree propre.
 4. Écrire `releases/VERSION.json` ou `releases/catalogue-VERSION.json` (format
-   phase 1). Pour l'application, exécuter `cargo fetch --locked` puis
+   phase 1). Pour l'application, vérifier `command -v cargo` et, si nécessaire,
+   charger `. "$HOME/.cargo/env"` dans le même shell que les commandes Cargo.
+   Exécuter `cargo fetch --locked` puis
    `python3 scripts/release.py prepare VERSION` si le numéro augmente. Si une
    préparation annulée a déjà ce numéro, vérifier les notes et le diff sans
    relancer l'incrément. Pour le catalogue, contrôler un export local (phase 4).
@@ -237,7 +240,11 @@ retrouver le commit du brouillon ou de la préparation, puis le run avec
    vérifier le SHA et les quatre artefacts. Pour un nouvel essai du même commit
    après échec ou expiration, `start TAG --retry` après accord.
 6. Donner à Fabien **une commande Terminal** depuis la racine :
-   `python3 scripts/distribute.py draft RUN` ou `python3 scripts/catalogue.py draft VERSION`.
+   - Application : `{ command -v cargo >/dev/null || . "$HOME/.cargo/env"; } && python3 scripts/distribute.py draft RUN`.
+     Toujours inclure le chargement conditionnel de Cargo : le Terminal de Fabien
+     a son propre `PATH`, et le script appelle Cargo pour lire la version avant de signer.
+   - Catalogue : `python3 scripts/catalogue.py draft VERSION`.
+
    C’est lui qui saisit le mot de passe Minisign localement. Après son retour,
    vérifier le brouillon, fournir les liens de test et le répertoire local.
    Indiquer comment valider en un message après les essais, avec le vrai tag.

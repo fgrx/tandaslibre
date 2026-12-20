@@ -5,6 +5,7 @@ pub(crate) mod diagnostic;
 pub(crate) mod media;
 pub(crate) mod models;
 mod runtime;
+pub(crate) mod speech;
 pub(crate) use media::Render;
 mod spectral;
 use crate::i18n::Language;

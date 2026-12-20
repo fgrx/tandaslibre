@@ -40,6 +40,14 @@ Dans le panneau **Sets précédents**, charger une ou plusieurs playlists M3U, M
 
 Dans **Diffusion**, cliquer ou faire glisser le curseur du lecteur pour changer la position de lecture. Le bouton casque de chaque piste préécoute sa version sur la sortie d’écoute. Le réglage **Fondu auto des cortinas**, désactivé par défaut, peut déclencher un fondu à une position réglable dans les cortinas (30 secondes par défaut).
 
+## Paroles et traduction locales
+
+Dans l’onglet **Paroles** de la fiche du morceau ou dans **Paramètres → Modèles locaux**, activez **Utiliser l’IA locale**, puis téléchargez les modèles souhaités. **Whisper small** transcrit le chant en espagnol. **Marian ES → FR** et **Marian ES → EN** traduisent la transcription en français et en anglais respectivement. Chaque modèle peut être supprimé séparément dans les paramètres. Le moteur commun reste installé pour les autres modèles.
+
+Dans la fiche d’un morceau chanté, ouvrez **Paroles** puis choisissez **Transcrire les paroles**. Après transcription, choisissez une des langues installées. L’audio et le texte sont traités sur l’appareil, hors connexion. Le texte reste uniquement en mémoire et disparaît en quittant l’onglet ou en cliquant sur **Effacer**. L’application supprime les anciennes tables de paroles à l’ouverture de la bibliothèque. La reconnaissance peut être approximative sur des voix couvertes par l’orchestre.
+
+Modèles : [Whisper small](https://huggingface.co/Systran/faster-whisper-small), [Marian français](https://huggingface.co/gaudi/opus-mt-es-fr-ctranslate2) et [Marian anglais](https://huggingface.co/gaudi/opus-mt-es-en-ctranslate2).
+
 ## Amélioration du son
 
 La restauration locale se trouve dans **Réglages de la piste → Amélioration du son** et nécessite `ffmpeg` et `ffprobe` (sur macOS : `brew install ffmpeg`). **Analyser le signal** propose trois préréglages ajustables. **Télécharger et installer les modèles IA** ajoute le diagnostic IA (BEATs et SQUIM).
@@ -47,6 +55,97 @@ La restauration locale se trouve dans **Réglages de la piste → Amélioration 
 L’installation des modèles musicaux et de restauration nécessite Internet. Tandas Libre installe automatiquement son moteur d’analyse dans le dossier de données de l’utilisateur, sans installation préalable de Python ni droits administrateur. Les tailles des modèles excluent ce moteur et ses bibliothèques. Systèmes pris en charge pour une nouvelle installation : Linux x64 ou ARM64 avec glibc 2.28 ou ultérieure, Windows x64 et macOS 14 ou ultérieur sur Apple Silicon. En cas d’interruption, choisir **Réessayer** dans **Modèles locaux**. Les modèles déjà téléchargés, y compris par PerfectSound, sont réutilisés après vérification. L’analyse reste sur la machine et fonctionne hors connexion.
 
 **Créer les rendus Fidèle et Moderne** ouvre le lecteur de comparaison : choisir un passage puis basculer entre Original, Fidèle, Moderne et Bruit retiré sans perdre sa position. Le volume des aperçus est ajusté pour la comparaison ; l’export conserve le niveau du master. La copie restaurée peut être enregistrée en **MP3 à 320 kb/s** ou en **WAV 24 bits** à côté de l’original. **Remplacer l’original** conserve son format et demande confirmation. Dans **Lecture**, choisir la version pour ce morceau. Le réglage global **Toujours prendre les morceaux restaurés** donne priorité aux restaurations disponibles sans effacer ces choix individuels.
+
+## Essai de restauration Milonga (macOS)
+
+Le prototype compare cinq extraits synchronisés de 20 secondes à partir de la trentième seconde du morceau. Les rendus sont ajustés au même niveau intégré. La bibliothèque est ouverte en lecture seule. Cet essai réutilise le lecteur du prototype Overtone et ne charge aucun modèle IA.
+
+| Touche dans `Écouter.command` | Version |
+|---|---|
+| 1 | Original |
+| 2 | Fidèle actuel, intensité moyenne |
+| 3 | Moderne actuel, intensité moyenne |
+| 4 | Débruitage musical avec estimation locale du bruit et protection des notes |
+| 5 | Milonga : version 4 avec égalisation et dynamique adaptées au signal |
+
+Dans `À l’aveugle.command`, **1** reste l’original. Les touches **2 à 5** sont mélangées indépendamment pour chaque piste au lancement. **V** retient la préférence courante, **R** révèle les noms, **N** et **P** changent de piste, **Espace** met en pause et **Q** affiche le bilan dans le Terminal avant de quitter. Les votes restent en mémoire uniquement pendant la session. Le lecteur utilise la sortie audio par défaut du Mac.
+
+Avec Rust, FFmpeg et un environnement Python 3.11 contenant `numpy scipy soundfile sounddevice pyloudnorm`, remplacer `ID1 ID2` par les identifiants du catalogue et choisir un nouveau dossier :
+
+```sh
+cargo build --locked --release --manifest-path scripts/overtone-restore/Cargo.toml --target-dir target/overtone
+python scripts/test_milonga.py
+python scripts/evaluate-overtone.py --db "$HOME/Library/Application Support/TangoDB/tangodb.sqlite" \
+  --milonga target/overtone/release/overtone-restore --output "$HOME/Music/Milonga - Essai" ID1 ID2
+python scripts/evaluate-overtone.py --verify "$HOME/Music/Milonga - Essai"
+```
+
+Le moteur actuel traite les extraits sans diagnostic adaptatif. Le prototype expérimental analyse les fréquences présentes sans séparer les instruments. L’année du catalogue réduit de 35 % l’intensité de l’égalisation et du traitement dynamique avant 1930 et à partir de 1960. Ces réglages restent à valider à l’écoute.
+
+## Essai local d’Overtone (macOS)
+
+`scripts/evaluate-overtone.py` compare trois extraits de 20 secondes en boucle : **1** original, **2** copie restaurée déjà enregistrée, **3** même copie traitée par Overtone Base. Pour isoler l’effet du modèle, alterner entre **2** et **3**. Les rendus commencent à 30 secondes, sont synchronisés par corrélation puis ajustés au même niveau intégré (LUFS) par morceau. Le modèle peut inventer des aigus et produire des artefacts. Écouter particulièrement les fins de notes et les sifflantes.
+
+Préparation dans un environnement séparé (Python 3.11, FFmpeg) :
+
+```sh
+lab="$HOME/Library/Application Support/PerfectSound/overtone-test"
+python3.11 -m venv "$lab/venv"
+"$lab/venv/bin/python" -m pip install torch==2.8.0 pyloudnorm sounddevice \
+  git+https://github.com/fakerybakery/overtone.git@61fa5b7069d7b17a7230debda6c37b4e92a8534e
+for ext in json safetensors; do
+  curl -fsSL "https://huggingface.co/mrfakename/overtone/resolve/f6ae5200978ede7c4ed02b84cbb1ddc78d3a1806/overtone-base.$ext" \
+    -o "$lab/overtone-base.$ext"
+done
+```
+
+Depuis la racine du dépôt, remplacer `ID1 ID2` par les identifiants numériques de pistes disposant chacune d’une copie restaurée distincte. Choisir un dossier de sortie inexistant :
+
+```sh
+"$lab/venv/bin/python" scripts/evaluate-overtone.py \
+  --db "$HOME/Library/Application Support/TangoDB/tangodb.sqlite" \
+  --models "$lab" --output "$HOME/Music/Overtone" ID1 ID2
+```
+
+Le script vérifie les empreintes des modèles, ouvre la base en lecture seule et écrit des WAV 24 bits à 48 kHz. Double-cliquer sur `Écouter.command` dans le dossier produit pour lancer l’écoute sur la sortie système (vérifier le routage avant une milonga). **Espace** : pause, **N** et **P** : piste suivante et précédente, **Q** : quitter. Le lanceur dépend de l’emplacement du dépôt et de l’environnement Python.
+
+### Comparer l’ordre des traitements
+
+Avec Rust installé, compiler le moteur de restauration du dépôt puis passer `--restore` pour créer cinq versions à partir du même extrait original. Ce mode utilise le rendu Fidèle à intensité moyenne dans les deux sens, sans diagnostic adaptatif ni réencodage MP3. Il ne nécessite aucune copie restaurée préalable.
+
+```sh
+cargo build --locked --release --manifest-path scripts/overtone-restore/Cargo.toml --target-dir target/overtone
+"$lab/venv/bin/python" scripts/evaluate-overtone.py \
+  --db "$HOME/Library/Application Support/TangoDB/tangodb.sqlite" \
+  --models "$lab" --restore target/overtone/release/overtone-restore \
+  --output "$HOME/Music/Overtone - 5 versions" ID1 ID2
+"$lab/venv/bin/python" scripts/evaluate-overtone.py --verify "$HOME/Music/Overtone - 5 versions"
+```
+
+| Touche | Version |
+|---|---|
+| 1 | Original |
+| 2 | Fidèle |
+| 3 | Fidèle puis Overtone |
+| 4 | Overtone seul |
+| 5 | Overtone puis Fidèle |
+
+Alterner entre **1 et 4** pour entendre Overtone seul, **4 et 5** pour écouter ce que change la restauration après Overtone, **3 et 5** pour comparer les deux ordres.
+
+### Écouter ce que change Overtone
+
+Pour comparer 2 et 8 étapes avec la même graine aléatoire, utiliser les originaux seuls :
+
+```sh
+"$lab/venv/bin/python" scripts/evaluate-overtone.py \
+  --db "$HOME/Library/Application Support/TangoDB/tangodb.sqlite" \
+  --models "$lab" --test-steps --output "$HOME/Music/Overtone - Tests" ID1 ID2
+"$lab/venv/bin/python" scripts/evaluate-overtone.py --verify "$HOME/Music/Overtone - Tests"
+```
+
+Le lecteur démarre sur **1** (original). **2** et **3** passent à Overtone avec respectivement 2 et 8 étapes. **4** et **5** triplent la différence entre chaque rendu et l’original à volume égal, puis réajustent le niveau du mélange. Cet effet exagéré peut accentuer les artefacts.
+
+**6** et **7** isolent ces différences par soustraction. Elles incluent aussi les changements de phase et les sons atténués. Chacune est amplifiée séparément avec un plafond de −26 LUFS et une crête maximale de 0,45 en amplitude numérique. Garder le volume habituel. Pour comparer l’intensité réelle des modifications, `--verify` indique le niveau RMS de chaque différence avant amplification, en dB par rapport à l’original.
 
 ## Prototype de classification audio
 

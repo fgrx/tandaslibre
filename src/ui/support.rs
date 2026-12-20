@@ -3,7 +3,7 @@ use crate::diagnostics;
 use rusqlite::OptionalExtension;
 
 const URL: &str = "https://ko-fi.com/fabiengrignoux";
-const HEARTS: Icon = Icon::svg(
+pub(super) const HEARTS: Icon = Icon::svg(
     "support-hearts",
     r#"<svg viewBox="0 0 24 24">
         <path fill="currentColor" d="M9 22 2 15C-2 10 4 5 8 9L9 10 10 9C14 5 20 10 16 15Z"/>

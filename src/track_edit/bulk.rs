@@ -430,7 +430,7 @@ pub(crate) fn dialog(app: &App, form: &BulkForm, compact: bool, layers: &mut Vec
         lang.tr("tracks to edit", "morceaux à modifier", "temas para editar")
     };
     let instruction = match form.tab {
-        SettingsTab::Information | SettingsTab::Database => lang.tr(
+        SettingsTab::Information | SettingsTab::Database | SettingsTab::Lyrics => lang.tr(
             "Only checked fields will change. A blank value clears an optional field.",
             "Seuls les champs cochés seront modifiés. Laissez un champ facultatif vide pour l’effacer.",
             "Solo se modificarán los campos marcados. Deja vacío un campo opcional para borrarlo.",

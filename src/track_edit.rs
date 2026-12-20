@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) mod bulk;
 mod database;
+pub(crate) mod lyrics;
 pub(crate) mod eq_diagnostic;
 pub(crate) mod restore;
 
@@ -49,6 +50,7 @@ const RESTORATION_ICON: rune::Icon = rune::Icon::svg(
 enum SettingsTab {
     #[default]
     Information,
+    Lyrics,
     Database,
     Playback,
     Restoration,
@@ -58,6 +60,7 @@ impl SettingsTab {
     fn scroll_key(self) -> &'static str {
         match self {
             Self::Information => "music-track-form-scroll",
+            Self::Lyrics => "music-track-lyrics-scroll",
             Self::Database => "music-track-database-scroll",
             Self::Playback => "music-track-playback-scroll",
             Self::Restoration => restore::SCROLL_KEY,
@@ -67,6 +70,7 @@ impl SettingsTab {
     fn label(self, lang: Language) -> &'static str {
         match self {
             Self::Information => lang.tr("Information", "Informations", "Información"),
+            Self::Lyrics => lang.tr("Lyrics", "Paroles", "Letra"),
             Self::Database => lang.tr("Database", "Base de données", "Base de datos"),
             Self::Playback => lang.tr("Playback", "Lecture", "Reproducción"),
             Self::Restoration => lang.tr("Sound enhancement","Amélioration du son","Mejora del sonido"),
@@ -97,15 +101,21 @@ fn settings_panel(
             (SettingsTab::Database, "track-tab-database"),
             (SettingsTab::Playback, "track-tab-playback"),
             (SettingsTab::Restoration, "track-tab-restoration"),
+            (SettingsTab::Lyrics, "track-tab-lyrics"),
         ]
         .into_iter()
         .filter(|(tab, _)| {
-            single || !matches!(tab, SettingsTab::Database | SettingsTab::Restoration)
+            match tab {
+                SettingsTab::Lyrics => single && app.music.track_form.as_ref().is_some_and(TrackForm::has_lyrics_tab),
+                SettingsTab::Information | SettingsTab::Playback => true,
+                _ => single,
+            }
         })
         .map(|(tab, key)| {
             let selected = active == tab;
             let icon = match tab {
                 SettingsTab::Information => &INFO_ICON,
+                SettingsTab::Lyrics => &lyrics::ICON,
                 SettingsTab::Database => &database::ICON,
                 SettingsTab::Playback => &track_audio_ui::EQUALIZER_ICON,
                 SettingsTab::Restoration => &RESTORATION_ICON,
@@ -280,6 +290,7 @@ pub(crate) struct TrackForm {
     original_color: Option<TrackColor>,
     original: Option<TrackInformation>,
     tab: SettingsTab,
+    lyrics: lyrics::State,
     database_selection: Option<i64>,
     restoration: restore::State,
     eq_diagnostic: eq_diagnostic::State,
@@ -397,6 +408,7 @@ impl TrackForm {
                     original_color: color,
                     original: None,
                     tab: SettingsTab::default(),
+                    lyrics: lyrics::State::default(),
                     database_selection: None,
                     restoration: restore::State::read(row)?,
                     eq_diagnostic: eq_diagnostic::State::default(),
@@ -448,6 +460,10 @@ impl TrackForm {
     fn is_instrumental(&self) -> bool {
         self.instrumental_override
             .unwrap_or_else(|| !self.singers.has_singer_names())
+    }
+
+    fn has_lyrics_tab(&self) -> bool {
+        !self.is_instrumental()
     }
 
     fn information_changed(&self) -> bool {
@@ -1078,7 +1094,11 @@ fn open_form(app: &mut App, id: i64, sequence: Option<TrackSequence>, tab: Setti
         Ok(mut form) => {
             close(app);
             form.sequence = sequence;
-            form.tab = tab;
+            form.tab = if tab == SettingsTab::Lyrics && !form.has_lyrics_tab() {
+                SettingsTab::Information
+            } else {
+                tab
+            };
             app.music.track_form = Some(form);
         }
         Err(error) => app.error = Some((settings_label(app.language()), error.to_string())),
@@ -1410,6 +1430,7 @@ pub(crate) fn dialog(
     let fields = match form.tab {
         SettingsTab::Restoration => restore::fields(app, form, cx),
         SettingsTab::Information => information_fields(app, form, &mut select_layers),
+        SettingsTab::Lyrics => lyrics::fields(app, form),
         SettingsTab::Database => database::fields(app, form),
         SettingsTab::Playback => {
             let bpm = if optional(&form.bpm) == form.original_bpm.map(ui::format_bpm).as_deref() {
@@ -1451,6 +1472,7 @@ pub(crate) fn dialog(
                 if let Some(form) = &mut app.music.track_form {
                     if form.tab != tab {
                         form.database_selection = None;
+                        form.lyrics = lyrics::State::default();
                     }
                     form.tab = tab;
                 }

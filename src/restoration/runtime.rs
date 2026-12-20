@@ -50,6 +50,63 @@ fn installed_python(directory: &str) -> Result<PathBuf> {
     Ok(python)
 }
 
+const SPEECH_RUNTIME: &str = "tandas-libre-speech-v1";
+
+pub(super) fn speech_python() -> Result<PathBuf> {
+    installed_python(SPEECH_RUNTIME)
+}
+
+pub(super) fn install_speech(parent: &Path, progress: &impl Fn(Stage)) -> Result<PathBuf> {
+    let dest = parent.join(SPEECH_RUNTIME);
+    let python = interpreter(&dest.join("venv"));
+    let check = |path: &Path| {
+        run(
+            Command::new(path).args([
+                "-I",
+                "-B",
+                "-c",
+                "from faster_whisper import WhisperModel; import ctranslate2, sentencepiece, av; assert av.__version__ == '15.1.0'",
+            ]),
+            "Speech engine check",
+        )
+    };
+    if python.is_file() && check(&python).is_ok() {
+        return Ok(python);
+    }
+    fs::create_dir_all(parent)?;
+    let base = standalone(parent, progress)?;
+    progress(Stage::Components);
+    let staging = tempfile::tempdir_in(parent)?;
+    let venv = staging.path().join("venv");
+    run(
+        Command::new(base).args(["-I", "-m", "venv"]).arg(&venv),
+        "Speech environment",
+    )?;
+    let staged = interpreter(&venv);
+    run(
+        Command::new(&staged).args([
+            "-I",
+            "-m",
+            "pip",
+            "--isolated",
+            "--disable-pip-version-check",
+            "install",
+            "--no-input",
+            "--only-binary=:all:",
+            "--index-url",
+            "https://pypi.org/simple",
+            "faster-whisper==1.2.1",
+            "av==15.1.0",
+            "ctranslate2==4.6.0",
+            "sentencepiece==0.2.1",
+        ]),
+        "Speech dependencies",
+    )?;
+    check(&staged)?;
+    replace(staging.path(), &dest)?;
+    Ok(python)
+}
+
 fn standalone(parent: &Path, progress: &impl Fn(Stage)) -> Result<PathBuf> {
     // python-build-standalone, release 20261215. Keep the interpreter at a
     // stable location: venv records its absolute path in pyvenv.cfg.

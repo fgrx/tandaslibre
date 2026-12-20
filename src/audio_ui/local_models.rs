@@ -3,6 +3,7 @@ use crate::{
     diagnostics,
     i18n::Language,
     restoration::models::{self, Model},
+    restoration::speech::Speech,
     ui::{self, App},
 };
 use models::Stage;
@@ -14,11 +15,19 @@ use std::{sync::mpsc, thread};
 pub(super) struct Panel {
     job: Option<mpsc::Receiver<anyhow::Result<()>>>,
     progress: Progress,
-    music: bool,
+    selection: Option<Selection>,
     details: Option<String>,
     expanded: bool,
     confirm: Option<Model>,
     error: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Selection {
+    Music,
+    Restoration,
+    Engines { music: bool, restoration: bool },
+    Speech(Speech),
 }
 
 #[derive(Default)]
@@ -175,14 +184,14 @@ impl Panel {
         if let Some(error) = &self.error {
             body = body.child(ui::copy(error, kit).wrap().color(kit.c.danger.fg));
             if let Some(detail) = &self.details {
-                let music = self.music;
+                let selection = self.selection;
                 body = body.child(
                     row()
                         .gap(8.)
                         .flex_wrap()
-                        .children(enabled.then(|| {
+                        .children(selection.filter(|_| enabled).map(|selection| {
                             ui::action(lang.tr("Retry", "Réessayer", "Reintentar"))
-                                .on_press(move |app| install(app, music))
+                                .on_press(move |app| install(app, selection))
                                 .build(kit)
                         }))
                         .child(
@@ -213,6 +222,21 @@ impl Panel {
         for model in Model::ALL {
             let installed = model.installed_bytes();
             let usage = match model {
+                Model::Speech(Speech::Whisper) => lang.tr(
+                    "Transcribe Spanish vocals",
+                    "Transcrire le chant en espagnol",
+                    "Transcribir voces en español",
+                ),
+                Model::Speech(Speech::French) => lang.tr(
+                    "Translate Spanish lyrics into French",
+                    "Traduire les paroles espagnoles en français",
+                    "Traducir letras del español al francés",
+                ),
+                Model::Speech(Speech::English) => lang.tr(
+                    "Translate Spanish lyrics into English",
+                    "Traduire les paroles espagnoles en anglais",
+                    "Traducir letras del español al inglés",
+                ),
                 Model::Beats => lang.tr(
                     "Singing, musical types and sound diagnosis",
                     "Chant, types musicaux et diagnostic sonore",
@@ -257,13 +281,30 @@ impl Panel {
                 )
                 .child(ui::copy(usage, kit).wrap())
                 .child(ui::copy(details, kit).wrap());
+            if let Model::Speech(speech) = model {
+                if enabled && !model.ready() && self.confirm != Some(model) {
+                    item = item.child(
+                        row().child(
+                            ui::action(&speech_action(speech, lang))
+                                .disabled(busy)
+                                .on_press(move |app| install(app, Selection::Speech(speech)))
+                                .build(kit)
+                                .key(format!("download-{}", model.name())),
+                        ),
+                    );
+                }
+            }
             if self.confirm == Some(model) {
                 item = item
-                    .child(ui::copy(lang.tr(
+                    .child(ui::copy(if matches!(model, Model::Speech(_)) {
+                        lang.tr("Remove this model? Its function will be unavailable until reinstalled.",
+                            "Supprimer ce modèle ? Sa fonction restera indisponible jusqu’à sa réinstallation.",
+                            "¿Eliminar este modelo? Su función no estará disponible hasta que lo reinstales.")
+                    } else { lang.tr(
                         "The listed features will use classic analysis until this model is reinstalled. Models shared with PerfectSound are removed from both apps.",
                         "Les fonctions indiquées utiliseront l’analyse classique jusqu’à la réinstallation. Un modèle partagé avec PerfectSound est supprimé pour les deux apps.",
                         "Las funciones indicadas usarán el análisis clásico hasta que reinstales el modelo. Si se comparte con PerfectSound, se elimina de ambas apps.",
-                    ), kit).wrap())
+                    ) }, kit).wrap())
                     .child(row().gap(8.0).flex_wrap()
                         .child(ui::action(lang.tr("Confirm removal", "Confirmer la suppression", "Confirmar eliminación"))
                             .variant(ButtonVariant::Danger)
@@ -293,32 +334,163 @@ impl Panel {
                 .child(app.divider(kit, Divider::horizontal()));
         }
         if !busy && enabled {
+            let music = [Model::Beats, Model::BeatThis]
+                .into_iter()
+                .all(Model::ready);
+            let restoration = [Model::Beats, Model::Squim].into_iter().all(Model::ready);
+            let repair_music = music && !models::music_installed();
+            let repair_restoration = restoration && !models::installed();
             body = body.child(
                 row()
                     .gap(8.0)
                     .flex_wrap()
-                    .children((!models::music_installed()).then(|| {
+                    .children((!music).then(|| {
                         ui::action(lang.tr(
                             "Install music models",
                             "Installer les modèles musicaux",
                             "Instalar modelos musicales",
                         ))
-                        .on_press(|app| install(app, true))
+                        .on_press(|app| install(app, Selection::Music))
                         .build(kit)
                     }))
-                    .children((!models::installed()).then(|| {
+                    .children((!restoration).then(|| {
                         ui::action(lang.tr(
                             "Install restoration models",
                             "Installer les modèles de restauration",
                             "Instalar modelos de restauración",
                         ))
-                        .on_press(|app| install(app, false))
+                        .on_press(|app| install(app, Selection::Restoration))
+                        .build(kit)
+                    }))
+                    .children((repair_music || repair_restoration).then(|| {
+                        ui::action(lang.tr(
+                            "Set up analysis engines",
+                            "Configurer les moteurs d’analyse",
+                            "Configurar motores de análisis",
+                        ))
+                        .on_press(move |app| {
+                            install(
+                                app,
+                                Selection::Engines {
+                                    music: repair_music,
+                                    restoration: repair_restoration,
+                                },
+                            )
+                        })
                         .build(kit)
                     })),
             );
         }
         body.into()
     }
+}
+
+fn speech_action(model: Speech, lang: Language) -> String {
+    let verb = if model.downloaded() {
+        lang.tr("Repair", "Réparer", "Reparar")
+    } else {
+        lang.tr("Download", "Télécharger", "Descargar")
+    };
+    format!("{verb} {}", model.name())
+}
+
+pub(crate) fn speech_installing(app: &App) -> bool {
+    app.audio.local_models.job.is_some()
+}
+
+pub(crate) fn speech_controls(app: &App, kit: &Kit, processing: bool) -> El {
+    let panel = &app.audio.local_models;
+    let lang = app.language();
+    let enabled = app
+        .catalog
+        .as_ref()
+        .is_ok_and(|(_, s)| s.local_ai() == Some(true));
+    let busy = speech_installing(app);
+    let mut body = col().w_full().gap(10.);
+    if !enabled {
+        body = body.child(
+            Switch::new(false)
+                .label(lang.tr("Use local AI", "Utiliser l’IA locale", "Usar IA local"))
+                .standard()
+                .on_toggle(toggle)
+                .build(kit)
+                .key("lyrics-enable-ai"),
+        );
+    }
+    if busy {
+        body = body.child(panel.progress.view(lang, kit));
+    } else if let Some(error) = &panel.error {
+        if !enabled || matches!(panel.selection, Some(Selection::Speech(_))) {
+            body = body.child(ui::copy(error, kit).color(kit.c.danger.fg));
+        }
+    }
+    let mut missing = false;
+    for (model, label, key) in [
+        (
+            Speech::Whisper,
+            lang.tr(
+                "Spanish transcription",
+                "Transcription en espagnol",
+                "Transcripción en español",
+            ),
+            "lyrics-install-whisper",
+        ),
+        (
+            Speech::French,
+            lang.tr(
+                "French translation",
+                "Traduction française",
+                "Traducción al francés",
+            ),
+            "lyrics-install-fr",
+        ),
+        (
+            Speech::English,
+            lang.tr(
+                "English translation",
+                "Traduction anglaise",
+                "Traducción al inglés",
+            ),
+            "lyrics-install-en",
+        ),
+    ] {
+        if model.ready() {
+            continue;
+        }
+        missing = true;
+        let caption = format!(
+            "{label} · {}",
+            size(Model::Speech(model).download_bytes(), lang)
+        );
+        let action = speech_action(model, lang);
+        body = body.child(
+            row()
+                .gap(8.)
+                .flex_wrap()
+                .items_center()
+                .child(
+                    text(caption)
+                        .font(kit.ty.ui_medium)
+                        .color(kit.c.text_base)
+                        .grow(1.0),
+                )
+                .child(
+                    ui::action(&action)
+                        .disabled(!enabled || busy || processing)
+                        .on_press(move |app| install(app, Selection::Speech(model)))
+                        .build(kit)
+                        .key(key),
+                ),
+        );
+    }
+    if missing {
+        body = body.child(ui::copy(lang.tr(
+            "Whisper transcribes vocals. Marian translations are optional. The first download also installs the local engine.",
+            "Whisper transcrit le chant. Les traductions avec Marian sont facultatives. Le premier téléchargement installe aussi le moteur local.",
+            "Whisper transcribe la voz. Las traducciones con Marian son opcionales. La primera descarga también instala el motor local.",
+        ),kit));
+    }
+    body
 }
 
 fn toggle(app: &mut App) {
@@ -352,7 +524,7 @@ fn remove(app: &mut App, model: Model) {
     });
 }
 
-fn install(app: &mut App, music: bool) {
+fn install(app: &mut App, selection: Selection) {
     let lang = app.language();
     let Ok((_, settings)) = &app.catalog else {
         return;
@@ -363,7 +535,7 @@ fn install(app: &mut App, music: bool) {
     }
     panel.confirm = None;
     panel.error = None;
-    panel.music = music;
+    panel.selection = Some(selection);
     panel.details = None;
     panel.expanded = false;
     let wake = app.audio.waker.clone();
@@ -372,7 +544,14 @@ fn install(app: &mut App, music: bool) {
     match thread::Builder::new()
         .name("install-local-models".into())
         .spawn(move || {
-            let _ = sender.send(models::install(music, progress));
+            let _ = sender.send(match selection {
+                Selection::Speech(model) => model.install(progress),
+                Selection::Music => models::install(true, progress),
+                Selection::Restoration => models::install(false, progress),
+                Selection::Engines { music, restoration } => {
+                    models::prepare_engines(music, restoration, progress)
+                }
+            });
             if let Some(wake) = wake {
                 wake();
             }

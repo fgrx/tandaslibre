@@ -968,6 +968,7 @@ impl App {
         let playlist_import_changed = music_ui::poll_import(self);
         let restoration_changed = crate::track_edit::restore::poll(self,tx);
         let eq_diagnostic_changed = crate::track_edit::eq_diagnostic::poll(self);
+        let lyrics_changed = crate::track_edit::lyrics::poll(self);
         let notices_changed = self.audio.operation_notices.poll(tx);
         let notices_changed = updates::poll(self, tx) || notices_changed;
         let track_details_changed = self.music.poll_track_details(now, tx);
@@ -1061,6 +1062,7 @@ impl App {
             || monitoring_changed
             || restoration_changed
             || eq_diagnostic_changed
+            || lyrics_changed
             || discovery_changed
             || review_changed
             || music_changed
