@@ -1,5 +1,6 @@
 //! Music-only adaptation of PerfectSound's local signal diagnostic and restoration.
 mod blocks;
+mod download;
 pub(crate) mod diagnostic;
 pub(crate) mod media;
 pub(crate) mod models;

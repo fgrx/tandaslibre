@@ -209,7 +209,7 @@ pub(super) fn diagnosis(app: &App, state: &State) -> El {
             "Modelos locales disponibles: BEATs y SQUIM.",
         )
     } else {
-        l.tr("Download and install BEATs and SQUIM (393 MB plus Python dependencies) for local AI diagnosis. Signal analysis is already available.", "Téléchargez et installez BEATs et SQUIM (393 Mo, plus les dépendances Python) pour le diagnostic IA local. L’analyse du signal est déjà disponible.", "Descarga e instala BEATs y SQUIM (393 MB más las dependencias de Python) para el diagnóstico local con IA. El análisis de señal ya está disponible.")
+        l.tr("Download BEATs and SQUIM (393 MB) and the analysis engine for local AI diagnosis. Signal analysis is already available.", "Téléchargez BEATs et SQUIM (393 Mo) et le moteur d’analyse pour le diagnostic IA local. L’analyse du signal est déjà disponible.", "Descarga BEATs y SQUIM (393 MB) y el motor de análisis para el diagnóstico local con IA. El análisis de señal ya está disponible.")
     };
     let diagnose = if ai {
         l.tr(

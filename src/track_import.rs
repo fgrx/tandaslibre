@@ -32,7 +32,7 @@ pub(crate) enum State {
     PickingFolder(CopyFolderSource),
     OfferModels(Files, Option<PathBuf>),
     Analyzing {
-        installing: bool,
+        installing: Option<crate::audio_ui::local_models::Progress>,
         receiver: mpsc::Receiver<Result<Review, String>>,
     },
     Review(Review),
@@ -487,7 +487,11 @@ fn discover(directory: &Path, dropped: &[PathBuf], from_cortinas: bool) -> std::
 }
 
 pub(crate) fn poll(app: &mut App) -> bool {
-    if let Some(State::Analyzing { receiver, .. }) = &app.track_import {
+    if let Some(State::Analyzing {
+        receiver,
+        installing,
+    }) = &mut app.track_import
+    {
         match receiver.try_recv() {
             Ok(result) => {
                 app.track_import = Some(match result {
@@ -495,7 +499,14 @@ pub(crate) fn poll(app: &mut App) -> bool {
                     Err(error) => State::Notice(error),
                 })
             }
-            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Empty) => {
+                let Some(progress) = installing else { return false };
+                let changed = progress.poll();
+                if progress.ready() {
+                    *installing = None;
+                }
+                return changed;
+            }
             Err(mpsc::TryRecvError::Disconnected) => {
                 app.track_import = Some(State::Notice(
                     app.language()
@@ -681,6 +692,8 @@ fn analyze_review(
     let (sender, receiver) = mpsc::channel();
     let wake = app.audio.waker.clone();
     let lang = app.language();
+    let mut installing = install.then(crate::audio_ui::local_models::Progress::default);
+    let progress = installing.as_mut().map(|p| p.start(wake.clone()));
     let worker = thread::Builder::new()
         .name("track-import-analysis".into())
         .spawn(move || {
@@ -688,14 +701,25 @@ fn analyze_review(
                 let db = catalog::connect(&database)?;
                 let mut review = Review::load(&db, files, copy_to)?;
                 if use_models && review.analysis_requests().next().is_some() {
-                    let result = if install { models::install_music() } else { Ok(()) };
+                    let result = progress.map_or(Ok(()), |p| models::install(true, p));
+                    let issue = result.as_ref().err()
+                        .map(|e| crate::audio_ui::local_models::install_error(lang, e));
                     if let Err(error) = result.and_then(|()| review.analyze()) {
-                        diagnostics::error("import.local_models", error);
-                        review.error = Some(lang.tr(
-                            "The local models could not run. Basic analysis was used.",
-                            "Les modèles locaux n’ont pas pu être utilisés. L’analyse de base a pris le relais.",
-                            "No se pudieron usar los modelos locales. Se usó el análisis básico.",
-                        ).into());
+                        diagnostics::error("import.local_models", format!("{error:#}"));
+                        review.error = Some(if let Some(issue) = issue {
+                            let fallback = lang.tr(
+                                "Basic analysis was used.",
+                                "L’analyse de base a pris le relais.",
+                                "Se usó el análisis básico.",
+                            );
+                            format!("{issue} {fallback}")
+                        } else {
+                            lang.tr(
+                                "The local models could not run. Basic analysis was used.",
+                                "Les modèles locaux n’ont pas pu être utilisés. L’analyse de base a pris le relais.",
+                                "No se pudieron usar los modelos locales. Se usó el análisis básico.",
+                            ).into()
+                        });
                     }
                 }
                 review.finish_analysis();
@@ -708,7 +732,7 @@ fn analyze_review(
         });
     match worker {
         Ok(_) => State::Analyzing {
-            installing: install,
+            installing,
             receiver,
         },
         Err(error) => State::Notice(error.to_string()),
@@ -2015,9 +2039,9 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
                         .children((!installed).then(|| {
                             let size = crate::audio_ui::local_models::size(missing, lang);
                             ui::copy(if missing > 0 {
-                                format!("{size} · {}", lang.tr("plus Python dependencies", "hors dépendances Python", "más las dependencias de Python"))
+                                format!("{size} · {}", lang.tr("plus the analysis engine", "plus le moteur d’analyse", "más el motor de análisis"))
                             } else {
-                                lang.tr("Python dependencies required", "Dépendances Python requises", "Se requieren dependencias de Python").to_owned()
+                                lang.tr("The analysis engine will download automatically.", "Le moteur d’analyse sera téléchargé automatiquement.", "El motor de análisis se descargará automáticamente.").to_owned()
                             }, kit)
                         }))
                         .child(row().gap(8.0).flex_wrap().justify_end().child(
@@ -2043,7 +2067,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
         State::Analyzing { installing, .. } => dialog
             .fit()
             .click_outside(false)
-            .description(if *installing {
+            .description(if installing.is_some() {
                 lang.tr(
                     "Installing models and analyzing tracks",
                     "Installation des modèles et analyse des morceaux",
@@ -2056,12 +2080,11 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
                     "Análisis del tipo musical, el canto y el tempo",
                 )
             })
-            .child(
-                row()
-                    .padding(12.0)
-                    .justify_center()
-                    .child(Spinner::new().build(kit)),
-            )
+            .child(if let Some(progress) = installing {
+                progress.view(lang, kit)
+            } else {
+                row().padding(12.0).justify_center().child(Spinner::new().build(kit))
+            })
             .build(kit, layers),
         State::Review(review) if review.organizing => organize_view(app, review, dialog, layers),
         State::Review(review) => review_view(app, review, dialog, layers),

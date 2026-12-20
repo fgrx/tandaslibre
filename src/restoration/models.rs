@@ -1,12 +1,7 @@
-use super::{media, runtime};
+use super::{download, media, runtime};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-    sync::Mutex,
-};
+use std::{fs, path::PathBuf, process::Command, sync::Mutex};
 
 static OPERATIONS: Mutex<()> = Mutex::new(());
 
@@ -101,20 +96,43 @@ pub(crate) fn music_installed() -> bool {
             .all(Model::ready)
 }
 
-pub fn install(progress: impl Fn(String)) -> Result<()> {
-    let _operation = OPERATIONS
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Models are unavailable"))?;
-    runtime::install()?;
-    download(&runtime::python()?, &[&BEATS, &SQUIM], progress)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Stage {
+    #[default]
+    Prepare,
+    Engine(u8),
+    Components,
+    Model(&'static str, u8),
+    Check,
+    Ready,
 }
 
-pub(crate) fn install_music() -> Result<()> {
+pub(crate) fn install(music: bool, progress: impl Fn(Stage)) -> Result<()> {
     let _operation = OPERATIONS
         .lock()
         .map_err(|_| anyhow::anyhow!("Models are unavailable"))?;
-    runtime::install_music()?;
-    download(&runtime::music_python()?, &[&BEATS, &BEAT_THIS], |_| {})
+    runtime::install(music, &progress)?;
+    let directory = directory()?;
+    fs::create_dir_all(&directory)?;
+    for weights in [&BEATS, if music { &BEAT_THIS } else { &SQUIM }] {
+        progress(Stage::Check);
+        download::fetch(
+            weights.url,
+            &directory.join(weights.file),
+            weights.bytes,
+            weights.sha256,
+            |p| {
+                progress(if p == 100 {
+                    Stage::Check
+                } else {
+                    Stage::Model(weights.name, p)
+                });
+            },
+        )
+        .with_context(|| format!("Installing {}", weights.name))?;
+    }
+    progress(Stage::Ready);
+    Ok(())
 }
 
 pub(crate) fn missing_music_bytes() -> u64 {
@@ -125,41 +143,21 @@ pub(crate) fn missing_music_bytes() -> u64 {
         .sum()
 }
 
-fn download(python: &Path, models: &[&Weights], progress: impl Fn(String)) -> Result<()> {
-    let directory = directory()?;
-    fs::create_dir_all(&directory)?;
-    for &weights in models {
-        let name = weights.name;
-        let destination = directory.join(weights.file);
-        if runtime::verified(python, &destination, weights.sha256) {
-            continue;
-        }
-        progress(format!("Téléchargement de {name}…"));
-        let temporary = tempfile::NamedTempFile::new_in(&directory)?;
-        runtime::run(
-            Command::new("curl")
-                .args([
-                    "--fail",
-                    "--location",
-                    "--silent",
-                    "--show-error",
-                    "--retry",
-                    "2",
-                    "--connect-timeout",
-                    "15",
-                    "--max-time",
-                    "1200",
-                    "--output",
-                ])
-                .arg(temporary.path())
-                .arg(weights.url),
-            &format!("Téléchargement de {name} impossible"),
-        )?;
-        ensure!(
-            runtime::verified(python, temporary.path(), weights.sha256),
-            "Les poids de {name} ne correspondent pas au fichier attendu."
-        );
-        temporary.persist(destination)?;
+#[test]
+#[ignore = "Downloads all three model files into temporary storage"]
+fn model_download_smoke() -> Result<()> {
+    use std::io::Read;
+    let temp = tempfile::tempdir()?;
+    for model in [&BEATS, &BEAT_THIS, &SQUIM] {
+        let destination = temp.path().join(model.file);
+        let mut response = crate::update::agent(60).get(model.url).call()?;
+        let mut prefix = [0; 4096];
+        response.body_mut().as_reader().read_exact(&mut prefix)?;
+        drop(response);
+        fs::write(destination.with_extension("part"), prefix)?;
+        download::fetch(model.url, &destination, model.bytes, model.sha256, |_| {})
+            .with_context(|| format!("Downloading {}", model.name))?;
+        assert_eq!(fs::metadata(destination)?.len(), model.bytes);
     }
     Ok(())
 }
@@ -182,8 +180,7 @@ pub fn analyze(rate: usize, channels: usize, clips: &[PathBuf]) -> Result<Vec<In
     let beats = directory.join(BEATS.file);
     let squim = directory.join(SQUIM.file);
     ensure!(
-        runtime::verified(&python, &beats, BEATS.sha256)
-            && runtime::verified(&python, &squim, SQUIM.sha256),
+        download::verified(&beats, BEATS.sha256)? && download::verified(&squim, SQUIM.sha256)?,
         "Poids d’analyse manquants ou endommagés. Réinstalle les modèles locaux."
     );
     let code = beats_code()?;
@@ -245,8 +242,8 @@ pub(crate) fn analyze_music(tracks: &[MusicTrack]) -> Result<Vec<MusicAnalysis>>
     let beats = directory.join(BEATS.file);
     let beat_this = directory.join(BEAT_THIS.file);
     ensure!(
-        runtime::verified(&python, &beats, BEATS.sha256)
-            && runtime::verified(&python, &beat_this, BEAT_THIS.sha256),
+        download::verified(&beats, BEATS.sha256)?
+            && download::verified(&beat_this, BEAT_THIS.sha256)?,
         "Local analysis models are missing or damaged"
     );
     let code = beats_code()?;

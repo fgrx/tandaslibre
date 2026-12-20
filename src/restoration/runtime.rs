@@ -1,3 +1,4 @@
+use super::{download, models::Stage};
 use anyhow::{bail, Context, Result};
 use std::{
     fs,
@@ -21,21 +22,11 @@ pub fn python() -> Result<PathBuf> {
     installed_python(ANALYSIS_RUNTIME)
 }
 
-pub(super) fn verified(python: &Path, file: &Path, expected: &str) -> bool {
-    const DIGEST:&str="import hashlib,sys\nwith open(sys.argv[1],'rb') as f:\n h=hashlib.sha256()\n for block in iter(lambda:f.read(1024*1024),b''): h.update(block)\nprint(h.hexdigest())";
-    file.is_file()
-        && run(
-            Command::new(python).args(["-I", "-c", DIGEST]).arg(file),
-            "SHA256",
-        )
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == expected)
-}
-
 pub fn run(cmd: &mut Command, context: &str) -> Result<std::process::Output> {
     let result = cmd.output().with_context(|| context.to_owned())?;
     if !result.status.success() {
         let detail = String::from_utf8_lossy(&result.stderr);
-        let last = detail.lines().rev().take(3).collect::<Vec<_>>();
+        let last = detail.lines().rev().take(8).collect::<Vec<_>>();
         bail!(
             "{context} : {}",
             last.into_iter().rev().collect::<Vec<_>>().join(" ")
@@ -59,60 +50,104 @@ fn installed_python(directory: &str) -> Result<PathBuf> {
     Ok(python)
 }
 
-pub fn install() -> Result<()> {
-    install_runtime(false)
+fn standalone(parent: &Path, progress: &impl Fn(Stage)) -> Result<PathBuf> {
+    // python-build-standalone, release 20261215. Keep the interpreter at a
+    // stable location: venv records its absolute path in pyvenv.cfg.
+    let (target, bytes, digest) = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") if cfg!(target_env = "gnu") => (
+            "x86_64-unknown-linux-gnu",
+            31010528,
+            "482ab7e324d42b0701f9ae88a8a86e9591b84a9a89d69e91d760796474609aad",
+        ),
+        ("linux", "aarch64") if cfg!(target_env = "gnu") => (
+            "aarch64-unknown-linux-gnu",
+            27197460,
+            "377068f63325422b75679c9c1b3f9a73d5630ea545b289cfe4bc6b969dfd1c20",
+        ),
+        ("windows", "x86_64") => (
+            "x86_64-pc-windows-msvc",
+            22404750,
+            "51ce1061f62891598a63d3adefd55d4e6381ac82f2d2dbc7fe352511789831da",
+        ),
+        ("macos", "aarch64") => (
+            "aarch64-apple-darwin",
+            22754654,
+            "608715a9847420a9928bdf8d2fb8138b85fdd688880a5f957c25513160597255",
+        ),
+        _ => bail!("Unsupported platform"),
+    };
+    let name = format!("tandas-libre-python-3.12.16-20261215-{target}");
+    let root = parent.join(&name);
+    let executable = if cfg!(windows) {
+        "python.exe"
+    } else {
+        "bin/python3.12"
+    };
+    let python = root.join(executable);
+    let check = |path: &Path| {
+        run(
+            Command::new(path).args([
+                "-I",
+                "-c",
+                "import venv, ensurepip, ssl, sys; assert sys.version_info[:3] == (3,12,16)",
+            ]),
+            "Python self-test",
+        )
+    };
+    if python.is_file() && check(&python).is_ok() {
+        return Ok(python);
+    }
+    let url = format!("https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-{target}-install_only_stripped.tar.gz");
+    let archive = parent.join(format!("{name}.tar.gz"));
+    download::fetch(&url, &archive, bytes, digest, |p| {
+        progress(Stage::Engine(p))
+    })?;
+    progress(Stage::Components);
+    let staging = tempfile::tempdir_in(parent)?;
+    let source = staging.path().join("python");
+    tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(&archive)?))
+        .unpack(staging.path())?;
+    check(&source.join(executable))?;
+    replace(&source, &root)?;
+    let _ = fs::remove_file(archive);
+    Ok(python)
 }
 
-pub(super) fn install_music() -> Result<()> {
-    install_runtime(true)
-}
-
-fn install_runtime(music: bool) -> Result<()> {
+pub(super) fn install(music: bool, progress: &impl Fn(Stage)) -> Result<()> {
     let directory = if music {
         MUSIC_RUNTIME
     } else {
         ANALYSIS_RUNTIME
     };
-    if installed_python(directory).is_ok_and(|path| runtime_works(&path, music)) {
+    if installed_python(directory).is_ok_and(|path| check_runtime(&path, music).is_ok()) {
         return Ok(());
     }
     let destination = model_directory(directory)?;
+    setup(&destination, music, progress)
+}
+
+fn setup(destination: &Path, music: bool, progress: &impl Fn(Stage)) -> Result<()> {
     let parent = destination.parent().unwrap();
     fs::create_dir_all(parent)?;
+    let base = standalone(parent, progress)?;
+    if cfg!(target_os = "linux") || cfg!(target_os = "macos") {
+        let supported = "import platform, sys
+version = platform.mac_ver()[0] if sys.platform == 'darwin' else platform.libc_ver()[1]
+minimum = (14, 0) if sys.platform == 'darwin' else (2, 28)
+if version and tuple(map(int, version.split('.')[:2])) < minimum:
+    sys.exit('Unsupported platform: ' + version)";
+        run(
+            Command::new(&base).args(["-I", "-c", supported]),
+            "Platform check",
+        )?;
+    }
+    progress(Stage::Components);
     let staging = tempfile::Builder::new()
         .prefix("analysis-install-")
         .tempdir_in(parent)?;
     let venv = staging.path().join("venv");
-    let mut candidates: Vec<PathBuf> = [
-        "/opt/homebrew/bin/python3.12",
-        "/opt/homebrew/bin/python3.11",
-        "/opt/homebrew/bin/python3.13",
-        "/usr/local/bin/python3",
-        "/usr/bin/python3",
-        "python3.12",
-        "python3.11",
-        "python3.13",
-        "python3",
-        "python",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .collect();
-    if let Some(home) = directories::BaseDirs::new() {
-        candidates.push(home.home_dir().join(".local/bin/python3.11"));
-    }
-    let version_check = "import sys; sys.exit(not ((3, 11) <= sys.version_info[:2] <= (3, 13)))";
-    let system_python = candidates
-        .into_iter()
-        .find(|program| {
-            Command::new(program)
-                .args(["-c", version_check])
-                .output()
-                .is_ok_and(|output| output.status.success())
-        })
-        .context("A compatible Python installation is required (3.11–3.13)")?;
     run(
-        Command::new(system_python).args(["-m", "venv"]).arg(&venv),
+        Command::new(base).args(["-I", "-m", "venv"]).arg(&venv),
         "Could not create the local Python environment",
     )?;
     let python = interpreter(&venv);
@@ -120,12 +155,14 @@ fn install_runtime(music: bool) -> Result<()> {
         run(
             Command::new(&python)
                 .args([
+                    "-I",
                     "-m",
                     "pip",
                     "--isolated",
                     "--disable-pip-version-check",
                     "install",
                     "--no-input",
+                    "--only-binary=:all:",
                     "--no-deps",
                     "--index-url",
                     "https://download.pytorch.org/whl/cpu",
@@ -136,12 +173,14 @@ fn install_runtime(music: bool) -> Result<()> {
     }
     let mut pip = Command::new(&python);
     pip.args([
+        "-I",
         "-m",
         "pip",
         "--isolated",
         "--disable-pip-version-check",
         "install",
         "--no-input",
+        "--only-binary=:all:",
         "--index-url",
         "https://pypi.org/simple",
         "numpy",
@@ -155,17 +194,20 @@ fn install_runtime(music: bool) -> Result<()> {
         ]);
     }
     run(&mut pip, "Could not install local analysis dependencies")?;
-    anyhow::ensure!(
-        runtime_works(&python, music),
-        "The installed local analysis runtime could not start"
-    );
+    progress(Stage::Check);
+    check_runtime(&python, music)?;
+    replace(staging.path(), destination)
+}
+
+fn replace(source: &Path, destination: &Path) -> Result<()> {
+    let parent = destination.parent().unwrap();
     if destination.exists() {
         // Keep the previous runtime usable if moving the replacement fails.
         let previous = tempfile::tempdir_in(parent)?;
         let old = previous.path().join("runtime");
-        fs::rename(&destination, &old)?;
-        if let Err(error) = fs::rename(staging.path(), &destination) {
-            if let Err(restore) = fs::rename(&old, &destination) {
+        fs::rename(destination, &old)?;
+        if let Err(error) = fs::rename(source, destination) {
+            if let Err(restore) = fs::rename(&old, destination) {
                 let preserved = previous.keep();
                 return Err(restore)
                     .with_context(|| format!("Previous runtime saved at {}", preserved.display()));
@@ -173,12 +215,24 @@ fn install_runtime(music: bool) -> Result<()> {
             return Err(error.into());
         }
     } else {
-        fs::rename(staging.path(), &destination)?;
+        fs::rename(source, destination)?;
     }
     Ok(())
 }
 
-fn runtime_works(python: &Path, music: bool) -> bool {
+#[test]
+#[ignore = "Downloads the standalone runtime and CPU packages"]
+fn standalone_smoke() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let destination = temp.path().join("music");
+    setup(&destination, true, &|_| {})?;
+    let python = interpreter(&destination.join("venv"));
+    check_runtime(&python, true)?;
+    check_runtime(&python, false)?;
+    Ok(())
+}
+
+fn check_runtime(python: &Path, music: bool) -> Result<()> {
     let imports = if music {
         "import imageio_ffmpeg; from beat_this.inference import Audio2Beats"
     } else {
@@ -187,6 +241,6 @@ fn runtime_works(python: &Path, music: bool) -> bool {
     run(
         Command::new(python).args(["-I", "-c", imports]),
         "Local runtime test",
-    )
-    .is_ok()
+    )?;
+    Ok(())
 }

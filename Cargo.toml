@@ -17,6 +17,7 @@ directories = "6"
 ebur128 = "0.1.11"
 encoding_rs = "0.8"
 fastrand = "2"
+flate2 = "1"
 lofty = "0.25"
 minisign-verify = "0.3.2"
 realfft = "3"
@@ -31,6 +32,7 @@ semver = "1"
 sha2 = "0.10"
 symphonia = { version = "0.5.5", default-features = false }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system", "gpu", "component"] }
+tar = { version = "0.4", default-features = false }
 tempfile = "3"
 trash = "5"
 unicode-normalization = "0.1"

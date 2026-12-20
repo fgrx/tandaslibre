@@ -25,6 +25,7 @@ pub(super) struct State {
     settings: music::Settings,
     analysis: Option<diagnostic::Analysis>,
     job: Option<(Task, Receiver<Result<Outcome, String>>)>,
+    installation: crate::audio_ui::local_models::Progress,
     render: Option<Render>,
     selected: usize,
     player: player::Comparison,
@@ -172,7 +173,7 @@ pub(crate) fn poll(app: &mut App, tx: &mut Tx) -> bool {
         return ticking;
     };
     match rx.try_recv() {
-        Err(TryRecvError::Empty) => return ticking,
+        Err(TryRecvError::Empty) => return state.installation.poll() || ticking,
         Err(TryRecvError::Disconnected) => {
             f.error = Some(
                 app.catalog
@@ -244,16 +245,20 @@ fn start(app: &mut App, task: Task) {
     state.job = Some((task, receiver));
     form.error = None;
     let wake = app.audio.waker.clone();
+    let progress = state.installation.start(wake.clone());
     std::thread::spawn(move || {
         let result = match task {
             Task::Diagnose => media::inspect(&path)
                 .and_then(|track| diagnostic::analyze(&track, ai && models::installed(), lang, |_| {}))
                 .map(Outcome::Analysis),
-            Task::Install => models::install(|_| {}).map(|()| Outcome::Installed),
+            Task::Install => models::install(false, progress).map(|()| Outcome::Installed),
             Task::Render => restoration::render(&path, settings).map(Outcome::Render),
         }.map_err(|e|{
             crate::diagnostics::error("audio.restoration",format!("{e:#}"));
-            match task {Task::Install=>lang.tr("Installation failed. Check your internet connection and Python 3.11–3.13. See the log for details.","Échec de l’installation. Vérifiez la connexion Internet et Python 3.11–3.13. Consultez le journal pour les détails.","Error al instalar. Comprueba Internet y Python 3.11–3.13. Consulta el registro para más detalles."), _=>lang.tr("Audio processing failed. Check FFmpeg and the source file. See the log for details.","Échec du traitement audio. Vérifiez FFmpeg et le fichier source. Consultez le journal pour les détails.","Error al procesar el audio. Comprueba FFmpeg y el archivo de origen. Consulta el registro para más detalles.")}.to_owned()
+            match task {
+                Task::Install => crate::audio_ui::local_models::install_error(lang, &e),
+                _ => lang.tr("Audio processing failed. Check FFmpeg and the source file. See the log for details.","Échec du traitement audio. Vérifiez FFmpeg et le fichier source. Consultez le journal pour les détails.","Error al procesar el audio. Comprueba FFmpeg y el archivo de origen. Consulta el registro para más detalles.")
+            }.to_owned()
         });
         let _ = sender.send(result);
         if let Some(wake) = wake {
@@ -371,6 +376,9 @@ pub(super) fn fields(app: &App, form: &TrackForm, cx: &rune::Cx<App>) -> El {
         );
 
     if let Some((task, _)) = &state.job {
+        if matches!(task, Task::Install) {
+            return fields.child(state.installation.view(lang, kit));
+        }
         return fields
             .child(
                 row()

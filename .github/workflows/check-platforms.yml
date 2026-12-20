@@ -23,6 +23,8 @@ jobs:
       - run: rustup default stable
       - run: cargo check --locked
       - run: cargo test --locked update
+      - name: Tester l’installation autonome du moteur IA
+        run: cargo test --locked standalone_smoke -- --ignored
       - if: runner.os == 'macOS'
         run: |
           rustup target add x86_64-apple-darwin

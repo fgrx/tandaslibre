@@ -5,15 +5,109 @@ use crate::{
     restoration::models::{self, Model},
     ui::{self, App},
 };
-use rune::{col, row, text, El};
+use models::Stage;
+use rune::{col, row, text, El, Waker};
 use rune_kit::{ButtonVariant, Divider, Kit, Switch};
 use std::{sync::mpsc, thread};
 
 #[derive(Default)]
 pub(super) struct Panel {
-    job: Option<mpsc::Receiver<Result<(), String>>>,
+    job: Option<mpsc::Receiver<anyhow::Result<()>>>,
+    progress: Progress,
+    music: bool,
+    details: Option<String>,
+    expanded: bool,
     confirm: Option<Model>,
     error: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Progress {
+    stage: Stage,
+    receiver: Option<mpsc::Receiver<Stage>>,
+}
+
+impl Progress {
+    pub(crate) fn start(&mut self, wake: Option<Waker>) -> impl Fn(Stage) + Send + 'static {
+        let (sender, receiver) = mpsc::channel();
+        self.stage = Stage::Prepare;
+        self.receiver = Some(receiver);
+        move |stage| {
+            if sender.send(stage).is_ok() {
+                if let Some(wake) = &wake {
+                    wake();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn poll(&mut self) -> bool {
+        let Some(stage) = self.receiver.as_ref().and_then(|r| r.try_iter().last()) else {
+            return false;
+        };
+        self.stage = stage;
+        true
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.stage == Stage::Ready
+    }
+
+    pub(crate) fn view(&self, lang: Language, kit: &Kit) -> El {
+        let label = ui::copy(self.label(lang), kit).wrap();
+        let value = match self.stage {
+            Stage::Ready => return label,
+            Stage::Engine(p) | Stage::Model(_, p) => Some(p as f32 / 100.),
+            _ => None,
+        };
+        col()
+            .w_full()
+            .gap(6.)
+            .child(label)
+            .child(rune_kit::Progress::new(value).build(kit))
+    }
+
+    fn label(&self, l: Language) -> String {
+        match self.stage {
+            Stage::Prepare => l.tr(
+                "Preparing installation",
+                "Préparation de l’installation",
+                "Preparando la instalación",
+            ),
+            Stage::Engine(p) => {
+                return format!(
+                    "{} · {p} %",
+                    l.tr(
+                        "Downloading analysis engine",
+                        "Téléchargement du moteur d’analyse",
+                        "Descargando el motor de análisis"
+                    )
+                )
+            }
+            Stage::Components => l.tr(
+                "Installing components. This may take a few minutes.",
+                "Installation des composants. Cette étape peut prendre quelques minutes.",
+                "Instalando componentes. Puede tardar unos minutos.",
+            ),
+            Stage::Model(name, p) => {
+                return format!(
+                    "{} {name} · {p} %",
+                    l.tr("Downloading", "Téléchargement de", "Descargando")
+                )
+            }
+            Stage::Check => l.tr(
+                "Checking files",
+                "Vérification des fichiers",
+                "Verificando archivos",
+            ),
+            Stage::Ready => l.tr(
+                "The selected models are ready.",
+                "Les modèles sélectionnés sont prêts.",
+                "Los modelos seleccionados están listos.",
+            ),
+        }
+        .into()
+    }
 }
 
 pub(crate) fn size(bytes: u64, lang: Language) -> String {
@@ -31,13 +125,18 @@ impl Panel {
     pub(super) fn poll(&mut self, lang: Language) -> bool {
         let Some(job) = &self.job else { return false };
         match job.try_recv() {
-            Ok(Ok(())) => self.error = None,
-            Ok(Err(error)) => {
-                diagnostics::error("local_models.install", error);
-                self.error = Some(install_error(lang).into());
+            Ok(Ok(())) => {
+                self.error = None;
+                self.progress.stage = Stage::Ready;
             }
-            Err(mpsc::TryRecvError::Empty) => return false,
-            Err(mpsc::TryRecvError::Disconnected) => self.error = Some(install_error(lang).into()),
+            Ok(Err(error)) => {
+                let detail = format!("{error:#}");
+                diagnostics::error("local_models.install", &detail);
+                self.error = Some(install_error(lang, &error).into());
+                self.details = Some(detail);
+            }
+            Err(mpsc::TryRecvError::Empty) => return self.progress.poll(),
+            Err(mpsc::TryRecvError::Disconnected) => self.error = Some(failed(lang).into()),
         }
         self.job = None;
         true
@@ -69,12 +168,46 @@ impl Panel {
                 "Tandas Libre te ofrecerá la IA en la primera importación que necesite análisis.",
             ), kit).wrap()))
             .child(ui::copy(lang.tr(
-                "Sizes below are for model files. Python dependencies are installed separately.",
-                "Les tailles affichées concernent les fichiers des modèles. Les dépendances Python sont installées séparément.",
-                "Los tamaños corresponden a los archivos de los modelos. Las dependencias de Python se instalan por separado.",
+                "Sizes cover models only. The analysis engine downloads automatically during setup.",
+                "Les tailles indiquées concernent les modèles seuls. Le moteur d’analyse est téléchargé automatiquement à la première installation.",
+                "Los tamaños solo incluyen los modelos. El motor de análisis se descarga automáticamente en la primera instalación.",
             ), kit).wrap());
         if let Some(error) = &self.error {
             body = body.child(ui::copy(error, kit).wrap().color(kit.c.danger.fg));
+            if let Some(detail) = &self.details {
+                let music = self.music;
+                body = body.child(
+                    row()
+                        .gap(8.)
+                        .flex_wrap()
+                        .children(enabled.then(|| {
+                            ui::action(lang.tr("Retry", "Réessayer", "Reintentar"))
+                                .on_press(move |app| install(app, music))
+                                .build(kit)
+                        }))
+                        .child(
+                            ui::action(if self.expanded {
+                                lang.tr("Hide details", "Masquer les détails", "Ocultar detalles")
+                            } else {
+                                lang.tr(
+                                    "Technical details",
+                                    "Détails techniques",
+                                    "Detalles técnicos",
+                                )
+                            })
+                            .on_press(|app: &mut App| {
+                                let panel = &mut app.audio.local_models;
+                                panel.expanded = !panel.expanded;
+                            })
+                            .build(kit),
+                        ),
+                );
+                if self.expanded {
+                    body = body.child(ui::copy(detail, kit).wrap());
+                }
+            }
+        } else if busy || self.progress.stage == Stage::Ready {
+            body = body.child(self.progress.view(lang, kit));
         }
         body = body.child(app.divider(kit, Divider::horizontal()));
         for model in Model::ALL {
@@ -159,16 +292,7 @@ impl Panel {
                 .child(item.key(model.name()))
                 .child(app.divider(kit, Divider::horizontal()));
         }
-        if busy {
-            body = body.child(ui::copy(
-                lang.tr(
-                    "Installing local models",
-                    "Installation des modèles locaux",
-                    "Instalación de modelos locales",
-                ),
-                kit,
-            ));
-        } else if enabled {
+        if !busy && enabled {
             body = body.child(
                 row()
                     .gap(8.0)
@@ -215,6 +339,8 @@ fn remove(app: &mut App, model: Model) {
         return;
     }
     panel.confirm = None;
+    panel.progress = Progress::default();
+    panel.details = None;
     panel.error = model.remove().err().map(|error| {
         diagnostics::error("local_models.remove", error);
         lang.tr(
@@ -237,30 +363,119 @@ fn install(app: &mut App, music: bool) {
     }
     panel.confirm = None;
     panel.error = None;
+    panel.music = music;
+    panel.details = None;
+    panel.expanded = false;
     let wake = app.audio.waker.clone();
+    let progress = panel.progress.start(wake.clone());
     let (sender, receiver) = mpsc::channel();
     match thread::Builder::new()
         .name("install-local-models".into())
         .spawn(move || {
-            let result = if music {
-                models::install_music()
-            } else {
-                models::install(|_| {})
-            };
-            let _ = sender.send(result.map_err(|error| format!("{error:#}")));
+            let _ = sender.send(models::install(music, progress));
             if let Some(wake) = wake {
                 wake();
             }
         }) {
         Ok(_) => panel.job = Some(receiver),
-        Err(_) => panel.error = Some(install_error(lang).into()),
+        Err(_) => panel.error = Some(failed(lang).into()),
     }
 }
 
-fn install_error(lang: Language) -> &'static str {
+fn failed(lang: Language) -> &'static str {
     lang.tr(
-        "Installation failed. Check your internet connection and your Python installation (3.11–3.13).",
-        "Échec de l’installation. Vérifie la connexion Internet et l’installation de Python (3.11 à 3.13).",
-        "Falló la instalación. Comprueba la conexión a Internet y la instalación de Python (3.11 a 3.13).",
+        "Installation interrupted. See the log for details.",
+        "Installation interrompue. Consulte le journal pour les détails.",
+        "Instalación interrumpida. Consulta el registro para más detalles.",
     )
+}
+
+pub(crate) fn install_error(l: Language, e: &anyhow::Error) -> &'static str {
+    let detail = format!("{e:#}").to_lowercase();
+    let has = |terms: &[&str]| terms.iter().any(|term| detail.contains(term));
+    if e.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull)
+        || has(&["no space left", "disk full", "not enough space"])
+    {
+        l.tr(
+            "Free up disk space and try again.",
+            "Libère de l’espace sur le disque puis réessaie.",
+            "Libera espacio en disco y vuelve a intentarlo.",
+        )
+    } else if has(&["sha256 mismatch", "unexpected file size"]) {
+        l.tr(
+            "Damaged download. Try again.",
+            "Un fichier téléchargé est endommagé. Réessaie.",
+            "Un archivo está dañado. Vuelve a intentarlo.",
+        )
+    } else if has(&["unsupported platform", "not a supported wheel"]) {
+        l.tr(
+            "Local AI is unavailable on this system.",
+            "L’IA locale est indisponible sur ce système.",
+            "La IA local no está disponible en este sistema.",
+        )
+    } else if matches!(
+        e.downcast_ref::<ureq::Error>(),
+        Some(ureq::Error::StatusCode(_))
+    ) {
+        l.tr(
+            "The download server is unavailable. Try again later.",
+            "Le serveur de téléchargement est indisponible. Réessaie plus tard.",
+            "El servidor de descarga no está disponible. Inténtalo más tarde.",
+        )
+    } else if e.is::<ureq::Error>()
+        || has(&[
+            "network read",
+            "timed out",
+            "connection",
+            "could not fetch url",
+            "network is unreachable",
+        ])
+    {
+        l.tr(
+            "Download interrupted. Try again when online.",
+            "Téléchargement interrompu. Réessaie quand tu es en ligne.",
+            "Descarga interrumpida. Vuelve a intentarlo cuando tengas conexión.",
+        )
+    } else {
+        failed(l)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_uses_latest_event_and_resets_on_retry() {
+        let mut progress = Progress::default();
+        let report = progress.start(None);
+        report(Stage::Components);
+        report(Stage::Model("BEATs", 38));
+        assert!(progress.poll());
+        assert!(progress.label(Language::French).contains("BEATs · 38 %"));
+        let _retry = progress.start(None);
+        report(Stage::Ready);
+        assert!(!progress.poll());
+        assert_eq!(progress.stage, Stage::Prepare);
+    }
+
+    #[test]
+    fn installation_errors_distinguish_recovery_actions() {
+        for lang in Language::ALL {
+            let errors = [
+                anyhow::anyhow!("SHA256 mismatch"),
+                anyhow::anyhow!("Unsupported platform"),
+                anyhow::anyhow!("Network read failed"),
+                anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::StorageFull)),
+                anyhow::Error::new(ureq::Error::StatusCode(503)),
+                anyhow::anyhow!("unexpected"),
+            ];
+            let labels: std::collections::HashSet<_> = errors
+                .iter()
+                .map(|error| install_error(lang, error))
+                .collect();
+            assert_eq!(labels.len(), errors.len());
+        }
+    }
 }
