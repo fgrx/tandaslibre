@@ -1,0 +1,14 @@
+{
+  "fr": [
+    "Transcrivez le chant en espagnol depuis l’onglet Paroles et traduisez-le en français ou en anglais. Le traitement se fait hors ligne après installation des modèles, et le texte n’est pas enregistré.",
+    "Le moteur d’analyse s’installe automatiquement et les téléchargements interrompus peuvent reprendre."
+  ],
+  "en": [
+    "Transcribe Spanish vocals from the Lyrics tab and translate them into French or English. Processing runs offline after the models are installed, and the text isn’t saved.",
+    "The analysis engine installs automatically, and interrupted downloads can resume."
+  ],
+  "es": [
+    "Transcribe la voz cantada en español desde la pestaña Letra y tradúcela al francés o al inglés. Una vez instalados los modelos, el procesamiento funciona sin conexión y el texto no se guarda.",
+    "El motor de análisis se instala automáticamente y las descargas interrumpidas se pueden reanudar."
+  ]
+}
