@@ -1,0 +1,23 @@
+{
+  "fr": [
+    "Aimez des morceaux du catalogue pour les retrouver dans « Morceaux likés ». Le catalogue embarqué s’enrichit des discographies de Deleones Tango Orquesta et de Roulotte Tango, de corrections et de nouveaux portraits.",
+    "Importez vos playlists foobar2000 (`.fpl` et `.fplite`) en conservant l’ordre des morceaux et les répétitions.",
+    "Repérez le type musical d’une tanda grâce à sa couleur. Retirez une tanda de la playlist en cours ou supprimez-la de toutes les playlists, sans effacer ses morceaux.",
+    "Les réglages des morceaux et l’éditeur de tandas s’adaptent mieux aux fenêtres étroites. Les notifications distinguent les réussites, les avertissements et les erreurs par leur couleur.",
+    "Le diagnostic audio par IA utilise un nouvel environnement Python. Relancez l’installation des modèles pour le mettre à jour : les poids existants sont réutilisés après vérification. Il faut Python 3.11 à 3.13 et, sur Mac, macOS 14 ou ultérieur avec Apple Silicon."
+  ],
+  "en": [
+    "Like tracks in the catalog to find them again under “Liked tracks.” The built-in catalog adds discographies for Deleones Tango Orquesta and Roulotte Tango, along with corrections and new portraits.",
+    "Import foobar2000 playlists (`.fpl` and `.fplite`) while preserving track order and repeated entries.",
+    "See a tanda’s musical type by its color. Remove a tanda from the current playlist or delete it from all playlists while keeping its tracks.",
+    "Track settings and the tanda editor adapt better to narrow windows. Notifications use different colors for successes, warnings, and errors.",
+    "AI audio diagnostics use a new Python environment. Run model installation again to update it: existing weights are verified and reused. This requires Python 3.11–3.13 and, on Mac, macOS 14 or later on Apple Silicon."
+  ],
+  "es": [
+    "Marca los temas que te gustan en el catálogo para volver a encontrarlos en «Temas que me gustan». El catálogo integrado incorpora las discografías de Deleones Tango Orquesta y Roulotte Tango, además de correcciones y nuevos retratos.",
+    "Importa listas de foobar2000 (`.fpl` y `.fplite`) conservando el orden de los temas y las repeticiones.",
+    "Identifica el tipo musical de una tanda por su color. Quita una tanda de la lista actual o elimínala de todas las listas sin borrar sus temas.",
+    "Los ajustes de los temas y el editor de tandas se adaptan mejor a las ventanas estrechas. Las notificaciones distinguen por color los éxitos, los avisos y los errores.",
+    "El diagnóstico de audio con IA utiliza un nuevo entorno de Python. Vuelve a instalar los modelos para actualizarlo: los pesos existentes se verifican y reutilizan. Se requiere Python 3.11–3.13 y, en Mac, macOS 14 o posterior con Apple Silicon."
+  ]
+}
