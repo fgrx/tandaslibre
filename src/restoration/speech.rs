@@ -254,6 +254,15 @@ impl Speech {
         let _lock = OPERATIONS
             .try_lock()
             .map_err(|_| anyhow::anyhow!("Model busy"))?;
+        self.run_locked(audio,lines,cancel,false)
+    }
+
+    pub(crate) fn karaoke(audio:&Path)->Result<Output>{
+        let _lock=OPERATIONS.lock().map_err(|_|anyhow::anyhow!("Models unavailable"))?;
+        Self::Whisper.run_locked(audio,&[],&Cancellation::default(),true)
+    }
+
+    fn run_locked(self,audio:&Path,lines:&[String],cancel:&Cancellation,karaoke:bool)->Result<Output>{
         let dir = Self::root()?.join(self.folder());
         for &(file, _, digest) in self.files() {
             ensure!(
@@ -267,6 +276,7 @@ impl Speech {
             (self == Self::Whisper).then_some(audio),
             lines,
             cancel,
+            karaoke,
         )
     }
 }
@@ -277,6 +287,7 @@ fn infer(
     audio: Option<&Path>,
     lines: &[String],
     cancel: &Cancellation,
+    karaoke: bool,
 ) -> Result<Output> {
     let mut cmd = Command::new(python);
     cmd.args(["-I", "-B", "-c", include_str!("speech.py")])
@@ -289,6 +300,7 @@ fn infer(
         .stderr(Stdio::null());
     if let Some(path) = audio {
         cmd.arg(path);
+        if karaoke {cmd.arg("karaoke");}
     }
     let mut process = cancel
         .0
@@ -347,6 +359,7 @@ fn speech_smoke() -> Result<()> {
             None,
             &["Buenos días, ¿cómo estás?".into()],
             &Cancellation::default(),
+            false,
         )?;
         assert!(!result.lines()[0].is_empty());
     }
@@ -355,7 +368,7 @@ fn speech_smoke() -> Result<()> {
     let mut wav = b"RIFF\x24\x7d\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\0\x7d\0\0".to_vec();
     wav.resize(32044, 0);
     fs::write(&path, wav)?;
-    infer(&python, &dir, Some(&path), &[], &Cancellation::default())?;
+    infer(&python, &dir, Some(&path), &[], &Cancellation::default(),false)?;
     let cancel = Cancellation::default();
     let child = Command::new(&python)
         .args(["-I", "-B", "-c", "import sys; sys.stdin.read()"])

@@ -14,6 +14,7 @@ mod equalizer;
 mod fullscreen_macos;
 mod i18n;
 mod history;
+mod karaoke;
 mod library;
 mod library_organize;
 mod library_repair;

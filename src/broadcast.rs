@@ -1420,6 +1420,15 @@ impl Broadcast {
             self.drag = None;
         }
         self.waveform = None;
+        if self.entries.iter().find(|e|e.id==id).and_then(|e|e.path.as_deref())
+            .is_some_and(|path|crate::karaoke::is_backing(path) && (!path.is_file() ||
+                crate::karaoke::cues(settings,path).map_or(true,|lines|lines.is_empty()))) {
+            self.stop();
+            self.error=Some(settings.language().tr("Karaoke file or timed lyrics unavailable. Check track settings.",
+                "Fichier karaoké ou paroles minutées introuvables. Vérifie les réglages de la piste.",
+                "Falta el archivo de karaoke o la letra sincronizada. Revisa los ajustes del tema.").into());
+            return;
+        }
         if self.trim_silence {
             if let Some(path) = self
                 .entries
@@ -1572,7 +1581,8 @@ pub(crate) fn read_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
                    v.restored_file_path, (v.prefer_restored OR EXISTS(SELECT 1 FROM settings WHERE key='always_restored' AND value='true')), coalesce(v.original_restored,0),
                     (SELECT value FROM settings WHERE key='language'),
                     pt.broadcast_eq_bass, pt.broadcast_eq_mid, pt.broadcast_eq_treble,
-                    t.playback_start_ms, t.playback_end_ms, t.bpm, pt.broadcast_slot, pt.broadcast_active
+                    t.playback_start_ms, t.playback_end_ms, t.bpm, pt.broadcast_slot, pt.broadcast_active,
+                    CASE WHEN NOT pt.is_cortina THEN pt.broadcast_karaoke END
          FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id
          JOIN all_tracks t ON t.id = pt.track_id JOIN orchestras o ON o.id = t.primary_orchestra_id
          JOIN musical_types ty ON ty.id = t.musical_type_id
@@ -1602,7 +1612,10 @@ pub(crate) fn read_entries(db: &Connection) -> rusqlite::Result<Vec<Entry>> {
             musical_type_id: row.get(13)?,
             musical_type: row.get(14)?,
             color: TrackColor::from_id(row.get::<_, Option<String>>(16)?.as_deref()),
-            path: version.chosen().map(Path::to_owned).or(row.get::<_, Option<String>>(4)?.map(PathBuf::from)),
+            path: row.get::<_,Option<String>>(29)?.map(PathBuf::from)
+                .filter(|path| crate::karaoke::is_backing(path) && row.get::<_,Option<String>>(4).ok().flatten()
+                    .is_some_and(|p| crate::karaoke::matches_original(Path::new(&p), path)))
+                .or_else(|| version.chosen().map(Path::to_owned)).or(row.get::<_, Option<String>>(4)?.map(PathBuf::from)),
              cortina: row.get(5)?,
              tanda_start: row.get(15)?,
             slot: row.get(27)?,

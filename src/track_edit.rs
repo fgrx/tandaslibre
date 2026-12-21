@@ -70,7 +70,7 @@ impl SettingsTab {
     fn label(self, lang: Language) -> &'static str {
         match self {
             Self::Information => lang.tr("Information", "Informations", "Información"),
-            Self::Lyrics => lang.tr("Lyrics", "Paroles", "Letra"),
+            Self::Lyrics => lang.tr("Lyrics and karaoke", "Paroles et karaoké", "Letra y karaoke"),
             Self::Database => lang.tr("Database", "Base de données", "Base de datos"),
             Self::Playback => lang.tr("Playback", "Lecture", "Reproducción"),
             Self::Restoration => lang.tr("Sound enhancement","Amélioration du son","Mejora del sonido"),
@@ -1483,7 +1483,8 @@ pub(crate) fn dialog(
                 .padding(FIELDS_PADDING)
                 .gap(8.0)
                 .children(form.error.as_ref().map(|error| ui::copy(error, kit).wrap()))
-                .child(footer(form.sequence.as_ref(), kit, lang)),
+                .child(lyrics::edit_actions(app, &form.lyrics, kit)
+                    .unwrap_or_else(|| footer(form.sequence.as_ref(), kit, lang))),
         )
         .build(kit, layers);
     layers.extend(select_layers);

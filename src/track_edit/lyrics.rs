@@ -1,19 +1,17 @@
 use super::{ui, App, Button, ButtonVariant, TrackForm, FIELDS_PADDING};
 use super::{IconButton, ScrollBar, ScrollBarStyle, SettingsTab};
-use crate::audio_ui::local_models::SpeechControls;
 use crate::audio_ui::{local_models, PreviewTrack};
 use crate::{
     appearance::{contrast, readable_tint},
-    audio::local_file_available,
     restoration::speech::{Cancellation, Cue, Output, Speech},
 };
 use rune::{col, row, text, El, Icon};
-use rune_kit::{ControlSize, IconButtonVariant, Kit};
+use rune_kit::{ControlSize, IconButtonVariant, Kit, TextArea};
 use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-pub(super) const ICON: Icon = Icon::svg(
+pub(crate) const ICON: Icon = Icon::svg(
     "track-lyrics",
     r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4M9 22h6"/></svg>"#,
 );
@@ -23,7 +21,7 @@ pub(crate) fn database_path(catalog: &Path) -> PathBuf {
     catalog.with_extension("lyrics.sqlite")
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Recording {
     database: PathBuf,
     key: Vec<u8>,
@@ -59,6 +57,9 @@ impl Recording {
             return Ok(Output::Lines(Vec::new()));
         }
         let db = Connection::open_with_flags(&self.database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if !db.table_exists(None,"transcriptions")? {
+            return Ok(Output::Lines(Vec::new()));
+        }
         let text = db
             .query_row(
                 "SELECT lines FROM transcriptions WHERE recording=?1",
@@ -98,6 +99,9 @@ pub(crate) struct DisplayLyrics {
 }
 
 pub(crate) fn for_display(settings: &super::Settings, path: &Path) -> DisplayLyrics {
+    if let Some(lines)=crate::karaoke::saved_lines(settings,path) {
+        return DisplayLyrics {lines,cues:Vec::new()};
+    }
     let Ok(output) = Recording::new(settings, path).load_output() else {
         return DisplayLyrics::default();
     };
@@ -114,7 +118,8 @@ pub(crate) fn for_display(settings: &super::Settings, path: &Path) -> DisplayLyr
 #[derive(Default)]
 pub(crate) struct Session {
     preview: Option<(PreviewTrack, State)>,
-    transcription: Option<(Recording, Job)>,
+    // Both views share the same unsaved text, even when playback changes tracks.
+    drafts: std::collections::HashMap<Recording, rune::TextEdit>,
 }
 
 impl Session {
@@ -126,11 +131,10 @@ impl Session {
     }
 
     #[cfg(test)]
-    pub(crate) fn simulate_transcription(&mut self) -> mpsc::Sender<Option<Output>> {
-        let recording = self.preview.as_ref().unwrap().1.recording.clone().unwrap();
-        let (tx, rx) = mpsc::channel();
-        self.transcription = Some((recording, Job { rx, cancellation: Cancellation::default() }));
-        tx
+    pub(crate) fn simulate_legacy_lyrics(&mut self,lines:Vec<String>) {
+        let state=&mut self.preview.as_mut().unwrap().1;
+        state.recording.as_ref().unwrap().save(&lines).unwrap();
+        state.original=lines;
     }
 
     pub(crate) fn close(&mut self) {
@@ -153,7 +157,7 @@ impl Drop for Job {
 pub(super) struct State {
     recording: Option<Recording>,
     path: PathBuf,
-    automatic: bool,
+    karaoke: bool,
     translation_options: bool,
     original: Vec<String>,
     translation: Vec<String>,
@@ -162,9 +166,11 @@ pub(super) struct State {
 }
 
 impl State {
-    fn load(settings: &super::Settings, path: &Path, preview: bool) -> Self {
+    fn load(settings: &super::Settings, path: &Path) -> Self {
         let recording = Recording::new(settings, path);
-        let result = recording.load();
+        let timed = crate::karaoke::saved_lines(settings,path);
+        let karaoke=timed.is_some();
+        let result = timed.map_or_else(||recording.load(),Ok);
         let message = result.is_err().then(|| {
             settings.language().tr(
                 "Could not read saved lyrics.",
@@ -176,7 +182,7 @@ impl State {
         Self {
             recording: Some(recording),
             path: path.into(),
-            automatic: preview && original.is_empty() && message.is_none(),
+            karaoke,
             original,
             message,
             ..Self::default()
@@ -214,41 +220,32 @@ mod tests {
     }
 
     #[test]
-    fn background_transcription_persists_only_original_outside_catalog() {
+    fn legacy_lyrics_stay_private_and_available_without_karaoke() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("library.sqlite");
         catalog::seed_user_tracks(&path, &[-2005925]).unwrap();
-        let mut app = App::new(catalog::open(&path));
+        let app = App::new(catalog::open(&path));
         let audio = dir.path().join("voice.wav");
         let settings = &app.catalog.as_ref().unwrap().1;
-        let state = State::load(settings, &audio, true);
-        assert!(state.automatic);
+        let state = State::load(settings, &audio);
+        assert!(state.original.is_empty());
         let recording = state.recording.clone().unwrap();
-        let (tx, rx) = mpsc::channel();
-        app.audio.lyrics.transcription = Some((
-            recording.clone(),
-            Job {
-                rx,
-                cancellation: Cancellation::default(),
-            },
-        ));
         let lines = vec!["primera".to_owned(), "segunda".to_owned()];
-        tx.send(Some(Output::Lines(lines.clone()))).unwrap();
-        assert!(poll(&mut app));
+        recording.save(&lines).unwrap();
         drop(app);
         let (_, settings) = catalog::open(&path).unwrap();
         assert!(!settings.db.table_exists(None, "transcriptions").unwrap());
-        let mut loaded = State::load(&settings, &audio, true);
+        let mut loaded = State::load(&settings, &audio);
         assert_eq!(loaded.original, lines);
-        assert!(!loaded.automatic);
+        assert!(!loaded.karaoke);
         loaded.translation.push("temporaire".into());
         drop(loaded);
-        let form = State::load(&settings, &audio, false);
+        let form = State::load(&settings, &audio);
         assert_eq!(form.original, lines);
         assert!(form.translation.is_empty());
-        assert!(State::load(&settings, &dir.path().join("other.wav"), true).automatic);
+        assert!(State::load(&settings, &dir.path().join("other.wav")).original.is_empty());
         recording.save(&[]).unwrap();
-        assert!(State::load(&settings, &audio, true).automatic);
+        assert!(State::load(&settings, &audio).original.is_empty());
     }
 
     #[test]
@@ -295,13 +292,8 @@ mod tests {
             rt.frame(0.3);
         };
         click(&mut runtime, "track-tab-lyrics");
-        for (model, key) in [
-            (Speech::Whisper, "lyrics-install-whisper"),
-            (Speech::French, "lyrics-install-fr"),
-            (Speech::English, "lyrics-install-en"),
-        ] {
-            assert_eq!(runtime.find(key).is_some(), !model.ready(), "{key}");
-        }
+        assert!(runtime.find("lyrics-transcribe").is_none());
+        assert!(runtime.find("create-karaoke").is_some());
         let form = runtime.state.music.track_form.as_mut().unwrap();
         form.lyrics.original.push("test".into());
         let recording = form.lyrics.recording.clone().unwrap();
@@ -314,6 +306,27 @@ mod tests {
         click(&mut runtime, "track-tab-lyrics");
         let state = &runtime.state.music.track_form.as_ref().unwrap().lyrics;
         assert_eq!(state.original, ["test"]);
+        assert!(state.translation.is_empty());
+        let replace_text = |rt: &mut rune::Runtime<App>, value: &str| {
+            click(rt, "lyrics-edit");
+            click(rt, "lyrics-editor");
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Command('a'),
+                mods: rune::Mods { cmd: true, ..Default::default() },
+            });
+            rt.paste(value);
+            rt.frame(0.3);
+        };
+        runtime.state.music.track_form.as_mut().unwrap().lyrics.translation.push("essai".into());
+        replace_text(&mut runtime, "abandon");
+        click(&mut runtime, "lyrics-edit-cancel");
+        assert_eq!(recording.load().unwrap(), ["test"]);
+        assert_eq!(runtime.state.music.track_form.as_ref().unwrap().lyrics.translation, ["essai"]);
+        replace_text(&mut runtime, "Corazón\n\nsegunda línea");
+        click(&mut runtime, "lyrics-save");
+        let state = &runtime.state.music.track_form.as_ref().unwrap().lyrics;
+        assert_eq!(state.original, ["Corazón", "", "segunda línea"]);
+        assert_eq!(recording.load().unwrap(), state.original);
         assert!(state.translation.is_empty());
         click(&mut runtime, "lyrics-clear");
         assert!(recording.load().unwrap().is_empty());
@@ -340,8 +353,7 @@ fn views(app: &mut App) -> impl Iterator<Item = &mut State> {
 }
 
 fn busy(app: &App) -> bool {
-    app.audio.lyrics.transcription.is_some()
-        || app
+    app
             .audio
             .lyrics
             .preview
@@ -372,13 +384,7 @@ fn start(app: &mut App, preview: bool, model: Speech) -> bool {
         app.music.track_form.as_mut().map(|f| &mut f.lyrics)
     };
     let Some(state) = state else { return false };
-    let Some(recording) = state.recording.clone() else {
-        return false;
-    };
     let path = state.path.clone();
-    if model == Speech::Whisper && !local_file_available(&path) {
-        return false;
-    }
     let input = state.original.clone();
     let (tx, rx) = mpsc::channel();
     let cancel = Cancellation::default();
@@ -387,15 +393,7 @@ fn start(app: &mut App, preview: bool, model: Speech) -> bool {
         cancellation: cancel.clone(),
     };
     state.message = None;
-    if model == Speech::Whisper {
-        for s in views(app).filter(|s| s.recording.as_ref() == Some(&recording)) {
-            s.automatic = false;
-            s.message = None;
-        }
-        app.audio.lyrics.transcription = Some((recording, job));
-    } else {
-        state.pending = Some(job);
-    }
+    state.pending = Some(job);
     std::thread::spawn(move || {
         // Never forward process output to diagnostics.
         let _ = tx.send(model.run(&path, &input, &cancel).ok());
@@ -404,6 +402,19 @@ fn start(app: &mut App, preview: bool, model: Speech) -> bool {
         }
     });
     true
+}
+
+pub(crate) fn refresh_karaoke(app:&mut App){
+    let Ok((_,settings))=&app.catalog else{return};
+    for state in app.audio.lyrics.preview.iter_mut().map(|(_,s)|s)
+        .chain(app.music.track_form.iter_mut().map(|f|&mut f.lyrics)){
+        if state.recording.is_none(){continue}
+        let updated=State::load(settings,&state.path);
+        if state.karaoke!=updated.karaoke || state.original!=updated.original {
+            *state=updated;
+        }
+    }
+    app.secondary_display.invalidate_lyrics();
 }
 
 pub(crate) fn poll(app: &mut App) -> bool {
@@ -419,49 +430,25 @@ pub(crate) fn poll(app: &mut App) -> bool {
         app.audio.lyrics.close();
         changed = true;
     }
+    let mut automatic=None;
     if let (Ok((_, settings)), Some(form)) = (&app.catalog, &mut app.music.track_form) {
         if form.tab == SettingsTab::Lyrics && form.lyrics.recording.is_none() {
             if let Some(path) = form.replacement.as_ref().or(form.file_path.as_ref()) {
-                form.lyrics = State::load(settings, path, false);
+                form.lyrics = State::load(settings, path);
+                if form.lyrics.original.is_empty() && form.lyrics.message.is_none() && form.replacement.is_none() {
+                    automatic=Some(form.id);
+                }
                 changed = true;
             }
         }
+    }
+    if let Some(id)=automatic {
+        crate::karaoke::load_lyrics(app,id);
     }
     let failed = lang.tr(
             "Processing failed. Check the audio and models, then retry when other analysis has finished.",
             "Échec du traitement. Vérifie le fichier et les modèles, puis réessaie après les autres analyses.",
             "Error de procesamiento. Revisa el archivo y los modelos e inténtalo al finalizar otros análisis.");
-    if let Some((recording, job)) = &app.audio.lyrics.transcription {
-        let result = job.rx.try_recv();
-        if !matches!(result, Err(TryRecvError::Empty)) {
-            let recording = recording.clone();
-            app.audio.lyrics.transcription = None;
-            let output = result.ok().flatten();
-            let lines = output.as_ref().map(Output::lines);
-            let message = match &lines {
-                None => Some(failed),
-                Some(lines) if lines.is_empty() => Some(lang.tr(
-                    "No vocals detected.",
-                    "Aucune voix détectée.",
-                    "No se detectó ninguna voz.",
-                )),
-                Some(_) if output.as_ref().is_some_and(|output| recording.store(output).is_err()) => Some(lang.tr(
-                    "Could not save lyrics.",
-                    "Impossible d’enregistrer les paroles.",
-                    "No se pudo guardar la letra.",
-                )),
-                _ => None,
-            };
-            for s in views(app).filter(|s| s.recording.as_ref() == Some(&recording)) {
-                s.automatic = false;
-                s.message = message;
-                s.original = lines.clone().unwrap_or_default();
-                s.translation.clear();
-            }
-            changed = true;
-            app.secondary_display.invalidate_lyrics();
-        }
-    }
     for s in views(app) {
         let Some(job) = &s.pending else { continue };
         match job.rx.try_recv() {
@@ -472,15 +459,6 @@ pub(crate) fn poll(app: &mut App) -> bool {
         s.pending = None;
         changed = true;
     }
-    if app
-        .audio
-        .lyrics
-        .preview
-        .as_ref()
-        .is_some_and(|(_, s)| s.automatic)
-    {
-        changed |= start(app, true, Speech::Whisper);
-    }
     changed
 }
 
@@ -490,7 +468,7 @@ pub(crate) fn button(app: &App, kit: &Kit) -> Option<El> {
     if track.is_instrumental() {
         return None;
     }
-    let label = SettingsTab::Lyrics.label(app.language());
+    let label = app.language().tr("Lyrics","Paroles","Letra");
     let open = app.audio.lyrics.preview.is_some();
     Some(
         IconButton::new(&ICON)
@@ -516,11 +494,10 @@ pub(crate) fn button(app: &App, kit: &Kit) -> Option<El> {
                 let Some(track) = db.find_track(preview.id) else {
                     return;
                 };
-                let mut state =
-                    State::load(settings, track.file_path.as_deref().unwrap_or(path), true);
-                // A restored version shares the original recording's lyrics.
-                state.path = path.into();
+                let state = State::load(settings, track.file_path.as_deref().unwrap_or(path));
+                let automatic=state.original.is_empty() && state.message.is_none();
                 app.audio.lyrics.preview = Some((preview, state));
+                if automatic {crate::karaoke::load_lyrics(app,preview.id);}
                 poll(app);
             })
             .build(kit)
@@ -546,7 +523,7 @@ pub(crate) fn panel(app: &App, size: Option<[f32; 2]>, bottom: f32) -> Option<El
     let lang = app.language();
     let kit = &app.panel_kit(crate::appearance::Role::Surface);
     let [width, height] = size.unwrap_or([640., 480.]);
-    let label = SettingsTab::Lyrics.label(lang);
+    let label = lang.tr("Lyrics","Paroles","Letra");
     let credit = std::iter::once(&track.primary)
         .chain(&track.singers)
         .map(String::as_str)
@@ -610,6 +587,13 @@ pub(crate) fn panel(app: &App, size: Option<[f32; 2]>, bottom: f32) -> Option<El
     Some(kit.elevate(panel, &kit.elevation.md))
 }
 
+pub(crate) fn blue_button(button: Button, kit: &Kit) -> El {
+    let mut palette = kit.clone();
+    palette.c.bg_icon_button_contrast = rune::color::hex("#184DAF").unwrap();
+    palette.c.submit_fg = rune::color::hex("#FFFFFF").unwrap();
+    button.control_size(ControlSize::Large).variant(ButtonVariant::Submit).build(&palette)
+}
+
 pub(crate) fn action_button(button: Button, kit: &Kit) -> El {
     let mut button_kit = kit.clone();
     let fill = rune::color::hex("#E9E7F5").unwrap();
@@ -627,6 +611,64 @@ pub(super) fn fields(app: &App, form: &TrackForm) -> El {
     content(app, &form.lyrics, false, &app.dialog_kit())
 }
 
+fn save_edit(app: &mut App, recording: &Recording) {
+    let Some(draft) = app.audio.lyrics.drafts.get(recording) else {
+        return;
+    };
+    if draft.text.trim().is_empty() {
+        return;
+    }
+    let lines: Vec<String> = draft.text.lines().map(String::from).collect();
+    let saved = recording.save(&lines).is_ok();
+    let error = app.language().tr(
+        "Could not save lyrics. Try again.",
+        "Impossible d’enregistrer les paroles. Réessaie.",
+        "No se pudo guardar la letra. Inténtalo de nuevo.",
+    );
+    if saved {
+        app.audio.lyrics.drafts.remove(recording);
+        app.secondary_display.invalidate_lyrics();
+    }
+    for state in views(app).filter(|s| s.recording.as_ref() == Some(recording)) {
+        state.message = (!saved).then_some(error);
+        if saved && state.original != lines {
+            state.original.clone_from(&lines);
+            state.pending = None;
+            state.translation.clear();
+        }
+    }
+}
+
+pub(super) fn edit_actions(app: &App, state: &State, kit: &Kit) -> Option<El> {
+    if state.karaoke {return None}
+    let recording = state.recording.clone()?;
+    let draft = app.audio.lyrics.drafts.get(&recording)?;
+    let cancel = recording.clone();
+    let lang = app.language();
+    Some(
+        row().gap(8.).flex_wrap().justify_center()
+            .child(
+                Button::new(lang.cancel())
+                    .on_press(move |app: &mut App| {
+                        app.audio.lyrics.drafts.remove(&cancel);
+                        for s in views(app).filter(|s| s.recording.as_ref() == Some(&cancel)) {
+                            s.message = None;
+                        }
+                    })
+                    .build(kit)
+                    .key("lyrics-edit-cancel"),
+            )
+            .child(
+                Button::new(lang.tr("Save lyrics", "Enregistrer les paroles", "Guardar la letra"))
+                    .variant(ButtonVariant::Submit)
+                    .disabled(draft.text.trim().is_empty())
+                    .on_press(move |app| save_edit(app, &recording))
+                    .build(kit)
+                    .key("lyrics-save"),
+            ),
+    )
+}
+
 fn content(app: &App, state: &State, preview: bool, kit: &Kit) -> El {
     let lang = app.language();
     let enabled = app
@@ -635,51 +677,45 @@ fn content(app: &App, state: &State, preview: bool, kit: &Kit) -> El {
         .is_ok_and(|(_, s)| s.local_ai() == Some(true));
     let has_text = !state.original.is_empty();
     let processing = busy(app);
-    let transcribing = app
-        .audio
-        .lyrics
-        .transcription
-        .as_ref()
-        .is_some_and(|(r, _)| Some(r) == state.recording.as_ref());
     let mut panel = col().w_full().padding(FIELDS_PADDING).gap(12.);
+    let id = if preview {app.audio.lyrics.preview.as_ref().map(|p|p.0.id)}
+        else {app.music.track_form.as_ref().map(|f|f.id)};
+    let editing=state.recording.as_ref().is_some_and(|r|!state.karaoke && app.audio.lyrics.drafts.contains_key(r));
+    if let Some(id) = id.filter(|_|!editing) {
+        panel = panel.child(crate::karaoke::controls(app,id,preview,kit).key("karaoke-controls"));
+        if has_text && state.karaoke {
+            panel = panel
+                .child(rune::el().w_full().h(1.).fill(kit.c.border_muted).key("karaoke-divider"))
+                .child(text(lang.tr("Lyrics","Paroles","Letra"))
+                    .font(kit.ty.body_medium).color(kit.c.text_base).key("lyrics-heading"));
+        }
+    }
     if let Some(message) = state.message {
         panel = panel.child(ui::copy(message, kit));
     }
-    if !has_text && !transcribing {
-        let scope = if preview {
-            SpeechControls::Transcription
-        } else {
-            SpeechControls::All
-        };
-        panel = panel.child(local_models::speech_controls(app, kit, processing, scope));
+    if let Some(recording) = state.recording.as_ref().filter(|_|!state.karaoke) {
+        if let Some(draft) = app.audio.lyrics.drafts.get(recording) {
+            let key = recording.clone();
+            if preview {
+                panel = panel.children(edit_actions(app, state, kit));
+            }
+            return panel.child(
+                TextArea::new(draft)
+                    .label(SettingsTab::Lyrics.label(lang))
+                    .rows(if preview { 13 } else { 18 })
+                    .width(None)
+                    .on_edit(move |app: &mut App| app.audio.lyrics.drafts.get_mut(&key).unwrap())
+                    .build(kit)
+                    .key("lyrics-editor"),
+            );
+        }
     }
-    if !has_text && !transcribing && (!enabled || !Speech::Whisper.ready()) {
-        return panel;
-    }
-    if !has_text && !transcribing && !local_file_available(&state.path) {
-        return panel.child(ui::copy(
-            lang.tr(
-                "Audio file unavailable.",
-                "Fichier audio indisponible.",
-                "Archivo de audio no disponible.",
-            ),
-            kit,
-        ));
-    }
-    if transcribing || state.pending.is_some() {
-        let status = if transcribing {
-            lang.tr(
-                "Transcribing with Whisper",
-                "Transcription avec Whisper",
-                "Transcripción con Whisper",
-            )
-        } else {
-            lang.tr(
+    if state.pending.is_some() {
+        let status = lang.tr(
                 "Translating with Marian",
                 "Traduction avec Marian",
                 "Traducción con Marian",
-            )
-        };
+            );
         panel = panel
             .child(ui::copy(status, kit).color(kit.c.text_base).key("lyrics-status"))
             .child(rune_kit::Progress::new(None).build(kit))
@@ -687,53 +723,26 @@ fn content(app: &App, state: &State, preview: bool, kit: &Kit) -> El {
                 row().child(
                     Button::new(lang.cancel())
                         .on_press(move |app: &mut App| {
-                            if transcribing {
-                                if let Some((recording, _)) = app.audio.lyrics.transcription.take()
-                                {
-                                    for s in views(app)
-                                        .filter(|s| s.recording.as_ref() == Some(&recording))
-                                    {
-                                        s.automatic = false;
-                                    }
-                                }
-                            } else {
-                                for s in views(app) {
-                                    s.pending = None;
-                                }
+                            for s in views(app) {
+                                s.pending = None;
                             }
                         })
                         .build(kit)
                         .key("lyrics-cancel"),
                 ),
             );
-    } else if state.automatic && processing {
-        panel = panel.child(ui::copy(
-            lang.tr(
-                "Transcription will start when the current task finishes.",
-                "La transcription démarrera à la fin du traitement en cours.",
-                "La transcripción comenzará al finalizar la tarea actual.",
-            ),
-            kit,
-        ));
-    } else if state.original.is_empty() {
-        panel = panel.child(
-            row().child(
-                Button::new(lang.tr(
-                    "Transcribe lyrics",
-                    "Transcrire les paroles",
-                    "Transcribir la letra",
-                ))
-                .variant(ButtonVariant::Contrast)
-                .disabled(processing)
-                .on_press(move |app| {
-                    start(app, preview, Speech::Whisper);
-                })
-                .build(kit)
-                .key("lyrics-transcribe"),
-            ),
-        );
-    } else {
+    } else if has_text {
         let mut actions = row().gap(8.).flex_wrap();
+        if let Some(recording) = state.recording.clone().filter(|_|!state.karaoke) {
+            let original = state.original.join("\n");
+            actions = actions.child(action_button(
+                Button::new(lang.tr("Edit lyrics", "Modifier les paroles", "Editar la letra"))
+                    .on_press(move |app: &mut App| {
+                        app.audio.lyrics.drafts.insert(recording.clone(), rune::TextEdit::new(&original));
+                    }),
+                kit,
+            ).key("lyrics-edit"));
+        }
         let translation_button = |button| action_button(button, kit);
         for (model, label, key) in [
             (
@@ -784,7 +793,7 @@ fn content(app: &App, state: &State, preview: bool, kit: &Kit) -> El {
                     .key("lyrics-translation-options"),
             );
         }
-        if !preview {
+        if !preview && !state.karaoke {
             actions = actions.child(
                 Button::new(lang.tr("Clear", "Effacer", "Borrar"))
                     .disabled(processing)
@@ -826,7 +835,6 @@ fn content(app: &App, state: &State, preview: bool, kit: &Kit) -> El {
                 app,
                 kit,
                 processing,
-                SpeechControls::Translation,
             ));
         }
     }
@@ -848,7 +856,8 @@ fn content(app: &App, state: &State, preview: bool, kit: &Kit) -> El {
                         .w_full()
                         .wrap(),
                 )
-                .children(state.translation.get(i).map(|s| ui::copy(s, kit).color(translation_color))),
+                .children(state.translation.get(i).filter(|_| !line.trim().is_empty())
+                    .map(|s| ui::copy(s, kit).color(translation_color))),
         );
     }
     if has_text && !preview {
@@ -856,7 +865,6 @@ fn content(app: &App, state: &State, preview: bool, kit: &Kit) -> El {
             app,
             kit,
             processing,
-            SpeechControls::Translation,
         ));
     }
     panel

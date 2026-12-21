@@ -10,7 +10,7 @@ pub(super) fn model_directory(name: &str) -> Result<PathBuf> {
     let dirs = directories::BaseDirs::new().context("User data directory unavailable")?;
     Ok(dirs.data_local_dir().join("PerfectSound").join(name))
 }
-fn interpreter(venv: &Path) -> PathBuf {
+pub(super) fn interpreter(venv: &Path) -> PathBuf {
     venv.join(if cfg!(windows) {
         "Scripts/python.exe"
     } else {
@@ -107,7 +107,7 @@ pub(super) fn install_speech(parent: &Path, progress: &impl Fn(Stage)) -> Result
     Ok(python)
 }
 
-fn standalone(parent: &Path, progress: &impl Fn(Stage)) -> Result<PathBuf> {
+pub(super) fn standalone(parent: &Path, progress: &impl Fn(Stage)) -> Result<PathBuf> {
     // python-build-standalone, release 20261215. Keep the interpreter at a
     // stable location: venv records its absolute path in pyvenv.cfg.
     let (target, bytes, digest) = match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -256,7 +256,7 @@ if version and tuple(map(int, version.split('.')[:2])) < minimum:
     replace(staging.path(), destination)
 }
 
-fn replace(source: &Path, destination: &Path) -> Result<()> {
+pub(super) fn replace(source: &Path, destination: &Path) -> Result<()> {
     let parent = destination.parent().unwrap();
     if destination.exists() {
         // Keep the previous runtime usable if moving the replacement fails.

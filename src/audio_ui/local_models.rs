@@ -24,6 +24,7 @@ pub(super) struct Panel {
 
 #[derive(Clone, Copy)]
 enum Selection {
+    Demucs,
     Music,
     Restoration,
     Engines { music: bool, restoration: bool },
@@ -222,6 +223,7 @@ impl Panel {
         for model in Model::ALL {
             let installed = model.installed_bytes();
             let usage = match model {
+                Model::Demucs => lang.tr("Vocal separation for karaoke","Séparation de la voix pour le karaoké","Separación de voz para karaoke"),
                 Model::Speech(Speech::Whisper) => lang.tr(
                     "Transcribe Spanish vocals",
                     "Transcrire le chant en espagnol",
@@ -281,6 +283,10 @@ impl Panel {
                 )
                 .child(ui::copy(usage, kit).wrap())
                 .child(ui::copy(details, kit).wrap());
+            if model == Model::Demucs && enabled && !model.ready() && self.confirm != Some(model) {
+                item = item.child(row().child(ui::action(lang.tr("Install HTDemucs","Installer HTDemucs","Instalar HTDemucs"))
+                    .disabled(busy).on_press(|app|install(app,Selection::Demucs)).build(kit)));
+            }
             if let Model::Speech(speech) = model {
                 if enabled && !model.ready() && self.confirm != Some(model) {
                     item = item.child(
@@ -398,14 +404,7 @@ pub(crate) fn speech_installing(app: &App) -> bool {
     app.audio.local_models.job.is_some()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SpeechControls {
-    All,
-    Transcription,
-    Translation,
-}
-
-pub(crate) fn speech_controls(app: &App, kit: &Kit, processing: bool, scope: SpeechControls) -> El {
+pub(crate) fn speech_controls(app: &App, kit: &Kit, processing: bool) -> El {
     let panel = &app.audio.local_models;
     let lang = app.language();
     let enabled = app
@@ -431,17 +430,7 @@ pub(crate) fn speech_controls(app: &App, kit: &Kit, processing: bool, scope: Spe
             body = body.child(ui::copy(error, kit).color(kit.c.danger.fg));
         }
     }
-    let mut missing = false;
     for (model, label, key) in [
-        (
-            Speech::Whisper,
-            lang.tr(
-                "Spanish transcription",
-                "Transcription en espagnol",
-                "Transcripción en español",
-            ),
-            "lyrics-install-whisper",
-        ),
         (
             Speech::French,
             lang.tr(
@@ -461,13 +450,9 @@ pub(crate) fn speech_controls(app: &App, kit: &Kit, processing: bool, scope: Spe
             "lyrics-install-en",
         ),
     ] {
-        if (scope == SpeechControls::Translation && model == Speech::Whisper)
-            || (scope == SpeechControls::Transcription && model != Speech::Whisper)
-            || model.ready()
-        {
+        if model.ready() {
             continue;
         }
-        missing = true;
         let caption = format!(
             "{label} · {}",
             size(Model::Speech(model).download_bytes(), lang)
@@ -494,19 +479,6 @@ pub(crate) fn speech_controls(app: &App, kit: &Kit, processing: bool, scope: Spe
                     .key(key),
                 ),
         );
-    }
-    if missing && scope == SpeechControls::Transcription {
-        body = body.child(ui::copy(lang.tr(
-            "After installation, transcription starts on this device.",
-            "Après l’installation, la transcription démarre sur cet appareil.",
-            "Tras la instalación, la transcripción comienza en este dispositivo.",
-        ),kit));
-    } else if missing && scope == SpeechControls::All {
-        body = body.child(ui::copy(lang.tr(
-            "Whisper transcribes vocals. Marian translations are optional. The first download also installs the local engine.",
-            "Whisper transcrit le chant. Les traductions avec Marian sont facultatives. Le premier téléchargement installe aussi le moteur local.",
-            "Whisper transcribe la voz. Las traducciones con Marian son opcionales. La primera descarga también instala el motor local.",
-        ),kit));
     }
     body
 }
@@ -563,6 +535,7 @@ fn install(app: &mut App, selection: Selection) {
         .name("install-local-models".into())
         .spawn(move || {
             let _ = sender.send(match selection {
+                Selection::Demucs => models::install_demucs(progress),
                 Selection::Speech(model) => model.install(progress),
                 Selection::Music => models::install(true, progress),
                 Selection::Restoration => models::install(false, progress),

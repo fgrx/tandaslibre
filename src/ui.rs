@@ -323,6 +323,7 @@ impl TrackFilters {
 }
 
 pub struct App {
+    pub(crate) karaoke: crate::karaoke::Session,
     pub(crate) secondary_display: crate::secondary_display::Session,
     pub(crate) catalog: Result<(Catalog, Settings), String>,
     pub(crate) audio: AudioUi,
@@ -660,6 +661,7 @@ impl App {
             audio.broadcast.load(settings);
         }
         let mut app = Self {
+            karaoke: catalog.as_ref().map(|(_,s)|crate::karaoke::Session::load(s)).unwrap_or_default(),
             catalog: catalog.map_err(|e| e.to_string()),
             audio,
             open_select: None,
@@ -1207,8 +1209,15 @@ impl App {
             self.results_dirty = true;
             self.music.invalidate();
         }
+        let lyrics_changed = crate::track_edit::lyrics::poll(self) | crate::karaoke::poll(self, tx);
         let music_changed = self.active_tab.is_music_library()
-            && match self.music.refresh_results(&db.music_tracks, &settings.db, self.active_tab, tx) {
+            && self.catalog.as_ref().is_ok_and(|(db, settings)| match self.music.refresh_results(
+                &db.music_tracks,
+                &settings.db,
+                self.active_tab,
+                &self.karaoke,
+                tx,
+            ) {
                 Ok(changed) => changed,
                 Err(error) => {
                     self.error = Some((
@@ -1221,8 +1230,7 @@ impl App {
                     ));
                     true
                 }
-            };
-        let lyrics_changed = crate::track_edit::lyrics::poll(self);
+            });
         if self.secondary_display.is_open() || self.audio.secondary_display_settings_open() {
             crate::secondary_display::refresh(self);
         }
@@ -1308,6 +1316,7 @@ impl App {
         };
         let years = catalog.years;
         self.audio.database_restored(settings);
+        if self.karaoke.idle() { self.karaoke=crate::karaoke::Session::load(settings); }
         self.secondary_display.database_restored();
         self.audio.invalidate_durations();
         self.open_select = None;
@@ -1695,6 +1704,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 page = page.child(player.key("preview-player"));
             }
             app.audio.dialog(app, settings, window_size, &mut layers);
+            crate::karaoke::dialog(app, &mut layers);
             if app.support.open {
                 support::dialog(app, &mut layers);
             }
@@ -1919,6 +1929,7 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
         }))
         .child(tabs)
         .child(support::button(lang, kit, background))
+        .children(crate::karaoke::status(app,kit))
         .child(
             IconButton::new(&SETTINGS_ICON)
                 .control_size(ControlSize::Large)

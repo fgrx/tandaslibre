@@ -93,6 +93,7 @@ impl Preferences {
 #[derive(Default)]
 pub(crate) struct Session {
     window: Option<WindowHandle>,
+    trial_during_broadcast: bool,
     draft: Option<[TextEdit; 5]>,
     logo: Option<(PathBuf, Image)>,
     attempted_logo: Option<PathBuf>,
@@ -164,6 +165,31 @@ fn close(app: &mut App) {
     }
 }
 
+pub(crate) fn karaoke_blocked(transport: &Transport, screen_open: bool) -> bool {
+    screen_open && !matches!(transport, Transport::Idle)
+}
+
+pub(crate) fn try_karaoke(app: &mut App, id: i64, path: PathBuf, tx: &mut Tx) {
+    let Ok((_, settings)) = &app.catalog else { return };
+    if karaoke_blocked(&app.audio.broadcast.transport, app.secondary_display.is_open())
+        || !app.audio.karaoke_preview(id, path, settings, None)
+    {
+        return;
+    }
+    begin_trial(app);
+    if app.secondary_display.is_open() {
+        refresh(app);
+    } else {
+        open(app, tx);
+    }
+}
+
+pub(crate) fn begin_trial(app: &mut App) {
+    app.audio.karaoke_trial = true;
+    app.secondary_display.trial_during_broadcast =
+        !matches!(app.audio.broadcast.transport, Transport::Idle);
+}
+
 fn open(app: &mut App, tx: &mut Tx) {
     let Ok((_, settings)) = &app.catalog else {
         return;
@@ -182,8 +208,15 @@ fn open(app: &mut App, tx: &mut Tx) {
         .or_else(|| displays.first());
     let mut spec = SharedWindowSpec::new(KEY, label(app.language()), (960.0, 540.0), window_view)
         .min_size((480.0, 270.0))
-        .on_close(|app, _| app.secondary_display.window = None)
-        .on_open_failed(|app, error, _| app.error = Some((label(app.language()), error.into())))
+        .on_close(|app, _| {
+            app.audio.karaoke_trial = false;
+            app.secondary_display.window = None;
+        })
+        .on_open_failed(|app, error, _| {
+            app.audio.karaoke_trial = false;
+            app.secondary_display.window = None;
+            app.error = Some((label(app.language()), error.into()));
+        })
         .poll(poll)
         .on_key(|_, key, tx| {
             match key.key {
@@ -614,18 +647,28 @@ pub(crate) fn refresh(app: &mut App) {
     };
     let session = &mut app.secondary_display;
     let queue = &app.audio.broadcast;
+    // A new broadcast takes priority over a trial started while idle.
+    if matches!(queue.transport, Transport::Idle) {
+        session.trial_during_broadcast = false;
+    } else if !session.trial_during_broadcast {
+        app.audio.karaoke_trial = false;
+    }
     if session.current != queue.current() {
         session.current = queue.current();
         session.changed_at = Some(Instant::now());
     }
-    let path = queue
-        .playback
-        .playing
-        .as_ref()
-        .filter(|_| settings.secondary_display.shows(Item::Lyrics))
+    let path = app.audio.trial_player().map(|(_, player)| player)
+        .or(queue.playback.playing.as_ref())
+        .filter(|playing| crate::karaoke::is_backing(&playing.path) || settings.secondary_display.shows(Item::Lyrics))
         .map(|playing| &playing.path);
     if session.lyrics.as_ref().map(|(path, _)| path) != path {
         session.lyrics = path.map(|path| {
+            if crate::karaoke::is_backing(path) {
+                return (path.clone(), lyrics::DisplayLyrics {
+                    cues: crate::karaoke::cues(settings,path).unwrap_or_default(),
+                    lines: Vec::new(),
+                });
+            }
             let mut display = lyrics::for_display(settings, path);
             if display.lines.is_empty() {
                 let original = queue
@@ -661,17 +704,20 @@ fn poll(app: &mut App, _: f64, tx: &mut Tx) -> bool {
     refresh(app);
     let animating = app.catalog.as_ref().is_ok_and(|(_, settings)| {
         let p = &settings.secondary_display;
-        (p.shows(Item::Wave) || p.shows(Item::Lyrics) || p.shows(Item::Zoom) || p.shows(Item::Fade))
+        (app.secondary_display.lyrics.as_ref().is_some_and(|(path,_)|crate::karaoke::is_backing(path))
+            || p.shows(Item::Wave) || p.shows(Item::Lyrics) || p.shows(Item::Zoom) || p.shows(Item::Fade))
             && app.audio.broadcast.current().is_some()
             && !app.audio.broadcast.is_paused()
     });
-    if animating {
-        tx.wake_after(Duration::from_millis(50));
+    let trial = app.audio.trial_player().is_some_and(|(_, p)| !p.player.is_paused());
+    if animating || trial {
+        let karaoke = app.secondary_display.lyrics.as_ref().is_some_and(|(path, _)| crate::karaoke::is_backing(path));
+        tx.wake_after(Duration::from_millis(if karaoke { 16 } else { 50 }));
     }
-    animating || was_current != app.secondary_display.current
+    animating || trial || was_current != app.secondary_display.current
 }
 
-fn window_view(app: &App, cx: &mut Cx<App>) -> El {
+pub(crate) fn window_view(app: &App, cx: &mut Cx<App>) -> El {
     let (width, height) = cx.window_size();
     stage_with_motion(
         app,
@@ -808,6 +854,50 @@ fn stage_with_motion(app: &App, width: f32, height: f32, motion: bool) -> El {
         .playing
         .as_ref()
         .filter(|_| current.is_some());
+    let trial = app.audio.trial_player();
+    if let Some(player) = trial.map(|(_, player)| player)
+        .or_else(|| playing.filter(|player| crate::karaoke::is_backing(&player.path))) {
+        let time = (player.position() + player.range.as_ref().map_or(Duration::ZERO,|r|r.start)).as_secs_f64();
+        let cues = app.secondary_display.lyrics.as_ref()
+            .filter(|(path,_)|*path==player.path).map_or(&[][..],|(_,lines)|lines.cues.as_slice());
+        let frame = crate::karaoke::frame(cues,time,player.speed,lang);
+        let credit = |orchestra: &str, title: &str| {
+            [orchestra, title].into_iter().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join(" — ")
+        };
+        let title = trial.and_then(|(id, _)| catalog.find_track(id))
+            .map(|track| credit(&track.primary, &track.display_title(lang)))
+            .or_else(|| current.map(|entry| credit(&entry.orchestra_name, entry.title(lang))))
+            .unwrap_or_default();
+        let screen = col().fill(bg).w_full().h_full().items_center().pt(unit * 2.2)
+            .child(heading(&title, 2.2, ink).w(unit * 92.))
+            .child(el().w(14. * unit).h(1.).mt(unit).fill(accent.mix(bg, 0.35)));
+        let dim = ink.mix(bg, 0.38);
+        let scale = (p.lyric_size as f32 / 100.).clamp(0.7, 1.35);
+        let t = if motion { frame.advance } else { 0. };
+        // Lay out each phrase at its full size so wrapping stays fixed as it moves.
+        let mut lines = Vec::with_capacity(4);
+        let mut line = |value: String, slot: f32, emphasis: f32, color, opacity: f32| {
+            if value.is_empty() || opacity <= 0. {
+                return;
+            }
+            let size = (6. * scale).min(36. / (value.chars().count() as f32).sqrt());
+            let top = height * 0.54 + (slot * 13. - 7.) * unit;
+            let row = col().pin(Some((width - unit * 90.) / 2.), Some(top), None, None)
+                .w(unit * 90.).h(unit * 14.).center()
+                .opacity(opacity)
+                .child(typography(value, size, color, true, false).scale(0.62 + 0.38 * emphasis));
+            lines.push(row);
+        };
+        line(frame.before, -1. - 0.45 * t, 0., dim, (1. - 1.8 * t).max(0.));
+        if frame.countdown {
+            line(frame.focus, 0., 1., accent, (1. - 2. * t).max(0.));
+        } else {
+            line(frame.focus, -t, 1. - t, accent.mix(dim, t), 1.);
+        }
+        line(frame.after, 1. - t, t, ink.mix(accent, t), 1.);
+        line(frame.following, 1.5 - 0.5 * t, 0., ink, (2. * t - 1.).max(0.));
+        return screen.children(lines);
+    }
     let shown_lyrics = playing
         .filter(|_| !cortina && p.shows(Lyrics))
         .and_then(|playing| {
@@ -1273,6 +1363,16 @@ fn next_music_group<'a>(mut groups: impl Iterator<Item = &'a [Entry]>) -> Option
 #[cfg(test)]
 mod tests {
     use super::{fitted_lyric_size, visit_lyric_rows};
+
+    #[test]
+    fn karaoke_only_blocked_when_broadcasting_with_screen_open() {
+        use super::{karaoke_blocked, Transport};
+        let playing = Transport::Playing { id: 1, fade: None, paused_at: None };
+        for open in [false, true] {
+            assert!(!karaoke_blocked(&Transport::Idle, open));
+            assert_eq!(karaoke_blocked(&playing, open), open);
+        }
+    }
 
     #[test]
     fn lyrics_size_slider_keeps_working_when_columns_limit_the_font() {

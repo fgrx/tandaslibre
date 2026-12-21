@@ -65,6 +65,10 @@ const LIBRARY_ICON: Icon = Icon::svg(
     "tangodb-music-library",
     r#"<svg viewBox="0 0 24 24"><path d="M10 17V5l10-2v12M10 8l10-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><ellipse cx="7" cy="17.5" rx="4" ry="2.5" fill="currentColor"/><ellipse cx="17" cy="15.5" rx="4" ry="2.5" fill="currentColor"/></svg>"#,
 );
+const MICROPHONE_ICON: Icon = Icon::svg(
+    "tangodb-playlist-microphone",
+    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></svg>"#,
+);
 const PLAYLIST_ICON: Icon = Icon::svg(
     "tangodb-playlist",
     r#"<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>"#,
@@ -178,10 +182,7 @@ const PLAYLIST_ICONS: [PlaylistIcon; 40] = [
     },
     PlaylistIcon {
         id: Some("microphone"),
-        glyph: &Icon::svg(
-            "tangodb-playlist-microphone",
-            r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></svg>"#,
-        ),
+        glyph: &MICROPHONE_ICON,
         labels: ["Microphone", "Micro", "Micrófono"],
     },
     PlaylistIcon {
@@ -428,6 +429,8 @@ pub(crate) struct MusicUi {
     show_orphans: bool,
     show_without_tanda: bool,
     show_duplicates: bool,
+    show_karaokes: bool,
+    karaokes_available: bool,
     scope: Option<Vec<MusicResult>>,
     last: Option<Filters>,
     results: Vec<MusicResult>,
@@ -454,6 +457,7 @@ struct LibraryScope {
     orphans: bool,
     without_tanda: bool,
     duplicates: bool,
+    karaokes: bool,
 }
 
 fn search_index(tab: Tab) -> usize {
@@ -715,6 +719,12 @@ impl MusicUi {
         }
     }
 
+    pub(crate) fn karaoke_versions_changed(&mut self) {
+        if self.library_tab == Tab::Music {
+            self.scope = None;
+        }
+    }
+
     pub fn close_dialog(&mut self) {
         self.dialog = None;
         self.folder_create_menu = None;
@@ -869,6 +879,9 @@ impl MusicUi {
         if self.show_without_tanda {
             self.set_without_tanda(false);
         }
+        if self.show_karaokes {
+            self.set_karaokes(false);
+        }
         self.select_scope(playlist, false, false);
     }
 
@@ -887,6 +900,7 @@ impl MusicUi {
             orphans: self.show_orphans,
             without_tanda: self.show_without_tanda,
             duplicates: self.show_duplicates,
+            karaokes: self.show_karaokes,
         };
         let scope = self.search(tab).scope;
         self.library_tab = tab;
@@ -894,12 +908,19 @@ impl MusicUi {
         self.show_orphans = scope.orphans;
         self.show_without_tanda = scope.without_tanda;
         self.show_duplicates = scope.duplicates;
+        self.show_karaokes = scope.karaokes;
         self.clear_selection();
         self.invalidate();
     }
 
     fn set_without_tanda(&mut self, show: bool) {
         self.show_without_tanda = show;
+        self.clear_selection();
+        self.invalidate();
+    }
+
+    fn set_karaokes(&mut self, show: bool) {
+        self.show_karaokes = show;
         self.clear_selection();
         self.invalidate();
     }
@@ -983,16 +1004,25 @@ impl MusicUi {
         self.revision += 1;
     }
 
-    pub fn refresh_results(
+    pub(crate) fn refresh_results(
         &mut self,
         tracks: &[Track],
         db: &rusqlite::Connection,
         tab: Tab,
+        karaoke: &crate::karaoke::Session,
         tx: &mut Tx,
     ) -> rusqlite::Result<bool> {
         let scope_changed = self.scope.is_none();
         if scope_changed {
             let cortinas_only = tab == Tab::Cortinas;
+            let has_karaoke = |track: &Track| {
+                track.file_path.as_deref().is_some_and(|path| karaoke.has_version(path))
+            };
+            self.karaokes_available = tab == Tab::Music
+                && tracks.iter().filter(|track| !track.is_cortina).any(&has_karaoke);
+            if self.show_karaokes && !self.karaokes_available {
+                self.set_karaokes(false);
+            }
             let scope: Vec<_> = if let Some(playlist) = self.active_playlist() {
                 // A playlist in Music can contain both music and cortinas.
                 let by_id: HashMap<_, _> =
@@ -1042,6 +1072,7 @@ impl MusicUi {
                         track.is_cortina == cortinas_only
                             && !assigned.contains(&track.id)
                             && duplicates.as_ref().is_none_or(|ids| ids.contains(&track.id))
+                            && (!self.show_karaokes || has_karaoke(track))
                     })
                     .map(|(index, track)| MusicResult {
                         index,
@@ -2032,6 +2063,13 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
                 .key("music-selection-edit")
                 .on_select(edit_selection),
         )
+        .item(MenuItem::new(lang.tr("Create karaoke versions","Créer les versions karaoké","Crear versiones de karaoke"))
+            .key("music-selection-karaoke")
+            .on_select(|app: &mut App| {
+                app.music.selection_menu=false;
+                let ids=app.music.selection().map(|r|r.track).collect();
+                crate::karaoke::request(app,ids);
+            }))
         .item(
             MenuItem::new(lang.tr(
                 "Add to Broadcast",
@@ -2249,6 +2287,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
     let show_orphans = app.music.show_orphans;
     let show_without_tanda = app.music.show_without_tanda;
     let show_duplicates = app.music.show_duplicates;
+    let show_karaokes = app.music.show_karaokes;
     let title = playlist.map_or(all_tracks(app), |p| p.name.as_str());
     let description = playlist.and_then(|p| p.description.as_deref());
     let count = app.music.results.len();
@@ -2349,6 +2388,12 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                 "Aucun morceau ne correspond à la recherche et aux filtres.",
                 "Ningún tema coincide con la búsqueda y los filtros.",
             )
+        } else if show_karaokes {
+            lang.tr(
+                "No karaoke tracks match the active filters.",
+                "Aucun morceau karaoké ne correspond aux filtres actifs.",
+                "Ningún tema con karaoke coincide con los filtros activos.",
+            )
         } else if show_without_tanda && (show_orphans || show_duplicates) {
             lang.tr(
                 "No tracks without a tanda match the active filters.",
@@ -2441,6 +2486,7 @@ fn library_toggles(app: &App) -> El {
     let show_orphans = app.music.show_orphans;
     let show_without_tanda = app.music.show_without_tanda;
     let show_duplicates = app.music.show_duplicates;
+    let show_karaokes = app.music.show_karaokes;
     let toggle = |label, icon, active| {
         Button::new(label)
             .icon(icon)
@@ -2487,6 +2533,13 @@ fn library_toggles(app: &App) -> El {
             .checked(show_duplicates)
             .key("music-duplicate-filter"),
         )
+        .children(app.music.karaokes_available.then(|| {
+            toggle("Karaokes", &MICROPHONE_ICON, show_karaokes)
+                .on_press(move |s: &mut App| s.music.set_karaokes(!show_karaokes))
+                .build(&app.kit)
+                .checked(show_karaokes)
+                .key("music-karaoke-filter")
+        }))
 }
 
 fn track_sort_control(app: &App, layers: &mut Vec<El>) -> El {

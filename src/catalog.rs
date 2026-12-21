@@ -1403,6 +1403,12 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
                  CHECK (broadcast_active IN (0, 1));",
         )?;
     }
+    if !transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('playlist_tracks') WHERE name='broadcast_karaoke')",
+        [], |row| row.get::<_, bool>(0),
+    )? {
+        transaction.execute_batch("ALTER TABLE playlist_tracks ADD COLUMN broadcast_karaoke TEXT")?;
+    }
     // NULL means use the track's equalizer. An explicit 0/0/0 overrides it.
     for (table, prefix) in [("tandas", ""), ("playlist_tracks", "broadcast_")] {
         if table == "tandas" && !has_tandas {

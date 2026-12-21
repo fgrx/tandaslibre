@@ -130,6 +130,7 @@ pub(crate) const AUDIO_EXTENSIONS: &[&str] = &[
 ];
 
 pub(crate) fn is_audio(path: &Path) -> bool {
+    if crate::karaoke::is_backing(path) { return false; }
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
@@ -1393,6 +1394,68 @@ mod tests {
     }
 
     #[test]
+    fn karaoke_trial_shows_track_credit_and_moves_the_next_line_into_focus() {
+        use crate::{audio_ui::PreviewTrack, restoration::speech::Cue, secondary_display, ui};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("trial.sqlite");
+        catalog::seed_user_tracks(&db, &[-2005925]).unwrap();
+        catalog::open(&db).unwrap().1.db.execute(
+            "UPDATE tracks SET is_local=1,file_path=?1 WHERE id=-2005925",
+            [dir.path().join("Test.wav").to_str()],
+        ).unwrap();
+        let path = dir.path().join("Test - karaoke version.flac");
+        let lyrics_db = crate::track_edit::lyrics::database_path(&db);
+        let spec = rune::AppSpec::new("Test", (960., 540.), || unreachable!(), secondary_display::window_view);
+        let mut rt = rune::App::new(spec)
+            .init(move || ui::App::new(catalog::open(&db)))
+            .headless_runtime((960., 540.), rune::Env::default());
+        let (catalog, settings) = rt.state.catalog.as_ref().unwrap();
+        let track = catalog.find_track(-2005925).unwrap();
+        let credit = format!("{} — {}", track.primary, track.display_title(settings.language()));
+        let cues = vec![
+            Cue { start: 0., end: 4., text: "Primera frase".into() },
+            Cue { start: 4., end: 9., text: "Segunda frase".into() },
+        ];
+        let c = rusqlite::Connection::open(lyrics_db).unwrap();
+        c.execute_batch("CREATE TABLE karaoke(backing TEXT PRIMARY KEY, original TEXT, cues TEXT)").unwrap();
+        c.execute("INSERT INTO karaoke VALUES(?1,'test',?2)", rusqlite::params![path.to_str(), serde_json::to_string(&cues).unwrap()]).unwrap();
+        let mut positions = Vec::new();
+        for ms in [3000, 3830, 4000] {
+            let (player, _source) = Player::new();
+            player.append(rodio::source::SineWave::new(440.));
+            player.pause();
+            rt.update(|app, _| {
+                app.audio.set_preview_for_test(
+                    PreviewTrack { id: -2005925, playlist_entry: None, as_cortina: false },
+                    Playing {
+                        title: "Test".into(), path: path.clone(), player,
+                        duration: Some(Duration::from_secs(9)), speed: NORMAL_SPEED,
+                        initial_position: Duration::ZERO, start: Duration::from_millis(ms), range: None,
+                    },
+                );
+                if ms == 3830 {
+                    app.audio.broadcast.transport = crate::broadcast::Transport::Playing {
+                        id: 1, fade: None, paused_at: None,
+                    };
+                }
+                secondary_display::begin_trial(app);
+                secondary_display::refresh(app);
+            });
+            rt.frame(0.1);
+            let elements = rt.elements();
+            let center = |label: &str| {
+                let e = elements.iter().find(|e| e.text.as_deref() == Some(label)).unwrap();
+                assert!(e.visible[3] > 0. && !e.text_cut, "{label}");
+                e.rect[1] + e.rect[3] / 2.
+            };
+            assert!(center(&credit) < 70.);
+            assert!(center("Primera frase") > 110.);
+            positions.push(center("Segunda frase"));
+        }
+        assert!(positions.windows(2).all(|p| p[0] > p[1] + 30.), "{positions:?}");
+    }
+
+    #[test]
     fn preview_lyrics_panel_stays_above_player_and_closes_on_track_change() {
         use crate::{appearance::{contrast, Palette}, audio_ui::PreviewTrack, library, ui};
         let directory = tempfile::tempdir().unwrap();
@@ -1436,7 +1499,7 @@ mod tests {
         let ([mic, _, width, _], _) = runtime.presented("preview-lyrics").unwrap();
         let ([broadcast, _, _, _], _) = runtime.presented("preview-add-to-broadcast").unwrap();
         assert!((broadcast - mic - width - 8.).abs() < 1.);
-        assert!(runtime.find("lyrics-enable-ai").is_some());
+        assert!(runtime.find("lyrics-transcribe").is_none());
         let readable = |rt: &rune::Runtime<ui::App>, label: &str| {
             let elements = rt.elements();
             let panel = elements.iter().find(|e| e.key.as_deref() == Some("preview-lyrics-panel")).unwrap();
@@ -1444,13 +1507,8 @@ mod tests {
             assert!(line.visible[3] > 0. && !line.text_cut, "{label}");
             assert!(contrast(line.text_color.unwrap(), panel.fill) >= 4.5, "{label}");
         };
-        let tx = runtime.state.audio.lyrics.simulate_transcription();
-        runtime.update(|_, _| {});
-        runtime.frame(0.5);
-        readable(&runtime, "Transcription avec Whisper");
-        tx.send(Some(crate::restoration::speech::Output::Lines(
-            (1..=26).map(|i| format!("Ligne {i}")).collect(),
-        ))).unwrap();
+        runtime.update(|app, _| app.audio.lyrics.simulate_legacy_lyrics(
+            (1..=26).map(|i| format!("Ligne {i}")).collect()));
         runtime.frame(0.5);
         readable(&runtime, "Ligne 1");
         runtime.state.audio.lyrics.simulate_translation(vec!["Translation".into()]);
@@ -1463,6 +1521,17 @@ mod tests {
         assert!(contrast(fill("lyrics-translation-options"), fill("preview-lyrics-panel")) >= 3.);
         assert!(fill("lyrics-translation-options").luminance() > 0.75);
         assert!(contrast(ink("Traduire").unwrap(), fill("lyrics-translation-options")) >= 4.5);
+        click(&mut runtime, "lyrics-edit");
+        click(&mut runtime, "lyrics-editor");
+        runtime.paste("correction");
+        runtime.frame(0.3);
+        click(&mut runtime, "preview-lyrics-close");
+        click(&mut runtime, "preview-lyrics");
+        assert!(runtime.find("lyrics-editor").is_some());
+        click(&mut runtime, "lyrics-save");
+        assert!(runtime.find("lyrics-edit").is_some());
+        assert!(runtime.elements().iter().any(|e| e.text.as_deref().is_some_and(|s| s.contains("correction"))));
+        assert!(!runtime.elements().iter().any(|e| e.text.as_deref() == Some("Translation")));
         runtime.update(|_, tx| tx.scroll_to_bottom_instant("preview-lyrics-scroll"));
         runtime.frame(0.5);
         readable(&runtime, "Ligne 26");

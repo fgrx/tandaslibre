@@ -1518,6 +1518,7 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
         .center_y()
         .gap(if compact { 6.0 } else { 8.0 })
         .child(music_ui::rating_summary(app, kit, entry.rating))
+        .children(crate::karaoke::broadcast_control(app, entry, current, kit))
         .child(music_ui::track_details_button(
             app, kit, format!("broadcast-track-details-{id}"), entry.track,
         ))

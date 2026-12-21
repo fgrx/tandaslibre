@@ -42,13 +42,25 @@ Dans **Diffusion**, cliquer ou faire glisser le curseur du lecteur pour changer 
 
 ## Paroles et traduction locales
 
-Dans l’onglet **Paroles** de la fiche du morceau ou dans **Paramètres → Modèles locaux**, activez **Utiliser l’IA locale**, puis téléchargez les modèles souhaités. **Whisper small** transcrit le chant en espagnol. **Marian ES → FR** et **Marian ES → EN** traduisent la transcription en français et en anglais respectivement. Chaque modèle peut être supprimé séparément dans les paramètres. Le moteur commun reste installé pour les autres modèles.
+Dans l’onglet **Paroles et karaoké** de la fiche du morceau ou dans **Paramètres → Modèles locaux**, activez **Utiliser l’IA locale**, puis téléchargez les modèles souhaités. **Whisper small** transcrit le chant en espagnol. **Marian ES → FR** et **Marian ES → EN** traduisent la transcription en français et en anglais respectivement. Chaque modèle peut être supprimé séparément dans les paramètres. Le moteur commun reste installé pour les autres modèles.
 
-En préécoute, cliquez sur **Paroles** pour ouvrir le panneau en bas à droite. Si les paroles manquent, la transcription démarre dès que l’IA locale est activée et Whisper installé. Vous pouvez télécharger les modèles depuis le panneau. Le changement de morceau referme le panneau. Une transcription déjà lancée se termine en arrière-plan.
+En préécoute, cliquez sur **Paroles** pour ouvrir le panneau en bas à droite. Le panneau et l’onglet **Paroles et karaoké** affichent les phrases du karaoké sans les repères temporels. Si les paroles manquent et que l’IA locale et ses modèles sont prêts, la séparation de la voix et la transcription démarrent automatiquement. Les phrases minutées sont conservées pour le karaoké. Seul **Créer le karaoké** enregistre l’accompagnement dans la bibliothèque.
 
-Les paroles originales sont conservées sur cet appareil, séparément du catalogue. Vous pouvez aussi les consulter, les transcrire ou les effacer dans l’onglet **Paroles** de la fiche du morceau. La traduction se lance à la demande. Après téléchargement des modèles, le traitement fonctionne hors connexion. La reconnaissance peut être approximative sur des voix couvertes par l’orchestre.
+Les paroles restent sur cet appareil, séparément du catalogue. Les anciennes transcriptions restent accessibles pour les titres sans karaoké. Pour corriger les paroles d’un karaoké, ouvrez **Modifier la synchronisation** dans la fiche du morceau. Après une correction, relancez la traduction pour l’actualiser.
 
 Modèles : [Whisper small](https://huggingface.co/Systran/faster-whisper-small), [Marian français](https://huggingface.co/gaudi/opus-mt-es-fr-ctranslate2) et [Marian anglais](https://huggingface.co/gaudi/opus-mt-es-en-ctranslate2).
+
+## Karaoké collectif
+
+Cliquez sur **Créer le karaoké** dans **Réglages de la piste → Paroles et karaoké** ou dans le panneau **Paroles** de la préécoute. Pour préparer plusieurs titres, sélectionnez-les dans la bibliothèque et choisissez **Créer les versions karaoké** dans les actions groupées.
+
+La création nécessite `ffmpeg`. Tandas Libre propose d’installer les modèles manquants : HTDemucs sépare la voix et Whisper small transcrit le chant espagnol. Les morceaux sont traités localement, un par un. Le microphone de la barre supérieure permet de suivre le traitement et de reprendre la file après un redémarrage.
+
+Le traitement utilise la version restaurée si elle est disponible. L’accompagnement est enregistré à côté de l’original sous le nom `Titre - karaoke version.flac`. Vérifiez le résultat au casque, surtout sur les enregistrements anciens. Dans **Modifier la synchronisation**, cliquez ou faites glisser le curseur sur la forme d’onde pour choisir un passage. Le compteur affiche la position et la durée totale. Les champs de début et de fin sont exprimés en secondes. Les boutons de décalage déplacent toutes les phrases de 0,1 seconde.
+
+**Écouter le karaoké** lance la préécoute au casque. **Essayer le karaoké** affiche aussi le décompte et les paroles synchronisées sur l’écran secondaire. Pendant une diffusion, l’essai reste possible si cet écran est fermé : le bouton l’ouvre pour l’essai. L’orchestre et le titre restent en haut de l’écran. Chaque phrase remonte au centre au moment de la chanter.
+
+Dans **Diffusion**, activez l’interrupteur **Karaoké** avant le départ du morceau. Le choix s’applique uniquement à ce passage. Ouvrez l’écran secondaire pour afficher le décompte et les phrases à chanter. L’affichage habituel revient au morceau suivant.
 
 ## Amélioration du son
 

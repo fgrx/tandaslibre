@@ -13,6 +13,13 @@ struct Weights {
     bytes: u64,
 }
 
+const DEMUCS: Weights = Weights {
+    name: "HTDemucs",
+    file: "955717e8-8726e21a.th",
+    url: "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/955717e8-8726e21a.th",
+    sha256: "8726e21a993978c7ba086d3872e7608d7d5bfca646ca4aca459ffda844faa8b4",
+    bytes: 84_141_911,
+};
 const BEATS: Weights = Weights {
     name: "BEATs",
     file: "beats.pt",
@@ -37,6 +44,7 @@ const BEAT_THIS: Weights = Weights {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Model {
+    Demucs,
     Beats,
     BeatThis,
     Squim,
@@ -44,7 +52,8 @@ pub(crate) enum Model {
 }
 
 impl Model {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Demucs,
         Self::Beats,
         Self::BeatThis,
         Self::Squim,
@@ -56,6 +65,7 @@ impl Model {
     fn weights(self) -> &'static Weights {
         match self {
             Self::Beats => &BEATS,
+            Self::Demucs => &DEMUCS,
             Self::BeatThis => &BEAT_THIS,
             Self::Squim => &SQUIM,
             Self::Speech(_) => unreachable!("Speech models have multiple files"),
@@ -89,6 +99,7 @@ impl Model {
             return model.ready();
         }
         self.installed_bytes() == Some(self.download_bytes())
+            && (self != Self::Demucs || demucs_python().is_ok_and(|p| p.is_file()))
     }
 
     pub(crate) fn remove(self) -> Result<()> {
@@ -103,6 +114,101 @@ impl Model {
             result => Ok(result?),
         }
     }
+}
+
+fn demucs_python() -> Result<PathBuf> {
+    let local =
+        runtime::interpreter(&runtime::model_directory("tandas-libre-demucs-v1")?.join("venv"));
+    let shared = runtime::interpreter(&runtime::model_directory("demucs-v1")?.join("venv"));
+    Ok(if !local.is_file() && shared.is_file() {
+        shared
+    } else {
+        local
+    })
+}
+
+pub(crate) fn install_demucs(progress: impl Fn(Stage)) -> Result<()> {
+    let _lock = OPERATIONS
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Models unavailable"))?;
+    let dest = runtime::model_directory("tandas-libre-demucs-v1")?;
+    let parent = dest.parent().unwrap();
+    fs::create_dir_all(parent)?;
+    let check = |python: &std::path::Path| {
+        runtime::run(Command::new(python).args(["-IBc","from demucs.apply import apply_model; import torch, demucs; assert demucs.__version__=='4.0.1'"]),"Demucs check")
+    };
+    if check(&demucs_python()?).is_err() {
+        let base = runtime::standalone(parent, &progress)?;
+        progress(Stage::Components);
+        let tmp = tempfile::tempdir_in(parent)?;
+        let venv = tmp.path().join("venv");
+        runtime::run(
+            Command::new(base).args(["-I", "-m", "venv"]).arg(&venv),
+            "Demucs environment",
+        )?;
+        let python = runtime::interpreter(&venv);
+        let mut pip = Command::new(&python);
+        pip.args([
+            "-Im",
+            "pip",
+            "--isolated",
+            "install",
+            "--no-input",
+            "--index-url",
+            "https://pypi.org/simple",
+        ]);
+        if !cfg!(target_os = "macos") {
+            pip.args([
+                "--extra-index-url",
+                "https://download.pytorch.org/whl/cpu",
+                "torch==2.8.0+cpu",
+                "torchaudio==2.8.0+cpu",
+            ]);
+        } else {
+            pip.args(["torch==2.8.0", "torchaudio==2.8.0"]);
+        }
+        runtime::run(pip.arg("demucs==4.0.1"), "Demucs dependencies")?;
+        check(&python)?;
+        runtime::replace(tmp.path(), &dest)?;
+    }
+    let dir = directory()?;
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(DEMUCS.file);
+    let cached = runtime::model_directory("demucs-v1")?.join(DEMUCS.file);
+    if !path.exists() && cached.is_file() && download::verified(&cached, DEMUCS.sha256)? {
+        fs::copy(cached, &path)?;
+    }
+    download::fetch(DEMUCS.url, &path, DEMUCS.bytes, DEMUCS.sha256, |p| {
+        progress(Stage::Model(DEMUCS.name, p))
+    })?;
+    progress(Stage::Ready);
+    Ok(())
+}
+
+pub(crate) fn separate(
+    source: &std::path::Path,
+    backing: &std::path::Path,
+    voice: &std::path::Path,
+) -> Result<()> {
+    let _lock = OPERATIONS
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Models unavailable"))?;
+    let weights = directory()?.join(DEMUCS.file);
+    ensure!(
+        download::verified(&weights, DEMUCS.sha256)?,
+        "Invalid HTDemucs model"
+    );
+    runtime::run(
+        Command::new(demucs_python()?)
+            .args(["-IBc", include_str!("karaoke.py")])
+            .arg(weights)
+            .arg(source)
+            .arg(backing)
+            .arg(voice)
+            .arg(media::ffmpeg()?.get_program()),
+        "HTDemucs",
+    )?;
+    Ok(())
 }
 
 fn directory() -> Result<PathBuf> {

@@ -92,6 +92,8 @@ struct PreviewTrackDraft {
 #[derive(Default)]
 pub struct AudioUi {
     pub(crate) lyrics: crate::track_edit::lyrics::Session,
+    karaoke_end: Option<Duration>,
+    pub(crate) karaoke_trial: bool,
     pub(crate) waker: Option<Waker>,
     pub(crate) operation_notices: crate::ui::OperationNotices,
     dialog: Option<AudioDialog>,
@@ -429,6 +431,14 @@ impl AudioUi {
     }
 
     pub fn poll(&mut self, catalog: &Catalog, settings: &Settings, tx: &mut Tx) -> bool {
+        if let Some(end) = self.karaoke_end {
+            if self.preview.playing.as_ref().is_some_and(|p|p.position()>=end) {
+                self.preview.set_paused(true);
+                self.karaoke_end=None;
+            } else if !self.preview.is_paused() {
+                tx.wake_after(Duration::from_millis(40));
+            }
+        }
         let durations_changed = self.durations.poll(tx, self.waker.as_ref());
         if durations_changed {
             self.durations_revision += 1;
@@ -1018,6 +1028,8 @@ impl AudioUi {
         path: PathBuf,
         settings: &Settings,
     ) -> bool {
+        self.karaoke_end=None;
+        self.karaoke_trial = false;
         let lang = settings.language();
         // A queued path can outlive a preference change (or a missing restoration).
         // Resolve its owner, including a local file chosen for a discovery recording.
@@ -1969,6 +1981,46 @@ impl AudioUi {
         Some(body.key("player-0"))
     }
 
+    pub(crate) fn trial_player(&self) -> Option<(i64, &audio::Playing)> {
+        if !self.karaoke_trial {
+            return None;
+        }
+        let player = self.preview.playing.as_ref()?;
+        (crate::karaoke::is_backing(&player.path) && !player.player.empty())
+            .then_some((self.preview_track?.id, player))
+    }
+
+    pub(crate) fn karaoke_position(&self,id:i64)->Option<Duration>{
+        let p=self.preview.playing.as_ref()?;
+        (self.preview_track?.id==id && !p.player.empty()).then(||p.position())
+    }
+
+    pub(crate) fn karaoke_seek(&mut self,id:i64,path:PathBuf,s:&Settings,target:Duration){
+        if self.karaoke_position(id).is_none() {
+            self.karaoke_preview(id,path,s,None);
+        }
+        if self.karaoke_position(id).is_some(){
+            self.karaoke_end=None;
+            self.seek_preview(target,s.language());
+            self.preview.set_paused(false);
+        }
+    }
+
+    pub(crate) fn karaoke_preview(&mut self, id:i64, path:PathBuf, settings:&Settings, range:Option<(f64,f64)>) -> bool {
+        let track=PreviewTrack{id,playlist_entry:None,as_cortina:false};
+        let title=path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        self.preview_sequence=None;
+        if self.start_preview(track,PreviewSource::Track(track),title,path,settings) {
+            if let Some((start,end))=range {
+                self.seek_preview(Duration::from_secs_f64(start), settings.language());
+                self.karaoke_end=Some(Duration::from_secs_f64(end));
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     fn seek_preview(&mut self, target: Duration, lang: Language) {
         self.scrub_position = None;
         if let Err(error) = self.preview.seek(target) {
@@ -2268,6 +2320,7 @@ impl AudioUi {
     }
 
     fn clear_preview_playback(&mut self) {
+        self.karaoke_end=None;
         self.lyrics.close();
         self.preview = Playback::default();
         self.preview_waveform = None;
