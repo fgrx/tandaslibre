@@ -46,7 +46,7 @@ Dans l’onglet **Paroles** de la fiche du morceau ou dans **Paramètres → Mod
 
 En préécoute, cliquez sur **Paroles** pour ouvrir le panneau en bas à droite. Si les paroles manquent, la transcription démarre dès que l’IA locale est activée et Whisper installé. Vous pouvez télécharger les modèles depuis le panneau. Le changement de morceau referme le panneau. Une transcription déjà lancée se termine en arrière-plan.
 
-Les paroles originales sont conservées sur cet appareil, séparément du catalogue. Vous pouvez aussi les consulter, les transcrire ou les effacer dans l’onglet **Paroles** de la fiche du morceau. Les traductions sont facultatives, lancées à la demande et temporaires. Après téléchargement des modèles, le traitement fonctionne hors connexion. La reconnaissance peut être approximative sur des voix couvertes par l’orchestre.
+Les paroles originales sont conservées sur cet appareil, séparément du catalogue. Vous pouvez aussi les consulter, les transcrire ou les effacer dans l’onglet **Paroles** de la fiche du morceau. La traduction se lance à la demande. Après téléchargement des modèles, le traitement fonctionne hors connexion. La reconnaissance peut être approximative sur des voix couvertes par l’orchestre.
 
 Modèles : [Whisper small](https://huggingface.co/Systran/faster-whisper-small), [Marian français](https://huggingface.co/gaudi/opus-mt-es-fr-ctranslate2) et [Marian anglais](https://huggingface.co/gaudi/opus-mt-es-en-ctranslate2).
 

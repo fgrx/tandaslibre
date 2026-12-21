@@ -485,27 +485,23 @@ pub(crate) fn speech_controls(app: &App, kit: &Kit, processing: bool, scope: Spe
                         .grow(1.0),
                 )
                 .child(
-                    ui::action(&action)
-                        .disabled(!enabled || busy || processing)
-                        .on_press(move |app| install(app, Selection::Speech(model)))
-                        .build(kit)
-                        .key(key),
+                    crate::track_edit::lyrics::action_button(
+                        ui::action(&action)
+                            .disabled(!enabled || busy || processing)
+                            .on_press(move |app| install(app, Selection::Speech(model))),
+                        kit,
+                    )
+                    .key(key),
                 ),
         );
     }
     if missing && scope == SpeechControls::Transcription {
         body = body.child(ui::copy(lang.tr(
-            "After installation, transcription starts on this device. Lyrics are saved locally.",
-            "Après l’installation, la transcription démarre sur cet appareil. Les paroles sont enregistrées localement.",
-            "Tras la instalación, la transcripción comienza en este dispositivo. La letra se guarda localmente.",
+            "After installation, transcription starts on this device.",
+            "Après l’installation, la transcription démarre sur cet appareil.",
+            "Tras la instalación, la transcripción comienza en este dispositivo.",
         ),kit));
-    } else if missing && scope == SpeechControls::Translation {
-        body = body.child(ui::copy(lang.tr(
-            "Translations are temporary.",
-            "Les traductions sont temporaires.",
-            "Las traducciones son temporales.",
-        ),kit));
-    } else if missing {
+    } else if missing && scope == SpeechControls::All {
         body = body.child(ui::copy(lang.tr(
             "Whisper transcribes vocals. Marian translations are optional. The first download also installs the local engine.",
             "Whisper transcrit le chant. Les traductions avec Marian sont facultatives. Le premier téléchargement installe aussi le moteur local.",

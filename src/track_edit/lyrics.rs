@@ -554,6 +554,19 @@ pub(crate) fn panel(app: &App, size: Option<[f32; 2]>, bottom: f32) -> Option<El
     Some(kit.elevate(panel, &kit.elevation.md))
 }
 
+pub(crate) fn action_button(button: Button, kit: &Kit) -> El {
+    let mut button_kit = kit.clone();
+    let fill = rune::color::hex("#E9E7F5").unwrap();
+    button_kit.c.bg_button_neutral = fill;
+    button_kit.c.text_base = rune::color::hex("#30285C").unwrap();
+    let el = button.control_size(ControlSize::Large).build(&button_kit);
+    if contrast(fill, kit.c.layer_01) < 3. {
+        el.border(1., rune::color::hex("#827D9C").unwrap())
+    } else {
+        el
+    }
+}
+
 pub(super) fn fields(app: &App, form: &TrackForm) -> El {
     content(app, &form.lyrics, false, &app.dialog_kit())
 }
@@ -573,16 +586,6 @@ fn content(app: &App, state: &State, preview: bool, kit: &Kit) -> El {
         .as_ref()
         .is_some_and(|(r, _)| Some(r) == state.recording.as_ref());
     let mut panel = col().w_full().padding(FIELDS_PADDING).gap(12.);
-    if !preview {
-        panel = panel.child(ui::copy(
-            lang.tr(
-                "Lyrics are saved only on this device. Translations are temporary.",
-                "Les paroles restent sur cet appareil. Les traductions sont temporaires.",
-                "La letra se guarda solo en este dispositivo. Las traducciones son temporales.",
-            ),
-            kit,
-        ));
-    }
     if let Some(message) = state.message {
         panel = panel.child(ui::copy(message, kit));
     }
@@ -675,18 +678,7 @@ fn content(app: &App, state: &State, preview: bool, kit: &Kit) -> El {
         );
     } else {
         let mut actions = row().gap(8.).flex_wrap();
-        let mut translation_kit = kit.clone();
-        let fill = rune::color::hex("#E9E7F5").unwrap();
-        translation_kit.c.bg_button_neutral = fill;
-        translation_kit.c.text_base = rune::color::hex("#30285C").unwrap();
-        let translation_button = |button: Button| {
-            let el = button.control_size(ControlSize::Large).build(&translation_kit);
-            if contrast(fill, kit.c.layer_01) < 3. {
-                el.border(1., rune::color::hex("#827D9C").unwrap())
-            } else {
-                el
-            }
-        };
+        let translation_button = |button| action_button(button, kit);
         for (model, label, key) in [
             (
                 Speech::French,
