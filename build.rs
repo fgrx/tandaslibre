@@ -38,5 +38,19 @@ fn main() -> io::Result<()> {
     }
 
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    println!("cargo:rerun-if-changed=releases");
+    let mut notes = Vec::new();
+    for entry in fs::read_dir("releases")? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            let version = path.file_stem().unwrap().to_string_lossy();
+            notes.push(format!("({version:?}, {:?})", fs::read_to_string(&path)?));
+        }
+    }
+    notes.sort();
+    fs::write(
+        output.join("release-notes.rs"),
+        format!("&[{}]", notes.join(",\n")),
+    )?;
     fs::write(output.join("recordings-to-review.tsv"), pending)
 }

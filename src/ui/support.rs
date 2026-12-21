@@ -20,7 +20,7 @@ pub(super) struct State {
 impl App {
     pub(crate) fn with_support_reminder(mut self) -> Self {
         if let Ok((_, settings)) = &self.catalog {
-            match State::start(settings) {
+            match State::start(settings, self.release_notes.is_none()) {
                 Ok(state) => self.support = state,
                 Err(error) => diagnostics::failure("support", "Could not load reminder settings", &error),
             }
@@ -30,7 +30,7 @@ impl App {
 }
 
 impl State {
-    fn start(settings: &Settings) -> rusqlite::Result<Self> {
+    fn start(settings: &Settings, allow_reminder: bool) -> rusqlite::Result<Self> {
         let db = &settings.db;
         let next: Option<String> = db
             .query_row(
@@ -43,7 +43,7 @@ impl State {
         // Only the next calendar month suppresses this month's dialog.
         // Older versions saved a date up to six months in the future.
         let next_month = next_month(settings)?;
-        let open = !disabled && next.as_ref() != Some(&next_month);
+        let open = allow_reminder && !disabled && next.as_ref() != Some(&next_month);
         if open {
             settings.write("support_next", &next_month)?;
         }

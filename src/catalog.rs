@@ -335,6 +335,7 @@ pub(crate) fn parse_custom_listening_url(value: &str) -> Option<url::Url> {
 }
 
 pub struct Settings {
+    pub(crate) upgraded: bool,
     pub(crate) secondary_display: crate::secondary_display::Preferences,
     pub(crate) history: std::cell::RefCell<crate::history::History>,
     pub(crate) db: Connection,
@@ -943,14 +944,44 @@ pub fn load(path: Option<PathBuf>) -> Result<(Catalog, Settings), Box<dyn Error>
         distribution::apply_pending(&mut result);
     }
     if record_version {
-        result.1.write("last_app_version", env!("CARGO_PKG_VERSION"))?;
-        result.1.write("library_format", &LIBRARY_FORMAT.to_string())?;
+        record_app_version(&mut result.1, created)?;
     }
     Ok(result)
 }
 
 // Increment before shipping a migration incompatible with previous clients.
 const LIBRARY_FORMAT: u32 = 1;
+
+fn record_app_version(settings: &mut Settings, created: bool) -> rusqlite::Result<()> {
+    let current = env!("CARGO_PKG_VERSION");
+    let previous: Option<String> = settings.db.query_row(
+        "SELECT value FROM settings WHERE key='last_app_version'", [], |row| row.get(0),
+    ).optional()?;
+    settings.upgraded = !created && previous
+        .and_then(|value| semver::Version::parse(&value).ok())
+        .is_some_and(|version| version < semver::Version::parse(current).unwrap());
+    settings.write("library_format", &LIBRARY_FORMAT.to_string())?;
+    settings.write("last_app_version", current)
+}
+
+#[test]
+fn release_notes_only_on_first_launch_after_upgrade() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("library.sqlite");
+    fs::write(&path, SHIPPED_DATABASE).unwrap();
+    let (_, mut settings) = open(&path).unwrap();
+    record_app_version(&mut settings, true).unwrap();
+    assert!(!settings.upgraded);
+    settings.write("last_app_version", "0.1.0").unwrap();
+    assert!(protect_migration(&path).unwrap());
+    record_app_version(&mut settings, false).unwrap();
+    assert!(settings.upgraded);
+    assert!(!protect_migration(&path).unwrap());
+    assert!(!open(&path).unwrap().1.upgraded);
+    settings.write("last_app_version", "999.0.0").unwrap();
+    record_app_version(&mut settings, false).unwrap();
+    assert!(!settings.upgraded);
+}
 
 fn protect_migration(path: &Path) -> Result<bool, Box<dyn Error>> {
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -1123,6 +1154,7 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
     Ok((
         catalog,
         Settings {
+            upgraded: false,
             secondary_display: read_setting("secondary_display")?
                 .and_then(|value| serde_json::from_str(&value).ok())
                 .unwrap_or_default(),

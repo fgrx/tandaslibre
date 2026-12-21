@@ -9,6 +9,7 @@ pub(super) fn title(lang: Language) -> &'static str {
 }
 
 pub(super) fn open(app: &mut App) {
+    app.release_notes = None;
     app.about_open = true;
 }
 
@@ -16,7 +17,17 @@ pub(super) fn open(app: &mut App) {
 impl App {
     pub(crate) fn install_app_menu(&mut self, runtime: rune::App<App>) -> rune::App<App> {
         self.menu_handle = Some(runtime.handle());
-        runtime.menu_item(self.about_item())
+        runtime
+            .menu_item(self.about_item())
+            .menu_item(self.notes_item())
+    }
+
+    fn notes_item(&self) -> rune::MenuItem<App> {
+        rune::MenuItem::new(release_notes::title(self.language()), |app, _| {
+            release_notes::open(app)
+        })
+        .id("release-notes")
+        .after("about")
     }
 
     fn about_item(&self) -> rune::MenuItem<App> {
@@ -27,8 +38,8 @@ impl App {
         let Some(handle) = &self.menu_handle else {
             return;
         };
-        if let Err(error) = handle.set_menu([self.about_item()]) {
-            crate::diagnostics::failure("menu", "Could not install About menu", &error);
+        if let Err(error) = handle.set_menu([self.about_item(), self.notes_item()]) {
+            crate::diagnostics::failure("menu", "Could not install application menu", &error);
         }
     }
 }
@@ -94,6 +105,13 @@ pub(super) fn dialog(app: &App, layers: &mut Vec<El>) {
                                 .color(kit.c.text_base),
                         ),
                 ),
+        )
+        .child(
+            Button::new(release_notes::title(lang))
+                .variant(ButtonVariant::Outline)
+                .on_press(release_notes::open)
+                .build(kit)
+                .key("about-release-notes"),
         )
         .child(
             link(

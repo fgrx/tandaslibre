@@ -29,6 +29,7 @@ use std::{
 
 mod about;
 mod likes;
+mod release_notes;
 mod review;
 mod search_select;
 mod support;
@@ -359,6 +360,7 @@ pub struct App {
     credits: Option<Credits>,
     support: support::State,
     about_open: bool,
+    release_notes: Option<release_notes::Page>,
     #[cfg(target_os = "macos")]
     menu_handle: Option<rune::AppHandle<App>>,
     pub(crate) error: Option<(&'static str, String)>,
@@ -661,6 +663,9 @@ impl App {
             audio.broadcast.load(settings);
         }
         let mut app = Self {
+            release_notes: catalog.as_ref().ok()
+                .filter(|(_, settings)| settings.upgraded && release_notes::has_current())
+                .map(|_| release_notes::Page::Current),
             karaoke: catalog.as_ref().map(|(_,s)|crate::karaoke::Session::load(s)).unwrap_or_default(),
             catalog: catalog.map_err(|e| e.to_string()),
             audio,
@@ -1737,6 +1742,9 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
     };
     if app.about_open {
         about::dialog(app, &mut layers);
+    }
+    if let Some(page) = app.release_notes {
+        release_notes::dialog(app, page, &mut layers);
     }
     if let Some((heading, message)) = &app.error {
         Dialog::new("app-error", *heading)
