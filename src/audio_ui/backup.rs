@@ -479,6 +479,7 @@ fn create_archive(
     let db_path = database.canonicalize()?;
     let mut excluded = [database, db_path.as_path()]
         .into_iter()
+        .flat_map(|path| [path.to_owned(), crate::track_edit::lyrics::database_path(path)])
         .flat_map(|path| {
             ["", "-journal", "-wal", "-shm"].map(|suffix| {
                 let mut file = OsString::from(path.as_os_str());
@@ -791,6 +792,8 @@ mod tests {
         fs::create_dir_all(library.join("Albums/Empty")).unwrap();
         fs::write(library.join("Albums/01 – Tango.flac"), b"audio").unwrap();
         fs::write(library.join(".notes"), b"notes").unwrap();
+        fs::write(library.join("live.lyrics.sqlite"), b"private").unwrap();
+        fs::write(library.join("live.lyrics.sqlite-wal"), b"private").unwrap();
         let destination = library.join("backup.zip");
         fs::write(&destination, b"previous backup").unwrap();
 
@@ -807,6 +810,8 @@ mod tests {
 
         let mut archive = ZipArchive::new(File::open(destination).unwrap()).unwrap();
         assert_eq!(archive.len(), 6);
+        assert!(archive.by_name("library/live.lyrics.sqlite").is_err());
+        assert!(archive.by_name("library/live.lyrics.sqlite-wal").is_err());
         assert!(archive.by_name("tandas-libre.sqlite").is_ok());
         assert!(archive.by_name("library/Albums/Empty/").unwrap().is_dir());
         assert!(archive.by_name("library/.notes").is_ok());

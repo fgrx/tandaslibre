@@ -1393,6 +1393,87 @@ mod tests {
     }
 
     #[test]
+    fn preview_lyrics_panel_stays_above_player_and_closes_on_track_change() {
+        use crate::{appearance::{contrast, Palette}, audio_ui::PreviewTrack, library, ui};
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("preview.sqlite");
+        catalog::seed_user_tracks(&db, &[]).unwrap();
+        let path = directory.path().join("preview.wav");
+        library::tests::write_click_track(File::create(&path).unwrap());
+        let (catalog, mut settings) = catalog::open(&db).unwrap();
+        settings.set_palette(Palette::read("tabs=#ededf7,surface=#2e2463,text=#2e2463")).unwrap();
+        settings.set_language(Language::French).unwrap();
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || ui::App::new(Ok((catalog, settings))))
+            .headless_runtime((640., 480.), rune::Env::default());
+        let play = |app: &mut ui::App, id| {
+            let (player, source) = Player::new();
+            player.append(rodio::source::SineWave::new(440.));
+            player.pause();
+            app.audio.set_preview_for_test(
+                PreviewTrack { id, playlist_entry: None, as_cortina: false },
+                Playing {
+                    title: "Test".into(), path: path.clone(), player,
+                    duration: Some(Duration::from_secs(1)), speed: NORMAL_SPEED,
+                    initial_position: Duration::ZERO, start: Duration::ZERO, range: None,
+                },
+            );
+            source
+        };
+        let _first = play(&mut runtime.state, -2005925);
+        runtime.frame(0.);
+        runtime.frame(0.5);
+        let click = |rt: &mut rune::Runtime<ui::App>, key| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.5);
+        };
+        click(&mut runtime, "preview-lyrics");
+        let ([x, y, w, h], _) = runtime.presented("preview-lyrics-panel").unwrap();
+        let ([_, top, _, _], _) = runtime.presented("preview-player").unwrap();
+        assert!(x > 0. && y >= 0. && (x + w - 640.).abs() < 1. && (y + h - top).abs() < 1.);
+        let ([mic, _, width, _], _) = runtime.presented("preview-lyrics").unwrap();
+        let ([broadcast, _, _, _], _) = runtime.presented("preview-add-to-broadcast").unwrap();
+        assert!((broadcast - mic - width - 8.).abs() < 1.);
+        assert!(runtime.find("lyrics-enable-ai").is_some());
+        let readable = |rt: &rune::Runtime<ui::App>, label: &str| {
+            let elements = rt.elements();
+            let panel = elements.iter().find(|e| e.key.as_deref() == Some("preview-lyrics-panel")).unwrap();
+            let line = elements.iter().find(|e| e.text.as_deref() == Some(label)).unwrap();
+            assert!(line.visible[3] > 0. && !line.text_cut, "{label}");
+            assert!(contrast(line.text_color.unwrap(), panel.fill) >= 4.5, "{label}");
+        };
+        let tx = runtime.state.audio.lyrics.simulate_transcription();
+        runtime.update(|_, _| {});
+        runtime.frame(0.5);
+        readable(&runtime, "Transcription avec Whisper");
+        tx.send(Some((1..=26).map(|i| format!("Ligne {i}")).collect())).unwrap();
+        runtime.frame(0.5);
+        readable(&runtime, "Ligne 1");
+        runtime.state.audio.lyrics.simulate_translation(vec!["Translation".into()]);
+        runtime.frame(0.5);
+        readable(&runtime, "Translation");
+        let elements = runtime.elements();
+        let ink = |label| elements.iter().find(|e| e.text.as_deref() == Some(label)).unwrap().text_color;
+        assert_ne!(ink("Ligne 1"), ink("Translation"));
+        let fill = |key| elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().fill;
+        assert!(contrast(fill("lyrics-translation-options"), fill("preview-lyrics-panel")) >= 3.);
+        assert!(fill("lyrics-translation-options").luminance() > 0.75);
+        assert!(contrast(ink("Traduire").unwrap(), fill("lyrics-translation-options")) >= 4.5);
+        runtime.update(|_, tx| tx.scroll_to_bottom_instant("preview-lyrics-scroll"));
+        runtime.frame(0.5);
+        readable(&runtime, "Ligne 26");
+        click(&mut runtime, "preview-lyrics-close");
+        assert!(runtime.find("preview-lyrics-panel").is_none());
+        click(&mut runtime, "preview-lyrics");
+        assert!(runtime.find("preview-lyrics-panel").is_some());
+        let _second = play(&mut runtime.state, 4660);
+        runtime.frame(0.5);
+        assert!(runtime.find("preview-lyrics-panel").is_none());
+    }
+
+    #[test]
     fn preview_loads_a_compact_waveform_beside_the_artwork_even_while_paused() {
         use crate::{audio_ui::PreviewTrack, library, ui};
         use rune::Env;

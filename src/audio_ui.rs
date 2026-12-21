@@ -91,6 +91,7 @@ struct PreviewTrackDraft {
 
 #[derive(Default)]
 pub struct AudioUi {
+    pub(crate) lyrics: crate::track_edit::lyrics::Session,
     pub(crate) waker: Option<Waker>,
     pub(crate) operation_notices: crate::ui::OperationNotices,
     dialog: Option<AudioDialog>,
@@ -1078,6 +1079,9 @@ impl AudioUi {
             );
             false
         } else {
+            if self.preview_track != Some(track) {
+                self.lyrics.close();
+            }
             self.preview_track = Some(track);
             self.preview_source = Some(source);
             self.scrub_position = None;
@@ -1877,6 +1881,7 @@ impl AudioUi {
                 }))
                 .children(self.preview_transport(app, ControlSize::Large))
                 .child(music_ui::preview_actions(app, kit))
+                .children(crate::track_edit::lyrics::button(app, kit))
                 .child(
                     IconButton::new(&BROADCAST_TAB_ICON)
                         .control_size(ControlSize::Large)
@@ -2250,6 +2255,7 @@ impl AudioUi {
     }
 
     fn clear_preview_playback(&mut self) {
+        self.lyrics.close();
         self.preview = Playback::default();
         self.preview_waveform = None;
         self.preview_track = None;

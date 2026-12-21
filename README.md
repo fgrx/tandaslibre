@@ -44,7 +44,9 @@ Dans **Diffusion**, cliquer ou faire glisser le curseur du lecteur pour changer 
 
 Dans l’onglet **Paroles** de la fiche du morceau ou dans **Paramètres → Modèles locaux**, activez **Utiliser l’IA locale**, puis téléchargez les modèles souhaités. **Whisper small** transcrit le chant en espagnol. **Marian ES → FR** et **Marian ES → EN** traduisent la transcription en français et en anglais respectivement. Chaque modèle peut être supprimé séparément dans les paramètres. Le moteur commun reste installé pour les autres modèles.
 
-Dans la fiche d’un morceau chanté, ouvrez **Paroles** puis choisissez **Transcrire les paroles**. Après transcription, choisissez une des langues installées. L’audio et le texte sont traités sur l’appareil, hors connexion. Le texte reste uniquement en mémoire et disparaît en quittant l’onglet ou en cliquant sur **Effacer**. L’application supprime les anciennes tables de paroles à l’ouverture de la bibliothèque. La reconnaissance peut être approximative sur des voix couvertes par l’orchestre.
+En préécoute, cliquez sur **Paroles** pour ouvrir le panneau en bas à droite. Si les paroles manquent, la transcription démarre dès que l’IA locale est activée et Whisper installé. Vous pouvez télécharger les modèles depuis le panneau. Le changement de morceau referme le panneau. Une transcription déjà lancée se termine en arrière-plan.
+
+Les paroles originales sont conservées sur cet appareil, séparément du catalogue. Vous pouvez aussi les consulter, les transcrire ou les effacer dans l’onglet **Paroles** de la fiche du morceau. Les traductions sont facultatives, lancées à la demande et temporaires. Après téléchargement des modèles, le traitement fonctionne hors connexion. La reconnaissance peut être approximative sur des voix couvertes par l’orchestre.
 
 Modèles : [Whisper small](https://huggingface.co/Systran/faster-whisper-small), [Marian français](https://huggingface.co/gaudi/opus-mt-es-fr-ctranslate2) et [Marian anglais](https://huggingface.co/gaudi/opus-mt-es-en-ctranslate2).
 

@@ -398,7 +398,14 @@ pub(crate) fn speech_installing(app: &App) -> bool {
     app.audio.local_models.job.is_some()
 }
 
-pub(crate) fn speech_controls(app: &App, kit: &Kit, processing: bool) -> El {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpeechControls {
+    All,
+    Transcription,
+    Translation,
+}
+
+pub(crate) fn speech_controls(app: &App, kit: &Kit, processing: bool, scope: SpeechControls) -> El {
     let panel = &app.audio.local_models;
     let lang = app.language();
     let enabled = app
@@ -454,7 +461,10 @@ pub(crate) fn speech_controls(app: &App, kit: &Kit, processing: bool) -> El {
             "lyrics-install-en",
         ),
     ] {
-        if model.ready() {
+        if (scope == SpeechControls::Translation && model == Speech::Whisper)
+            || (scope == SpeechControls::Transcription && model != Speech::Whisper)
+            || model.ready()
+        {
             continue;
         }
         missing = true;
@@ -483,7 +493,19 @@ pub(crate) fn speech_controls(app: &App, kit: &Kit, processing: bool) -> El {
                 ),
         );
     }
-    if missing {
+    if missing && scope == SpeechControls::Transcription {
+        body = body.child(ui::copy(lang.tr(
+            "After installation, transcription starts on this device. Lyrics are saved locally.",
+            "Après l’installation, la transcription démarre sur cet appareil. Les paroles sont enregistrées localement.",
+            "Tras la instalación, la transcripción comienza en este dispositivo. La letra se guarda localmente.",
+        ),kit));
+    } else if missing && scope == SpeechControls::Translation {
+        body = body.child(ui::copy(lang.tr(
+            "Translations are temporary.",
+            "Les traductions sont temporaires.",
+            "Las traducciones son temporales.",
+        ),kit));
+    } else if missing {
         body = body.child(ui::copy(lang.tr(
             "Whisper transcribes vocals. Marian translations are optional. The first download also installs the local engine.",
             "Whisper transcrit le chant. Les traductions avec Marian sont facultatives. Le premier téléchargement installe aussi le moteur local.",

@@ -1167,7 +1167,6 @@ impl App {
         let playlist_import_changed = music_ui::poll_import(self);
         let restoration_changed = crate::track_edit::restore::poll(self,tx);
         let eq_diagnostic_changed = crate::track_edit::eq_diagnostic::poll(self);
-        let lyrics_changed = crate::track_edit::lyrics::poll(self);
         let notices_changed = self.audio.operation_notices.poll(tx);
         let notices_changed = updates::poll(self, tx) || notices_changed;
         let track_details_changed = self.music.poll_track_details(now, tx);
@@ -1218,6 +1217,7 @@ impl App {
                     true
                 }
             };
+        let lyrics_changed = crate::track_edit::lyrics::poll(self);
         let files_changed = self.poll_discovery_files(tx);
         if organized == Some(true) {
             self.music.clear_selection();
@@ -1678,7 +1678,11 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 );
             if let Some(player) = app.audio.preview_player(app, cx, &mut layers) {
                 // Reserve space even on the first frame, before the player is measured.
-                toast_bottom = 16.0 + cx.layout_size("preview-player").map_or(64.0, |size| size[1]);
+                let player_height = cx.layout_size("preview-player").map_or(64.0, |size| size[1]);
+                toast_bottom = 16.0 + player_height;
+                if let Some(panel) = crate::track_edit::lyrics::panel(app, window_size, player_height) {
+                    layers.insert(0, panel);
+                }
                 page = page.child(player.key("preview-player"));
             }
             app.audio.dialog(app, settings, window_size, &mut layers);
