@@ -121,7 +121,7 @@ impl Palette {
             for role in Self::roles() {
                 self.0[role as usize].get_or_insert_with(|| {
                     let rgb: u32 = match role {
-                        Role::Primary => 0xed299d,
+                        Role::Primary => 0xd82190,
                         Role::Secondary => 0x2e2772,
                         Role::Background => 0xf69fff,
                         Role::Surface
@@ -415,6 +415,18 @@ fn feedback_ink(ink: Color, surface: Color) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_primary_buttons_keep_white_labels_readable() {
+        let (kit, _) = Palette::default().with_defaults(false).build(false);
+        let c = &kit.c;
+        assert_eq!(c.text_contrast, Color::WHITE);
+        assert!(contrast(c.text_contrast, c.bg_contrast) >= 4.5);
+        for overlay in [c.contrast_hover, c.contrast_pressed] {
+            let fill = c.bg_contrast.mix(overlay.alpha(1.0), overlay.a);
+            assert!(contrast(c.text_contrast, fill) >= 4.5);
+        }
+    }
 
     #[test]
     fn old_palette_entries_and_new_surface_overrides_round_trip() {
