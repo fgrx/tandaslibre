@@ -335,6 +335,7 @@ pub(crate) fn parse_custom_listening_url(value: &str) -> Option<url::Url> {
 }
 
 pub struct Settings {
+    pub(crate) secondary_display: crate::secondary_display::Preferences,
     pub(crate) history: std::cell::RefCell<crate::history::History>,
     pub(crate) db: Connection,
     database_path: PathBuf,
@@ -1122,6 +1123,9 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
     Ok((
         catalog,
         Settings {
+            secondary_display: read_setting("secondary_display")?
+                .and_then(|value| serde_json::from_str(&value).ok())
+                .unwrap_or_default(),
             history: Default::default(),
             db,
             database_path: path,

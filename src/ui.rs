@@ -323,6 +323,7 @@ impl TrackFilters {
 }
 
 pub struct App {
+    pub(crate) secondary_display: crate::secondary_display::Session,
     pub(crate) catalog: Result<(Catalog, Settings), String>,
     pub(crate) audio: AudioUi,
     pub(crate) open_select: Option<&'static str>,
@@ -673,6 +674,7 @@ impl App {
             music: MusicUi::default(),
             track_import: None,
             logo: None,
+            secondary_display: Default::default(),
             portraits: HashMap::new(),
             named_portraits: HashMap::new(),
             photo_credits: None,
@@ -769,6 +771,19 @@ impl App {
     }
 
     pub(crate) fn player_artwork(&self, orchestra_id: i64, cortina: bool) -> Option<El> {
+        let (fit, vertical_anchor) = if cortina {
+            (SurfaceFit::Fit, Align::Center)
+        } else {
+            (SurfaceFit::Fill, Align::Start)
+        };
+        Some(
+            el().pixels_fit(self.player_artwork_image(orchestra_id, cortina)?.pixels(), fit)
+                .surface_anchor(Align::Center, vertical_anchor)
+                .a11y_hidden(),
+        )
+    }
+
+    pub(crate) fn player_artwork_image(&self, orchestra_id: i64, cortina: bool) -> Option<&Image> {
         let image = if cortina {
             self.logo.as_ref()
         } else {
@@ -780,18 +795,8 @@ impl App {
                     .find(|orchestra| orchestra.id == orchestra_id && !orchestra.is_modern)?;
                 self.named_portraits.get(orchestra.name.as_str())
             })
-        }
-        .filter(|image| image.error().is_none())?;
-        let (fit, vertical_anchor) = if cortina {
-            (SurfaceFit::Fit, Align::Center)
-        } else {
-            (SurfaceFit::Fill, Align::Start)
         };
-        Some(
-            el().pixels_fit(image.pixels(), fit)
-                .surface_anchor(Align::Center, vertical_anchor)
-                .a11y_hidden(),
-        )
+        image.filter(|image| image.error().is_none())
     }
 
     pub(crate) fn language_changed(&mut self) {
@@ -1218,6 +1223,9 @@ impl App {
                 }
             };
         let lyrics_changed = crate::track_edit::lyrics::poll(self);
+        if self.secondary_display.is_open() || self.audio.secondary_display_settings_open() {
+            crate::secondary_display::refresh(self);
+        }
         let files_changed = self.poll_discovery_files(tx);
         if organized == Some(true) {
             self.music.clear_selection();
@@ -1300,6 +1308,7 @@ impl App {
         };
         let years = catalog.years;
         self.audio.database_restored(settings);
+        self.secondary_display.database_restored();
         self.audio.invalidate_durations();
         self.open_select = None;
         self.error = None;
@@ -1923,6 +1932,31 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
                 .build(kit)
                 .key("settings"),
         )
+        .child({
+            let active = app.secondary_display.is_open();
+            let label = if active {
+                lang.tr(
+                    "Close secondary display",
+                    "Fermer l’écran secondaire",
+                    "Cerrar pantalla secundaria",
+                )
+            } else {
+                lang.tr(
+                    "Open secondary display",
+                    "Ouvrir l’écran secondaire",
+                    "Abrir pantalla secundaria",
+                )
+            };
+            IconButton::new(&crate::secondary_display::ICON)
+                .control_size(ControlSize::Large)
+                .variant(if active { IconButtonVariant::Submit } else { IconButtonVariant::Neutral })
+                .label(label)
+                .help(label)
+                .disabled(app.catalog.is_err())
+                .on_press_tx(crate::secondary_display::toggle)
+                .build(kit)
+                .key("secondary-display-toggle")
+        })
         .child(
             IconButton::new(full_screen_icon)
                 .control_size(ControlSize::Large)

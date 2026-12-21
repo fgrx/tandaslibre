@@ -1178,6 +1178,14 @@ impl AudioUi {
                 settings_window(app, kit, references, body, None, window_size)
             }
             Some(AudioDialog::Settings { references, .. })
+                if matches!(references.section, SettingsSection::SecondaryDisplay) =>
+            {
+                let body = crate::secondary_display::settings_view(
+                    app, settings, kit, window_size.map_or(640.0, |size| size[0]),
+                );
+                settings_window(app, kit, references, body, None, window_size)
+            }
+            Some(AudioDialog::Settings { references, .. })
                 if matches!(references.section, SettingsSection::LocalModels) =>
             {
                 let body = self.local_models.view(app, settings, kit);
@@ -2241,6 +2249,11 @@ impl AudioUi {
             self.operation_notices.push_notice(title.into(), Some(detail), kind);
         }
         Some(refreshed)
+    }
+
+    pub(crate) fn secondary_display_settings_open(&self) -> bool {
+        matches!(&self.dialog, Some(AudioDialog::Settings { references, .. })
+            if matches!(references.section, SettingsSection::SecondaryDisplay))
     }
 
     pub(crate) fn clear_broadcast_preview(&mut self) {

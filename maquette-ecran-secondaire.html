@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Écran secondaire · Tandas Libre</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:#111114;color:#eee;font:15px system-ui;color-scheme:dark;accent-color:#e8bc78}
+main{min-height:100dvh;display:flex;flex-direction:column;justify-content:center;align-items:center}
+#stage{width:min(100%,177.7778dvh);container-type:inline-size}
+#stage:fullscreen{background:black;display:grid;place-items:center}
+#stage:fullscreen article{width:min(100vw,177.7778vh);container-type:inline-size}
+article{width:100%;aspect-ratio:16/9;position:relative;overflow:hidden;background:var(--bg);color:var(--ink);font-family:Georgia,serif}
+#screen{position:absolute;inset:0;display:flex;flex-direction:column;padding:2.6cqw 4cqw 2cqw;isolation:isolate}
+#portrait{position:absolute;inset:0 55% 22% 0;z-index:-1;mask-image:linear-gradient(to right,#000 40%,transparent),linear-gradient(transparent,#000 20%,#000 68%,transparent);mask-composite:intersect;overflow:hidden}
+#portrait img{width:100%;height:100%;object-fit:cover;filter:grayscale(1) sepia(var(--tone));opacity:.9}
+.zoom img{animation:zoom 32s ease-in-out infinite alternate}
+@keyframes zoom{to{transform:scale(1.095)}}
+.fade{animation:fade .65s ease-out}
+@keyframes fade{from{opacity:0}}
+header,footer,.row,nav,.brand{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header,.caps{font:600 1.15cqw system-ui;text-transform:uppercase;letter-spacing:.18em;color:var(--gold)}
+header{min-height:2cqw;font-size:1.55cqw;letter-spacing:.14em;text-shadow:0 1px 5px var(--bg);overflow-wrap:anywhere;gap:2cqw}
+#dj{text-align:right;margin-left:auto}
+#event{display:flex;align-items:center;gap:1cqw}
+#mark{max-height:3cqw;max-width:9cqw}
+#body{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:.8cqw;overflow-wrap:anywhere}
+#portrait:not([hidden])~#body{margin-left:36%}
+#orchestra{font-size:6.25cqw;line-height:1.04;letter-spacing:-.035em}
+#title{font:italic 3.8cqw/1.1 Georgia;color:var(--gold)}
+#meta{font:1.65cqw system-ui}
+#ornament{width:19cqw;color:var(--gold);margin:.55cqw 0}
+#lyrics{white-space:pre-line;font-style:italic;line-height:1.26;width:100%;text-wrap:balance}
+#lyrics span{display:block;color:color-mix(in srgb,var(--ink) 70%,var(--bg))}
+#lyrics.all{columns:2;column-gap:2cqw;text-align:left;text-wrap:wrap;width:94%;margin-inline:auto}
+.complete #body{gap:.4cqw}
+.complete #orchestra{font-size:3.6cqw}
+.complete #title{font-size:2.45cqw}
+.complete #portrait{right:69%}
+.complete #portrait:not([hidden])~#body{margin-left:25%}
+canvas{width:100%;height:4.7cqw;margin:1cqw 0 1.45cqw}
+#queue{display:flex;border-top:1px solid color-mix(in srgb,var(--gold) 45%,transparent);padding-top:1.45cqw}
+#queue div{flex:1;text-align:center;font-size:1.65cqw;padding:0 .6cqw}
+#queue div+div{border-left:1px solid color-mix(in srgb,var(--gold) 30%,transparent)}
+#queue small{display:block;font:600 .94cqw system-ui;letter-spacing:.16em;text-transform:uppercase;margin-bottom:.3cqw}
+.past{opacity:.64}
+.now{color:var(--gold)}
+footer{margin-top:1.9cqw;font:1.18cqw system-ui;position:relative;justify-content:center}
+#position{position:absolute;left:0}
+#upNext{position:absolute;right:0;text-align:right;font-size:1.32cqw}
+#upNext small{display:block;font:600 .94cqw system-ui;text-transform:uppercase;letter-spacing:.16em;color:var(--gold)}
+.brand{font-weight:600;gap:.65cqw}
+.brand img{height:2.5cqw}
+.idle #event,.idle #dj{visibility:hidden}
+.idle #mark{visibility:visible;position:absolute;top:10%;left:40%;max-width:20%;max-height:13%}
+nav{padding:16px 0;flex-wrap:wrap;justify-content:start}
+nav button[aria-pressed=true]{color:#ffe1b3;border-color:#e8bc78;background:#382c20}
+aside select{max-width:100%}
+aside h3{margin:8px 0}
+#launch{width:100%;margin:12px 0}
+button,select,input{font:inherit;cursor:pointer}
+button,select,input[type=text]{border:1px solid #47474f;background:#222227;color:#eee;padding:9px 13px;border-radius:7px;min-width:0}
+button:hover,select:hover{background:#38383f}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #ffd997}
+aside{width:min(390px,100%);background:#19191d;padding:20px;overflow:auto;height:100dvh;position:fixed;right:0;top:0}
+body:has(aside:not([hidden])) main{margin-right:min(390px,100%)}
+aside h2{margin:0;font-size:21px}
+details{padding:15px 0;border-bottom:1px solid #404047}
+summary{cursor:pointer;font-weight:600;color:#f2d3a6}
+label{display:flex;align-items:center;justify-content:space-between;margin-top:12px;gap:10px}
+input[type=checkbox]{width:19px;height:19px}
+input[type=text]{width:58%;cursor:text}
+input[type=range],input[type=file]{width:100%;margin:12px 0}
+aside p{color:#c3bfc9;font-size:14px}
+@media(max-width:850px){body:has(aside:not([hidden])) main{margin:0;min-height:0}aside{width:100%;height:auto;position:static}body:has(aside:not([hidden])) #stage{position:sticky;top:0}body:has(aside:not([hidden])) main{position:sticky;top:0;background:#111114;z-index:1}nav{gap:5px;padding:6px}nav>*{font-size:13px;padding:7px}}
+@media(prefers-reduced-motion:reduce){.zoom img,.fade{animation:none}}
+</style>
+<main>
+<div id="stage"><article>
+<div id="screen">
+  <div id="portrait"><img src="assets/34.jpg" alt="" id="photo"></div>
+  <header><div id="event"><span id="party"></span></div><span id="dj"></span></header>
+  <div id="body">
+    <div id="style" class="caps"></div>
+    <div id="orchestra"></div>
+    <div id="title"></div>
+    <div id="meta"></div>
+    <svg id="ornament" viewBox="0 0 240 14" fill="none" stroke="currentColor">
+      <path d="M0 7H101L110 3L120 12L130 3L139 7H240M70 11H100L110 6L120 1L130 6L140 11H170"/>
+    </svg>
+    <div id="lyrics"></div>
+  </div>
+  <canvas width="2400" height="120" aria-label="Progression simulée"></canvas>
+  <div id="queue"></div>
+  <footer><span id="position" class="caps"></span><div class="brand"><img src="assets/tands-libre.png" alt="">Tandas Libre</div>
+    <div id="upNext"><small>Prochaine tanda</small><span id="nextDetails"></span></div>
+  </footer>
+</div>
+</article></div>
+</main>
+<aside id="panel" hidden>
+  <h2>Réglages</h2>
+  <nav aria-label="Rubriques des réglages">
+    <button id="generalTab" aria-controls="general" aria-pressed="false">Général</button>
+    <button id="displayTab" aria-controls="display" aria-pressed="true">Écran secondaire</button>
+  </nav>
+  <section id="general" hidden>
+  <h3>Simulation de la diffusion</h3>
+  <label>Situation<select id="scene">
+    <option>Tanda en cours</option><option>Dernier morceau</option><option>Cortina</option><option>Musique arrêtée</option>
+  </select></label>
+  <label>Texte<select id="mode">
+    <option>Paroles synchronisées</option><option>Paroles intégrales</option><option>Sans paroles</option>
+  </select></label>
+  </section>
+  <section id="display">
+  <button id="launch">Ouvrir l’écran des danseurs</button>
+  <p>Double-clique sur l’affiche publique pour passer en plein écran. Les morceaux et les paroles se simulent dans Général.</p>
+  <label>Thème<select id="theme"></select></label>
+  <details open><summary>Paroles</summary>
+    <div id="words"></div>
+    <label for="size">Taille du texte <output id="percent"></output></label>
+    <input type="range" min="50" max="200" step="5" id="size">
+    <button id="reset">Taille par défaut</button>
+    <p>Le texte intégral s’ajuste à l’espace disponible.</p>
+  </details>
+  <details open><summary>Identité de la soirée</summary>
+    <label>DJ<input type="text" id="name" maxlength="32"></label>
+    <label>Milonga<input type="text" id="venue" maxlength="32"></label>
+    <label for="file">Logo de la soirée</label><input id="file" type="file" accept="image/png,image/jpeg,image/webp">
+    <button id="remove">Retirer le logo</button>
+    <div id="identity"></div>
+  </details>
+  <details open><summary>Morceau et tanda</summary><div id="content"></div></details>
+  <details><summary>Animations</summary><div id="motion"></div></details>
+  <details id="colors"><summary>Couleurs personnalisées</summary>
+    <label>Fond<input type="color" id="bg"></label>
+    <label>Texte<input type="color" id="ink"></label>
+    <label>Accent<input type="color" id="gold"></label>
+  </details>
+  </section>
+  <p id="notice" role="status"></p>
+</aside>
+<script>
+const $ = id => document.getElementById(id);
+const controller=location.hash==='#reglages';
+$('panel').hidden=!controller;
+if(controller)document.title='Réglages · Tandas Libre';
+else $('panel').inert=true;
+const channel=typeof BroadcastChannel==='function'?new BroadcastChannel('tandas-libre-demo'):null;
+const mark=new Image();
+mark.id='mark';mark.alt='';
+$('event').prepend(mark);
+const themes = {
+  'Buenos Aires':['#100f0e','#fff4df','#e7bd77',.35],
+  Milonga:['#330e18','#fff0d9','#efa57a',.45],
+  Gardel:['#101010','#ffffff','#d2d2d2',0],
+  Medianoche:['#081831','#edf6ff','#adc9ee',0],
+  Bandoneón:['#eddbb6','#331f16','#783e1a',.85],
+  Personnalisé:null
+};
+for(const name of Object.keys(themes)) $('theme').add(new Option(name));
+const groups = {
+  words:{text:'Afficher les paroles'},
+  identity:{showDJ:'Nom du DJ',showVenue:'Nom de la milonga',logo:'Logo de la soirée'},
+  content:{band:'Orchestre',track:'Titre',singer:'Chanteur',year:'Année',image:'Portrait',genre:'Style musical',place:'Position dans la tanda',history:'Historique',next:'Morceau suivant',upcoming:'Prochaine tanda',interlude:'Titre et artiste de la cortina'},
+  motion:{wave:'Onde musicale',zoom:'Zoom lent',fade:'Fondus'}
+};
+const prefs={theme:'Buenos Aires',name:'DJ Fabien',venue:'Milonga La Bruja',size:100,bg:'#100f0e',ink:'#fff4df',gold:'#e7bd77'};
+const storageKey='tandas-libre.display.demo.v1';
+try{Object.assign(prefs,JSON.parse(localStorage.getItem(storageKey)))}catch{}
+function save(){
+  try{localStorage.setItem(storageKey,JSON.stringify(prefs));$('notice').textContent=''}
+  catch{$('notice').textContent='Réglages temporaires : stockage indisponible ou logo trop volumineux.'}
+  render();
+  publish();
+}
+for(const [group,fields] of Object.entries(groups)){
+  for(const [key,label] of Object.entries(fields)){
+    const row=document.createElement('label'), box=document.createElement('input');
+    box.type='checkbox';
+    box.checked=prefs[key]??=true;
+    box.onchange=()=>{prefs[key]=box.checked;save()};
+    row.append(label,box);
+    $(group).append(row);
+  }
+}
+for(const key of ['theme','name','venue','size','bg','ink','gold']){
+  $(key).value=prefs[key];
+  $(key).oninput=()=>{
+    prefs[key]=$(key).value;
+    if($(key).type==='color') prefs.theme=$('theme').value='Personnalisé';
+    save();
+    if(key==='theme'&&prefs.theme==='Personnalisé'){
+      $('colors').open=true;$('colors').scrollIntoView();
+    }
+  };
+}
+$('reset').onclick=()=>{$('size').value=prefs.size=100;save()};
+$('file').onchange=()=>{
+  const file=$('file').files[0];
+  if(!file)return;
+  if(file.size>2000000){$('notice').textContent='Choisis une image de moins de 2 Mo.';return}
+  const reader=new FileReader();
+  reader.onload=()=>{prefs.mark=reader.result;save()};
+  reader.readAsDataURL(file);
+};
+$('remove').onclick=()=>{delete prefs.mark;$('file').value='';save()};
+function selectSection(display){
+  $('display').hidden=!display;$('general').hidden=display;
+  $('displayTab').setAttribute('aria-pressed',display);
+  $('generalTab').setAttribute('aria-pressed',!display);
+}
+$('displayTab').onclick=()=>selectSection(true);
+$('generalTab').onclick=()=>selectSection(false);
+$('launch').onclick=()=>{
+  const win=window.open(location.href.split('#')[0],'tandas-public','popup,width=1280,height=720');
+  if(!win)$('notice').textContent='Autorise les fenêtres secondaires pour ouvrir l’affiche.';
+};
+if(!controller)$('stage').ondblclick=async()=>{
+  if(document.fullscreenElement)await document.exitFullscreen();
+  else await $('stage').requestFullscreen();
+};
+const tracks=['María','En esta tarde gris','Toda mi vida','Te aconsejo que me olvides'];
+// Vers de démonstration pour tester les deux compositions.
+const lines=`Hoy, después de tanto tiempo
+de no verte, de no hablarte
+vuelve el eco de tus pasos
+a la esquina de mi calle.
+
+Suena lejos un piano,
+se despierta la ciudad,
+y en la mesa del café
+queda un sitio sin ocupar.
+
+En las luces de la noche
+tu recuerdo vuelve a mí,
+como un tango que se queda
+en el aire del jardín.
+
+Ya se apagan los faroles,
+ya se marcha el último tren,
+pero sigue el bandoneón
+dibujándote otra vez.`.split('\n');
+const pairs=lines.filter(Boolean);
+let start=Date.now(),lastPair=-1,progress=.39,palette;
+function publish(){
+  if(controller)channel?.postMessage({prefs,start,scene:$('scene').selectedIndex,mode:$('mode').selectedIndex});
+}
+if(channel)channel.onmessage=({data})=>{
+  if(controller){if(data.request)publish();return}
+  if(!data.prefs)return;
+  Object.assign(prefs,data.prefs);
+  $('scene').selectedIndex=data.scene;
+  $('mode').selectedIndex=data.mode;
+  if(start!==data.start)transition();
+  start=data.start;
+  render();tick();
+};
+function set(id,value){
+  $(id).hidden=!value;
+  $(id).textContent=value||'';
+}
+function fit(){
+  if(!$('body').clientWidth)return;
+  const lyrics=$('lyrics'),all=lyrics.classList.contains('all');
+  const width=$('screen').clientWidth;
+  let size=width*(all?.019:.025)*prefs.size/100;
+  lyrics.style.columnCount=all&&prefs.size>110?3:'';
+  lyrics.style.fontSize=size+'px';
+  for(let i=0;i<36&&$('body').scrollHeight>$('body').clientHeight+1;i++){
+    size*=.94;lyrics.style.fontSize=size+'px';
+  }
+}
+function sing(){
+  const pair=Math.floor(progress*24)%8;
+  if(lastPair===pair)return;
+  lastPair=pair;
+  const next=document.createElement('span');
+  next.textContent=pairs[pair*2+1];
+  $('lyrics').replaceChildren(pairs[pair*2],next);
+  fit();
+}
+function render(){
+  const p=prefs,scene=$('scene').selectedIndex,mode=$('mode').selectedIndex;
+  const idle=scene===3,cortina=scene===2,playing=scene<2,current=scene===1?3:2;
+  const upcoming=p.upcoming&&!idle;
+  const nextDetails=[p.genre&&'Valse',p.band&&'Alfredo De Angelis','3 morceaux'].filter(Boolean).join(' · ');
+  $('upNext').hidden=!upcoming||scene!==0;
+  set('nextDetails',nextDetails);
+  palette=themes[p.theme]||[p.bg,p.ink,p.gold,.25];
+  ['bg','ink','gold','tone'].forEach((key,i)=>$('stage').style.setProperty('--'+key,palette[i]));
+  $('percent').value=p.size+' %';
+  $('remove').hidden=!p.mark;
+  $('mode').disabled=!playing||!p.text;
+  $('screen').classList.toggle('idle',idle);
+  set('party',p.showVenue&&p.venue);
+  set('dj',p.showDJ&&p.name);
+  $('mark').hidden=!p.logo||!p.mark;
+  if(p.mark)$('mark').src=p.mark;
+  $('portrait').hidden=!p.image||idle||(cortina&&!upcoming);
+  $('portrait').classList.toggle('zoom',p.zoom);
+  $('photo').src=cortina?'assets/8.jpg':'assets/34.jpg';
+  set('style',idle?'':cortina?'Cortina'+(p.interlude?'  ·  Sway — Dean Martin':''):p.genre&&'Tango');
+  set('orchestra',idle?p.showDJ&&p.name:p.band&&(cortina?upcoming&&'Alfredo De Angelis':'Aníbal Troilo'));
+  set('title',idle?p.showVenue&&p.venue:cortina?upcoming&&'Prochaine tanda':p.track&&tracks[current]);
+  set('meta',idle?'':cortina?upcoming&&[p.genre&&'Valse','3 morceaux'].filter(Boolean).join(' · '):
+    [p.singer&&'Francisco Fiorentino',p.year&&['1945','1941','1941','1941'][current]].filter(Boolean).join('  ·  '));
+  const words=playing&&p.text&&mode!==2,all=words&&mode===1;
+  $('screen').classList.toggle('complete',all);
+  $('lyrics').classList.toggle('all',all);
+  $('ornament').hidden=!words||all;
+  set('lyrics',words&&lines.join('\n'));
+  lastPair=-1;
+  if(words&&!all)sing();
+  $('queue').replaceChildren();
+  function item(label,title,cls){
+    const el=document.createElement('div'),small=document.createElement('small');
+    el.className=cls;small.textContent=label;el.append(small,title);$('queue').append(el);
+  }
+  if(playing){
+    if(p.history)tracks.slice(0,current).forEach((t,i)=>item('0'+(i+1),t,'past'));
+    if(p.track&&(p.history||p.next))item('En cours',tracks[current],'now');
+    if(p.next&&current<3)item('À suivre',tracks[current+1],'');
+    if(upcoming&&scene===1)item('Prochaine tanda',nextDetails,'now');
+  }
+  $('queue').hidden=!$('queue').childElementCount;
+  set('position',playing&&p.place&&`Tanda   ${current+1} / 4`);
+  canvas.hidden=idle||!p.wave;
+  fit();
+}
+const canvas=document.querySelector('canvas'),ctx=canvas.getContext('2d');
+let seed=183;
+const heights=Array.from({length:480},(_,i)=>{
+  seed=seed*16807%2147483647;
+  return (12+seed/2147483647*85)*(.4+.6*Math.abs(Math.sin(i*.065)))*Math.min(1,(480-i)/20,(i+1)/15);
+});
+function tick(){
+  const scene=$('scene').selectedIndex;
+  if(scene===3)return;
+  progress=(.39+(Date.now()-start)/(scene===2?30000:165000))%1;
+  if(!$('lyrics').hidden&&!$('mode').selectedIndex)sing();
+  if(canvas.hidden)return;
+  ctx.clearRect(0,0,2400,120);
+  const x=progress*2400;
+  heights.forEach((h,i)=>{
+    const distance=Math.abs(i*5-x);
+    const height=h*(1+Math.max(0,1-distance/64)*.26*Math.sin(progress*1100));
+    ctx.fillStyle=i*5<x?palette[2]:palette[1];
+    ctx.globalAlpha=i*5<x?1:.36;
+    ctx.fillRect(i*5,60-height/2,3,height);
+  });
+  ctx.globalAlpha=1;ctx.fillStyle=palette[2];ctx.fillRect(x,0,4,120);
+}
+function transition(){
+  if(prefs.fade){
+    $('screen').classList.remove('fade');void $('screen').offsetWidth;$('screen').classList.add('fade');
+  }
+}
+$('scene').onchange=()=>{
+  start=Date.now();transition();render();tick();publish();
+};
+$('mode').onchange=()=>{render();publish()};
+new ResizeObserver(fit).observe($('screen'));
+render();tick();setInterval(tick,50);
+if(controller)publish();
+else channel?.postMessage({request:true});
+</script>
+</html>

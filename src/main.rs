@@ -27,6 +27,7 @@ mod playlists;
 mod reference_data;
 mod reference_ui;
 mod restoration;
+mod secondary_display;
 mod tandas;
 mod track_audio_ui;
 mod track_color;

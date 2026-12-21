@@ -5,7 +5,7 @@ use crate::audio_ui::{local_models, PreviewTrack};
 use crate::{
     appearance::{contrast, readable_tint},
     audio::local_file_available,
-    restoration::speech::{Cancellation, Speech},
+    restoration::speech::{Cancellation, Cue, Output, Speech},
 };
 use rune::{col, row, text, El, Icon};
 use rune_kit::{ControlSize, IconButtonVariant, Kit};
@@ -30,6 +30,12 @@ struct Recording {
 }
 
 impl Recording {
+    fn path_key(path: &Path) -> Vec<u8> {
+        let mut key = b"path:".to_vec();
+        key.extend_from_slice(path.as_os_str().as_encoded_bytes());
+        key
+    }
+
     fn new(settings: &super::Settings, path: &Path) -> Self {
         // Reuse the library's audio identity across moves, without hashing audio on the UI thread.
         let hash = settings.db.query_row(
@@ -37,11 +43,7 @@ impl Recording {
             [path.to_string_lossy().as_ref()],
             |row| row.get::<_, Vec<u8>>(0),
         );
-        let key = hash.unwrap_or_else(|_| {
-            let mut key = b"path:".to_vec();
-            key.extend_from_slice(path.as_os_str().as_encoded_bytes());
-            key
-        });
+        let key = hash.unwrap_or_else(|_| Self::path_key(path));
         Self {
             database: database_path(settings.database_path()),
             key,
@@ -49,10 +51,14 @@ impl Recording {
     }
 
     fn load(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self.load_output()?.lines())
+    }
+
+    fn load_output(&self) -> anyhow::Result<Output> {
         if !self.database.try_exists()? {
-            return Ok(Vec::new());
+            return Ok(Output::Lines(Vec::new()));
         }
-        let db = Connection::open(&self.database)?;
+        let db = Connection::open_with_flags(&self.database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let text = db
             .query_row(
                 "SELECT lines FROM transcriptions WHERE recording=?1",
@@ -63,22 +69,46 @@ impl Recording {
         Ok(text
             .map(|s| serde_json::from_str(&s))
             .transpose()?
-            .unwrap_or_default())
+            .unwrap_or_else(|| Output::Lines(Vec::new())))
     }
 
     fn save(&self, lines: &[String]) -> anyhow::Result<()> {
+        self.store(&Output::Lines(lines.to_vec()))
+    }
+
+    fn store(&self, output: &Output) -> anyhow::Result<()> {
         let db = Connection::open(&self.database)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS transcriptions(recording BLOB PRIMARY KEY, lines TEXT NOT NULL)")?;
-        if lines.is_empty() {
+        if output.is_empty() {
             db.execute("DELETE FROM transcriptions WHERE recording=?1", [&self.key])?;
         } else {
             db.execute(
                 "INSERT OR REPLACE INTO transcriptions VALUES(?1,?2)",
-                rusqlite::params![self.key, serde_json::to_string(lines)?],
+                rusqlite::params![self.key, serde_json::to_string(output)?],
             )?;
         }
         Ok(())
     }
+}
+
+#[derive(Default)]
+pub(crate) struct DisplayLyrics {
+    pub lines: Vec<String>,
+    pub cues: Vec<Cue>,
+}
+
+pub(crate) fn for_display(settings: &super::Settings, path: &Path) -> DisplayLyrics {
+    let Ok(output) = Recording::new(settings, path).load_output() else {
+        return DisplayLyrics::default();
+    };
+    let lines = output.lines();
+    let cues = match output {
+        Output::Timed(cues) if cues.iter().all(|cue| {
+            cue.start.is_finite() && cue.end.is_finite() && cue.start >= 0.0 && cue.end > cue.start
+        }) => cues,
+        _ => Vec::new(),
+    };
+    DisplayLyrics { lines, cues }
 }
 
 #[derive(Default)]
@@ -91,12 +121,12 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn simulate_translation(&mut self, lines: Vec<String>) {
         let (tx, rx) = mpsc::channel();
-        tx.send(Some(lines)).unwrap();
+        tx.send(Some(Output::Lines(lines))).unwrap();
         self.preview.as_mut().unwrap().1.pending = Some(Job { rx, cancellation: Cancellation::default() });
     }
 
     #[cfg(test)]
-    pub(crate) fn simulate_transcription(&mut self) -> mpsc::Sender<Option<Vec<String>>> {
+    pub(crate) fn simulate_transcription(&mut self) -> mpsc::Sender<Option<Output>> {
         let recording = self.preview.as_ref().unwrap().1.recording.clone().unwrap();
         let (tx, rx) = mpsc::channel();
         self.transcription = Some((recording, Job { rx, cancellation: Cancellation::default() }));
@@ -109,7 +139,7 @@ impl Session {
 }
 
 struct Job {
-    rx: Receiver<Option<Vec<String>>>,
+    rx: Receiver<Option<Output>>,
     cancellation: Cancellation,
 }
 
@@ -160,6 +190,30 @@ mod tests {
     use crate::catalog;
 
     #[test]
+    fn audience_lyrics_accept_old_text_and_keep_valid_cues_until_edited() {
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("library.sqlite");
+        catalog::seed_user_tracks(&library, &[-2005925]).unwrap();
+        let (_, settings) = catalog::open(&library).unwrap();
+        let audio = directory.path().join("voice.wav");
+        let recording = Recording::new(&settings, &audio);
+        recording
+            .store(&Output::Timed(vec![Cue {
+                start: 5.0,
+                end: 7.5,
+                text: "Primera línea".into(),
+            }]))
+            .unwrap();
+        let display = for_display(&settings, &audio);
+        assert_eq!(display.lines, ["Primera línea"]);
+        assert_eq!(display.cues[0].start, 5.0);
+        recording.save(&["Primera línea corregida".into()]).unwrap();
+        let display = for_display(&settings, &audio);
+        assert_eq!(display.lines, ["Primera línea corregida"]);
+        assert!(display.cues.is_empty());
+    }
+
+    #[test]
     fn background_transcription_persists_only_original_outside_catalog() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("library.sqlite");
@@ -179,7 +233,7 @@ mod tests {
             },
         ));
         let lines = vec!["primera".to_owned(), "segunda".to_owned()];
-        tx.send(Some(lines.clone())).unwrap();
+        tx.send(Some(Output::Lines(lines.clone()))).unwrap();
         assert!(poll(&mut app));
         drop(app);
         let (_, settings) = catalog::open(&path).unwrap();
@@ -382,7 +436,8 @@ pub(crate) fn poll(app: &mut App) -> bool {
         if !matches!(result, Err(TryRecvError::Empty)) {
             let recording = recording.clone();
             app.audio.lyrics.transcription = None;
-            let lines = result.ok().flatten();
+            let output = result.ok().flatten();
+            let lines = output.as_ref().map(Output::lines);
             let message = match &lines {
                 None => Some(failed),
                 Some(lines) if lines.is_empty() => Some(lang.tr(
@@ -390,7 +445,7 @@ pub(crate) fn poll(app: &mut App) -> bool {
                     "Aucune voix détectée.",
                     "No se detectó ninguna voz.",
                 )),
-                Some(lines) if recording.save(lines).is_err() => Some(lang.tr(
+                Some(_) if output.as_ref().is_some_and(|output| recording.store(output).is_err()) => Some(lang.tr(
                     "Could not save lyrics.",
                     "Impossible d’enregistrer les paroles.",
                     "No se pudo guardar la letra.",
@@ -404,13 +459,14 @@ pub(crate) fn poll(app: &mut App) -> bool {
                 s.translation.clear();
             }
             changed = true;
+            app.secondary_display.invalidate_lyrics();
         }
     }
     for s in views(app) {
         let Some(job) = &s.pending else { continue };
         match job.rx.try_recv() {
             Err(TryRecvError::Empty) => continue,
-            Ok(Some(lines)) if !lines.is_empty() => s.translation = lines,
+            Ok(Some(output)) if !output.is_empty() => s.translation = output.lines(),
             _ => s.message = Some(failed),
         }
         s.pending = None;
@@ -743,6 +799,9 @@ fn content(app: &App, state: &State, preview: bool, kit: &Kit) -> El {
                             return;
                         };
                         let deleted = recording.save(&[]).is_ok();
+                        if deleted {
+                            app.secondary_display.invalidate_lyrics();
+                        }
                         for s in views(app).filter(|s| s.recording.as_ref() == Some(&recording)) {
                             if deleted {
                                 s.original.clear();

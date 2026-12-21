@@ -1448,7 +1448,9 @@ mod tests {
         runtime.update(|_, _| {});
         runtime.frame(0.5);
         readable(&runtime, "Transcription avec Whisper");
-        tx.send(Some((1..=26).map(|i| format!("Ligne {i}")).collect())).unwrap();
+        tx.send(Some(crate::restoration::speech::Output::Lines(
+            (1..=26).map(|i| format!("Ligne {i}")).collect(),
+        ))).unwrap();
         runtime.frame(0.5);
         readable(&runtime, "Ligne 1");
         runtime.state.audio.lyrics.simulate_translation(vec!["Translation".into()]);

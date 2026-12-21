@@ -12,7 +12,8 @@ if mode == "whisper":
     with open(sys.argv[3], "rb") as audio:
         segments, _ = model.transcribe(audio, language="es", beam_size=3,
                                         condition_on_previous_text=False)
-        lines = [s.text.strip() for s in segments if s.text.strip()]
+        lines = [{"start": s.start, "end": s.end, "text": s.text.strip()}
+                 for s in segments if s.text.strip()]
 else:
     import ctranslate2
     import sentencepiece

@@ -50,6 +50,7 @@ pub(crate) enum SettingsSection {
     General,
     Management,
     LocalModels,
+    SecondaryDisplay,
     Appearance(appearance_ui::Panel),
     Reference(Kind),
 }
@@ -60,6 +61,7 @@ impl SettingsSection {
             Self::General => GENERAL,
             Self::Management => MANAGEMENT,
             Self::LocalModels => "local-models",
+            Self::SecondaryDisplay => "secondary-display",
             Self::Appearance(_) => appearance_ui::TAB,
             Self::Reference(kind) => kind.table(),
         }
@@ -115,7 +117,8 @@ impl Panel {
             lang.tr("Local models", "Modèles locaux", "Modelos locales"),
             &MUSICAL_TYPE_ICON,
         );
-        let sections = [general, management, models, appearance]
+        let secondary_display = ("secondary-display", crate::secondary_display::label(lang), &crate::secondary_display::ICON);
+        let sections = [general, management, models, appearance, secondary_display]
             .into_iter()
             .chain(Kind::ALL.map(|kind| {
                 let (label, icon) = reference_tab(kind, lang);
@@ -133,6 +136,7 @@ impl Panel {
                                     GENERAL => SettingsSection::General,
                                     MANAGEMENT => SettingsSection::Management,
                                     "local-models" => SettingsSection::LocalModels,
+                                    "secondary-display" => SettingsSection::SecondaryDisplay,
                                     appearance_ui::TAB => {
                                         SettingsSection::Appearance(appearance_ui::Panel::default())
                                     }
@@ -167,6 +171,7 @@ impl Panel {
             SettingsSection::General => "audio-settings-scroll",
             SettingsSection::Management => "management-settings-scroll",
             SettingsSection::LocalModels => "local-models-settings-scroll",
+            SettingsSection::SecondaryDisplay => "secondary-display-settings-scroll",
             SettingsSection::Appearance(panel) => panel.scroll_key(),
             SettingsSection::Reference(Kind::Orchestra) => "reference-orchestras-scroll",
             SettingsSection::Reference(Kind::Singer) => "reference-singers-scroll",

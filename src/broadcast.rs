@@ -375,6 +375,20 @@ impl Broadcast {
         }))
     }
 
+    /// End of the current broadcast in the player's source-time coordinate system.
+    pub(crate) fn public_end(&self, entry: &Entry, now: Instant) -> Option<Duration> {
+        let playing = self.playback.playing.as_ref()?;
+        let speed = crate::audio::speed_factor(playing.speed);
+        let scheduled = self.scheduled_duration(entry, playing.duration)
+            .map(|duration| playing.initial_position + duration.mul_f32(speed));
+        if let Transport::Playing { fade: Some(fade), paused_at, .. } = self.transport {
+            let elapsed = paused_at.unwrap_or(now).saturating_duration_since(fade.start);
+            let fade_end = playing.position() + fade.duration.saturating_sub(elapsed).mul_f32(speed);
+            return Some(scheduled.map_or(fade_end, |end| end.min(fade_end)));
+        }
+        scheduled
+    }
+
     fn current_remaining(
         &self,
         entry: &Entry,

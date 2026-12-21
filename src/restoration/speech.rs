@@ -40,6 +40,36 @@ pub(crate) enum Speech {
     English,
 }
 
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub(crate) struct Cue {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum Output {
+    Lines(Vec<String>),
+    Timed(Vec<Cue>),
+}
+
+impl Output {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Lines(lines) => lines.is_empty(),
+            Self::Timed(cues) => cues.is_empty(),
+        }
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        match self {
+            Self::Lines(lines) => lines.clone(),
+            Self::Timed(cues) => cues.iter().map(|cue| cue.text.clone()).collect(),
+        }
+    }
+}
+
 type File = (&'static str, u64, &'static str);
 const MARIAN_CONFIG: File = (
     "config.json",
@@ -220,7 +250,7 @@ impl Speech {
         audio: &Path,
         lines: &[String],
         cancel: &Cancellation,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Output> {
         let _lock = OPERATIONS
             .try_lock()
             .map_err(|_| anyhow::anyhow!("Model busy"))?;
@@ -247,7 +277,7 @@ fn infer(
     audio: Option<&Path>,
     lines: &[String],
     cancel: &Cancellation,
-) -> Result<Vec<String>> {
+) -> Result<Output> {
     let mut cmd = Command::new(python);
     cmd.args(["-I", "-B", "-c", include_str!("speech.py")])
         .arg(if audio.is_some() { "whisper" } else { "marian" })
@@ -291,11 +321,13 @@ fn infer(
     ensure!(child.wait()?.success(), "Inference failed");
     input?;
     read?;
-    let output: Vec<String> = serde_json::from_slice(&result)?;
-    ensure!(
-        audio.is_some() || output.len() == lines.len(),
-        "Incomplete translation"
-    );
+    let output = if audio.is_some() {
+        Output::Timed(serde_json::from_slice(&result)?)
+    } else {
+        let translated: Vec<String> = serde_json::from_slice(&result)?;
+        ensure!(translated.len() == lines.len(), "Incomplete translation");
+        Output::Lines(translated)
+    };
     Ok(output)
 }
 
@@ -316,7 +348,7 @@ fn speech_smoke() -> Result<()> {
             &["Buenos días, ¿cómo estás?".into()],
             &Cancellation::default(),
         )?;
-        assert!(!result[0].is_empty());
+        assert!(!result.lines()[0].is_empty());
     }
     let dir = Speech::Whisper.fetch(&root, &|_| {})?;
     let path = temp.path().join("silence.wav");
