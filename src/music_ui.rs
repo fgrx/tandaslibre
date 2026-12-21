@@ -406,7 +406,7 @@ pub(crate) struct MusicUi {
     pub(crate) tanda_form: Option<TandaForm>,
     pub(crate) tanda_create_menu: bool,
     pub(crate) tanda_generation: Option<tandas::GenerationForm>,
-    pub(crate) add_to_tanda: Option<tandas::AddTrackForm>,
+    pub(crate) add_to_tanda: Option<tandas::TandaPicker>,
     pub(crate) tandas: Vec<Tanda>,
     pub(crate) tanda_folders: tandas::folders::State,
     pub(crate) tanda_filters: TandaFilters,
@@ -3918,7 +3918,7 @@ pub(crate) fn track_overlays(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) {
         tandas::generation_dialog(app, form, layers);
     }
     if let Some(form) = &app.music.add_to_tanda {
-        tandas::add_track_dialog(app, form, layers);
+        tandas::picker_dialog(app, form, layers);
     }
     if let Some(deletion) = &app.music.tanda_deletion {
         tandas::card_delete_dialog(app, deletion, layers);

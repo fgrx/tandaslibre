@@ -123,8 +123,8 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     if let Some(picker) = &queue.playlist_picker {
         load_playlist_dialog(app, picker, layers);
     }
-    if let Some(target) = queue.alternative_picker {
-        graph::picker(app, target, layers);
+    if let Some(target) = queue.cortina_picker {
+        graph::cortina_picker(app, target, layers);
     }
     let content = if queue.entries.is_empty() {
         col().w_full().child(ui::copy(
@@ -134,7 +134,7 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
                 "Carga una lista o usa Añadir a la difusión en Tangos o Descubrir.",
             ),
             kit,
-        ))
+        )).child(graph::add_button(app, None))
     } else {
         graph::view(app, keys, compact, render_track)
     };
@@ -1856,6 +1856,7 @@ mod tests {
             rt.frame(0.1);
         }
         assert!(rt.find("broadcast-track-200").is_some());
+        assert!(rt.find("broadcast-append").is_some());
         assert!(rt.find("broadcast-track-1").is_none());
     }
 
@@ -1930,7 +1931,7 @@ mod tests {
         queue.add_tanda(&settings, &[(1, &file)], None).unwrap();
         queue.add_tanda(&settings, &[(2, &file), (3, &file)], None).unwrap();
         let [a, extra, tail] = std::array::from_fn(|i| queue.entries[i].id);
-        queue.enqueue_tracks(&settings, &[(4, &file), (5, &file)], true, None, Some(a)).unwrap();
+        queue.enqueue_tracks(&settings, &[(4, &file), (5, &file)], true, None, crate::broadcast::QueueTarget::Parallel(a)).unwrap();
         let b = queue.entries[1].id;
         assert_eq!(queue.next().unwrap().id, a);
         assert!(queue.edit(&mut settings, Edit::Move {
@@ -2043,6 +2044,60 @@ mod tests {
     }
 
     #[test]
+    fn broadcast_inserts_saved_tandas_after_a_cortina_and_at_the_end() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("insert.sqlite");
+        catalog::seed_user_tracks(&path, &[3]).unwrap();
+        let file = directory.path().join("saved.flac");
+        fs::write(&file, []).unwrap();
+        {
+            let (_, settings) = catalog::open(&path).unwrap();
+            settings.db.execute(
+                "UPDATE tracks SET is_local=1, is_cortina=0, file_path=?1 WHERE id=3",
+                [file.to_str().unwrap()],
+            ).unwrap();
+            settings.db.execute_batch(
+                "UPDATE builtin_tracks SET is_cortina = (id = 6) WHERE id BETWEEN 1 AND 6;
+                 BEGIN;
+                 INSERT INTO tandas (id, title, musical_type_id) VALUES (41, 'Insertion', 1);
+                 INSERT INTO tandas (id, title, musical_type_id) VALUES (42, 'Autre', 1);
+                 INSERT INTO tanda_tracks (tanda_id, position, track_id) VALUES (41, 1, 3);
+                 INSERT INTO tanda_tracks (tanda_id, position, track_id) VALUES (42, 1, 3);
+                 COMMIT;"
+            ).unwrap();
+        }
+        let mut app = App::new(catalog::open(&path));
+        let (_, settings) = app.catalog.as_ref().unwrap();
+        app.audio.broadcast.add_tracks(settings, &[(6, &file), (1, &file), (2, &file)]).unwrap();
+        let head = app.audio.broadcast.entries[1].id;
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || app)
+            .headless_runtime((1260.0, 1800.0), Env::default());
+        rt.frame(0.0);
+        rt.click("t-broadcast");
+        rt.frame(1.0);
+        for key in [format!("broadcast-before-{head}"), "broadcast-append".into()] {
+            let ([x, _, width, _], _) = rt.presented("broadcast-graph").unwrap();
+            let ([left, _, w, _], _) = rt.presented(&key).unwrap();
+            assert!((left + w / 2.0 - x - width / 2.0).abs() <= 1.0);
+            rt.click(&key);
+            rt.frame(0.3);
+            assert!(rt.find("tanda-add-choice-41").is_some());
+            assert!(rt.find("tanda-add-choice-42").is_some());
+            rt.key(KeyEvent { key: Key::Text("Insertion".into()), mods: Mods::default() });
+            rt.frame(0.3);
+            assert!(rt.find("tanda-add-choice-42").is_none());
+            rt.click("tanda-add-choice-41");
+            rt.frame(0.3);
+            rt.click("tanda-add-submit");
+            rt.frame(1.0);
+        }
+        let groups = crate::broadcast::graph_groups(&rt.state.audio.broadcast.entries)
+            .map(|g| g.iter().map(|e| e.track).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(groups, [vec![6], vec![3], vec![1, 2], vec![3]]);
+    }
+
+    #[test]
     fn broadcast_alternatives_follow_the_live_choice_and_rejoin_the_cortina() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("alternatives.sqlite");
@@ -2103,13 +2158,10 @@ mod tests {
         }
         rt.frame(1.0);
         click(&mut rt, &add);
-        click(&mut rt, "broadcast-alternative-choice-value-trigger");
         rt.key(KeyEvent { key: Key::Text("Tanda C".into()), mods: Mods::default() });
         rt.frame(0.3);
-        let option = rt.elements().into_iter()
-            .find_map(|el| el.key.filter(|key| key.starts_with("broadcast-alternative-choice-option-")))
-            .unwrap();
-        click(&mut rt, &option);
+        click(&mut rt, "tanda-add-choice-41");
+        click(&mut rt, "tanda-add-submit");
         let c = rt.state.audio.broadcast.entries.iter().find(|e| e.track == 3).unwrap().id;
         assert!(rt.find(&add).is_none());
         rt.frame(1.0);

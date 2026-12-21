@@ -1,6 +1,6 @@
 use crate::{
     audio_ui::{PreviewSource, PreviewTrack},
-    broadcast::{BroadcastTanda, Entry},
+    broadcast::{BroadcastTanda, Entry, QueueTarget},
     catalog::{self, instrumental_label, Catalog, PlaybackMode, Settings, Tab, Track},
     i18n::Language,
     music_ui::{self, ADD_ICON, DUPLICATE_ICON, EDIT_ICON, INFO_ICON, TRASH_ICON},
@@ -276,8 +276,14 @@ pub(crate) struct TandaForm {
     similar: Option<SimilarTanda>,
 }
 
-pub(crate) struct AddTrackForm {
-    track: i64,
+#[derive(Clone, Copy)]
+enum TandaAction {
+    AddTrack(i64),
+    Broadcast(QueueTarget, &'static str),
+}
+
+pub(crate) struct TandaPicker {
+    action: TandaAction,
     query: TextEdit,
     selected: Option<i64>,
 }
@@ -410,9 +416,18 @@ pub(crate) fn open(app: &mut App, tracks: Vec<i64>) {
 }
 
 pub(crate) fn open_add_track(app: &mut App, track: i64) {
+    open_picker(app, TandaAction::AddTrack(track));
+}
+
+pub(crate) fn pick_for_broadcast(app: &mut App, target: QueueTarget, title: &'static str, tx: &mut rune::Tx) {
+    open_picker(app, TandaAction::Broadcast(target, title));
+    tx.focus("tanda-add-search", true);
+}
+
+fn open_picker(app: &mut App, action: TandaAction) {
     load(app);
-    app.music.add_to_tanda = Some(AddTrackForm {
-        track,
+    app.music.add_to_tanda = Some(TandaPicker {
+        action,
         query: TextEdit::default(),
         selected: None,
     });
@@ -818,12 +833,19 @@ fn close_add_track(app: &mut App) {
     app.music.add_to_tanda = None;
 }
 
-fn submit_add_track(app: &mut App) {
+fn submit_picker(app: &mut App) {
     let (Some(form), Ok((_, settings))) = (&app.music.add_to_tanda, &app.catalog) else {
         return;
     };
     let Some(tanda) = form.selected else { return };
-    let track = form.track;
+    let track = match form.action {
+        TandaAction::AddTrack(track) => track,
+        TandaAction::Broadcast(target, _) => {
+            close_add_track(app);
+            enqueue_tanda(app, tanda, target);
+            return;
+        }
+    };
     let result = settings.recorded(Action::TandaTracks(tanda), |db| db.execute(
         "INSERT INTO tanda_tracks (tanda_id, position, track_id)
          SELECT ?1,
@@ -1363,11 +1385,15 @@ fn replace_tracks(
     write_tracks(db, id, tracks, original)
 }
 
-pub(crate) fn add_track_dialog(app: &App, form: &AddTrackForm, layers: &mut Vec<El>) {
+pub(crate) fn picker_dialog(app: &App, form: &TandaPicker, layers: &mut Vec<El>) {
     let Ok((catalog, _)) = &app.catalog else { return };
     let kit = &app.dialog_kit();
     let lang = app.language();
     let scroll = "tanda-add-results";
+    let (title, track) = match form.action {
+        TandaAction::AddTrack(id) => (add_track_label(lang), Some(id)),
+        TandaAction::Broadcast(_, title) => (title, None),
+    };
     let words = catalog::search_words(&form.query.text);
     let tracks = track_index(catalog);
     let track_by_id = |id| indexed_track(catalog, &tracks, id);
@@ -1375,7 +1401,7 @@ pub(crate) fn add_track_dialog(app: &App, form: &AddTrackForm, layers: &mut Vec<
     let mut matches: Vec<_> = tandas
         .iter()
         .enumerate()
-        .filter(|(_, tanda)| matches_query(tanda, &words, &track_by_id))
+        .filter(|(_, tanda)| (track.is_some() || !tanda.tracks.is_empty()) && matches_query(tanda, &words, &track_by_id))
         .map(|(index, _)| index)
         .collect();
     TandaSort::default().sort(&mut matches, tandas, &app.music.tanda_folders);
@@ -1407,7 +1433,7 @@ pub(crate) fn add_track_dialog(app: &App, form: &AddTrackForm, layers: &mut Vec<
         .children(matches.into_iter().map(|index| {
             let tanda = &tandas[index];
             let id = tanda.id;
-            let added = tanda.tracks.contains(&form.track);
+            let added = track.is_some_and(|id| tanda.tracks.contains(&id));
             let selected = form.selected == Some(id);
             let title = tanda.title.as_deref().unwrap_or_else(|| untitled(lang));
             let orchestra = tanda.orchestra.as_deref().unwrap_or_else(|| {
@@ -1448,8 +1474,11 @@ pub(crate) fn add_track_dialog(app: &App, form: &AddTrackForm, layers: &mut Vec<
                 .w_full()
                 .justify_start()
         }));
-    Dialog::new("music-add-tanda", add_track_label(lang))
-        .description(track_title(catalog.find_track(form.track), lang))
+    let mut dialog = Dialog::new("music-add-tanda", title);
+    if let Some(id) = track {
+        dialog = dialog.description(track_title(catalog.find_track(id), lang));
+    }
+    dialog
         .open(true)
         .width(560.0)
         .fit()
@@ -1482,7 +1511,7 @@ pub(crate) fn add_track_dialog(app: &App, form: &AddTrackForm, layers: &mut Vec<
                             ui::action(lang.tr("Add", "Ajouter", "Añadir"))
                                 .variant(ButtonVariant::Submit)
                                 .disabled(form.selected.is_none())
-                                .on_press(submit_add_track)
+                                .on_press(submit_picker)
                                 .build(kit)
                                 .key("tanda-add-submit"),
                         ),
@@ -4036,17 +4065,10 @@ fn preview_tanda(app: &mut App, id: i64) {
 }
 
 fn add_to_broadcast(app: &mut App, id: i64) {
-    enqueue_tanda(app, id, None);
+    enqueue_tanda(app, id, QueueTarget::End);
 }
 
-pub(crate) fn broadcast_choices(app: &App) -> Vec<(i64, String)> {
-    app.music.tandas.iter().filter(|t| !t.tracks.is_empty()).map(|t| {
-        let title = t.title.as_deref().unwrap_or_else(|| untitled(app.language()));
-        (t.id, format!("{title} · {} · {} · {}", t.orchestra.as_deref().unwrap_or_default(), t.musical_type, t.tracks.len()))
-    }).collect()
-}
-
-pub(crate) fn enqueue_tanda(app: &mut App, id: i64, target: Option<i64>) {
+fn enqueue_tanda(app: &mut App, id: i64, target: QueueTarget) {
     let lang = app.language();
     let Ok((catalog, settings)) = &app.catalog else {
         return;
@@ -4083,10 +4105,10 @@ pub(crate) fn enqueue_tanda(app: &mut App, id: i64, target: Option<i64>) {
             );
             return Err(format!("{label}\n{}", missing.join("\n")));
         }
-        let duplicates = if let Some(target) = target {
-            app.audio.broadcast.enqueue_tracks(settings, &files, true, tanda.equalizer, Some(target))?
-        } else {
+        let duplicates = if target == QueueTarget::End {
             app.audio.broadcast.add_tanda(settings, &files, tanda.equalizer)?
+        } else {
+            app.audio.broadcast.enqueue_tracks(settings, &files, true, tanda.equalizer, target)?
         };
         Ok((files.len(), duplicates))
     })();

@@ -75,6 +75,13 @@ pub(crate) fn graph_tandas(entries: &[Entry]) -> impl Iterator<Item = &[Entry]> 
     graph_groups(entries).filter(|group| !group[0].cortina)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueueTarget {
+    End,
+    Before(i64),
+    Parallel(i64),
+}
+
 pub(crate) struct BroadcastTanda {
     pub title: String,
     pub orchestra: i64,
@@ -284,7 +291,7 @@ pub(crate) struct Broadcast {
     pub seconds: [u32; 3],
     pub auto_cortina: bool,
     pub trim_silence: bool,
-    pub alternative_picker: Option<i64>,
+    pub cortina_picker: Option<i64>,
     pub collapsed_tandas: HashSet<i64>,
     pub scrub_position: Option<Duration>,
     pub error: Option<String>,
@@ -323,7 +330,7 @@ impl Default for Broadcast {
             seconds: DEFAULT_SECONDS,
             auto_cortina: false,
             trim_silence: true,
-            alternative_picker: None,
+            cortina_picker: None,
             collapsed_tandas: HashSet::new(),
             scrub_position: None,
             error: None,
@@ -766,7 +773,7 @@ impl Broadcast {
         settings: &Settings,
         tracks: &[(i64, &Path)],
     ) -> Result<Vec<String>, String> {
-        self.enqueue_tracks(settings, tracks, false, None, None)
+        self.enqueue_tracks(settings, tracks, false, None, QueueTarget::End)
     }
 
     pub(crate) fn add_tanda(
@@ -775,7 +782,7 @@ impl Broadcast {
         tracks: &[(i64, &Path)],
         equalizer: Option<[i8; 3]>,
     ) -> Result<Vec<String>, String> {
-        self.enqueue_tracks(settings, tracks, true, equalizer, None)
+        self.enqueue_tracks(settings, tracks, true, equalizer, QueueTarget::End)
     }
 
     pub(crate) fn enqueue_tracks(
@@ -784,7 +791,7 @@ impl Broadcast {
         tracks: &[(i64, &Path)],
         starts_tanda: bool,
         equalizer: Option<[i8; 3]>,
-        alternative: Option<i64>,
+        destination: QueueTarget,
     ) -> Result<Vec<String>, String> {
         let fingerprints = tracks
             .iter()
@@ -826,7 +833,7 @@ impl Broadcast {
             if changed == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows.to_string());
             }
-            if alternative.is_some() {
+            if destination != QueueTarget::End {
                 added.insert(tx.last_insert_rowid());
             }
             if !new_track || !new_path {
@@ -841,7 +848,27 @@ impl Broadcast {
                 .map_err(|error| error.to_string())?;
         }
         drop(insert);
-        if let Some(target) = alternative {
+        if let QueueTarget::Before(target) = destination {
+            // A tanda after a cortina may have no explicit start marker.
+            let head = graph_groups(&existing)
+                .find(|group| group[0].id == target)
+                .map(|group| &group[0])
+                .ok_or_else(|| settings.language().tr(
+                    "This position is no longer available.",
+                    "Cet emplacement n’est plus disponible.",
+                    "Esta posición ya no está disponible.",
+                ))?;
+            let playlist = tx.query_row(
+                "SELECT playlist_id FROM playlist_tracks WHERE rowid=?1",
+                [target], |row| row.get(0),
+            ).map_err(|e| e.to_string())?;
+            playlists::move_tracks(&tx, playlist, &added, target, false, None)
+                .map_err(|e| e.to_string())?;
+            if !head.cortina && !head.tanda_start {
+                tx.execute("UPDATE playlist_tracks SET broadcast_tanda_start=1 WHERE rowid=?1", [target])
+                    .map_err(|e| e.to_string())?;
+            }
+        } else if let QueueTarget::Parallel(target) = destination {
             if !alternatives::attach(&tx, &added, target, self.current()).map_err(|e| e.to_string())? {
                 return Err(settings.language().tr(
                     "This slot cannot accept another choice.",
@@ -1182,7 +1209,7 @@ impl Broadcast {
     }
 
     pub(crate) fn reset_queue(&mut self) {
-        self.alternative_picker = None;
+        self.cortina_picker = None;
         self.stop();
         self.set_entries(Vec::new());
         self.selected.clear();
