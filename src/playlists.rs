@@ -644,35 +644,6 @@ pub(crate) fn analyze_import_audio(
     Ok(files)
 }
 
-struct StagedFile {
-    original: PathBuf,
-    directory: tempfile::TempDir,
-}
-
-impl StagedFile {
-    fn move_from(original: PathBuf) -> io::Result<Self> {
-        let parent = original.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let directory = tempfile::Builder::new()
-            .prefix(".tangodb-delete-")
-            .tempdir_in(parent)?;
-        fs::rename(&original, directory.path().join("track"))?;
-        Ok(Self { original, directory })
-    }
-
-    fn finish(self, restore: bool) -> Option<String> {
-        let staged = self.directory.path().join("track");
-        let result = if restore {
-            fs::hard_link(&staged, &self.original)
-        } else {
-            fs::remove_file(&staged)
-        };
-        result.err().map(|error| {
-            let _ = self.directory.keep();
-            format!("{error}\n{}", staged.display())
-        })
-    }
-}
-
 fn insert_imported_track(
     db: &Connection,
     writer: &mut TrackWriter,
@@ -885,6 +856,23 @@ impl Settings {
         &mut self,
         selected: &[(i64, PathBuf)],
     ) -> Result<(Playlists, Vec<Track>, Option<String>), Box<dyn Error>> {
+        let context = trash::TrashContext::new();
+        #[cfg(target_os = "macos")]
+        let context = {
+            // Use the native API without requesting permission to control Finder.
+            use trash::macos::{DeleteMethod, TrashContextExtMacos};
+            let mut context = context;
+            context.set_delete_method(DeleteMethod::NsFileManager);
+            context
+        };
+        self.delete_music_tracks_with(selected, |path| Ok(context.delete(path)?))
+    }
+
+    fn delete_music_tracks_with(
+        &mut self,
+        selected: &[(i64, PathBuf)],
+        mut move_to_trash: impl FnMut(&Path) -> Result<(), Box<dyn Error>>,
+    ) -> Result<(Playlists, Vec<Track>, Option<String>), Box<dyn Error>> {
         let lang = self.language();
         let tx = self
             .db
@@ -976,28 +964,20 @@ impl Settings {
         let playlists = Playlists::read(&tx)?;
         let tracks = catalog::read_tracks(&tx, true)?;
 
-        // Stage on the same volume so a failure anywhere in the batch can restore the files.
-        let mut staged = Vec::new();
-        let result = (|| -> Result<(), Box<dyn Error>> {
-            for path in files {
-                staged.push(StagedFile::move_from(path)?);
+        // Keep the original paths for the system's restore action. A failed
+        // commit must leave every file untouched.
+        tx.commit()?;
+        *self.history.get_mut() = Default::default();
+        let mut warnings = Vec::new();
+        for path in files {
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                warnings.push(path.display().to_string());
+            } else if let Err(error) = move_to_trash(&path) {
+                warnings.push(format!("{error}\n{}", path.display()));
             }
-            tx.commit()?;
-            Ok(())
-        })();
-        let warnings: Vec<_> = staged
-            .into_iter()
-            .filter_map(|file| file.finish(result.is_err()))
-            .collect();
-        let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
-        match (result, warning) {
-            (Ok(()), warning) => {
-                *self.history.get_mut() = Default::default();
-                Ok((playlists, tracks, warning))
-            }
-            (Err(error), None) => Err(error),
-            (Err(error), Some(warning)) => Err(format!("{error}\n{warning}").into()),
         }
+        let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
+        Ok((playlists, tracks, warning))
     }
 
     pub(crate) fn import_playlists(
@@ -1334,7 +1314,7 @@ mod tests {
     }
 
     #[test]
-    fn track_deletion_preserves_shared_files_and_restores_files_when_the_commit_fails() {
+    fn track_deletion_protects_shared_files_and_trashes_only_after_commit() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("music.sqlite");
         crate::catalog::seed_user_tracks(&database, &[1, 2]).unwrap();
@@ -1373,6 +1353,25 @@ mod tests {
             .unwrap()
             .iter()
             .any(|t| t.id == 1));
+
+        db.execute("DELETE FROM protected_track", []).unwrap();
+        let bin = directory.path().join("trash");
+        fs::create_dir(&bin).unwrap();
+        let unavailable = second.canonicalize().unwrap();
+        let (_, _, warning) = settings
+            .delete_music_tracks_with(&[(1, file.clone()), (2, second.clone())], |path| {
+                if path == unavailable {
+                    return Err("Trash unavailable".into());
+                }
+                assert_eq!(path, file.canonicalize()?);
+                fs::rename(path, bin.join(path.file_name().unwrap()))?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(warning.unwrap().contains("second.flac"));
+        assert_eq!(fs::read(&second).unwrap(), b"second");
+        assert_eq!(fs::read(bin.join("recording.flac")).unwrap(), b"recording");
+        assert!(!file.exists());
     }
 
 

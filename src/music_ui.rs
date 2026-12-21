@@ -4489,9 +4489,9 @@ fn confirm_deletion(app: &mut App, deletion: &Deletion) {
                     if let Some(message) = warning {
                         app.error = Some((
                             lang.tr(
-                                "Tracks removed; some files could not be deleted",
-                                "Morceaux retirés ; certains fichiers n’ont pas pu être supprimés",
-                                "Se quitaron los temas; algunos archivos no se pudieron eliminar",
+                                "Tracks removed; some files could not be moved to the Trash",
+                                "Morceaux retirés ; certains fichiers n’ont pas pu être mis à la corbeille",
+                                "Se quitaron los temas; algunos archivos no se pudieron mover a la papelera",
                             ),
                             message,
                         ));
@@ -4542,18 +4542,18 @@ fn confirmation_dialog(app: &App, layers: &mut Vec<El>) {
         Deletion::Tracks(tracks) if tracks.len() == 1 => (
             lang.tr("Delete track and file?", "Supprimer le morceau et son fichier ?", "¿Eliminar el tema y su archivo?"),
             lang.tr(
-                "The file will be permanently deleted and the track will be removed from all playlists and tandas. Any tanda left empty will be deleted.",
-                "Le fichier sera supprimé définitivement et le morceau sera retiré de toutes les playlists et tandas. Les tandas ainsi vidées seront supprimées.",
-                "El archivo se eliminará definitivamente y el tema se quitará de todas las listas y tandas. Las tandas que queden vacías se eliminarán.",
+                "The file will be moved to the Trash and the track will be removed from all playlists and tandas. Any tanda left empty will be deleted.",
+                "Le fichier sera mis à la corbeille et le morceau sera retiré de toutes les playlists et tandas. Les tandas ainsi vidées seront supprimées.",
+                "El archivo se moverá a la papelera y el tema se quitará de todas las listas y tandas. Las tandas que queden vacías se eliminarán.",
             ),
             tracks[0].1.display().to_string(),
         ),
         Deletion::Tracks(tracks) => (
             lang.tr("Delete tracks and files?", "Supprimer les morceaux et leurs fichiers ?", "¿Eliminar los temas y sus archivos?"),
             lang.tr(
-                "The files will be permanently deleted and the tracks will be removed from all playlists and tandas. Any tanda left empty will be deleted.",
-                "Les fichiers seront supprimés définitivement et les morceaux seront retirés de toutes les playlists et tandas. Les tandas ainsi vidées seront supprimées.",
-                "Los archivos se eliminarán definitivamente y los temas se quitarán de todas las listas y tandas. Las tandas que queden vacías se eliminarán.",
+                "The files will be moved to the Trash and the tracks will be removed from all playlists and tandas. Any tanda left empty will be deleted.",
+                "Les fichiers seront mis à la corbeille et les morceaux seront retirés de toutes les playlists et tandas. Les tandas ainsi vidées seront supprimées.",
+                "Los archivos se moverán a la papelera y los temas se quitarán de todas las listas y tandas. Las tandas que queden vacías se eliminarán.",
             ),
             format!("{} {}", tracks.len(), ui::recording_unit(lang, tracks.len())),
         ),
