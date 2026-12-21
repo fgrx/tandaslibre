@@ -552,7 +552,7 @@ pub struct OutputDevice {
     pub name: String,
 }
 
-pub fn output_devices() -> Result<Vec<OutputDevice>, cpal::DevicesError> {
+pub fn output_devices() -> Result<Vec<OutputDevice>, cpal::Error> {
     let mut devices: Vec<_> = cpal::default_host()
         .output_devices()
         .inspect_err(|error| diagnostics::failure("audio", "Could not list audio outputs", error))?
@@ -1486,7 +1486,7 @@ mod tests {
     fn player_controls_save_independent_volumes_and_broadcast_eq() {
         use crate::{audio_ui::PreviewTrack, ui};
         use rune::{
-            accesskit::{Action, ActionData},
+            a11y::{Action, ActionData},
             Env,
         };
 
@@ -1727,7 +1727,7 @@ mod tests {
     fn preview_speed_updates_live_and_broadcast_uses_the_saved_speed() {
         use crate::{audio_ui::PreviewTrack, broadcast, ui};
         use rune::{
-            accesskit::{Action, ActionData},
+            a11y::{Action, ActionData},
             Env, Runtime,
         };
 

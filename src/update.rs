@@ -284,7 +284,7 @@ fn copy_checked(
         output.write_all(&buffer[..count])?;
     }
     ensure!(
-        total == asset.size && format!("{:x}", hash.finalize()) == asset.sha256,
+        total == asset.size && hex::encode(hash.finalize()) == asset.sha256,
         "Package verification failed"
     );
     Ok(())
@@ -352,7 +352,7 @@ pub fn fixture() -> (Platform, Update) {
         format: platform.format.into(),
         name: "Tandas-Libre-1.0.0-macos-arm64.zip".into(),
         size: 3,
-        sha256: format!("{:x}", Sha256::digest(b"abc")),
+        sha256: hex::encode(Sha256::digest(b"abc")),
     };
     (
         platform,

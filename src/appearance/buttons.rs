@@ -48,7 +48,7 @@ macro_rules! common_methods {
         }
 
         pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-            self.inner = self.inner.on_press_tx(f);
+            self.inner = self.inner.on_press(f);
             self
         }
     };

@@ -327,6 +327,7 @@ impl Palette {
             fill: checked_fill,
             border: checked_fill,
             mark: readable_ink(Color::WHITE, checked_fill),
+            ..CheckboxColors::kit(&kit)
         });
         kit
     }

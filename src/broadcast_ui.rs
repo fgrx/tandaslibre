@@ -2186,9 +2186,7 @@ mod tests {
             .headless_runtime((1050.0, 1800.0), Env::default());
         rt.frame(0.0);
         let click = |rt: &mut Runtime<App>, key: &str| {
-            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
+            rt.click(key);
             rt.frame(0.3);
         };
         click(&mut rt, "t-broadcast");
@@ -2707,7 +2705,7 @@ mod tests {
             [a],
         ).unwrap();
         let adjust = |runtime: &mut Runtime<App>, key, value| {
-            use rune::accesskit::{Action, ActionData};
+            use rune::a11y::{Action, ActionData};
             assert!(runtime.accessibility_action(key, Action::SetValue, Some(ActionData::NumericValue(value))));
             runtime.frame(0.3);
         };

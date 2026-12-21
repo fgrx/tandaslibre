@@ -170,7 +170,7 @@ enum AudioDialog {
     Settings {
         error: Option<String>,
         custom_url_draft: Option<TextEdit>,
-        outputs: Result<Vec<OutputDevice>, rodio::cpal::DevicesError>,
+        outputs: Result<Vec<OutputDevice>, rodio::cpal::Error>,
         references: reference_ui::Panel,
         confirm_reset: bool,
         confirm_bpm: Option<bpm::Operation>,
@@ -1722,7 +1722,7 @@ impl AudioUi {
                 waveform::peak_scale(&result.envelope),
             )
             .cursor(Cursor::Pointer)
-            .on_background_press_tx(move |app: &mut App, tx| {
+            .on_background_press(move |app: &mut App, tx: &mut Tx| {
                 if let Some(point) = tx.press_point().filter(|point| point.w > 0.0) {
                     let fraction = f64::from((point.x / point.w).clamp(0.0, 1.0));
                     let lang = app.language();
@@ -2940,6 +2940,7 @@ fn confirm_folder(app: &mut App) {
     let Some(LibraryScan::Review(plan)) = app.audio.scan.take() else { return };
     app.audio.scan = Some(match settings.relocate_music(plan) {
         Ok(()) => {
+            app.discovery_files_changed();
             app.audio.repair = Repair::default();
             LibraryScan::FolderChanged
         }
@@ -2992,6 +2993,7 @@ fn pick_folder(app: &mut App, tx: &mut Tx) {
                 }
                 Ok(Some(path)) => match path.canonicalize().map_err(Into::into).and_then(|path| settings.set_music_directory(path)) {
                     Ok(()) => {
+                        s.discovery_files_changed();
                         s.audio.repair = Repair::default();
                         s.audio.scan = None;
                         None

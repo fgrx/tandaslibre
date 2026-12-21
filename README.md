@@ -193,7 +193,7 @@ Avec Rust stable et les outils de compilation de la plateforme :
 cargo run --locked --release
 ```
 
-Sur Windows, utiliser la chaîne Rust MSVC et les outils de compilation Visual C++. Sur Linux, prévoir les [prérequis de compilation de Rune](https://github.com/anomalyco/rune/blob/c8424ac797a2a7097a3530607c9ecadef37deec6/crates/rune/README.md), les en-têtes ALSA et un portail de bureau pour le sélecteur de dossier. SQLite est compilé avec le projet.
+Sur Windows, utiliser la chaîne Rust MSVC et les outils de compilation Visual C++. Sur Linux, prévoir les [bibliothèques système requises par Rune](https://github.com/anomalyco/rune/blob/37278d5d507e3bf3a5e5a7ea30ae3025b56423d9/crates/rune/README.md#linux-system-packages), les en-têtes ALSA et un portail de bureau pour le sélecteur de dossier. SQLite est compilé avec le projet.
 
 Au premier lancement, Tandas Libre copie le catalogue embarqué dans son dossier de données utilisateur (`~/Library/Application Support/TangoDB/` sur macOS), puis réutilise cette copie et ses paramètres aux lancements suivants. Pour utiliser une autre base de même schéma sans recompiler, indiquer son chemin et s’assurer qu’elle est accessible en écriture :
 

@@ -273,7 +273,7 @@ fn input_stream<T: cpal::SizedSample + Copy>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     level: Arc<AtomicU32>,
-) -> Result<cpal::Stream, cpal::BuildStreamError>
+) -> Result<cpal::Stream, cpal::Error>
 where
     f32: cpal::FromSample<T>,
 {
@@ -285,7 +285,7 @@ where
     let mut average = None;
     let failed = level.clone();
     device.build_input_stream(
-        config,
+        *config,
         move |data: &[T], _| {
             // First channel only: never mix opposite polarities. Smooth power
             // over approximately one second without retaining audio samples.

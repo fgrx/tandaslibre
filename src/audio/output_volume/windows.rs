@@ -8,7 +8,7 @@ impl VolumeControl {
     pub(super) fn new(device: &Device) -> Option<Self> {
         let DeviceInner::Wasapi(device) = device.as_inner();
         // CPAL has initialized COM on this thread when resolving the WASAPI device.
-        unsafe { device.immdevice().Activate(CLSCTX_ALL, None) }
+        unsafe { device.immdevice()?.Activate(CLSCTX_ALL, None) }
             .ok()
             .map(Self)
     }

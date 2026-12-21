@@ -5149,10 +5149,7 @@ mod tests {
             .headless_runtime((1080.0, 740.0), Env::default());
         runtime.frame(0.0);
         let click = |runtime: &mut Runtime<App>, key: &str| {
-            let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
-            runtime.pointer_move(x, y);
-            runtime.pointer_down(x, y);
-            runtime.pointer_up(x, y);
+            runtime.click(key);
             runtime.frame(0.3);
         };
         let positions = |runtime: &mut Runtime<App>| {

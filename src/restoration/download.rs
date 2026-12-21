@@ -2,18 +2,27 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, BufRead, Read, Write},
     path::Path,
 };
 
 pub(super) fn verified(path: &Path, expected: &str) -> Result<bool> {
-    let mut file = match File::open(path) {
+    let file = match File::open(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         result => result?,
     };
     let mut digest = Sha256::new();
-    io::copy(&mut file, &mut digest)?;
-    Ok(format!("{:x}", digest.finalize()) == expected)
+    let mut file = io::BufReader::new(file);
+    loop {
+        let chunk = file.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        digest.update(chunk);
+        let len = chunk.len();
+        file.consume(len);
+    }
+    Ok(hex::encode(digest.finalize()) == expected)
 }
 
 // Keep partial downloads across retries. Only publish a complete, verified file.
@@ -96,7 +105,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("model.pt");
         let part = file.with_extension("part");
-        let hash = format!("{:x}", Sha256::digest(b"abc"));
+        let hash = hex::encode(Sha256::digest(b"abc"));
         fs::write(&file, b"old")?;
         fs::write(&part, b"bad")?;
         assert!(fetch("", &file, 3, &hash, |_| {}).is_err());

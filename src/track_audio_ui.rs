@@ -435,7 +435,7 @@ mod tests {
     use super::*;
     use crate::catalog;
     use rune::{
-        accesskit::{Action, ActionData},
+        a11y::{Action, ActionData},
         Env, Key, KeyEvent, Mods, Runtime,
     };
 

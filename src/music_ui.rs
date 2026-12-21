@@ -2573,7 +2573,7 @@ fn track_list_interactions(app: &App, viewport: El) -> El {
                 "Arrastra sobre una lista para añadir este tema",
             )
         })
-        .on_background_press_tx(|app: &mut App, tx| {
+        .on_background_press(|app: &mut App, tx: &mut rune::Tx| {
             if let Some(point) = tx.press_point() {
                 if let Some((row, _)) = track_at(&app.music, [point.window_x, point.window_y]) {
                     app.music.select_track(row, tx.mods(), false);
@@ -6351,7 +6351,7 @@ mod tests {
         click(&mut rt, "bulk-enable-equalizer");
         click(&mut rt, "bulk-enable-speed");
         for (key, value) in [("bulk-eq-bass", 4.0), ("track-audio-speed", 110.0)] {
-            use rune::accesskit::{Action, ActionData};
+            use rune::a11y::{Action, ActionData};
             assert!(rt.accessibility_action(key, Action::SetValue, Some(ActionData::NumericValue(value))));
             rt.frame(0.3);
         }
@@ -6520,10 +6520,7 @@ mod tests {
             .headless_runtime((800.0, 760.0), Env::default());
         rt.frame(0.0);
         let click = |rt: &mut Runtime<App>, key: &str| {
-            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
-            rt.pointer_move(x, y);
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
+            rt.click(key);
             rt.frame(0.3);
         };
         let select_and_run = |rt: &mut Runtime<App>, key| {

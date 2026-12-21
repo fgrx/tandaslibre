@@ -498,12 +498,18 @@ pub(crate) fn matching_music_versions<'a>(
     settings: &Settings,
     db: &'a Catalog,
 ) -> rusqlite::Result<impl Iterator<Item = (i64, i64, &'a Path)>> {
-    let credits = FileCredits::load(&settings.db)?;
-    let directory = settings
-        .music_directory()
-        .and_then(|path| path.canonicalize().ok());
-    Ok(db
-        .music_tracks
+    Ok(matching_files(&settings.db, settings.music_directory(), &db.music_tracks)?
+        .filter(|(_, _, path)| audio::local_file_available(path)))
+}
+
+pub(crate) fn matching_files<'a>(
+    db: &Connection,
+    directory: Option<&Path>,
+    tracks: &'a [catalog::Track],
+) -> rusqlite::Result<impl Iterator<Item = (i64, i64, &'a Path)>> {
+    let credits = FileCredits::load(db)?;
+    let directory = directory.and_then(|path| path.canonicalize().ok());
+    Ok(tracks
         .iter()
         .filter(|track| !track.is_cortina)
         .filter_map(move |track| {
@@ -519,7 +525,7 @@ pub(crate) fn matching_music_versions<'a>(
                 .recordings
                 .find(stem, std::iter::once(track.title.as_str()), &hints)?;
             let playable = track.playback_path()?;
-            audio::local_file_available(playable).then_some((recording.id, track.id, playable))
+            Some((recording.id, track.id, playable))
         }))
 }
 

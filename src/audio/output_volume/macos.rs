@@ -21,7 +21,7 @@ pub(super) struct VolumeControl {
 
 impl VolumeControl {
     pub(super) fn new(device: &Device) -> Option<Self> {
-        let uid = CFString::from_str(&device.id().ok()?.1);
+        let uid = CFString::from_str(device.id().ok()?.id());
         let qualifier = from_ref(&*uid);
         let address = AudioObjectPropertyAddress {
             mSelector: kAudioHardwarePropertyTranslateUIDToDevice,

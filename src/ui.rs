@@ -23,6 +23,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap, HashSet},
     rc::Rc,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -350,7 +351,9 @@ pub struct App {
     results_dirty: bool,
     results: Vec<usize>,
     results_revision: u64,
-    discovery_files: Option<HashMap<i64, DiscoveryFiles>>,
+    discovery_files: Option<DiscoveryMap>,
+    discovery_matches: Option<Vec<DiscoveryMatch>>,
+    discovery_pending: Option<mpsc::Receiver<DiscoveryResult>>,
     credits: Option<Credits>,
     support: support::State,
     about_open: bool,
@@ -363,9 +366,52 @@ pub struct App {
     updates: Option<updates::Updates>,
 }
 
+type DiscoveryMap = HashMap<i64, DiscoveryFiles>;
+type DiscoveryResult = rusqlite::Result<(Vec<DiscoveryMatch>, DiscoveryMap)>;
+
+#[derive(PartialEq)]
 struct DiscoveryFiles {
     all_restored: bool,
     tracks: Vec<i64>,
+}
+
+struct DiscoveryMatch {
+    recording: i64,
+    track: i64,
+    restored: bool,
+    path: std::path::PathBuf,
+}
+
+fn index_discovery_files(
+    path: &std::path::Path,
+    directory: Option<&std::path::Path>,
+) -> rusqlite::Result<Vec<DiscoveryMatch>> {
+    let db = catalog::connect(path)?;
+    let tracks = catalog::read_tracks(&db, true)?;
+    let restored: HashSet<_> = tracks.iter().filter(|t| t.version.restored()).map(|t| t.id).collect();
+    let matches = crate::library::matching_files(&db, directory, &tracks)?;
+    Ok(matches.map(|(recording, track, path)| DiscoveryMatch {
+        recording,
+        track,
+        restored: restored.contains(&track),
+        path: path.to_owned(),
+    }).collect())
+}
+
+fn available_discovery_files(matches: &[DiscoveryMatch]) -> DiscoveryMap {
+    let mut files = DiscoveryMap::new();
+    for item in matches {
+        if !crate::audio::local_file_available(&item.path) {
+            continue;
+        }
+        let entry = files.entry(item.recording).or_insert_with(|| DiscoveryFiles {
+            all_restored: true,
+            tracks: Vec::new(),
+        });
+        entry.all_restored &= item.restored;
+        entry.tracks.push(item.track);
+    }
+    files
 }
 
 #[derive(Default)]
@@ -651,6 +697,8 @@ impl App {
             results: Vec::new(),
             results_revision: 0,
             discovery_files: None,
+            discovery_matches: None,
+            discovery_pending: None,
             credits: None,
             support: Default::default(),
             about_open: false,
@@ -948,6 +996,76 @@ impl App {
 
     pub(crate) fn discovery_files_changed(&mut self) {
         self.discovery_files = None;
+        self.discovery_matches = None;
+        // A worker started before an edit must never overwrite the new index.
+        self.discovery_pending = None;
+    }
+
+    fn poll_discovery_files(&mut self, tx: &mut Tx) -> bool {
+        if self.active_tab != Tab::Database {
+            return false;
+        }
+        let Ok((db, settings)) = &self.catalog else { return false };
+        // Keep the last index visible while checking for externally moved files.
+        if self.discovery_pending.is_none()
+            && (self.discovery_files.is_none() || self.last_tab != Tab::Database)
+        {
+            if db.music_tracks.is_empty() {
+                self.discovery_files = Some(DiscoveryMap::new());
+                return false;
+            }
+            let path = settings.database_path().to_owned();
+            let directory = settings.music_directory().map(ToOwned::to_owned);
+            let cached = self.discovery_matches.take();
+            let wake = self.audio.waker.clone();
+            let (send, receive) = mpsc::channel();
+            self.discovery_pending = Some(receive);
+            std::thread::spawn(move || {
+                let result = cached
+                    .map_or_else(|| index_discovery_files(&path, directory.as_deref()), Ok)
+                    .map(|matches| {
+                        let files = available_discovery_files(&matches);
+                        (matches, files)
+                    });
+                if send.send(result).is_ok() {
+                    if let Some(wake) = wake {
+                        wake();
+                    }
+                }
+            });
+        }
+        let Some(pending) = &self.discovery_pending else { return false };
+        let result = match pending.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                if self.audio.waker.is_none() {
+                    tx.wake_after(Duration::from_millis(50));
+                }
+                return false;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.discovery_pending = None;
+                self.discovery_files.get_or_insert_with(DiscoveryMap::new);
+                return false;
+            }
+        };
+        self.discovery_pending = None;
+        match result {
+            Ok((matches, files)) => {
+                self.discovery_matches = Some(matches);
+                if self.discovery_files.as_ref() == Some(&files) {
+                    return false;
+                }
+                self.discovery_files = Some(files);
+                self.results_revision += 1;
+                true
+            }
+            Err(error) => {
+                crate::diagnostics::failure("library", "Could not match local recordings", &error);
+                self.discovery_files.get_or_insert_with(DiscoveryMap::new);
+                false
+            }
+        }
     }
 
     pub(crate) fn discovery_has_file(&self, id: i64) -> bool {
@@ -995,6 +1113,8 @@ impl App {
             self.audio.broadcast.refresh(settings);
             self.audio.invalidate_durations();
             self.discovery_files = None;
+            self.discovery_matches = None;
+            self.discovery_pending = None;
             self.music.invalidate();
         }
         if bpm_scan_changed == Some(true) {
@@ -1017,26 +1137,7 @@ impl App {
                     true
                 }
             };
-        let files_changed = self.active_tab == Tab::Database
-            && !self.gallery_active()
-            && self.discovery_files.is_none();
-        if files_changed {
-            let (db, settings) = self.catalog.as_ref().unwrap();
-            let mut files = HashMap::new();
-            if let Ok(versions) = crate::library::matching_music_versions(settings, db) {
-                let restored: HashSet<_> = db.music_tracks.iter().filter(|t|t.version.restored()).map(|t|t.id).collect();
-                for (recording,id,_) in versions {
-                    let entry = files.entry(recording).or_insert_with(|| DiscoveryFiles {
-                        all_restored: true,
-                        tracks: Vec::new(),
-                    });
-                    entry.all_restored &= restored.contains(&id);
-                    entry.tracks.push(id);
-                }
-            }
-            self.discovery_files = Some(files);
-            self.results_revision += 1;
-        }
+        let files_changed = self.poll_discovery_files(tx);
         if organized == Some(true) {
             self.music.clear_selection();
             music_ui::load_playlists(self);
@@ -1109,7 +1210,7 @@ impl App {
     fn invalidate_catalog_track_results(&mut self) {
         self.results_dirty = true;
         self.results_revision += 1;
-        self.discovery_files = None;
+        self.discovery_files_changed();
     }
 
     pub(crate) fn database_restored(&mut self, tx: &mut Tx) {
@@ -1151,9 +1252,6 @@ impl App {
             self.audio.broadcast.history.preview_path = None;
             self.audio.broadcast.drag = None;
             self.active_tab = tab;
-            if tab == Tab::Database {
-                self.discovery_files = None;
-            }
             if tab.is_music_library() {
                 music_ui::load_playlists(self);
             }
@@ -1260,7 +1358,7 @@ fn appearance(settings: Option<&Settings>) -> (Kit, crate::appearance::Broadcast
 }
 
 pub(crate) fn copy(label: impl Into<String>, kit: &Kit) -> El {
-    text(label)
+    text(label.into())
         .font(kit.ty.body.lh(20.0))
         .color(kit.c.text_muted)
         .wrap()
@@ -1835,8 +1933,9 @@ fn gallery(app: &App, db: &Catalog, cx: &Cx<App>) -> El {
         .map_or(1032.0, |[w, _]| w - 48.0);
     let columns = ((available + 12.0) / 194.0).floor().max(1.0);
     let width = ((available + 12.0) / columns - 12.0).floor();
+    let card_kit = app.panel_kit(Role::Cards);
     let cards = row().w_full().flex_wrap().gap(12.0).items_start().children(
-        visible_orchestras.map(|o| orchestra_card(app, o).w(width)),
+        visible_orchestras.map(|o| orchestra_card(app, o, &card_kit).w(width)),
     );
     let viewport = col()
         .w_full()
@@ -1919,8 +2018,7 @@ fn orchestra_portrait(app: &App, orchestra: &Orchestra, kit: &Kit, size: f32) ->
     }
 }
 
-fn orchestra_card(app: &App, orchestra: &Orchestra) -> El {
-    let kit = &app.panel_kit(Role::Cards);
+fn orchestra_card(app: &App, orchestra: &Orchestra, kit: &Kit) -> El {
     let lang = app.language();
     let id = orchestra.id;
     let count = orchestra.count;
@@ -3129,6 +3227,15 @@ mod tests {
         }
     }
 
+    fn finish_discovery_index(rt: &mut rune::Runtime<App>) {
+        let start = Instant::now();
+        while rt.state.discovery_pending.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.discovery_matches.is_some());
+    }
+
     #[test]
     fn gallery_sources_open_beside_photo_credits_and_close_with_escape() {
         let directory = tempfile::tempdir().unwrap();
@@ -3665,6 +3772,7 @@ mod tests {
         click(&mut rt, "t-music");
         click(&mut rt, "t-database");
         assert_eq!(gallery_offset(&rt), bottom);
+        finish_discovery_index(&mut rt);
         let last_orchestra = rt
             .state
             .catalog
@@ -4048,6 +4156,7 @@ mod tests {
             .unwrap();
         click(&mut rt, "t-music");
         click(&mut rt, "t-database");
+        finish_discovery_index(&mut rt);
         assert!(rt.find(&local_actions).is_none());
         assert!(rt.find(&format!("{local_row}/rating-summary")).is_none());
         assert!(rt.find(&format!("{local_row}/listen-deezer")).is_some());
