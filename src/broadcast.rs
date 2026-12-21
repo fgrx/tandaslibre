@@ -10,7 +10,7 @@ use crate::{
 };
 use rune::{Tx, Waker};
 use rune_kit::NumberFieldState;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -777,7 +777,7 @@ impl Broadcast {
             .map(|&(_, path)| crate::library_repair::new_fingerprint(&settings.db, path))
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;
-        let tx = rusqlite::Transaction::new_unchecked(&settings.db, TransactionBehavior::Immediate)
+        let tx = settings.record(crate::history::Action::QueueAdd)
             .map_err(|error| error.to_string())?;
         let existing = read_entries(&tx).map_err(|error| error.to_string())?;
         let mut scheduled: HashSet<_> = existing.iter().map(|entry| entry.track).collect();
@@ -977,26 +977,22 @@ impl Broadcast {
                 after,
                 whole_tanda,
             } => move_entries(settings, ids, anchor, after, current, whole_tanda),
-            Edit::Cortina(id, value) => settings
-                .db
-                .execute(
+            Edit::Cortina(id, value) => settings.recorded(crate::history::Action::QueueCortina, |db| db.execute(
                     "UPDATE playlist_tracks SET is_cortina = ?2 WHERE rowid = ?1 AND playlist_id =
                  (SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1)
                  AND is_cortina IS NOT ?2",
                     params![id, value],
-                )
+                ))
                 .map(|changed| changed > 0),
             Edit::Remove(Removal::All) => {
                 if !matches!(self.transport, Transport::Idle) {
                     return false;
                 }
-                settings
-                    .db
-                    .execute(
+                settings.recorded(crate::history::Action::QueueClear, |db| db.execute(
                         "DELETE FROM playlist_tracks WHERE playlist_id =
                          (SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1)",
                         [],
-                    )
+                    ))
                     .map(|changed| changed > 0)
             }
             Edit::Remove(Removal::Track(id)) => {
@@ -1112,9 +1108,7 @@ impl Broadcast {
                 )
                 .into());
         }
-        let tx = settings
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = settings.record(crate::history::Action::QueueLoad)?;
         let queue: i64 = tx.query_row(
             "SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1",
             [],
@@ -1500,7 +1494,7 @@ fn remove_entries(
     ids: impl IntoIterator<Item = i64>,
     next_head: Option<i64>,
 ) -> rusqlite::Result<bool> {
-    let tx = settings.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = settings.record(crate::history::Action::QueueRemove)?;
     let before = read_entries(&tx)?;
     let mut removed = 0;
     {
@@ -1594,9 +1588,7 @@ fn move_entries(
     current: Option<i64>,
     whole_tanda: bool,
 ) -> rusqlite::Result<bool> {
-    let tx = settings
-        .db
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = settings.record(crate::history::Action::QueueMove)?;
     let playlist: i64 = tx.query_row(
         "SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1",
         [],

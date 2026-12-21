@@ -728,9 +728,16 @@ impl Settings {
         &mut self,
         edit: Edit<'_>,
     ) -> rusqlite::Result<(Playlists, Option<i64>, usize)> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        use crate::history::Action;
+        let tx = self.record(match edit {
+            Edit::CreatePlaylist { .. } => Action::CreateList,
+            Edit::UpdatePlaylist { .. } => Action::EditList,
+            Edit::DeletePlaylist(_) => Action::DeleteList,
+            Edit::AddTracks { .. } => Action::Add,
+            Edit::RemoveTracks { .. } => Action::Remove,
+            Edit::MoveTracks { .. } => Action::Move,
+            Edit::CreateFolder { .. } | Edit::RenameFolder { .. } | Edit::DeleteFolder(_) | Edit::Move { .. } => Action::ListFolder,
+        })?;
         let mut changed = 0;
         let new_playlist = match edit {
             Edit::CreatePlaylist {
@@ -984,7 +991,10 @@ impl Settings {
             .collect();
         let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
         match (result, warning) {
-            (Ok(()), warning) => Ok((playlists, tracks, warning)),
+            (Ok(()), warning) => {
+                *self.history.get_mut() = Default::default();
+                Ok((playlists, tracks, warning))
+            }
             (Err(error), None) => Err(error),
             (Err(error), Some(warning)) => Err(format!("{error}\n{warning}").into()),
         }
@@ -1128,9 +1138,7 @@ impl Settings {
         icon: Option<&str>,
     ) -> Result<(Playlists, i64, Vec<Track>), Box<dyn Error>> {
         let lang = self.language();
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.record(crate::history::Action::CreateList)?;
         let entries = broadcast::read_entries(&tx)?;
         let mut entries = broadcast_playlist_entries(&entries).peekable();
         if entries.peek().is_none() {

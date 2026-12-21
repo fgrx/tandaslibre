@@ -19,7 +19,8 @@ use rune_kit::{
     ScrollBar, ScrollBarStyle, SelectAppearance, TextArea, TextInput,
 };
 use crate::appearance::{IconButton, Role};
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection};
+use crate::history::Action;
 use std::{
     borrow::Cow,
     cmp::Reverse,
@@ -694,9 +695,7 @@ fn insert(
         return Err(rusqlite::Error::QueryReturnedNoRows.into());
     };
     let lang = settings.language();
-    let tx = settings
-        .db
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = settings.record(Action::CreateTanda)?;
     let tracks = if let Some(entries) = &form.broadcast_entries {
         broadcast_tracks(&tx, &mut playlists::music_files(&tx)?, entries, lang)?
     } else {
@@ -825,7 +824,7 @@ fn submit_add_track(app: &mut App) {
     };
     let Some(tanda) = form.selected else { return };
     let track = form.track;
-    let result = settings.db.execute(
+    let result = settings.recorded(Action::TandaTracks(tanda), |db| db.execute(
         "INSERT INTO tanda_tracks (tanda_id, position, track_id)
          SELECT ?1,
                 (SELECT COALESCE(MAX(position), 0) + 1 FROM tanda_tracks WHERE tanda_id = ?1),
@@ -834,7 +833,7 @@ fn submit_add_track(app: &mut App) {
          WHERE id = ?2 AND is_local = 1
            AND NOT EXISTS (SELECT 1 FROM tanda_tracks WHERE tanda_id = ?1 AND track_id = ?2)",
         params![tanda, track],
-    );
+    ));
     let error = match result {
         Ok(0) => {
             load(app);
@@ -956,9 +955,7 @@ fn duplicate(app: &mut App, id: i64) {
         return;
     };
     let result = (|| {
-        let tx = settings
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = settings.record(Action::CreateTanda)?;
         let copy: i64 = tx.query_row(
             "INSERT INTO tandas (title, primary_orchestra_id, musical_type_id, description,
                                  created_at, rating, modern, eq_bass, eq_mid, eq_treble)
@@ -1016,10 +1013,10 @@ fn rate_tanda(app: &mut App, id: i64, rating: Option<u8>) {
     ) else {
         return;
     };
-    match settings.db.execute(
+    match settings.recorded(Action::EditTanda, |db| db.execute(
         "UPDATE tandas SET rating = ?2 WHERE id = ?1",
         params![id, rating],
-    ) {
+    )) {
         Ok(1) => {
             tanda.rating = rating;
             let lang = app.language();
@@ -1124,9 +1121,7 @@ fn save_tracks(
     original: &[i64],
     tracks: &[i64],
 ) -> rusqlite::Result<bool> {
-    let tx = settings
-        .db
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = settings.record(Action::TandaTracks(id))?;
     if !read(&tx, Some(id))?
         .first()
         .is_some_and(|saved| saved.tracks == original)
@@ -1191,9 +1186,7 @@ fn move_card_track(app: &mut App, drag: CardTrackDrag, target: CardTrackTarget) 
     let mut received = destination.tracks.clone();
     received.insert(target.anchor + usize::from(target.after), drag.track);
     let result = (|| {
-        let tx = settings
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = settings.record(Action::Transfer)?;
         for tanda in [source, destination] {
             if !read(&tx, Some(tanda.id))?
                 .first()
@@ -1289,9 +1282,7 @@ fn update(
     original: &Tanda,
     delete: bool,
 ) -> rusqlite::Result<bool> {
-    let tx = settings
-        .db
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = settings.record(if delete { Action::DeleteTanda } else { Action::EditTanda })?;
     let id = original.id;
     if read(&tx, Some(id))?.first() != Some(original) {
         return Ok(false);
@@ -1500,6 +1491,19 @@ pub(crate) fn add_track_dialog(app: &App, form: &AddTrackForm, layers: &mut Vec<
         .build(kit, layers);
 }
 
+pub(crate) fn allows_history(form: &TandaForm, action: Option<Action>) -> bool {
+    form.original.as_ref().is_some_and(|t| action == Some(Action::TandaTracks(t.id)))
+}
+
+pub(crate) fn sync_editor_tracks(app: &mut App) {
+    let Some(form) = &mut app.music.tanda_form else { return };
+    let Some(original) = &mut form.original else { return };
+    if let Some(tanda) = app.music.tandas.iter().find(|t| t.id == original.id) {
+        form.tracks.clone_from(&tanda.tracks);
+        original.tracks.clone_from(&tanda.tracks);
+    }
+}
+
 pub(crate) fn dialog(app: &App, form: &TandaForm, compact: bool, layers: &mut Vec<El>) {
     if let Some(similar) = &form.similar {
         confirm_similar(
@@ -1632,6 +1636,7 @@ pub(crate) fn dialog(app: &App, form: &TandaForm, compact: bool, layers: &mut Ve
     };
     Dialog::new(key, heading)
         .open(true)
+        .on_key(App::history_shortcut)
         .width(if has_editor { EDIT_WIDTH + ui::SECTION_WIDTH + 12.0 } else { 600.0 })
         .fit()
         .close_label(lang.close())
@@ -2090,7 +2095,7 @@ pub(crate) fn card_delete_dialog(app: &App, deletion: &CardDeletion, layers: &mu
             return;
         };
         let lang = app.language();
-        match delete_tanda(&settings.db, deletion.tanda) {
+        match settings.recorded(Action::DeleteTanda, |db| delete_tanda(db, deletion.tanda)) {
             Ok(()) => {
                 load(app);
                 app.notify(lang.tr("Tanda deleted", "Tanda supprimée", "Tanda eliminada"));
@@ -2300,6 +2305,7 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
     let viewport = edit.viewport.bind(
         col()
             .key(EDIT_TRACKS)
+            .focusable(true)
             .w_full()
             .grow(1.0)
             .min_h(0.0)
@@ -2544,6 +2550,7 @@ fn drag_track(app: &mut App, drag: &mut Drag, tx: &mut Tx) {
                     let track = tracks.remove(state.from);
                     tracks.insert(state.destination(anchor, after), track);
                     change_editor_tracks(app, tracks);
+                    tx.focus(EDIT_TRACKS, false);
                 }
             }
         }
@@ -4942,6 +4949,35 @@ mod tests {
         assert!(read(db, Some(41)).unwrap().is_empty());
         assert!(memberships().is_empty());
         assert!(runtime.find(delete).is_none());
+        let history_key = |rt: &mut Runtime<App>, shift| {
+            rt.key(rune::KeyEvent {
+                key: Key::Command('z'),
+                mods: rune::Mods { cmd: true, shift, ..Default::default() },
+            });
+            rt.frame(0.3);
+        };
+        history_key(&mut runtime, false);
+        assert_eq!(memberships(), [20]);
+        assert_eq!(read(db, Some(41)).unwrap()[0].tracks, [1]);
+        assert!(runtime.find(delete).is_some());
+        history_key(&mut runtime, false);
+        assert_eq!(memberships(), [10, 20]);
+        click(&mut runtime, "tandas-search");
+        runtime.key(rune::KeyEvent {
+            key: Key::Text("x".into()),
+            mods: Default::default(),
+        });
+        runtime.frame(0.3);
+        assert_eq!(runtime.state.music.tanda_filters.query.text, "x");
+        history_key(&mut runtime, false);
+        assert!(runtime.state.music.tanda_filters.query.text.is_empty());
+        assert_eq!(memberships(), [10, 20]);
+        runtime.update(|_, tx| tx.blur());
+        runtime.frame(0.3);
+        history_key(&mut runtime, true);
+        assert_eq!(memberships(), [20]);
+        history_key(&mut runtime, true);
+        assert!(read(db, Some(41)).unwrap().is_empty());
         db.query_row("SELECT id FROM builtin_tracks WHERE id = 1", [], |_| Ok(()))
             .unwrap();
     }
@@ -5344,6 +5380,15 @@ mod tests {
             [2, 1, 3]
         );
         assert_eq!(read(db, Some(41)).unwrap()[0].tracks, [2, 1, 3]);
+        for (shift, tracks) in [(false, [1, 2, 3]), (true, [2, 1, 3])] {
+            runtime.key(KeyEvent {
+                key: Key::Command('z'),
+                mods: Mods { cmd: true, shift, ..Default::default() },
+            });
+            runtime.frame(0.3);
+            assert_eq!(runtime.state.music.tanda_form.as_ref().unwrap().tracks, tracks);
+            assert_eq!(read(db, Some(41)).unwrap()[0].tracks, tracks);
+        }
         click(&mut runtime, "tanda-tab-information");
         click(&mut runtime, "tanda-rating/rating-stars/star-4");
         click(&mut runtime, "tanda-tab-tracks");

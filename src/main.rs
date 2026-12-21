@@ -13,6 +13,7 @@ mod equalizer;
 #[cfg(target_os = "macos")]
 mod fullscreen_macos;
 mod i18n;
+mod history;
 mod library;
 mod library_organize;
 mod library_repair;

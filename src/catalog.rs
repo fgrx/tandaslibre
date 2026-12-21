@@ -335,6 +335,7 @@ pub(crate) fn parse_custom_listening_url(value: &str) -> Option<url::Url> {
 }
 
 pub struct Settings {
+    pub(crate) history: std::cell::RefCell<crate::history::History>,
     pub(crate) db: Connection,
     database_path: PathBuf,
     music_directory: Option<PathBuf>,
@@ -429,6 +430,7 @@ impl Settings {
 
         let catalog = read(&tx)?;
         tx.commit()?;
+        *self.history.get_mut() = Default::default();
         Ok(catalog)
     }
 
@@ -1120,6 +1122,7 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
     Ok((
         catalog,
         Settings {
+            history: Default::default(),
             db,
             database_path: path,
             music_directory,

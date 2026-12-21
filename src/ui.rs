@@ -933,12 +933,32 @@ impl App {
             }
             return true;
         }
-        tx.focused().is_none() && self.preview_shortcut(event, tx)
+        tx.focused().is_none() && self.page_shortcut(event, tx)
     }
 
-    fn preview_shortcut(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+    pub(crate) fn history_shortcut(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if !tx.text_focused() {
+            let redo = match event.edit_command() {
+                Some('z') => Some(event.mods.shift),
+                Some('y') if !cfg!(target_os = "macos") => Some(true),
+                _ => None,
+            };
+            if let Some(redo) = redo {
+                if !tx.key_repeat() {
+                    self.apply_history(redo);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn page_shortcut(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if self.audio.organization_open() {
             return false;
+        }
+        if self.history_shortcut(event, tx) {
+            return true;
         }
         if event.mods != Mods::default() || !matches!(&event.key, Key::Text(key) if key == " ") {
             return false;
@@ -954,6 +974,67 @@ impl App {
         }
         // Prevent Space from pressing a focused Broadcast transport button.
         tx.focus_within(broadcast_ui::TRANSPORT_CONTROLS)
+    }
+
+    fn apply_history(&mut self, redo: bool) {
+        use crate::history::Action::*;
+        let Ok((_, settings)) = &self.catalog else { return };
+        let next = settings.history.borrow().next(redo);
+        if let Some(form) = &self.music.tanda_form {
+            if !crate::tandas::allows_history(form, next) {
+                return;
+            }
+        }
+        let lang = settings.language();
+        if matches!(next, Some(QueueClear | QueueLoad))
+            && !matches!(self.audio.broadcast.transport, crate::broadcast::Transport::Idle)
+        {
+            self.notify(lang.tr(
+                "Stop playback before replacing the queue.",
+                "Arrêtez la lecture avant de remplacer la file de diffusion.",
+                "Detén la reproducción antes de reemplazar la cola.",
+            ));
+            return;
+        }
+        let result = settings.history.borrow_mut().apply(
+            &settings.db, redo, self.audio.broadcast.current(),
+        );
+        match result {
+            Ok(Some(action)) => {
+                match action {
+                    CreateTanda | DeleteTanda | EditTanda | TandaTracks(_) | Transfer | TandaFolder => {
+                        crate::tandas::load(self);
+                        crate::tandas::sync_editor_tracks(self);
+                    }
+                    CreateList | DeleteList | EditList | ListFolder | Add | Remove | Move => {
+                        music_ui::load_playlists(self);
+                    }
+                    QueueAdd | QueueRemove | QueueMove | QueueChoice | QueueCortina | QueueLoad | QueueClear => {
+                        if matches!(action, QueueLoad | QueueClear) {
+                            self.audio.broadcast.reset_queue();
+                        }
+                        self.audio.broadcast.pending_removal = None;
+                        self.audio.broadcast.drag = None;
+                        self.audio.broadcast.refresh(settings);
+                    }
+                }
+                let verb = if redo {
+                    lang.tr("Redone", "Rétabli", "Rehecho")
+                } else {
+                    lang.tr("Undone", "Annulé", "Deshecho")
+                };
+                self.notify(format!("{verb} : {}", action.label(lang)));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                crate::diagnostics::error("history", error);
+                self.notify(lang.tr(
+                    "Cannot apply this edit. Check playback and the affected tracks.",
+                    "Opération impossible. Vérifiez la lecture et les morceaux concernés.",
+                    "No se pudo aplicar el cambio. Revisa la reproducción y los temas afectados.",
+                ));
+            }
+        }
     }
 
     pub(crate) fn open_settings(&mut self) {
@@ -1587,7 +1668,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             let mut page = col()
                 .key("app-page")
                 .min_h(0.0)
-                .on_key(App::preview_shortcut)
+                .on_key(App::page_shortcut)
                 .child(header(app, settings, cx))
                 .child(
                     content

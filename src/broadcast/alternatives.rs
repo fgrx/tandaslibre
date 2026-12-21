@@ -1,6 +1,6 @@
 use super::{graph_groups, graph_tandas, read_entries, Entry, Settings};
 use crate::playlists;
-use rusqlite::{params, Result, Transaction, TransactionBehavior};
+use rusqlite::{params, Result, Transaction};
 use std::collections::HashSet;
 
 #[test]
@@ -57,9 +57,7 @@ fn broadcast_folds_all_choices_only_after_the_selected_tanda_finishes() {
 }
 
 pub(super) fn choose(settings: &mut Settings, first: i64, current: Option<i64>) -> Result<bool> {
-    let tx = settings
-        .db
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = settings.record(crate::history::Action::QueueChoice)?;
     let entries = read_entries(&tx)?;
     let Some(group) = graph_groups(&entries).find(|g| g[0].id == first) else {
         return Ok(false);
@@ -88,9 +86,7 @@ pub(super) fn add(
     target: i64,
     current: Option<i64>,
 ) -> Result<bool> {
-    let tx = settings
-        .db
-        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = settings.record(crate::history::Action::QueueChoice)?;
     if !attach(&tx, ids, target, current)? {
         return Ok(false);
     }

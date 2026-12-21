@@ -14,7 +14,7 @@ use rune_kit::{
     ButtonVariant, Checkbox, Dialog, IconButtonVariant, Kit, Menu, MenuItem, Placement,
     SelectAppearance, TextInput,
 };
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 
 const SIDEBAR: &str = "tanda-sidebar";
@@ -259,9 +259,7 @@ fn write<T>(app: &mut App, edit: impl FnOnce(&Connection) -> rusqlite::Result<T>
         return None;
     };
     let result = (|| {
-        let tx = settings
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = settings.record(crate::history::Action::TandaFolder)?;
         let value = edit(&tx)?;
         let library = Library::read(&tx)?;
         tx.commit()?;
