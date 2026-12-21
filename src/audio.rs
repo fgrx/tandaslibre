@@ -1590,6 +1590,9 @@ mod tests {
         runtime.frame(0.3);
 
         let ([_, player_top, _, _], _) = runtime.presented("preview-player").unwrap();
+        let ([_, sidebar_top, _, sidebar_height], _) =
+            runtime.presented("music-playlist-sidebar").unwrap();
+        assert!((sidebar_top + sidebar_height - player_top).abs() <= 1.0);
         let ([_, top, _, height], _) = runtime.presented("operation-1").unwrap();
         assert!(top + height <= player_top - 15.0);
         let ([art_x, art_y, art_width, art_height], _) =

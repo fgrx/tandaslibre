@@ -15,7 +15,7 @@ use crate::{
     ui::{self, action, copy, App, BROADCAST_TAB_ICON, HEADPHONES_ICON},
 };
 use rune::{
-    col, icon, row, spacer, text, Cursor, Cx, El, FileDialogOptions, HasPopup, Icon, ScrollSpec,
+    col, icon, row, spacer, text, Color, Cursor, Cx, El, FileDialogOptions, HasPopup, Icon, ScrollSpec,
     TextEdit, Tx, Waker,
 };
 use rune_kit::{
@@ -1706,9 +1706,8 @@ impl AudioUi {
         let body_width = width - artwork_width - waveform_space;
         let player = self.preview_controls(app, (body_width - 2.0 * PLAYER_INSET).max(1.0), layers)?;
         Some(
-            col()
+            player_background(col(), kit)
                 .w_full()
-                .fill(kit.c.layer_01)
                 .child(app.divider(kit, Divider::horizontal()))
                 .child(
                     row()
@@ -2444,6 +2443,17 @@ fn update_broadcast_equalizer(app: &mut App, gains: [i8; 3], done: bool) {
             app.audio.report_audio_setting_error(settings.language(), error);
         }
     }
+}
+
+pub(crate) fn player_background(panel: El, kit: &Kit) -> El {
+    let surface = kit.c.layer_01;
+    // Rune mixes in linear light, so a small highlight goes a long way on dark panels.
+    let (light, shade) = if surface.luminance() < 0.18 {
+        (0.016, 0.24)
+    } else {
+        (0.16, 0.09)
+    };
+    panel.gradient(surface.mix(Color::WHITE, light), surface.mix(Color::BLACK, shade))
 }
 
 pub(crate) fn broadcast_slider_kit(mut kit: Kit) -> Kit {

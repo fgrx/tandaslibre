@@ -162,6 +162,7 @@ pub(super) fn add_button(app: &App, before: Option<i64>) -> El {
     col()
         .w_full()
         .items_center()
+        .pb(if before.is_none() { 8.0 } else { 0.0 })
         .child(el().w(1.5).h(8.0).fill(ink))
         .child(button)
         .children(before.map(|_| icon(&CONNECTOR, 16.0).color(ink).a11y_hidden()))

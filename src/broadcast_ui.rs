@@ -1,6 +1,7 @@
 use crate::{
     audio_ui::{
-        broadcast_equalizer_button, broadcast_slider_kit, queue_duration_label, timestamp, volume_control, waveform,
+        broadcast_equalizer_button, broadcast_slider_kit, player_background, queue_duration_label,
+        timestamp, volume_control, waveform,
         PreviewSource, PreviewTrack, NEXT_ICON, PAUSE_ICON, PLAY_ICON, PREVIOUS_ICON,
     },
     broadcast::{
@@ -904,10 +905,9 @@ fn player(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         queue_duration_label(total, total_estimated),
         lang.tr("Remaining", "Restant", "Restante"), queue_duration_label(remaining, remaining_estimated),
     );
-    row()
+    player_background(row(), kit)
         .key(PLAYER_ROW)
         .w_full()
-        .fill(kit.c.layer_01)
         .radius(PLAYER_RADIUS)
         .clip_rounded(PLAYER_RADIUS)
         .children(artwork.map(|artwork| {

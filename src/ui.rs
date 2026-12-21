@@ -1683,6 +1683,14 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             };
             let window_size = cx.layout_size("app-page");
             music_ui::track_overlays(app, cx, &mut layers);
+            let preview = app.audio.preview_player(app, cx, &mut layers);
+            let content = if preview.is_some()
+                && (app.active_tab.is_music_library() || app.active_tab == Tab::Broadcast)
+            {
+                content.pb(0.0)
+            } else {
+                content
+            };
             let mut page = col()
                 .key("app-page")
                 .min_h(0.0)
@@ -1694,7 +1702,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                         .role("tabpanel")
                         .label(tab_label(app.active_tab, lang)),
                 );
-            if let Some(player) = app.audio.preview_player(app, cx, &mut layers) {
+            if let Some(player) = preview {
                 // Reserve space even on the first frame, before the player is measured.
                 let player_height = cx.layout_size("preview-player").map_or(64.0, |size| size[1]);
                 toast_bottom = 16.0 + player_height;
