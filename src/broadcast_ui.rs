@@ -24,7 +24,7 @@ use rune_kit::{
 use crate::appearance::{contrasting_tint, readable_tint, Button, IconButton, Role};
 use std::{
     collections::{HashMap, HashSet},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 mod graph;
@@ -717,6 +717,38 @@ fn pick_history(app: &mut App, tx: &mut Tx) {
     );
 }
 
+fn timing_labels(
+    queue: &crate::broadcast::Broadcast,
+    duration: impl Fn(&Entry) -> Option<Duration>,
+    pending: impl Fn(&Entry) -> bool,
+    awaiting_trim: impl Fn(&Entry) -> bool,
+) -> (String, String) {
+    let mut known = Duration::ZERO;
+    let mut count = 0u32;
+    let mut missing = HashSet::new();
+    let mut total_estimated = false;
+    let mut remaining_estimated = false;
+    for entry in queue.entries.iter().filter(|e| e.active && !e.cortina) {
+        let estimated = match duration(entry) {
+            Some(time) => {
+                known += time;
+                count += 1;
+                awaiting_trim(entry)
+            }
+            None if pending(entry) => missing.insert(entry.id),
+            // Unavailable files and invalid playback bounds have no reliable estimate.
+            None => false,
+        };
+        total_estimated |= estimated;
+        remaining_estimated |= estimated && (!entry.played || Some(entry.id) == queue.current());
+    }
+    let mean = known.checked_div(count);
+    let (total, remaining) = queue.timing(Instant::now(), |entry| {
+        if missing.contains(&entry.id) { mean } else { duration(entry) }
+    });
+    (queue_duration_label(total, total_estimated), queue_duration_label(remaining, remaining_estimated))
+}
+
 fn player(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     let queue = &app.audio.broadcast;
     let kit = &app.panel_kit(Role::Surface);
@@ -894,16 +926,17 @@ fn player(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
             .child(controls)
             .child(row().w_full().justify_end().child(output_controls))
     };
-    let (total, remaining) = queue.timing(Instant::now(), |entry| app.audio.broadcast_duration(entry));
-    let estimated = |entry: &Entry| !entry.cortina && app.audio.broadcast_duration_estimated(entry);
-    let total_estimated = queue.entries.iter().filter(|e| e.active).any(estimated);
-    let remaining_estimated = queue.entries.iter()
-        .any(|entry| entry.active && (!entry.played || Some(entry.id) == queue.current()) && estimated(entry));
+    let (total, remaining) = timing_labels(
+        queue,
+        |entry| app.audio.broadcast_duration(entry),
+        |entry| app.audio.broadcast_duration_pending(entry),
+        |entry| app.audio.broadcast_duration_estimated(entry),
+    );
     let timing = format!(
         "{} : {}  ·  {} : {}",
         lang.tr("Total time without cortinas", "Temps total sans cortinas", "Tiempo total sin cortinas"),
-        queue_duration_label(total, total_estimated),
-        lang.tr("Remaining", "Restant", "Restante"), queue_duration_label(remaining, remaining_estimated),
+        total,
+        lang.tr("Remaining", "Restant", "Restante"), remaining,
     );
     player_background(row(), kit)
         .key(PLAYER_ROW)
@@ -1917,6 +1950,32 @@ mod tests {
             assert!(queue_height > player_height, "queue height: {queue_height}");
             assert!(runtime.find(&format!("broadcast-track-{id}")).is_some());
         }
+    }
+
+    #[test]
+    fn broadcast_estimates_only_pending_music_and_marks_each_clock_separately() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("timing.sqlite");
+        catalog::seed_user_tracks(&db_path, &[]).unwrap();
+        let (_, settings) = catalog::open(&db_path).unwrap();
+        let mut queue = crate::broadcast::Broadcast::default();
+        let file = directory.path().join("test.flac");
+        fs::write(&file, []).unwrap();
+        queue.add_tanda(&settings, &[(1, &file), (2, &file), (3, &file)], None).unwrap();
+        queue.seconds[1] = 2;
+        queue.entries[0].cortina = false;
+        queue.entries[1].cortina = false;
+        queue.entries[2].cortina = true;
+        let known = |e: &Entry| (e.track == 2).then_some(Duration::from_secs(150));
+        let labels = timing_labels(&queue, known, |_| true, |_| false);
+        assert_eq!(labels, ("≈5:02".into(), "≈5:02".into()));
+        queue.entries[0].played = true;
+        let labels = timing_labels(&queue, known, |_| true, |_| false);
+        assert_eq!(labels, ("≈5:02".into(), "2:30".into()));
+        let labels = timing_labels(&queue, known, |_| false, |_| false);
+        assert_eq!(labels, ("—".into(), "2:30".into()));
+        let labels = timing_labels(&queue, |_| Some(Duration::from_secs(120)), |_| false, |_| false);
+        assert_eq!(labels, ("4:02".into(), "2:00".into()));
     }
 
     #[test]

@@ -825,6 +825,10 @@ impl AudioUi {
         queue.scheduled_duration(entry, source)
     }
 
+    pub(crate) fn broadcast_duration_pending(&self, entry: &crate::broadcast::Entry) -> bool {
+        entry.path.as_deref().is_some_and(|path| self.durations.awaiting_duration(path))
+    }
+
     pub(crate) fn broadcast_duration_estimated(&self, entry: &crate::broadcast::Entry) -> bool {
         self.broadcast.trim_silence
             && !(self.broadcast.current() == Some(entry.id)
