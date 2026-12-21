@@ -2005,8 +2005,13 @@ pub(crate) fn search_bar(
 fn gallery(app: &App, db: &Catalog, cx: &Cx<App>) -> El {
     let kit = &app.kit;
     let lang = app.language();
-    let visible_orchestras = db.orchestras.iter().filter(|o| o.count > 0);
-    let orchestras = visible_orchestras.clone().count();
+    let visible: Rc<[usize]> = db
+        .orchestras
+        .iter()
+        .enumerate()
+        .filter_map(|(i, o)| (o.count > 0).then_some(i))
+        .collect();
+    let orchestras = visible.len();
     let tracks = db.tracks.len();
     let orchestra_unit = if orchestras == 1 {
         lang.tr("orchestra", "orchestre", "orquesta")
@@ -2017,11 +2022,27 @@ fn gallery(app: &App, db: &Catalog, cx: &Cx<App>) -> El {
         .layout_size("app-page")
         .map_or(1032.0, |[w, _]| w - 48.0);
     let columns = ((available + 12.0) / 194.0).floor().max(1.0);
-    let width = ((available + 12.0) / columns - 12.0).floor();
+    let width = ((available + 12.0) / columns - 12.0).floor().max(1.0);
     let card_kit = app.panel_kit(Role::Cards);
-    let cards = row().w_full().flex_wrap().gap(12.0).items_start().children(
-        visible_orchestras.map(|o| orchestra_card(app, o, &card_kit).w(width)),
-    );
+    let keys = visible.clone();
+    let cards = col()
+        .key("orchestra-grid")
+        .w_full()
+        .gap(12.0)
+        .growth(GrowthSpec::default())
+        .virtual_grid(
+            orchestras,
+            (width, 173.0), // Estimated card height, refined by Rune after layout.
+            move |app: &App, i| {
+                let orchestra = &app.catalog.as_ref().unwrap().0.orchestras[keys[i]];
+                Cow::Owned(format!("orchestra-{}", orchestra.id))
+            },
+            move |app: &App, i| {
+                let orchestra = &app.catalog.as_ref().unwrap().0.orchestras[visible[i]];
+                orchestra_card(app, orchestra, &card_kit).w(width)
+            },
+        )
+        .virtual_overscan(0.75, 0.5);
     let viewport = col()
         .w_full()
         .grow(1.0)
@@ -2131,7 +2152,6 @@ fn orchestra_card(app: &App, orchestra: &Orchestra, kit: &Kit) -> El {
                 .font(kit.ty.ui)
                 .color(kit.c.text_muted),
         )
-        .key(format!("orchestra-{id}"))
         .fill(kit.c.layer_01)
         .border(1.0, kit.c.border_muted)
         .hover_border(kit.c.border_focus)
@@ -3328,6 +3348,9 @@ mod tests {
         std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
         let (catalog, mut settings) = catalog::open(&path).unwrap();
         settings.set_language(Language::French).unwrap();
+        let mut cards = catalog.orchestras.iter().filter(|o| o.count > 0);
+        let first = format!("orchestra-{}", cards.next().unwrap().id);
+        let last = format!("orchestra-{}", cards.next_back().unwrap().id);
         let mut rt = rune::App::new(spec())
             .init(move || App::new(Ok((catalog, settings))))
             .headless_runtime((640.0, 480.0), rune::Env::default());
@@ -3339,8 +3362,12 @@ mod tests {
             rt.frame(0.3);
         };
         click(&mut rt, "t-database");
+        assert!(rt.find(&first).is_some());
+        assert!(rt.find(&last).is_none());
         rt.update(|_, tx| tx.scroll_to_bottom_instant(GALLERY));
         rt.frame(0.3);
+        assert!(rt.find(&first).is_none());
+        assert!(rt.find(&last).is_some());
         let (x, y) = rt.find("photo-credits").unwrap();
         let (sx, sy) = rt.find("data-sources").unwrap();
         assert!(sx > x && (sy - y).abs() < 1.0);

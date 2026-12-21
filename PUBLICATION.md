@@ -81,8 +81,8 @@ utilisateurs connectés pendant 14 jours, y compris avant publication sur ce dé
    fichiers de la version et pousser `main`. Depuis ce commit, lancer
    `gh workflow run installers.yml --ref main`. Conserver le numéro du run.
 2. Ouvrir le résultat avec `gh run view NUMERO`. Une fois les quatre tâches
-   réussies, lancer dans le Terminal du Mac de publication, depuis la racine :
-   `{ command -v cargo >/dev/null || . "$HOME/.cargo/env"; } && python3 scripts/distribute.py draft NUMERO`.
+   réussies, utiliser dans le Terminal du Mac de publication la commande
+   Application de la phase 5, avec `NUMERO` à la place de `RUN`.
    Entrer le mot de passe Minisign localement.
    Le script vérifie le dépôt et le commit, récupère les cinq installateurs
    et les deux ZIP Mac, signe `manifest.json` et crée un brouillon GitHub.
@@ -239,11 +239,30 @@ retrouver le commit du brouillon ou de la préparation, puis le run avec
    En cas de manque de machines, reprendre les tâches concernées. Après succès,
    vérifier le SHA et les quatre artefacts. Pour un nouvel essai du même commit
    après échec ou expiration, `start TAG --retry` après accord.
-6. Donner à Fabien **une commande Terminal** depuis la racine :
-   - Application : `{ command -v cargo >/dev/null || . "$HOME/.cargo/env"; } && python3 scripts/distribute.py draft RUN`.
-     Toujours inclure le chargement conditionnel de Cargo : le Terminal de Fabien
-     a son propre `PATH`, et le script appelle Cargo pour lire la version avant de signer.
-   - Catalogue : `python3 scripts/catalogue.py draft VERSION`.
+6. Donner à Fabien **une commande Terminal prête à copier-coller**, même si le
+   Terminal est ouvert dans son dossier personnel. Vérifier le chemin avec
+   `git rev-parse --show-toplevel` dans le dépôt ou le worktree qui contient le
+   commit à signer. Dans les modèles ci-dessous, remplacer le chemin d’exemple
+   par ce chemin absolu entre guillemets, et utiliser le vrai `RUN` ou `VERSION`.
+   Le `cd` et le script doivent faire partie du même bloc à copier.
+
+   Application :
+
+   ```sh
+   cd "/chemin/absolu/vers/tandaslibre" &&
+   { command -v cargo >/dev/null || . "$HOME/.cargo/env"; } &&
+   python3 scripts/distribute.py draft RUN
+   ```
+
+   Toujours inclure le chargement conditionnel de Cargo : le Terminal de Fabien
+   a son propre `PATH`, et le script appelle Cargo pour lire la version avant de signer.
+
+   Catalogue :
+
+   ```sh
+   cd "/chemin/absolu/vers/tandaslibre" &&
+   python3 scripts/catalogue.py draft VERSION
+   ```
 
    C’est lui qui saisit le mot de passe Minisign localement. Après son retour,
    vérifier le brouillon, fournir les liens de test et le répertoire local.

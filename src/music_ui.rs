@@ -2326,11 +2326,11 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                             .flex_wrap()
                             .gap(8.0)
                             .child(select_all_checkbox(app, count))
-                            .children((!app.music.selected.is_empty()).then(|| {
-                                // Keep room for both buttons before sharing the row with filters.
-                                selection_toolbar(app, layers).w(0.0).grow(1.0).min_w(310.0)
-                            }))
-                            .children(playlist.is_none().then(|| library_toggles(app))),
+                            .children(if app.music.selected.is_empty() {
+                                playlist.is_none().then(|| library_toggles(app))
+                            } else {
+                                Some(selection_toolbar(app, layers).w(0.0).grow(1.0).min_w(310.0))
+                            }),
                     )
                     .children(description.map(|description| {
                         ui::copy(description, kit).max_lines(3).help(description)
@@ -5833,6 +5833,18 @@ mod tests {
         check_library_header(&rt, 640.0, false);
         rt.set_viewport((1024.0, 640.0), 1.0);
         rt.frame(0.3);
+        check_library_header(&rt, 1024.0, true);
+        click(&mut rt, "music-select-track-0");
+        for key in ["music-orphan-filter", "music-without-tanda-filter", "music-duplicate-filter"] {
+            assert!(rt.find(key).is_none());
+        }
+        let [sort_x, _, sort_w, _] = bounds(&rt, "music-track-sort-trigger");
+        let [x, y, w, h] = bounds(&rt, "music-selection-actions-trigger");
+        let [clear_x, clear_y, clear_w, clear_h] = bounds(&rt, "music-selection-clear-button");
+        assert!(x + w <= clear_x);
+        assert!((y + h / 2.0 - clear_y - clear_h / 2.0).abs() <= 1.0);
+        assert!((clear_x + clear_w - sort_x - sort_w).abs() <= 1.0);
+        click(&mut rt, "music-selection-clear-button");
         check_library_header(&rt, 1024.0, true);
         rt.set_viewport((640.0, 640.0), 1.0);
         rt.frame(0.3);
