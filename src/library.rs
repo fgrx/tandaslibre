@@ -1,6 +1,7 @@
 use crate::{
     audio::{self, CreditName, Name, Tempo, TempoStyle, TrackTags},
     catalog::{self, Catalog, Settings},
+    diagnostics::{self, ScanFile},
     i18n::Language,
     library_repair::{self, Fingerprint},
     reference_data,
@@ -72,6 +73,15 @@ pub fn scan(
     directory: &Path,
     lang: Language,
 ) -> Result<ScanReport, Box<dyn Error>> {
+    scan_with_tags(database, directory, lang, audio::track_tags)
+}
+
+fn scan_with_tags(
+    database: &Path,
+    directory: &Path,
+    lang: Language,
+    read_tags: impl Fn(&Path) -> TrackTags + std::panic::RefUnwindSafe,
+) -> Result<ScanReport, Box<dyn Error>> {
     let directory = directory.canonicalize()?;
     if !directory.is_dir() {
         return Err(lang
@@ -85,6 +95,7 @@ pub fn scan(
 
     let mut report = ScanReport::default();
     let mut files = Vec::new();
+    let mut index = 0;
     for entry in WalkDir::new(&directory).min_depth(1).sort_by_file_name() {
         let entry = match entry {
             Ok(entry) => entry,
@@ -97,28 +108,51 @@ pub fn scan(
         if !entry.file_type().is_file() || !audio::is_audio(entry.path()) {
             continue;
         }
-        let Some(path) = entry.path().to_str() else {
+        index += 1;
+        let path = entry.path();
+        let Some(filename) = path.to_str() else {
             report.skipped += 1;
             continue;
         };
-        let Some(key) = library_repair::fingerprint(entry.path()).filter(|key| key.size > 0) else {
+        let Some(key) = library_repair::fingerprint(path).filter(|key| key.size > 0) else {
             report.skipped += 1;
             continue;
         };
-        let tags = audio::track_tags(entry.path());
-        files.push((
-            path.to_owned(),
-            FileBpm::detect(entry.path(), tags.bpm, true),
-            tags,
-            key,
-        ));
+        let extension = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
+        let file = ScanFile {
+            index,
+            format: audio::AUDIO_EXTENSIONS
+                .iter()
+                .copied()
+                .find(|ext| ext.eq_ignore_ascii_case(extension))
+                .unwrap_or("unknown"),
+            bytes: key.size,
+        };
+        let Ok(tags) = file.try_stage(path, "tags", || read_tags(path)) else {
+            report.skipped += 1;
+            continue;
+        };
+        let bpm = file
+            .try_stage(path, "tempo", || FileBpm::detect(path, tags.bpm, true))
+            .unwrap_or(FileBpm {
+                tagged: tags.bpm,
+                tempo: None,
+            });
+        files.push((filename.to_owned(), bpm, tags, key, file));
     }
 
+    diagnostics::info(
+        "library",
+        format_args!(
+            "Audio analysis complete: candidates={index}, ready={}, skipped={}",
+            files.len(), report.skipped
+        ),
+    );
     let mut db = catalog::connect(database)?;
     library_repair::migrate(&db)?;
     // Include legacy tracks outside the scanned folder without holding a write lock.
     let mut measured: HashMap<_, _> = files.iter()
-        .map(|(path, _, _, key)| (path.clone(), *key))
+        .map(|(path, _, _, key, _)| (path.clone(), *key))
         .collect();
     for (path, known) in linked_fingerprints(&db)? {
         if known.is_none() && !measured.contains_key(&path) {
@@ -153,7 +187,7 @@ pub fn scan(
             }
         }
     }
-    for (file, file_bpm, tags, fingerprint) in files {
+    for (file, file_bpm, tags, fingerprint, context) in files {
         if linked.contains_key(&file) && !existing_files.contains_key(&file) {
             report.existing += 1;
             continue;
@@ -164,13 +198,23 @@ pub fn scan(
             report.skipped += 1;
             continue;
         }
-        if !linked.contains_key(&file) && !seen.insert(fingerprint) {
+        if !linked.contains_key(&file) && seen.contains(&fingerprint) {
             report.duplicates += 1;
             continue;
         }
-        let identified = credits.identify(path, Some(&directory), &[&tags], false);
+        // Only recover around read-only work. A failed write must roll back the transaction.
+        let Ok((identified, bpm)) = context.try_stage(path, "identify", || {
+            let identified = credits.identify(path, Some(&directory), &[&tags], false);
+            let bpm = file_bpm.value(credits.tempo_style(&identified.classification));
+            (identified, bpm)
+        }) else {
+            report.skipped += 1;
+            continue;
+        };
+        if !linked.contains_key(&file) {
+            seen.insert(fingerprint);
+        }
         let mut classification = identified.classification;
-        let bpm = file_bpm.value(credits.tempo_style(&classification));
         if classification.is_cortina {
             classification.orchestra = None;
         }
@@ -1353,6 +1397,31 @@ fn stored_file_stem(file: &str) -> Option<&str> {
 pub(crate) mod tests {
     use super::*;
     use std::{fs, io::Write};
+
+    #[test]
+    fn scan_continues_after_a_tag_reader_panics() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("catalog.sqlite");
+        fs::write(&database, catalog::SHIPPED_DATABASE).unwrap();
+        catalog::open(&database).unwrap();
+        let music = temp.path().join("music");
+        fs::create_dir(&music).unwrap();
+        for name in ["A.mp3", "B.mp3"] {
+            fs::write(music.join(name), include_bytes!("test_audio/tone.mp3")).unwrap();
+        }
+        let report = scan_with_tags(&database, &music, Language::English, |path| {
+            if path.ends_with("A.mp3") {
+                panic!("simulated decoder error");
+            }
+            audio::track_tags(path)
+        }).unwrap();
+        assert_eq!((report.skipped, report.added), (1, 1));
+        let db = catalog::connect(&database).unwrap();
+        let file: String = db.query_row(
+            "SELECT file_path FROM tracks WHERE file_path IS NOT NULL", [], |row| row.get(0)
+        ).unwrap();
+        assert!(Path::new(&file).ends_with("B.mp3"));
+    }
 
     #[test]
     fn identifies_vocal_credits_in_embedded_titles() {

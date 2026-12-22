@@ -258,7 +258,8 @@ fn passage(onsets: &[f64], frames_per_second: f64) -> Option<Passage> {
 // Spectral flux on log-spaced bands, so bass, piano and bandoneon attacks count
 // even when hiss or sustained notes dominate the overall loudness.
 fn onset_strength(samples: &[f32], rate: f64) -> Option<Vec<f64>> {
-    if samples.len() < FRAME {
+    // Invalid audio headers can put the upper band below the 30 Hz lower edge.
+    if samples.len() < FRAME || !rate.is_finite() || rate * 0.45 <= 30.0 {
         return None;
     }
     let mut edges: Vec<usize> = (0..=BANDS)
@@ -270,6 +271,9 @@ fn onset_strength(samples: &[f32], rate: f64) -> Option<Vec<f64>> {
         })
         .collect();
     edges.dedup();
+    if edges.len() < 2 {
+        return None;
+    }
 
     let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FRAME);
     let window: Vec<f32> = (0..FRAME)
@@ -340,6 +344,13 @@ fn onset_strength(samples: &[f32], rate: f64) -> Option<Vec<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_sample_rates_cannot_reverse_frequency_bands() {
+        for rate in [0.0, 40.0, f64::NAN] {
+            assert!(onset_strength(&[0.0; FRAME], rate).is_none());
+        }
+    }
 
     fn clicks(bpm: f64, accent_every: usize, seconds: f64) -> Vec<f32> {
         let rate = TARGET_RATE;

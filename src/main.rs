@@ -42,6 +42,7 @@ const APP_NAME: &str = "Tandas Libre";
 const APP_LOGO: &[u8] = include_bytes!("../assets/tands-libre.png");
 
 fn main() {
+    diagnostics::install_panic_hook();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--export-catalogue")) {
         if let Err(error) = catalog::distribution::export() {
             eprintln!("{error:#}");

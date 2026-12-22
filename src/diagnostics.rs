@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use std::{
+    cell::RefCell,
     error::Error,
     fmt::Display,
     fs::{self, File},
@@ -13,6 +14,105 @@ pub(crate) const FILE_NAME: &str = "tangodb.log";
 const ARCHIVE_NAME: &str = "tangodb.log.1";
 const LOCK_NAME: &str = "journal.lock";
 const MAX_FILE_SIZE: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ScanFile {
+    pub index: usize,
+    pub format: &'static str,
+    pub bytes: i64,
+}
+
+struct ScanContext {
+    stage: &'static str,
+    file: ScanFile,
+    name: String,
+}
+
+thread_local! {
+    static SCAN: RefCell<Option<ScanContext>> = const { RefCell::new(None) };
+}
+
+impl ScanFile {
+    // The panic hook runs before unwinding, while the current stage is still set.
+    pub fn try_stage<T>(
+        self,
+        path: &Path,
+        stage: &'static str,
+        run: impl FnOnce() -> T + std::panic::UnwindSafe,
+    ) -> std::thread::Result<T> {
+        struct Restore(Option<ScanContext>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SCAN.replace(self.0.take());
+            }
+        }
+        let _restore = Restore(
+            SCAN.replace(Some(ScanContext {
+                stage,
+                file: self,
+                name: path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            })),
+        );
+        std::panic::catch_unwind(run)
+    }
+}
+
+// Panic payloads can include arbitrary metadata or the full path of a file.
+fn panic_kind(message: &str) -> &'static str {
+    match message {
+        m if m.starts_with("index out of bounds") => "index out of bounds",
+        m if m.starts_with("range ") || m.starts_with("slice index") => "invalid slice",
+        m if m.starts_with("byte index") => "invalid string index",
+        m if m.starts_with("called `Option::unwrap()") => "unwrap None",
+        m if m.starts_with("called `Result::unwrap()") => "unwrap Err",
+        m if m.starts_with("assertion") => "assertion",
+        m if m.starts_with("attempt to") => "arithmetic",
+        _ => "other",
+    }
+}
+
+pub(crate) fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let thread = std::thread::current();
+        let kind = panic_kind(panic.payload_as_str().unwrap_or_default());
+        let location = panic.location().map_or_else(
+            || "unknown".into(),
+            |loc| {
+                let file = loc.file().rsplit(['/', '\\']).next().unwrap_or("unknown");
+                format!("{file}:{}:{}", loc.line(), loc.column())
+            },
+        );
+        let context = scan_context();
+        error(
+            "panic",
+            format_args!(
+                "thread={:?} name={:?} kind={kind} at={location}{context}",
+                thread.id(),
+                thread.name().unwrap_or("unnamed")
+            ),
+        );
+        previous(panic);
+    }));
+}
+
+fn scan_context() -> String {
+    SCAN.try_with(|scan| {
+        let context = scan.try_borrow().ok()?;
+        let ScanContext { stage, file, name } = context.as_ref()?;
+        Some(format!(
+            " stage={stage} audio_index={} format={} bytes={} file={name:?}",
+            file.index, file.format, file.bytes
+        ))
+    })
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
 
 fn directory() -> io::Result<PathBuf> {
     let project = directories::ProjectDirs::from("", "", "TangoDB").ok_or_else(|| {
@@ -48,8 +148,8 @@ pub(crate) fn failure(component: &str, event: &str, cause: &(dyn Error + 'static
     }
 }
 
-// Callers supply event names, counts, and error codes only. Error messages from
-// external libraries may contain paths, track titles, or device names.
+// Scan panics may include the escaped file name. Keep full paths and raw
+// external error messages out of the journal.
 fn record(level: &str, component: &str, message: impl Display) {
     static REPORT_FAILURE: Once = Once::new();
     let now = DateTime::<Utc>::from(SystemTime::now());
@@ -141,6 +241,30 @@ fn export_from(directory: &Path, destination: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_context_is_cleared_on_unwind_and_payload_is_redacted() {
+        let file = ScanFile {
+            index: 42,
+            format: "mp3",
+            bytes: 123,
+        };
+        let path = Path::new("private/music/01 - Corazón\n.mp3");
+        let result = file.try_stage(path, "tags", || {
+            std::panic::panic_any(scan_context());
+        });
+        let message = result.unwrap_err().downcast::<String>().unwrap();
+        assert_eq!(
+            *message,
+            r#" stage=tags audio_index=42 format=mp3 bytes=123 file="01 - Corazón\n.mp3""#
+        );
+        assert!(scan_context().is_empty());
+        assert_eq!(
+            panic_kind("byte index 1 inside /private/song"),
+            "invalid string index"
+        );
+        assert_eq!(panic_kind("/private/song"), "other");
+    }
 
     #[test]
     fn rotates_at_the_limit_and_exports_the_archive_before_the_current_log() {
