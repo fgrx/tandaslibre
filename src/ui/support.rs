@@ -20,7 +20,7 @@ pub(super) struct State {
 impl App {
     pub(crate) fn with_support_reminder(mut self) -> Self {
         if let Ok((_, settings)) = &self.catalog {
-            match State::start(settings, self.release_notes.is_none()) {
+            match State::start(settings, self.release_notes.is_none() && self.tour.is_none()) {
                 Ok(state) => self.support = state,
                 Err(error) => diagnostics::failure("support", "Could not load reminder settings", &error),
             }

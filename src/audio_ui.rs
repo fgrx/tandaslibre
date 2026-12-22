@@ -1435,6 +1435,11 @@ impl AudioUi {
                     .gap(8.0)
                     .w_full()
                     .child(language_picker(app, kit, lang, &mut select_layers))
+                    .child(action(ui::tour::title(lang))
+                        .variant(ButtonVariant::Outline)
+                        .on_press(ui::tour::open)
+                        .build(kit)
+                        .key("settings-tour"))
                     .children(crate::ui::updates::settings(app, kit).map(|updates| {
                         col().gap(8.0).child(app.divider(kit, Divider::horizontal())).child(updates)
                     }))

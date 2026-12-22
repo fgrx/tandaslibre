@@ -1,6 +1,6 @@
 [package]
 name = "tangodb"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 authors = ["Fabien Grignoux"]
 license = "GPL-3.0-or-later"

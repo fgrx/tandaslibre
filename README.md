@@ -8,7 +8,7 @@
 
 Si Tandas Libre vous accompagne en milonga, votre soutien m’aide à enrichir le catalogue et à améliorer les outils de musicalisation. Le montant est libre, ponctuel ou mensuel. Tandas Libre restera gratuit pour tous. Merci ! — Fabien
 
-La fenêtre de soutien s’ouvre au premier lancement de chaque mois. Cochez **Ne plus afficher au démarrage** pour désactiver ce rappel. Les cœurs près des paramètres permettent de rouvrir la fenêtre et de réactiver le rappel en décochant la case. Cliquez sur **Soutenir sur Ko-fi** pour choisir votre montant dans le navigateur.
+La fenêtre de soutien s’ouvre au premier lancement de chaque mois. Lors d’une première installation, elle attend le lancement suivant pour laisser place à la visite guidée. Cochez **Ne plus afficher au démarrage** pour désactiver ce rappel. Les cœurs près des paramètres permettent de rouvrir la fenêtre et de réactiver le rappel en décochant la case. Cliquez sur **Soutenir sur Ko-fi** pour choisir votre montant dans le navigateur.
 
 ## Licence
 
@@ -17,6 +17,10 @@ La fenêtre de soutien s’ouvre au premier lancement de chaque mois. Cochez **N
 Cliquez sur le logo de l’application ou, sur macOS, choisissez **Tandas Libre → À propos de Tandas Libre** pour consulter la version, la licence et le lien vers le code source.
 
 ## Utilisation
+
+Au premier lancement, choisissez votre langue puis **Commencer la visite** ou **Explorer librement**. Les flèches gauche et droite permettent de parcourir les huit étapes. **Échap** quitte la visite. Les aperçus de l’amélioration du son et du karaoké fonctionnent sans fichier musical ni téléchargement.
+
+Pour relancer la visite, ouvrez **Paramètres → Général → Visite guidée**. Sur macOS, choisissez aussi **Aide → Visite guidée** ou faites un clic droit sur l’icône de Tandas Libre dans le Dock pendant que l’application est ouverte. Une mise à jour ne déclenche pas la visite.
 
 Catalogue de tango en Rust (Rune, `rune-kit` et SQLite). Ouvrir `dist/Tandas Libre.app` sur le Mac de développement, ou copier cette application dans le dossier Applications. La base et les vignettes sont intégrées au binaire. Le bouton **Photo credits**, en bas de la grille des orchestres, donne accès aux crédits et aux licences.
 

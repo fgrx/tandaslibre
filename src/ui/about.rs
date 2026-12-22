@@ -20,6 +20,20 @@ impl App {
         runtime
             .menu_item(self.about_item())
             .menu_item(self.notes_item())
+            .menu_item(self.tour_item())
+            .menu_item(self.tour_dock_item())
+    }
+
+    fn tour_item(&self) -> rune::MenuItem<App> {
+        rune::MenuItem::new(tour::title(self.language()), |app, _| tour::open(app))
+            .id("guided-tour")
+            .menu(self.language().tr("Help", "Aide", "Ayuda"))
+    }
+
+    fn tour_dock_item(&self) -> rune::MenuItem<App> {
+        rune::MenuItem::new(tour::title(self.language()), |app, _| tour::open(app))
+            .id("dock-guided-tour")
+            .dock()
     }
 
     fn notes_item(&self) -> rune::MenuItem<App> {
@@ -38,7 +52,9 @@ impl App {
         let Some(handle) = &self.menu_handle else {
             return;
         };
-        if let Err(error) = handle.set_menu([self.about_item(), self.notes_item()]) {
+        if let Err(error) = handle.set_menu([
+            self.about_item(), self.notes_item(), self.tour_item(), self.tour_dock_item(),
+        ]) {
             crate::diagnostics::failure("menu", "Could not install application menu", &error);
         }
     }

@@ -78,6 +78,10 @@ impl SettingsTab {
     }
 }
 
+pub(crate) fn tour_labels(lang: Language) -> [&'static str; 2] {
+    [SettingsTab::Restoration.label(lang), SettingsTab::Lyrics.label(lang)]
+}
+
 fn settings_panel(
     app: &App,
     kit: &Kit,

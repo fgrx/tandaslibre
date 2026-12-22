@@ -33,6 +33,7 @@ mod release_notes;
 mod review;
 mod search_select;
 mod support;
+pub(crate) mod tour;
 pub(crate) mod updates;
 pub(crate) use search_select::{search_name_select, search_select, search_select_with_state};
 
@@ -359,6 +360,7 @@ pub struct App {
     discovery_pending: Option<mpsc::Receiver<DiscoveryResult>>,
     credits: Option<Credits>,
     support: support::State,
+    tour: Option<tour::Tour>,
     about_open: bool,
     release_notes: Option<release_notes::Page>,
     #[cfg(target_os = "macos")]
@@ -663,6 +665,8 @@ impl App {
             audio.broadcast.load(settings);
         }
         let mut app = Self {
+            tour: catalog.as_ref().ok().filter(|(_, s)| s.first_launch)
+                .map(|_| tour::Tour::new(Tab::default())),
             release_notes: catalog.as_ref().ok()
                 .filter(|(_, settings)| settings.upgraded && release_notes::has_current())
                 .map(|_| release_notes::Page::Current),
@@ -939,6 +943,9 @@ impl App {
     }
 
     fn shortcut(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.tour.is_some() {
+            return tour::key(self, event, tx);
+        }
         if event.is_command(',') && self.catalog.is_ok() {
             if self.track_import.is_none() && !self.audio.organization_open() {
                 self.open_settings();
@@ -1756,6 +1763,11 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             .build(&app.dialog_kit(), &mut layers);
     }
     track_import::view(app, &mut layers);
+    if let Some(tour) = &app.tour {
+        // Suspend existing dialogs and leave their drafts intact. Do not offer
+        // navigation away from a dialog until it has been closed by the user.
+        return rune_kit::root(base.fill(kit.c.page), vec![tour.view(app, cx, layers.is_empty())]);
+    }
     let toasts = app
         .audio
         .bpm_scan_toast(lang, app)

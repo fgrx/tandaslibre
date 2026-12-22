@@ -336,6 +336,7 @@ pub(crate) fn parse_custom_listening_url(value: &str) -> Option<url::Url> {
 
 pub struct Settings {
     pub(crate) upgraded: bool,
+    pub(crate) first_launch: bool,
     pub(crate) secondary_display: crate::secondary_display::Preferences,
     pub(crate) history: std::cell::RefCell<crate::history::History>,
     pub(crate) db: Connection,
@@ -915,27 +916,12 @@ pub(crate) fn unknown_singer(lang: Language) -> &'static str {
 
 pub fn load(path: Option<PathBuf>) -> Result<(Catalog, Settings), Box<dyn Error>> {
     let installed = path.is_none() && crate::update::Platform::installed().is_some();
-    let mut created = false;
-    let path = match path {
-        Some(path) => path,
+    let (path, created) = match path {
+        Some(path) => (path, false),
         None => {
             let project = directories::ProjectDirs::from("", "", "TangoDB")
                 .ok_or("Could not find the user data directory.")?;
-            let directory = project.data_local_dir();
-            let path = directory.join("tangodb.sqlite");
-            if !path.try_exists()? {
-                fs::create_dir_all(directory)?;
-                let mut file = tempfile::NamedTempFile::new_in(directory)?;
-                file.write_all(SHIPPED_DATABASE)?;
-                file.as_file().sync_all()?;
-                // A second instance may have installed the same catalogue in the meantime.
-                match file.persist_noclobber(&path) {
-                    Ok(_) => created = true,
-                    Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            path
+            user_catalog(project.data_local_dir())?
         }
     };
     let record_version = installed && (created || protect_migration(&path)?);
@@ -943,10 +929,37 @@ pub fn load(path: Option<PathBuf>) -> Result<(Catalog, Settings), Box<dyn Error>
     if installed {
         distribution::apply_pending(&mut result);
     }
+    result.1.first_launch = created;
     if record_version {
         record_app_version(&mut result.1, created)?;
     }
     Ok(result)
+}
+
+fn user_catalog(directory: &Path) -> Result<(PathBuf, bool), Box<dyn Error>> {
+    let path = directory.join("tangodb.sqlite");
+    if path.try_exists()? {
+        return Ok((path, false));
+    }
+    fs::create_dir_all(directory)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(SHIPPED_DATABASE)?;
+    file.as_file().sync_all()?;
+    // Only the instance that installed the catalogue should offer the tour.
+    match file.persist_noclobber(&path) {
+        Ok(_) => Ok((path, true)),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok((path, false)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[test]
+fn tour_only_on_catalog_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, created) = user_catalog(dir.path()).unwrap();
+    assert!(created);
+    assert_eq!(user_catalog(dir.path()).unwrap(), (path.clone(), false));
+    assert!(!load(Some(path)).unwrap().1.first_launch);
 }
 
 // Increment before shipping a migration incompatible with previous clients.
@@ -1155,6 +1168,7 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
         catalog,
         Settings {
             upgraded: false,
+            first_launch: false,
             secondary_display: read_setting("secondary_display")?
                 .and_then(|value| serde_json::from_str(&value).ok())
                 .unwrap_or_default(),

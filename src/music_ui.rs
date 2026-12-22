@@ -36,7 +36,7 @@ use std::{
     time::Duration,
 };
 
-const TRACK_SCROLL: &str = "music-tracks-scroll";
+pub(crate) const TRACK_SCROLL: &str = "music-tracks-scroll";
 const TRACK_DETAILS_PANEL: &str = "track-details-panel";
 const TRACK_DETAILS_CLOSE_DELAY: Duration = Duration::from_millis(200);
 const DEEZER_ICON: Icon = Icon::svg(
@@ -89,7 +89,7 @@ pub(crate) const ADD_ICON: Icon = Icon::svg(
     "tangodb-add",
     r#"<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>"#,
 );
-const TRACK_ACTIONS_ICON: Icon = Icon::svg(
+pub(crate) const TRACK_ACTIONS_ICON: Icon = Icon::svg(
     "tangodb-track-actions",
     r#"<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h6m4-1 3 3 3-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
 );
@@ -973,6 +973,21 @@ impl MusicUi {
         }
     }
 
+    pub(crate) fn tour_selection(&self) -> TourSelection {
+        TourSelection {
+            tab: self.library_tab,
+            selected: self.selected.clone(),
+            anchor: self.selection_anchor,
+        }
+    }
+
+    pub(crate) fn restore_tour_selection(&mut self, saved: TourSelection) {
+        self.switch_library_tab(saved.tab);
+        self.selected = saved.selected;
+        self.selection_anchor = saved.anchor;
+        self.revision += 1;
+    }
+
     pub(crate) fn clear_selection(&mut self) {
         self.selected.clear();
         self.selection_anchor = None;
@@ -1159,6 +1174,12 @@ impl MusicUi {
         }
         Ok(true)
     }
+}
+
+pub(crate) struct TourSelection {
+    tab: Tab,
+    selected: HashSet<(i64, Option<i64>)>,
+    anchor: Option<(i64, Option<i64>)>,
 }
 
 fn duplicate_tracks<'a>(tracks: impl Iterator<Item = &'a Track>) -> HashSet<i64> {
