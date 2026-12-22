@@ -82,6 +82,39 @@ pub(crate) enum QueueTarget {
     Parallel(i64),
 }
 
+#[test]
+fn broadcast_insertion_before_the_current_tanda_is_already_played() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("insert.sqlite");
+    crate::catalog::seed_user_tracks(&db, &[]).unwrap();
+    let (_, settings) = crate::catalog::open(&db).unwrap();
+    settings.db.execute(
+        "UPDATE builtin_tracks SET is_cortina=0 WHERE id BETWEEN 1 AND 7", [],
+    ).unwrap();
+    let path = dir.path().join("track.wav");
+    let mut queue = Broadcast::default();
+    queue.add_tanda(&settings, &[(1, &path)], None).unwrap();
+    queue.add_tanda(&settings, &[(2, &path), (3, &path)], None).unwrap();
+    queue.add_tanda(&settings, &[(4, &path)], None).unwrap();
+    let [first, current, remaining, future] = std::array::from_fn(|i| queue.entries[i].id);
+    queue.transport = Transport::Preparing(first);
+    assert!(queue.complete_current(&settings));
+    queue.transport = Transport::Preparing(current);
+    queue.enqueue_tracks(
+        &settings, &[(5, &path), (6, &path)], true, None, QueueTarget::Before(current),
+    ).unwrap();
+    assert_eq!(queue.current(), Some(current));
+    assert_eq!(queue.next().unwrap().id, remaining);
+    assert!(queue.entries[1..3].iter().all(|e| e.played));
+
+    queue.enqueue_tracks(
+        &settings, &[(7, &path)], true, None, QueueTarget::Before(future),
+    ).unwrap();
+    assert!(queue.complete_current(&settings));
+    queue.transport = Transport::Preparing(remaining);
+    assert_eq!(queue.next().unwrap().track, 7);
+}
+
 pub(crate) struct BroadcastTanda {
     pub title: String,
     pub orchestra: i64,
@@ -801,6 +834,15 @@ impl Broadcast {
         let tx = settings.record(crate::history::Action::QueueAdd)
             .map_err(|error| error.to_string())?;
         let existing = read_entries(&tx).map_err(|error| error.to_string())?;
+        // Between tracks, the last played entry marks how far playback has advanced.
+        let played = match destination {
+            QueueTarget::Before(target) => {
+                let current = self.current();
+                existing.iter().skip_while(|e| e.id != target)
+                    .any(|e| current.map_or(e.played, |id| e.id == id))
+            }
+            QueueTarget::End | QueueTarget::Parallel(_) => false,
+        };
         let mut scheduled: HashSet<_> = existing.iter().map(|entry| entry.track).collect();
         let mut paths: HashSet<_> = existing.iter().filter_map(|entry| entry.path.as_deref()).collect();
         let mut duplicates = Vec::new();
@@ -808,11 +850,12 @@ impl Broadcast {
         let mut insert = tx.prepare(
             "INSERT INTO playlist_tracks
                  (playlist_id, track_id, position, is_system, broadcast_path, is_cortina,
-                  broadcast_tanda_start, broadcast_eq_bass, broadcast_eq_mid, broadcast_eq_treble)
+                  broadcast_tanda_start, broadcast_eq_bass, broadcast_eq_mid, broadcast_eq_treble,
+                  broadcast_played)
              SELECT p.id, t.id, coalesce((
                  SELECT max(position) FROM playlist_tracks WHERE playlist_id = p.id
              ), 0) + 1, 1, coalesce((SELECT file_path FROM tracks
-                  WHERE restored_file_path=?2 ORDER BY id LIMIT 1), ?2), t.is_cortina, ?3, ?4, ?5, ?6
+                  WHERE restored_file_path=?2 ORDER BY id LIMIT 1), ?2), t.is_cortina, ?3, ?4, ?5, ?6, ?7
              FROM playlists p CROSS JOIN all_tracks t
              WHERE p.name = 'broadcast' AND p.is_system = 1 AND t.id = ?1"
         ).map_err(|error| error.to_string())?;
@@ -828,7 +871,7 @@ impl Broadcast {
                 )
             })?;
             let changed = insert
-                .execute(params![track, path, starts_tanda && index == 0, bass, mid, treble])
+                .execute(params![track, path, starts_tanda && index == 0, bass, mid, treble, played])
                 .map_err(|error| error.to_string())?;
             if changed == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows.to_string());
