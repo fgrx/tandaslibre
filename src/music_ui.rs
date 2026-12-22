@@ -425,6 +425,7 @@ pub(crate) struct MusicUi {
     track_viewport: ui::DragViewport,
     expanded_folders: HashSet<i64>,
     folder_create_menu: Option<i64>,
+    playlist_create_menu: bool,
     active: Option<i64>,
     show_orphans: bool,
     show_without_tanda: bool,
@@ -728,6 +729,7 @@ impl MusicUi {
     pub fn close_dialog(&mut self) {
         self.dialog = None;
         self.folder_create_menu = None;
+        self.playlist_create_menu = false;
         self.add_playlist_query.clear();
         self.add_playlist_expanded_folders.clear();
         self.import_dialog = None;
@@ -836,6 +838,7 @@ impl MusicUi {
 
     fn open_creation(&mut self, dialog: MusicDialog) {
         self.folder_create_menu = None;
+        self.playlist_create_menu = false;
         self.name.clear();
         self.description.clear();
         self.playlist_icon = None;
@@ -2475,7 +2478,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(sidebar(app))
+                .child(sidebar(app, layers))
                 .child(app.divider(kit, Divider::vertical()))
                 .child(content),
         )
@@ -2749,7 +2752,7 @@ fn drag_track(app: &mut App, drag: &Drag, tx: &mut Tx) {
     );
 }
 
-fn sidebar(app: &App) -> El {
+fn sidebar(app: &App, layers: &mut Vec<El>) -> El {
     let kit = &app.panel_kit(Role::Sidebars);
     let lang = app.language();
     let music = &app.music;
@@ -2798,7 +2801,28 @@ fn sidebar(app: &App) -> El {
     let root = tree.root(&words);
     let groups = tree.groups(app, &words, PlaylistTreeMode::Sidebar);
     let mut entries = col().w_full().gap(3.0).pr(5.0);
-    if root.is_empty() && groups.is_empty() && !words.is_empty() {
+    if tree.playlists.is_empty() && words.is_empty() {
+        entries = entries.child(
+            col()
+                .key("music-playlists-empty")
+                .w_full()
+                .padding(8.0)
+                .gap(4.0)
+                .child(
+                    text(lang.tr("No playlists", "Aucune playlist", "Sin listas"))
+                        .font(kit.ty.body_medium)
+                        .color(kit.c.text_base),
+                )
+                .child(ui::copy(
+                    lang.tr(
+                        "Create your first playlist or import playlists from your usual software.",
+                        "Créez votre première playlist ou importez celles de votre logiciel habituel.",
+                        "Crea tu primera lista o importa las de tu programa habitual.",
+                    ),
+                    kit,
+                )),
+        );
+    } else if root.is_empty() && groups.is_empty() && !words.is_empty() {
         entries = entries.child(ui::copy(
             lang.tr(
                 "No matching playlists.",
@@ -2809,6 +2833,8 @@ fn sidebar(app: &App) -> El {
         ));
     }
     entries = entries.children(groups).child(playlist_group(app, &root, None));
+    let folder = MusicDialog::NewFolder(None);
+    let folder_label = playlist_dialog_label(lang, folder);
     let toolbar = row()
         .center_y()
         .gap(4.0)
@@ -2818,27 +2844,14 @@ fn sidebar(app: &App) -> El {
                 .color(kit.c.text_base),
         )
         .child(spacer())
-        .child(create_button(
-            app,
-            MusicDialog::NewPlaylist {
-                track: None,
-                folder: None,
-            },
-            &ADD_ICON,
-        ))
-        .child(create_button(
-            app,
-            MusicDialog::NewFolder(None),
-            &FOLDER_ICON,
-        ))
         .child(
-            IconButton::new(&IMPORT_ICON)
+            IconButton::new(&FOLDER_ICON)
                 .variant(IconButtonVariant::Ghost)
-                .label(import_label(lang))
-                .help(import_label(lang))
-                .on_press(|s: &mut App| s.music.import_dialog = Some(ImportDialog::Source))
+                .label(folder_label)
+                .help(folder_label)
+                .on_press(move |s: &mut App| s.music.open_creation(folder))
                 .build(kit)
-                .key("music-import-playlist"),
+                .key("music-new-folder"),
         );
     let viewport = music.viewport.bind(
         col()
@@ -2861,6 +2874,7 @@ fn sidebar(app: &App) -> El {
                 .build(&app.field_kit(kit, Role::Search))
                 .key("music-playlist-search"),
         )
+        .child(playlist_create_button(app, layers, kit))
         .child(root_button)
         .child(kit.scroll_bar(viewport).grow(1.0).min_h(0.0))
 }
@@ -3356,19 +3370,53 @@ fn playlist_dialog_label(lang: Language, dialog: MusicDialog) -> &'static str {
     }
 }
 
-fn create_button(app: &App, dialog: MusicDialog, icon: &'static Icon) -> El {
-    let label = playlist_dialog_label(app.language(), dialog);
-    let key = match dialog {
-        MusicDialog::NewFolder(None) => "music-new-folder",
-        _ => "music-new-playlist",
-    };
-    IconButton::new(icon)
-        .variant(IconButtonVariant::Ghost)
-        .label(label)
-        .help(label)
-        .on_press(move |s: &mut App| s.music.open_creation(dialog))
-        .build(&app.panel_kit(Role::Sidebars))
-        .key(key)
+fn playlist_create_button(app: &App, layers: &mut Vec<El>, kit: &Kit) -> El {
+    let lang = app.language();
+    let label = lang.tr("Create or import", "Créer ou importer", "Crear o importar");
+    let open = app.music.playlist_create_menu;
+    if open {
+        Menu::new("music-playlist-create")
+            .label(label)
+            .open(true)
+            .placement(Placement::BottomStart)
+            .on_close(|s: &mut App| s.music.playlist_create_menu = false)
+            .item(
+                MenuItem::new(lang.tr("Create a playlist", "Créer une playlist", "Crear una lista"))
+                    .key("music-new-playlist")
+                    .icon(&ADD_ICON)
+                    .on_select(|s: &mut App| {
+                        s.music.open_creation(MusicDialog::NewPlaylist {
+                            track: None,
+                            folder: None,
+                        });
+                    }),
+            )
+            .item(
+                MenuItem::new(import_label(lang))
+                    .key("music-import-playlist")
+                    .icon(&IMPORT_ICON)
+                    .on_select(|s: &mut App| {
+                        s.music.playlist_create_menu = false;
+                        s.music.import_dialog = Some(ImportDialog::Source);
+                    }),
+            )
+            .build(&app.menu_kit(), layers);
+    }
+    let chevron = if open { kit.glyph.chevron_up } else { kit.glyph.chevron_down };
+    Button::new(label)
+        .variant(ButtonVariant::Submit)
+        .icon(&ADD_ICON)
+        .trailing_with(move |color| icon(chevron, 12.0).color(color))
+        .on_press(move |s: &mut App| {
+            s.music.playlist_create_menu = !open;
+            s.open_select = None;
+        })
+        .build(kit)
+        .key("music-playlist-create-trigger")
+        .px(4.0)
+        .w_full()
+        .has_popup(HasPopup::Menu)
+        .expanded(open)
 }
 
 impl TrackMenu {
@@ -6843,6 +6891,7 @@ mod tests {
             rt.frame(0.3);
         };
         click(&mut rt, "t-music");
+        click(&mut rt, "music-playlist-create-trigger");
         click(&mut rt, "music-import-playlist");
         #[cfg(target_os = "macos")]
         assert!(rt.find("music-import-apple-music").is_some());
@@ -6974,12 +7023,15 @@ mod tests {
             rt.frame(0.3);
         };
         click(&mut rt, "t-music");
+        assert!(rt.find("music-playlists-empty").is_some());
+        click(&mut rt, "music-playlist-create-trigger");
         click(&mut rt, "music-import-playlist");
         click(&mut rt, "music-import-file");
         rt.resolve_file_dialog_files(Some(vec![set, other])).unwrap();
         wait_for_playlist_import(&mut rt);
         assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
         assert_eq!(rt.state.music.playlists.items.len(), 2);
+        assert!(rt.find("music-playlists-empty").is_none());
         let playlist = rt.state.music.playlists.items.iter().find(|item| item.name == "Set").unwrap();
         let order: Vec<_> = playlist.tracks.iter().map(|entry| entry.track).collect();
         assert_eq!(order.len(), 12);
@@ -7038,6 +7090,7 @@ mod tests {
             rt.frame(0.3);
         };
         click(&mut rt, "t-music");
+        click(&mut rt, "music-playlist-create-trigger");
         click(&mut rt, "music-import-playlist");
         click(&mut rt, "music-import-virtual-dj");
         assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Folder);
@@ -7140,6 +7193,7 @@ mod tests {
             rt.frame(0.3);
         };
         click(&mut rt, "t-music");
+        click(&mut rt, "music-playlist-create-trigger");
         click(&mut rt, "music-import-playlist");
         click(&mut rt, "music-import-traktor");
         assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Open);
@@ -7208,17 +7262,18 @@ mod tests {
             rt.frame(0.3);
         };
         click(&mut rt, "t-music");
-        let (add_x, add_y) = rt.find("music-new-playlist").unwrap();
-        let (folder_x, folder_y) = rt.find("music-new-folder").unwrap();
-        let (import_x, import_y) = rt.find("music-import-playlist").unwrap();
-        assert!(add_x < folder_x && folder_x < import_x);
-        assert!((add_y - import_y).abs() <= 1.0 && (folder_y - import_y).abs() <= 1.0);
+        let (_, trigger_y) = rt.find("music-playlist-create-trigger").unwrap();
+        assert!(rt.find("music-playlist-search").unwrap().1 < trigger_y);
+        assert!(trigger_y < rt.find("music-all-tracks").unwrap().1);
+        click(&mut rt, "music-playlist-create-trigger");
+        assert!(rt.find("music-new-playlist").unwrap().1 < rt.find("music-import-playlist").unwrap().1);
         click(&mut rt, "music-import-playlist");
         click(&mut rt, "music-import-file");
         assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Open);
         rt.resolve_file_dialog_files(None).unwrap();
         rt.frame(0.3);
         assert!(rt.state.music.playlists.items.is_empty());
+        click(&mut rt, "music-playlist-create-trigger");
         click(&mut rt, "music-import-playlist");
         click(&mut rt, "music-import-file");
         rt.resolve_file_dialog_files(Some(vec![playlist_path])).unwrap();
@@ -7460,6 +7515,7 @@ mod tests {
         type_text(&mut rt, "cafe bal");
         assert_eq!(result_ids(&rt), [1]);
 
+        click(&mut rt, "music-playlist-create-trigger");
         click(&mut rt, "music-new-playlist");
         click(&mut rt, "music-edit-name");
         type_text(&mut rt, "Soirée");
@@ -7674,6 +7730,17 @@ mod tests {
 
         click(&mut rt, "t-cortinas");
         assert_eq!(result_ids(&rt), [1]);
+        assert!(rt.find("music-playlists-empty").is_some());
+        click(&mut rt, "music-playlist-search");
+        type_text(&mut rt, "introuvable");
+        assert!(rt.find("music-playlists-empty").is_none());
+        select_all(&mut rt);
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        });
+        rt.frame(0.3);
+        assert!(rt.find("music-playlists-empty").is_some());
         click(&mut rt, "music-search");
         type_text(&mut rt, "tag personnel");
         assert_eq!(result_ids(&rt), [1]);
@@ -7689,6 +7756,7 @@ mod tests {
         click(&mut rt, "music-edit-name");
         type_text(&mut rt, "Fin de bal");
         click(&mut rt, "music-edit-create");
+        assert!(rt.find("music-playlists-empty").is_none());
         assert_eq!(result_ids(&rt), [1]);
         let cortina_playlist = rt.state.music.active_playlist().unwrap();
         assert!(cortina_playlist.is_cortina);

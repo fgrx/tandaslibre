@@ -70,6 +70,7 @@ impl Button {
     common_methods!();
     forward!(
         icon(icon: &'static Icon),
+        trailing_with(render: impl FnMut(Color) -> El + 'static),
         label_with(render: impl FnOnce(TextStyle, Color) -> El + 'static),
         state(state: State),
     );
