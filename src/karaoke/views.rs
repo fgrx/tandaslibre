@@ -150,6 +150,47 @@ pub(crate) fn broadcast_control(app: &App, entry: &Entry, current: bool, kit: &K
     None
 }
 
+pub(crate) fn voice_slider(app: &App, path: &Path, key: String, kit: &Kit) -> Option<El> {
+    let level = *app.karaoke.levels.get(path)?;
+    if !vocals(path).is_file() {
+        return None;
+    }
+    let path = path.to_owned();
+    let label = app.language().tr("Vocal level", "Volume du chant", "Volumen de la voz");
+    let value = format!("{level} %");
+    Some(row().items_center().gap(8.)
+        .child(rune::text(label).font(kit.ty.ui).color(kit.c.text_base))
+        .child(rune_kit::Slider::new(key, f32::from(level))
+            .range(0.0..=100.0)
+            .step(10.)
+            .width(140.)
+            .label(label)
+            .hide_label()
+            .value_text(&value)
+            .on_change(move |app: &mut App, value, _| {
+                let level = (value / 10.).round().clamp(0., 10.) as u8 * 10;
+                let k = &mut app.karaoke;
+                if k.levels.get(&path) == Some(&level) { return }
+                let result = Connection::open(&k.database).and_then(|c| c.execute(
+                    "UPDATE karaoke SET voice_level=?1 WHERE backing=?2 AND voice_level IS NOT NULL",
+                    params![level, path.to_str()],
+                ));
+                match result {
+                    Ok(1) => {
+                        k.levels.insert(path.clone(), level);
+                        app.audio.set_voice_level(&path, level);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        k.error = Some(e.to_string());
+                        show(app);
+                    }
+                }
+            })
+            .build(kit))
+        .child(rune::text(value).font(kit.ty.ui).color(kit.c.text_base).w(48.)))
+}
+
 pub(crate) fn controls(app: &App, id: i64, preview: bool, kit: &Kit) -> El {
     let l = app.language();
     let k = &app.karaoke;
@@ -214,6 +255,16 @@ pub(crate) fn controls(app: &App, id: i64, preview: bool, kit: &Kit) -> El {
     let path = j.output();
     let trial_path = path.clone();
     let mut body = col().gap(8.).w_full();
+    let key = if preview { "karaoke-preview-voice" } else { "karaoke-voice" };
+    if let Some(slider) = voice_slider(app, &path, key.into(), kit) {
+        body = body.child(slider);
+    } else if !preview {
+        body = body.child(ui::copy(l.tr(
+            "Recreate karaoke to adjust the vocal level.",
+            "Recrée le karaoké pour régler le volume du chant.",
+            "Vuelve a crear el karaoke para ajustar el volumen de la voz.",
+        ), kit).wrap());
+    }
     if k.untimed.contains(&j.original) {
         body = body.child(
             ui::copy(
@@ -350,6 +401,10 @@ fn delete(app: &mut App) {
                 .any(|e| e.path.as_ref() == Some(&path)),
             "Karaoke enabled in Broadcast"
         );
+        let voice = vocals(&path);
+        if app.karaoke.levels.contains_key(&path) && voice.is_file() {
+            fs::remove_file(voice)?;
+        }
         fs::remove_file(&path)?;
         db(&app.karaoke.database)?
             .execute("DELETE FROM karaoke WHERE backing=?1", [path.to_str()])?;
@@ -361,6 +416,7 @@ fn delete(app: &mut App) {
     };
     match remove() {
         Ok(()) => {
+            app.karaoke.levels.remove(&path);
             app.karaoke.known.remove(&j.original);
             app.karaoke.legacy.remove(&j.original);
             app.karaoke.refresh_lyrics = true;

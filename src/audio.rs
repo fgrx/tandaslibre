@@ -626,6 +626,9 @@ impl Output {
     }
 }
 
+mod voice;
+use voice::Voice;
+
 pub struct Playing {
     pub title: String,
     pub path: PathBuf,
@@ -650,11 +653,12 @@ impl Playing {
         mixer: &Mixer,
         position: Duration,
         equalizer: Option<&Equalizer>,
+        voice: Option<&Voice>,
     ) -> Result<(), Box<dyn Error>> {
         if self.duration.is_some_and(|duration| position >= duration) {
             self.player.stop();
         } else {
-            let player = self.player_at(mixer, position, equalizer, self.speed)?;
+            let player = self.player_at(mixer, position, equalizer, self.speed, voice)?;
             self.replace_player(player);
         }
         self.start = position;
@@ -667,13 +671,15 @@ impl Playing {
         position: Duration,
         equalizer: Option<&Equalizer>,
         speed: u8,
+        voice: Option<&Voice>,
     ) -> Result<Player, Box<dyn Error>> {
         let decoder = decoder_at(&self.path, position, self.range.as_ref())?;
         let remaining = self
             .range
             .as_ref()
             .map(|range| (range.end - range.start).saturating_sub(position));
-        Ok(queued_player(mixer, decoder, remaining, equalizer, speed))
+        let source = voice::mix(decoder, voice, position, self.range.as_ref())?;
+        Ok(queued_player(mixer, source, remaining, equalizer, speed))
     }
 
     fn replace_player(&mut self, player: Player) {
@@ -695,6 +701,7 @@ pub(crate) struct SpeedChange {
 #[derive(Default)]
 pub struct Playback {
     pub playing: Option<Playing>,
+    voice: Option<Voice>,
     output: Option<Output>,
     equalizer: Option<Equalizer>,
     output_volume: f32,
@@ -868,7 +875,7 @@ impl Playback {
             return Ok(());
         }
         if let (Some(playing), Some(output)) = (&mut self.playing, &self.output) {
-            playing.seek(output.sink.mixer(), position, self.equalizer.as_ref())?;
+            playing.seek(output.sink.mixer(), position, self.equalizer.as_ref(), self.voice.as_ref())?;
         }
         Ok(())
     }
@@ -920,6 +927,7 @@ impl Playback {
             position,
             self.equalizer.as_ref(),
             percent,
+            self.voice.as_ref(),
         )?;
         Ok(Some(SpeedChange {
             player,
@@ -963,6 +971,8 @@ impl Playback {
             .inspect_err(|error| {
                 diagnostics::failure(component, "Could not prepare audio file", error.as_ref());
             })?;
+        let voice = Voice::load(settings, &path);
+        let source = voice::mix(decoder, voice.as_ref(), start, range.as_ref())?;
         let host = cpal::default_host();
         let ((device, id), fallback) = resolve_device(&host, settings, mode)
             .inspect_err(|error| diagnostics::error(component, error))?;
@@ -990,7 +1000,7 @@ impl Playback {
         ));
         let player = queued_player(
             output.sink.mixer(),
-            decoder,
+            source,
             range.as_ref().map(|range| (range.end - range.start) - start),
             self.equalizer.as_ref(),
             speed,
@@ -1003,6 +1013,7 @@ impl Playback {
             .filter(|_| self.normalization_gain.is_none())
             .map(|analysis| (analysis, false));
         player.set_volume(self.effective_volume());
+        self.voice = voice;
         self.playing = Some(Playing {
             title,
             path,
@@ -1327,7 +1338,7 @@ mod tests {
             range: Some(range),
         };
         let position = Duration::from_millis(800);
-        playing.seek(&mixer, position, None).unwrap();
+        playing.seek(&mixer, position, None, None).unwrap();
         assert_eq!(playing.position(), position);
         assert!(samples.by_ref().take(80).all(|sample| sample > 0.45));
         // Playback ends after the remaining 240 ms, including the short safety margin.
@@ -2596,7 +2607,7 @@ mod tests {
         playing.player.pause();
         playing.player.set_volume(0.5);
 
-        playing.seek(&mixer, second_half, None).unwrap();
+        playing.seek(&mixer, second_half, None, None).unwrap();
         assert!(playing.player.is_paused());
         assert_eq!(playing.player.volume(), 0.5);
         assert_eq!(playing.position(), second_half);
@@ -2609,7 +2620,7 @@ mod tests {
             .any(|sample| (0.20..0.30).contains(&sample)));
         playing.player.set_volume(1.0);
         let end = playing.duration.unwrap();
-        playing.seek(&mixer, end, None).unwrap();
+        playing.seek(&mixer, end, None, None).unwrap();
         for _ in 0..80 {
             samples.next();
         }
@@ -2618,7 +2629,7 @@ mod tests {
 
         let equalizer = Equalizer::default();
         equalizer.set([-6, 0, 0]);
-        playing.seek(&mixer, second_half, Some(&equalizer)).unwrap();
+        playing.seek(&mixer, second_half, Some(&equalizer), None).unwrap();
         assert!(!playing.player.is_paused());
         let settled = samples.nth(400).unwrap();
         assert!((0.24..0.26).contains(&settled));

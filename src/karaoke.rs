@@ -13,7 +13,7 @@ use rune::{col, row, El, TextEdit, Tx};
 use rune_kit::{Checkbox, Dialog, Kit, Switch, TextInput};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::mpsc,
@@ -22,7 +22,7 @@ use std::{
 
 mod editor;
 mod views;
-pub(crate) use views::{broadcast_control, controls, dialog, status};
+pub(crate) use views::{broadcast_control, controls, dialog, status, voice_slider};
 
 const SUFFIX: &str = " - karaoke version.flac";
 const LEGACY_SUFFIX: &str = " - no_voice_version.flac";
@@ -100,6 +100,23 @@ fn destination(p: &Path, legacy: bool) -> PathBuf {
     p.with_file_name(name)
 }
 
+// Keep the second FLAC out of music imports. A non-NULL level marks ownership.
+pub(crate) fn vocals(backing: &Path) -> PathBuf {
+    backing.with_extension("flac.vocals")
+}
+
+pub(crate) fn voice_level(settings: &Settings, backing: &Path) -> Option<u8> {
+    if !is_backing(backing) || !vocals(backing).is_file() {
+        return None;
+    }
+    let c = Connection::open_with_flags(
+        lyrics::database_path(settings.database_path()),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ).ok()?;
+    c.query_row("SELECT voice_level FROM karaoke WHERE backing=?1",
+        [backing.to_str()], |row| row.get::<_, u8>(0)).ok().map(|n| n.min(100))
+}
+
 pub(crate) fn matches_original(original: &Path, backing: &Path) -> bool {
     backing == destination(original, false) || backing == destination(original, true)
 }
@@ -145,6 +162,9 @@ fn db(path: &Path) -> Result<Connection> {
     )?;
     if !c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('karaoke') WHERE name='lyrics_only')",[],|row|row.get::<_,bool>(0))? {
         c.execute_batch("ALTER TABLE karaoke ADD COLUMN lyrics_only INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if !c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('karaoke') WHERE name='voice_level')",[],|row|row.get::<_,bool>(0))? {
+        c.execute_batch("ALTER TABLE karaoke ADD COLUMN voice_level INTEGER CHECK(voice_level BETWEEN 0 AND 100)")?;
     }
     Ok(c)
 }
@@ -195,6 +215,7 @@ fn store(c: &Connection, j: &Job, lines: &[Cue]) -> Result<()> {
 pub(crate) struct Session {
     database: PathBuf,
     known: HashSet<PathBuf>,
+    levels: HashMap<PathBuf, u8>,
     legacy: HashSet<PathBuf>,
     untimed: HashSet<PathBuf>,
     queue: VecDeque<Job>,
@@ -249,10 +270,13 @@ impl Session {
     fn restore(&mut self) -> Result<()> {
         let c = db(&self.database)?;
         for path in c
-            .prepare("SELECT original,cues='[]',backing FROM karaoke WHERE NOT lyrics_only")?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, String>(2)?)))?
+            .prepare("SELECT original,cues='[]',backing,voice_level FROM karaoke WHERE NOT lyrics_only")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<u8>>(3)?)))?
         {
-            let (path, empty, backing) = path?;
+            let (path, empty, backing, level) = path?;
+            if let Some(level) = level {
+                self.levels.insert(PathBuf::from(&backing), level);
+            }
             // Existing playlists and synchronizations refer to the exact filename.
             if Path::new(&backing) == destination(Path::new(&path), true) {
                 self.legacy.insert(path.clone().into());
@@ -381,7 +405,8 @@ fn generate(database: &Path, j: &Job, tx: &mpsc::Sender<Event>) -> Result<usize>
     let parent = output.parent().context("Missing folder")?;
     let tmp = if j.lyrics_only {tempfile::tempdir()?} else {tempfile::tempdir_in(parent)?};
     let backing = tmp.path().join("instrumental.flac");
-    let voice = tmp.path().join("vocals.wav");
+    let voice = tmp.path().join("vocals.flac");
+    let vocal_output = vocals(&output);
     let mut c = db(database)?;
     let owned: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM karaoke WHERE backing=?1 AND original=?2 AND NOT lyrics_only)",
@@ -393,7 +418,12 @@ fn generate(database: &Path, j: &Job, tx: &mpsc::Sender<Event>) -> Result<usize>
         "File already exists: {}",
         output.display()
     );
-    let cached: Option<String> = c.query_row("SELECT cues FROM karaoke WHERE backing=?1 AND original=?2 AND lyrics_only",
+    let owns_voice = owned && c.query_row("SELECT voice_level IS NOT NULL FROM karaoke WHERE backing=?1",
+        [output.to_str()], |r| r.get::<_, bool>(0))?;
+    ensure!(j.lyrics_only || owns_voice || !vocal_output.try_exists()?,
+        "File already exists: {}", vocal_output.display());
+    // Upgrading an existing karaoke must preserve manually synchronized lyrics.
+    let cached: Option<String> = c.query_row("SELECT cues FROM karaoke WHERE backing=?1 AND original=?2 AND (lyrics_only OR (voice_level IS NULL AND cues!='[]'))",
         params![output.to_str(),j.original.to_str()],|r|r.get(0)).optional()?;
     if j.lyrics_only {
         ensure!(!owned && Model::Demucs.ready() && Speech::Whisper.ready(),"Lyrics analysis unavailable");
@@ -427,19 +457,35 @@ fn generate(database: &Path, j: &Job, tx: &mpsc::Sender<Event>) -> Result<usize>
     );
     let transaction = c.transaction()?;
     store(&transaction, j, &lines)?;
+    transaction.execute("UPDATE karaoke SET voice_level=COALESCE(voice_level,0) WHERE backing=?1",
+        [output.to_str()])?;
     let old = tmp.path().join("previous.flac");
+    let old_voice = tmp.path().join("previous-vocals.flac");
+    let backing = tempfile::TempPath::try_from_path(&backing)?;
+    let voice = tempfile::TempPath::try_from_path(&voice)?;
     if owned && output.is_file() {
         fs::rename(&output, &old)?
     }
     let publish = || -> Result<()> {
-        tempfile::TempPath::try_from_path(&backing)?.persist_noclobber(&output)?;
+        if owns_voice && vocal_output.is_file() {
+            fs::rename(&vocal_output, &old_voice)?;
+        }
+        backing.persist_noclobber(&output)?;
+        if let Err(e) = voice.persist_noclobber(&vocal_output) {
+            fs::remove_file(&output)?;
+            return Err(e.into());
+        }
         if let Err(e) = transaction.commit() {
+            fs::remove_file(&vocal_output)?;
             fs::remove_file(&output)?;
             return Err(e.into());
         }
         Ok(())
     };
     if let Err(e) = publish() {
+        if old_voice.exists() && !vocal_output.exists() {
+            fs::rename(old_voice, vocal_output)?
+        }
         if old.exists() && !output.exists() {
             fs::rename(old, output)?
         }
@@ -479,6 +525,7 @@ pub(crate) fn poll(app: &mut App, tx: &mut Tx) -> bool {
                         k.refresh_lyrics = true;
                         k.done += 1;
                         k.known.insert(j.original.clone());
+                        k.levels.entry(j.output()).or_insert(0);
                         app.music.karaoke_versions_changed();
                         if n == 0 {
                             k.untimed.insert(j.original.clone());
@@ -591,6 +638,7 @@ mod tests {
         assert_eq!(n, lines.len());
         assert!(lines.windows(2).all(|p| p[0].end <= p[1].start));
         assert!(n > 0 && j.output().metadata()?.len() > 0);
+        assert!(vocals(&j.output()).metadata()?.len() > 0);
         eprintln!("{n} phrases, first start {:.2}s", lines[0].start);
         Ok(())
     }
@@ -764,7 +812,10 @@ mod tests {
         rt.state.karaoke.worker = Some(receive);
         rt.state.karaoke.queue.push_back(job.clone());
         fs::write(job.output(), [])?;
+        let vocal_path = vocals(&job.output());
+        fs::write(&vocal_path, [])?;
         store(&db(&rt.state.karaoke.database)?, &job, &sample())?;
+        db(&rt.state.karaoke.database)?.execute("UPDATE karaoke SET voice_level=0", [])?;
         send.send(Event::Finished(Ok(2)))?;
         rt.frame(0.3);
         click(&mut rt, "music-karaoke-filter");
@@ -784,6 +835,7 @@ mod tests {
         rt.pointer_up(x + w / 2., y + h / 2.);
         rt.frame(0.3);
         assert!(rt.find("music-karaoke-filter").is_none());
+        assert!(!vocal_path.exists());
         assert!(rt.find("music-select-track-0").is_some());
         Ok(())
     }
@@ -862,11 +914,20 @@ mod tests {
         assert!(rt.find("karaoke-follow").is_some());
         fs::write(j.output(), [])?;
         store(&db(&rt.state.karaoke.database)?, &j, &sample())?;
+        fs::write(vocals(&j.output()), [])?;
+        db(&rt.state.karaoke.database)?.execute("UPDATE karaoke SET voice_level=0", [])?;
         send.send(Event::Finished(Ok(2)))?;
         rt.frame(0.5);
         assert!(!rt.state.karaoke.open);
         check_button(&rt, "karaoke-listen", "Écouter le karaoké");
         check_button(&rt, "karaoke-try", "Essayer le karaoké");
+        use rune::a11y::{Action, ActionData};
+        assert!(rt.accessibility_action("karaoke-voice", Action::SetValue,
+            Some(ActionData::NumericValue(20.))));
+        rt.frame(0.1);
+        assert_eq!(voice_level(&s, &j.output()), Some(20));
+        assert_eq!(Session::load(&s).levels[&j.output()], 20);
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("20 %") && !e.text_cut));
         assert!(rt
             .elements()
             .iter()
@@ -941,6 +1002,8 @@ mod tests {
         };
         fs::write(j.output(), [])?;
         store(&db(&lyrics::database_path(&path))?, &j, &sample())?;
+        fs::write(vocals(&j.output()), [])?;
+        db(&lyrics::database_path(&path))?.execute("UPDATE karaoke SET voice_level=30", [])?;
         s.db.execute(
             "UPDATE tracks SET is_local=1,file_path=?1 WHERE id=1",
             [original.to_str()],
@@ -963,6 +1026,7 @@ mod tests {
         };
         click(&mut rt, "t-broadcast");
         click(&mut rt, &format!("karaoke-toggle-{id}"));
+        assert!(rt.find(&format!("broadcast-voice-{id}")).is_some());
         let entries = crate::broadcast::read_entries(&rt.state.catalog.as_ref().unwrap().1.db)?;
         assert_eq!(entries[0].path.as_ref(), Some(&j.output()));
         assert_eq!(entries[1].path.as_ref(), Some(&original));

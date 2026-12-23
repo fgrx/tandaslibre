@@ -1622,6 +1622,12 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
     } else {
         row().w_full().center_y().gap(8.0).child(summary).child(actions)
     };
+    let content = match entry.path.as_deref().and_then(|path| {
+        crate::karaoke::voice_slider(app, path, format!("broadcast-voice-{id}"), kit)
+    }) {
+        Some(slider) => col().w_full().gap(4.).child(content).child(slider),
+        None => content,
+    };
     let rect = Live::new([0.0; 4]);
     col()
         .key(format!("broadcast-track-{id}"))

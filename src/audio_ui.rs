@@ -1992,6 +1992,11 @@ impl AudioUi {
         Some(body.key("player-0"))
     }
 
+    pub(crate) fn set_voice_level(&self, path: &Path, level: u8) {
+        self.preview.set_voice_level(path, level);
+        self.broadcast.playback.set_voice_level(path, level);
+    }
+
     pub(crate) fn trial_player(&self) -> Option<(i64, &audio::Playing)> {
         if !self.karaoke_trial {
             return None;

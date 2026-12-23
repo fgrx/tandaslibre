@@ -25,7 +25,10 @@ with torch.inference_mode():
                         split=True, overlap=0.25)[0] * std + mean
 voice = model.sources.index("vocals")
 instrumental = stems[[i for i in range(len(stems)) if i != voice]].sum(0)
-for signal, destination, channels in [(instrumental, backing, "2"), (stems[voice], vocals, "1")]:
-    signal = signal / signal.abs().max().clamp(min=1)
-    subprocess.run(cmd + [*pcm, "-i", "pipe:0", "-ac", channels, destination],
+# Keep the two stereo stems at the same relative gain, including at full voice.
+peak = max(1., instrumental.abs().max().item(), stems[voice].abs().max().item(),
+           (instrumental + stems[voice]).abs().max().item())
+for signal, destination in [(instrumental, backing), (stems[voice], vocals)]:
+    signal = signal / peak
+    subprocess.run(cmd + [*pcm, "-i", "pipe:0", destination],
                    input=signal.T.contiguous().numpy().tobytes(), check=True)
