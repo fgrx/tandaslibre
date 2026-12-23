@@ -124,6 +124,9 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     if let Some(picker) = &queue.playlist_picker {
         load_playlist_dialog(app, picker, layers);
     }
+    if let Some(target) = queue.add_menu {
+        graph::add_menu(app, target).build_overlay(&app.menu_kit(), layers);
+    }
     if let Some(target) = queue.cortina_picker {
         graph::cortina_picker(app, target, layers);
     }
@@ -2104,14 +2107,20 @@ mod tests {
     }
 
     #[test]
-    fn broadcast_inserts_saved_tandas_after_a_cortina_and_at_the_end() {
+    fn broadcast_inserts_saved_tandas_and_cortinas_in_place_and_at_the_end() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("insert.sqlite");
-        catalog::seed_user_tracks(&path, &[3]).unwrap();
+        catalog::seed_user_tracks(&path, &[3, 4]).unwrap();
         let file = directory.path().join("saved.flac");
         fs::write(&file, []).unwrap();
+        let cortina = directory.path().join("cortina.flac");
+        fs::write(&cortina, []).unwrap();
         {
             let (_, settings) = catalog::open(&path).unwrap();
+            settings.db.execute(
+                "UPDATE tracks SET is_local=1, is_cortina=1, file_path=?1 WHERE id=4",
+                [cortina.to_str().unwrap()],
+            ).unwrap();
             settings.db.execute(
                 "UPDATE tracks SET is_local=1, is_cortina=0, file_path=?1 WHERE id=3",
                 [file.to_str().unwrap()],
@@ -2142,6 +2151,9 @@ mod tests {
             assert!((left + w / 2.0 - x - width / 2.0).abs() <= 1.0);
             rt.click(&key);
             rt.frame(0.3);
+            assert!(rt.find("broadcast-add-cortina").is_some());
+            rt.click("broadcast-add-tanda");
+            rt.frame(0.3);
             assert!(rt.find("tanda-add-choice-41").is_some());
             assert!(rt.find("tanda-add-choice-42").is_some());
             rt.key(KeyEvent { key: Key::Text("Insertion".into()), mods: Mods::default() });
@@ -2155,6 +2167,23 @@ mod tests {
         let groups = crate::broadcast::graph_groups(&rt.state.audio.broadcast.entries)
             .map(|g| g.iter().map(|e| e.track).collect::<Vec<_>>()).collect::<Vec<_>>();
         assert_eq!(groups, [vec![6], vec![3], vec![1, 2], vec![3]]);
+        for key in [format!("broadcast-before-{head}"), "broadcast-append".into()] {
+            rt.click(&key);
+            rt.frame(0.3);
+            rt.click("broadcast-add-cortina");
+            rt.frame(0.3);
+            rt.click("broadcast-alternative-choice-value-trigger");
+            rt.frame(0.3);
+            let option = rt.elements().into_iter()
+                .find_map(|el| el.key.filter(|k| k.starts_with("broadcast-alternative-choice-option-")))
+                .unwrap();
+            rt.click(&option);
+            rt.frame(1.0);
+        }
+        let entries = &rt.state.audio.broadcast.entries;
+        assert_eq!(entries.iter().map(|e| e.track).collect::<Vec<_>>(), [6, 3, 4, 1, 2, 3, 4]);
+        assert!(entries[2].cortina && entries[6].cortina);
+        assert!(entries.iter().all(|e| e.slot.is_none()));
     }
 
     #[test]

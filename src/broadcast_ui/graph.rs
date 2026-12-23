@@ -12,7 +12,7 @@ use crate::{
     ui::{self, App},
 };
 use rune::{col, el, icon, row, text, Color, Cursor, El, Icon, Live, TextStyle};
-use rune_kit::{ButtonVariant, Dialog, IconButtonVariant};
+use rune_kit::{ButtonVariant, Dialog, IconButtonVariant, Menu, MenuItem};
 use std::collections::HashSet;
 
 const SCHEDULED: Icon = Icon::svg(
@@ -92,7 +92,7 @@ fn cortina_choices(app: &App) -> Vec<(i64, String)> {
     choices
 }
 
-fn enqueue_cortina(app: &mut App, id: i64, target: i64) {
+fn enqueue_cortina(app: &mut App, id: i64, target: QueueTarget) {
     let Ok((catalog, settings)) = &app.catalog else {
         return;
     };
@@ -111,7 +111,7 @@ fn enqueue_cortina(app: &mut App, id: i64, target: i64) {
         &[(id, path)],
         false,
         None,
-        QueueTarget::Parallel(target),
+        target,
     ) {
         Ok(duplicates) => app.audio.notify_broadcast_added(settings, 1, &duplicates),
         Err(error) => app.audio.broadcast.error = Some(error),
@@ -134,12 +134,46 @@ fn insertion_label(lang: Language, before: bool) -> &'static str {
     }
 }
 
+fn add_cortina_label(lang: Language) -> &'static str {
+    lang.tr("Add a cortina", "Ajouter une cortina", "Añadir una cortina")
+}
+
+pub(super) fn add_menu(app: &App, target: QueueTarget) -> Menu {
+    let lang = app.language();
+    let key = match target {
+        QueueTarget::Before(id) => format!("broadcast-add-before-{id}"),
+        QueueTarget::End => "broadcast-add-end".into(),
+        QueueTarget::Parallel(_) => unreachable!("parallel additions have their own picker"),
+    };
+    Menu::new(key)
+        .label("Tanda / Cortina")
+        .open(app.audio.broadcast.add_menu == Some(target))
+        .on_close(|app: &mut App| app.audio.broadcast.add_menu = None)
+        .item(MenuItem::new(lang.tr("Add a tanda", "Ajouter une tanda", "Añadir una tanda"))
+            .key("broadcast-add-tanda")
+            .on_select_tx(move |app: &mut App, tx| {
+                app.audio.broadcast.add_menu = None;
+                let title = insertion_label(lang, matches!(target, QueueTarget::Before(_)));
+                tandas::pick_for_broadcast(app, target, title, tx);
+            }))
+        .item(MenuItem::new(add_cortina_label(lang))
+            .key("broadcast-add-cortina")
+            .on_select(move |app: &mut App| {
+                app.audio.broadcast.add_menu = None;
+                app.audio.broadcast.cortina_picker = Some(target);
+            }))
+}
+
 pub(super) fn add_button(app: &App, before: Option<i64>) -> El {
-    let label = insertion_label(app.language(), before.is_some());
+    let label = app.language().tr(
+        "Insert a tanda or cortina here",
+        "Insérer une tanda ou une cortina ici",
+        "Insertar una tanda o una cortina aquí",
+    );
     let ink = app.kit.c.text_muted;
-    let open = move |app: &mut App, tx: &mut rune::Tx| {
-        let target = before.map_or(QueueTarget::End, QueueTarget::Before);
-        tandas::pick_for_broadcast(app, target, label, tx);
+    let target = before.map_or(QueueTarget::End, QueueTarget::Before);
+    let open = move |app: &mut App| {
+        app.audio.broadcast.add_menu = Some(target);
     };
     let button = if let Some(id) = before {
         let mut kit = app.kit.clone();
@@ -148,14 +182,14 @@ pub(super) fn add_button(app: &App, before: Option<i64>) -> El {
             .variant(IconButtonVariant::Ghost)
             .label(label)
             .help(label)
-            .on_press_tx(open)
+            .on_press(open)
             .build(&kit)
             .key(format!("broadcast-before-{id}"))
     } else {
-        ui::action(app.language().tr("Add a tanda", "Ajouter une tanda", "Añadir una tanda"))
+        ui::action("Tanda / Cortina")
             .icon(&ADD_ICON)
             .variant(ButtonVariant::Submit)
-            .on_press_tx(open)
+            .on_press(open)
             .build(&app.kit)
             .key("broadcast-append")
     };
@@ -164,11 +198,11 @@ pub(super) fn add_button(app: &App, before: Option<i64>) -> El {
         .items_center()
         .pb(if before.is_none() { 8.0 } else { 0.0 })
         .child(el().w(1.5).h(8.0).fill(ink))
-        .child(button)
+        .child(add_menu(app, target).trigger(button).build_trigger(&app.kit))
         .children(before.map(|_| icon(&CONNECTOR, 16.0).color(ink).a11y_hidden()))
 }
 
-pub(super) fn cortina_picker(app: &App, target: i64, layers: &mut Vec<El>) {
+pub(super) fn cortina_picker(app: &App, target: QueueTarget, layers: &mut Vec<El>) {
     let lang = app.language();
     let kit = &app.dialog_kit();
     let choices = cortina_choices(app);
@@ -194,19 +228,27 @@ pub(super) fn cortina_picker(app: &App, target: i64, layers: &mut Vec<El>) {
     )
     .fill()
     .build(kit, &mut popup);
-    Dialog::new("broadcast-alternative-picker", add_label(lang, true))
+    let parallel = matches!(target, QueueTarget::Parallel(_));
+    let title = if parallel { add_label(lang, true) } else { add_cortina_label(lang) };
+    Dialog::new("broadcast-alternative-picker", title)
         .open(true).width(460.0).fit()
         .description(if empty {
             lang.tr(
-                "No cortinas with audio in the library. Drag a cortina to the right of another in the graph.",
-                "Aucune cortina avec fichier audio dans la bibliothèque. Glisse une cortina à droite d’une autre dans le graphe.",
-                "No hay cortinas con audio en la biblioteca. Arrastra una cortina a la derecha de otra en el gráfico.",
+                "No cortinas with audio in the library.",
+                "Aucune cortina avec fichier audio dans la bibliothèque.",
+                "No hay cortinas con audio en la biblioteca.",
             )
-        } else {
+        } else if parallel {
             lang.tr(
                 "Choose a cortina from the library or drag a cortina to the right of another in the graph.",
                 "Choisis une cortina dans la bibliothèque ou glisse une cortina à droite d’une autre dans le graphe.",
                 "Elige una cortina de la biblioteca o arrastra una cortina a la derecha de otra en el gráfico.",
+            )
+        } else {
+            lang.tr(
+                "Choose a cortina from the library.",
+                "Choisis une cortina dans la bibliothèque.",
+                "Elige una cortina de la biblioteca.",
             )
         })
         .close_label(lang.close()).on_close(close)
@@ -815,7 +857,7 @@ fn card(
                 if tanda {
                     tandas::pick_for_broadcast(app, QueueTarget::Parallel(first), add_label(lang, false), tx);
                 } else {
-                    app.audio.broadcast.cortina_picker = Some(first);
+                    app.audio.broadcast.cortina_picker = Some(QueueTarget::Parallel(first));
                 }
             })
             .build(kit)

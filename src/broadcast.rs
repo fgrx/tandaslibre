@@ -324,7 +324,8 @@ pub(crate) struct Broadcast {
     pub seconds: [u32; 3],
     pub auto_cortina: bool,
     pub trim_silence: bool,
-    pub cortina_picker: Option<i64>,
+    pub add_menu: Option<QueueTarget>,
+    pub cortina_picker: Option<QueueTarget>,
     pub collapsed_tandas: HashSet<i64>,
     pub scrub_position: Option<Duration>,
     pub error: Option<String>,
@@ -363,6 +364,7 @@ impl Default for Broadcast {
             seconds: DEFAULT_SECONDS,
             auto_cortina: false,
             trim_silence: true,
+            add_menu: None,
             cortina_picker: None,
             collapsed_tandas: HashSet::new(),
             scrub_position: None,
@@ -1252,6 +1254,7 @@ impl Broadcast {
     }
 
     pub(crate) fn reset_queue(&mut self) {
+        self.add_menu = None;
         self.cortina_picker = None;
         self.stop();
         self.set_entries(Vec::new());
