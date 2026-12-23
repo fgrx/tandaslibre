@@ -36,13 +36,13 @@ impl Step {
                     "Parcourez le répertoire des orchestres de tango pour dénicher des pépites qui compléteront vos tandas et vos sets de DJ. Recherchez un titre ou un chanteur, même sans avoir ajouté votre musique.",
                     "Explora el repertorio de las orquestas de tango y descubre joyas para tus tandas y sesiones de DJ. Busca un título o un cantante incluso antes de añadir tu música."),
                 Tab::Music => l.tr(
-                    "Find your tangos, valses and milongas, rate your favourites and organise them into playlists. Click the headphones to preview a track.",
-                    "Retrouvez vos tangos, valses et milongas. Notez vos favoris et classez-les en playlists. Cliquez sur le casque pour préécouter un titre.",
-                    "Encuentra tus tangos, valses y milongas. Puntúa tus favoritos y organízalos en listas. Pulsa los auriculares para escuchar un tema en privado."),
+                    "Tracks added here count as dance music, including tangos, valses, milongas, foxtrots and neo-tango. Rate your favourites and organise them into playlists. Click the headphones to preview a track.",
+                    "Les morceaux ajoutés ici sont classés comme morceaux de danse : tangos, valses, milongas, foxtrots, néo-tango, etc. Notez vos favoris et classez-les en playlists. Cliquez sur le casque pour préécouter un titre.",
+                    "Los temas que añadas aquí se clasifican como música para bailar: tangos, valses, milongas, foxtrots, neotango y más. Puntúa tus favoritos y organízalos en listas. Pulsa los auriculares para escuchar un tema en privado."),
                 Tab::Cortinas => l.tr(
-                    "Keep the music you play between tandas here. Mark a track as a cortina to find it in this tab.",
-                    "Retrouvez ici la musique qui sépare vos tandas. Marquez un morceau comme cortina pour le faire apparaître dans cet onglet.",
-                    "Reúne aquí la música que separa tus tandas. Marca un tema como cortina para encontrarlo en esta pestaña."),
+                    "Tracks added here are classified as cortinas, the music you play between tandas. You can also mark an existing track as a cortina to see it here.",
+                    "Les morceaux ajoutés ici sont classés comme cortinas, la musique qui sépare les tandas. Vous pouvez aussi marquer un morceau existant comme cortina pour le retrouver ici.",
+                    "Los temas que añadas aquí se clasifican como cortinas, la música que separa las tandas. También puedes marcar un tema existente como cortina para verlo aquí."),
                 Tab::Tandas => l.tr(
                     "Select tracks in Tangos to create a tanda. Then build your milonga by fitting tandas together like LEGO bricks.",
                     "Sélectionnez des morceaux dans Tangos pour créer une tanda. Assemblez ensuite vos tandas comme des briques de LEGO pour construire votre bal.",
