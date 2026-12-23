@@ -1202,7 +1202,7 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
             (Settings::MIN_INTERFACE_ZOOM..=Settings::MAX_INTERFACE_ZOOM).contains(value)
         })
         .unwrap_or(Settings::DEFAULT_INTERFACE_ZOOM);
-    let show_track_colors = read_setting("show_track_colors")?.as_deref() == Some("true");
+    let show_track_colors = read_setting("show_track_colors")?.as_deref() != Some("false");
     let always_restored = read_setting("always_restored")?.as_deref() == Some("true");
     let normalize_playback = read_setting("normalize_playback")?.as_deref() != Some("false");
     let read_palette = |dark| -> rusqlite::Result<_> {

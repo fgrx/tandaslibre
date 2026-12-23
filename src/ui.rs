@@ -4414,19 +4414,17 @@ mod tests {
         rt.set_system_reduced_motion(true);
         rt.frame(0.);
         assert!(rt.reduced_motion());
-        for key in ["settings", "t-appearance", "animations-full"] {
+        for key in ["settings", "t-appearance", "appearance-animations"] {
             rt.click(key);
             rt.frame(0.35);
         }
-        assert!(!rt.reduced_motion());
-        assert_eq!(catalog::open(&path).unwrap().1.animations, Mode::Full);
-        for mode in [Mode::Reduced, Mode::Off, Mode::System] {
-            rt.click(&format!("animations-{}", mode.id()));
-            rt.frame(0.35);
-            assert!(rt.reduced_motion());
-            assert_eq!(rt.state.kit.motion.control == rune::Spring::NONE, mode == Mode::Off);
-            assert_eq!(crate::motion::mode(&rt.state), mode);
-        }
+        assert_eq!(catalog::open(&path).unwrap().1.animations, Mode::Off);
+        assert_eq!(rt.state.kit.motion.control, rune::Spring::NONE);
+        rt.click("appearance-animations");
+        rt.frame(0.35);
+        assert_eq!(catalog::open(&path).unwrap().1.animations, Mode::System);
+        assert_ne!(rt.state.kit.motion.control, rune::Spring::NONE);
+        assert!(rt.reduced_motion());
         rt.set_system_reduced_motion(false);
         rt.frame(0.35);
         assert!(!rt.reduced_motion());
@@ -4646,11 +4644,7 @@ mod tests {
             (Tab::Broadcast, "turquoise"),
         ];
 
-        assert!(!rt.state.catalog.as_ref().unwrap().1.show_track_colors());
-        click(&mut rt, "settings");
-        click(&mut rt, "t-appearance");
-        click(&mut rt, "appearance-show-track-colors");
-        click(&mut rt, "audio-settings-dialog/header/close");
+        assert!(rt.state.catalog.as_ref().unwrap().1.show_track_colors());
 
         for tab in Tab::ALL {
             click(&mut rt, &format!("t-{}", tab.id()));
