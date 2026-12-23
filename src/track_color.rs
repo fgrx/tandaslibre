@@ -15,56 +15,56 @@ impl TrackColor {
     }
 
     pub const BORDEAUX: Self =
-        Self::new("bordeaux", "#782b42", ["Burgundy", "Bordeaux", "Burdeos"]);
+        Self::new("bordeaux", "#c4a2ac", ["Burgundy", "Bordeaux", "Burdeos"]);
     pub const FOREST: Self = Self::new(
         "forest",
-        "#286349",
+        "#a0baaf",
         ["Forest green", "Vert forêt", "Verde bosque"],
     );
     pub const YELLOW: Self = Self::new(
         "yellow",
-        "#f0d04e",
+        "#f8eab1",
         ["Sun yellow", "Jaune soleil", "Amarillo sol"],
     );
-    pub const VIOLET: Self = Self::new("violet", "#7850aa", ["Violet", "Violet", "Violeta"]);
+    pub const VIOLET: Self = Self::new("violet", "#c4b2da", ["Violet", "Violet", "Violeta"]);
 
     const ALL: [Self; 16] = [
         Self::BORDEAUX,
         Self::new(
             "cherry",
-            "#b82f46",
+            "#e0a3ae",
             ["Cherry red", "Rouge cerise", "Rojo cereza"],
         ),
-        Self::new("coral", "#f18378", ["Coral", "Corail", "Coral"]),
+        Self::new("coral", "#f9c8c4", ["Coral", "Corail", "Coral"]),
         Self::new(
             "raspberry",
-            "#d34d90",
+            "#ecb1ce",
             ["Raspberry pink", "Rose framboise", "Rosa frambuesa"],
         ),
         Self::YELLOW,
-        Self::new("amber", "#e7a337", ["Amber", "Ambre", "Ámbar"]),
-        Self::new("orange", "#ed791d", ["Orange", "Orange", "Naranja"]),
-        Self::new("copper", "#a75231", ["Copper", "Cuivre", "Cobre"]),
+        Self::new("amber", "#f4d7a7", ["Amber", "Ambre", "Ámbar"]),
+        Self::new("orange", "#f7c49c", ["Orange", "Orange", "Naranja"]),
+        Self::new("copper", "#d8b3a4", ["Copper", "Cuivre", "Cobre"]),
         Self::FOREST,
         Self::new(
             "apple",
-            "#a1c852",
+            "#d6e7b3",
             ["Apple green", "Vert pomme", "Verde manzana"],
         ),
-        Self::new("mint", "#8ce0b8", ["Mint", "Menthe", "Menta"]),
+        Self::new("mint", "#ccf1e0", ["Mint", "Menthe", "Menta"]),
         Self::new(
             "turquoise",
-            "#2ba9a4",
+            "#a2d9d7",
             ["Turquoise", "Turquoise", "Turquesa"],
         ),
-        Self::new("sky", "#7bbcf2", ["Sky blue", "Bleu ciel", "Azul cielo"]),
+        Self::new("sky", "#c5e2f9", ["Sky blue", "Bleu ciel", "Azul cielo"]),
         Self::new(
             "cobalt",
-            "#365cc1",
+            "#a7b7e4",
             ["Cobalt blue", "Bleu cobalt", "Azul cobalto"],
         ),
         Self::VIOLET,
-        Self::new("lavender", "#ba9ce7", ["Lavender", "Lavande", "Lavanda"]),
+        Self::new("lavender", "#e1d3f4", ["Lavender", "Lavande", "Lavanda"]),
     ];
 
     pub fn from_id(id: Option<&str>) -> Option<Self> {

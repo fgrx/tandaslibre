@@ -78,7 +78,7 @@ impl Role {
             Self::TangoTrack => TrackColor::YELLOW.color(),
             Self::ValsTrack => TrackColor::FOREST.color(),
             Self::MilongaTrack => TrackColor::BORDEAUX.color(),
-            _ => hex(if dark { "#233c59" } else { "#dceaff" }).unwrap(),
+            _ => hex(if dark { "#53677f" } else { "#e5efff" }).unwrap(),
         }
     }
 
@@ -136,10 +136,10 @@ impl Palette {
                         Role::Alert | Role::Duplicate => 0xa83634,
                         Role::Played => 0xeae7e5,
                         Role::PreviousSet => 0x934000,
-                        Role::TangoTrack => 0xf0d04e,
-                        Role::ValsTrack => 0x286349,
-                        Role::MilongaTrack => 0x782b42,
-                        Role::OtherTrack => 0xdceaff,
+                        Role::TangoTrack => 0xf8eab1,
+                        Role::ValsTrack => 0xa0baaf,
+                        Role::MilongaTrack => 0xc4a2ac,
+                        Role::OtherTrack => 0xe5efff,
                     };
                     let [_, r, g, b] = rgb.to_be_bytes();
                     [r, g, b]
@@ -445,7 +445,14 @@ mod tests {
         let defaults = Palette::default();
         let legacy = Palette::read("cortina=#497eb2,track-other=#7850aa");
         let saved = Palette::read("track-other=#7850aa");
-        for (dark, cortina_hex) in [(false, "#dceaff"), (true, "#233c59")] {
+        for (dark, cortina_hex) in [(false, "#e5efff"), (true, "#53677f")] {
+            let palette = defaults.with_defaults(dark);
+            for role in Role::TRACK_TYPES {
+                assert_eq!(
+                    palette.track_background(role, dark),
+                    defaults.track_background(role, dark)
+                );
+            }
             let cortina = hex(cortina_hex).unwrap();
             assert_eq!(defaults.track_background(Role::OtherTrack, dark), cortina);
             assert_eq!(defaults.build(dark).1.cortina, cortina);
