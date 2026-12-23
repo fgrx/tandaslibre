@@ -219,7 +219,9 @@ impl Panel {
         } else if busy || self.progress.stage == Stage::Ready {
             body = body.child(self.progress.view(lang, kit));
         }
-        body = body.child(app.divider(kit, Divider::horizontal()));
+        body = body.child(app.divider(kit, Divider::horizontal()))
+            .child(app.audio.video_component.view(lang, kit))
+            .child(app.divider(kit, Divider::horizontal()));
         for model in Model::ALL {
             let installed = model.installed_bytes();
             let usage = match model {

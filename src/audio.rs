@@ -30,6 +30,7 @@ use std::{
 use std::time::Instant;
 use walkdir::WalkDir;
 
+mod mp4;
 mod normalization;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod output_volume;
@@ -126,7 +127,7 @@ pub fn find_files(
 }
 
 pub(crate) const AUDIO_EXTENSIONS: &[&str] = &[
-    "mp3", "flac", "aac", "m4a", "ogg", "oga", "wav", "wave", "aif", "aiff", "aifc",
+    "mp3", "flac", "aac", "m4a", "mp4", "ogg", "oga", "wav", "wave", "aif", "aiff", "aifc",
 ];
 
 pub(crate) fn is_audio(path: &Path) -> bool {
@@ -232,7 +233,11 @@ fn probe_audio(path: &Path) -> Option<symphonia::core::probe::ProbeResult> {
 // Keep whole-file fingerprints separate: relocation still needs byte identity.
 pub(crate) fn audio_digest(path: &Path) -> Option<[u8; 32]> {
     let mut probe = probe_audio(path)?;
-    let track = probe.format.default_track()?;
+    let track = if is_mp4(path) {
+        mp4::audio_track(&probe)?
+    } else {
+        probe.format.default_track()?
+    };
     let id = track.id;
     let mut digest = blake3::Hasher::new();
     digest.update(&track.codec_params.sample_rate.unwrap_or_default().to_le_bytes());
@@ -1139,8 +1144,10 @@ impl Playback {
     }
 }
 
+type AudioDecoder = Box<dyn Source + Send>;
+
 struct PlaybackSource {
-    decoder: Decoder<io::BufReader<File>>,
+    decoder: AudioDecoder,
     duration: Option<Duration>,
     range: Option<Range<Duration>>,
     start: Duration,
@@ -1154,7 +1161,14 @@ impl PlaybackSource {
         range: Option<Range<Duration>>,
         lang: crate::i18n::Language,
     ) -> Result<Self, Box<dyn Error>> {
-        let decoder = open_decoder(path)?;
+        let decoder = open_decoder(path).map_err(|error| {
+            if is_mp4(path) && path.is_file() {
+                diagnostics::failure("audio.mp4", "MP4 decoder failed", error.as_ref());
+                mp4::playback_error(path, lang).into()
+            } else {
+                error
+            }
+        })?;
         let file_duration = decoder_duration(path, &decoder);
         validate_playback_times(start_ms, end_ms, file_duration, lang)?;
         let (absolute_start, range) = Self::bounds(start_ms, end_ms, range);
@@ -1190,34 +1204,41 @@ impl PlaybackSource {
     }
 }
 
-fn open_decoder(path: &Path) -> Result<Decoder<io::BufReader<File>>, Box<dyn Error>> {
+pub(crate) fn is_mp4(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+}
+
+fn open_decoder(path: &Path) -> Result<AudioDecoder, Box<dyn Error>> {
+    if is_mp4(path) {
+        return mp4::open(path);
+    }
     let file = File::open(path)?;
     if is_aac_file(path) {
         // With no byte length, Rodio won't clamp seeks to the estimated ADTS duration.
-        return Ok(Decoder::builder()
+        return Ok(Box::new(Decoder::builder()
             .with_data(io::BufReader::new(file))
             .with_seekable(true)
             .with_hint("aac")
-            .build()?);
+            .build()?));
     }
-    Ok(Decoder::try_from(file)?)
+    Ok(Box::new(Decoder::try_from(file)?))
 }
 
 fn decoder_at(
     path: &Path,
     position: Duration,
     range: Option<&Range<Duration>>,
-) -> Result<Decoder<io::BufReader<File>>, Box<dyn Error>> {
+) -> Result<AudioDecoder, Box<dyn Error>> {
     let decoder = open_decoder(path)?;
     let offset = range.map_or(position, |range| range.start + position);
     seek_decoder(decoder, path, offset)
 }
 
 fn seek_decoder(
-    mut decoder: Decoder<io::BufReader<File>>,
+    mut decoder: AudioDecoder,
     path: &Path,
     offset: Duration,
-) -> Result<Decoder<io::BufReader<File>>, Box<dyn Error>> {
+) -> Result<AudioDecoder, Box<dyn Error>> {
     if !offset.is_zero() && decoder.try_seek(offset).is_err() {
         // Some formats can be decoded sequentially but do not support seeking.
         decoder = open_decoder(path)?;
@@ -1666,6 +1687,68 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires FFmpeg and a GPU for the headless render"]
+    fn mp4_players_show_independent_frames_before_the_waveforms() {
+        use crate::{audio_ui::PreviewTrack, broadcast::Transport, catalog::Tab, ui};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("players.sqlite");
+        catalog::seed_user_tracks(&db, &[]).unwrap();
+        let path = dir.path().join("Cortina.mp4");
+        assert!(crate::restoration::media::ffmpeg().unwrap()
+            .args(["-f", "lavfi", "-i", "color=red:s=640x360:d=1",
+                "-f", "lavfi", "-i", "color=blue:s=640x360:d=1",
+                "-f", "lavfi", "-i", "sine=duration=2",
+                "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0", "-c:v", "mpeg4", "-c:a", "aac"])
+            .arg(&path).status().unwrap().success());
+        let mut stepper = rune::App::new(ui::spec())
+            .init(move || ui::App::new(catalog::open(&db)))
+            .headless_stepper(Default::default()).unwrap();
+        stepper.resize((1080., 740.), 1.).unwrap();
+        let paused = |start| {
+            let (player, source) = Player::new();
+            player.append(rodio::source::SineWave::new(440.));
+            player.pause();
+            (Playing {
+                title: "Test vidéo".into(), path: path.clone(), player,
+                duration: Some(Duration::from_secs(2)), speed: NORMAL_SPEED,
+                initial_position: start, start, range: None,
+            }, source)
+        };
+        let (preview, _headphones) = paused(Duration::from_millis(1500));
+        let (broadcast, _output) = paused(Duration::ZERO);
+        stepper.update(|app, _| {
+            app.active_tab = Tab::Broadcast;
+            app.audio.set_preview_for_test(PreviewTrack {
+                id: 4660, playlist_entry: None, as_cortina: true,
+            }, preview);
+            let queue = &mut app.audio.broadcast;
+            queue.add(&app.catalog.as_ref().unwrap().1, 4660, &path).unwrap();
+            queue.transport = Transport::Playing {
+                id: queue.entries[0].id, fade: None, paused_at: Some(std::time::Instant::now()),
+            };
+            queue.playback.playing = Some(broadcast);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            stepper.step_frames(5).unwrap();
+            let frame = stepper.read_rgba_buffer().unwrap();
+            let rt = stepper.runtime();
+            let color = |art, wave| {
+                let ([x,y,w,h], _) = rt.presented(art).unwrap();
+                let ([left, ..], _) = rt.presented(wave).unwrap();
+                assert!(x + w <= left);
+                frame.pixel((x + w / 2.) as u32, (y + h / 2.) as u32).unwrap()
+            };
+            let small = color("preview-player-artwork", "preview-waveform");
+            let large = color("broadcast-player-artwork", "broadcast-waveform");
+            if small[2] > 230 && small[0] < 20 && large[0] > 230 && large[2] < 20 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{small:?} {large:?}");
+        }
+    }
+
+    #[test]
     fn preview_loads_a_compact_waveform_beside_the_artwork_even_while_paused() {
         use crate::{audio_ui::PreviewTrack, library, ui};
         use rune::Env;
@@ -1735,6 +1818,28 @@ mod tests {
             .nodes
             .iter()
             .any(|(_, node)| node.label() == Some(label)));
+        // An unidentified recording still gets the logo and keeps the waveform in place.
+        runtime.update(|app, _| {
+            let (player, _source) = Player::new();
+            player.pause();
+            app.audio.set_preview_for_test(
+                PreviewTrack { id: i64::MAX, playlist_entry: None, as_cortina: false },
+                Playing {
+                    title: "Unknown".into(),
+                    path: directory.path().join("preview.wav"),
+                    player,
+                    duration: Some(Duration::from_secs(2)),
+                    speed: NORMAL_SPEED,
+                    initial_position: Duration::ZERO,
+                    start: Duration::ZERO,
+                    range: None,
+                },
+            );
+        });
+        runtime.frame(0.3);
+        assert!(runtime.presented("preview-player-artwork").is_some());
+        let ([new_x, ..], _) = runtime.presented("preview-waveform").unwrap();
+        assert!((wave_x - new_x).abs() <= 1.);
     }
 
     #[test]

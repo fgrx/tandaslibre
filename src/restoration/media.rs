@@ -80,12 +80,19 @@ fn number(value: Option<&str>) -> Option<f64> {
     value?.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
-fn tool(name: &str) -> Result<Command> {
+pub(super) fn tool(name: &str) -> Result<Command> {
     let variable = format!("PERFECTSOUND_{}", name.to_uppercase());
     if let Some(path) = std::env::var_os(variable) {
         return Ok(Command::new(path));
     }
-    let bundled = std::env::current_exe()?.with_file_name(name);
+    let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(dir) = super::ffmpeg::directory() {
+        let installed = dir.join(&exe);
+        if installed.is_file() {
+            return Ok(Command::new(installed));
+        }
+    }
+    let bundled = std::env::current_exe()?.with_file_name(exe);
     for path in [
         bundled,
         Path::new("/opt/homebrew/bin").join(name),
@@ -98,7 +105,7 @@ fn tool(name: &str) -> Result<Command> {
     Ok(Command::new(name))
 }
 
-pub(super) fn ffmpeg() -> Result<Command> {
+pub(crate) fn ffmpeg() -> Result<Command> {
     let mut cmd = tool("ffmpeg")?;
     cmd.args([
         "-nostdin",
@@ -114,7 +121,7 @@ pub(super) fn ffmpeg() -> Result<Command> {
 pub(super) fn checked(cmd: &mut Command) -> Result<std::process::Output> {
     let result = cmd.output().with_context(|| {
         format!(
-            "Impossible de lancer {}. Installe FFmpeg avec « brew install ffmpeg ».",
+            "Impossible de lancer {}. Installe FFmpeg dans Paramètres → Modèles locaux.",
             cmd.get_program().to_string_lossy()
         )
     })?;
@@ -147,22 +154,29 @@ fn local_input(cmd: &mut Command, path: &Path) {
         .arg(path);
 }
 
+fn probe(path: &Path) -> Result<Probe> {
+    let mut cmd = tool("ffprobe")?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.args(["-v", "error", "-show_format", "-show_streams", "-of", "json"]);
+    local_input(&mut cmd, path);
+    Ok(serde_json::from_slice(&checked(&mut cmd)?.stdout)?)
+}
+
+pub(crate) fn has_audio_stream(path: &Path) -> Option<bool> {
+    let streams = probe(path).ok()?.streams;
+    Some(streams.iter().any(|s| s.codec_type.as_deref() == Some("audio")))
+}
+
 pub fn inspect(path: &Path) -> Result<Track> {
     let path = path
         .canonicalize()
         .with_context(|| format!("Fichier introuvable : {}", path.display()))?;
     ensure!(path.is_file(), "Sélectionne un fichier audio ou vidéo.");
-    let mut cmd = tool("ffprobe")?;
-    cmd.args([
-        "-v",
-        "error",
-        "-show_format",
-        "-show_streams",
-        "-of",
-        "json",
-    ]);
-    local_input(&mut cmd, &path);
-    let probe: Probe = serde_json::from_slice(&checked(&mut cmd)?.stdout)?;
+    let probe = probe(&path)?;
     let container_start = number(probe.format.start_time.as_deref()).unwrap_or(0.0);
     let container_duration = number(probe.format.duration.as_deref());
     let audio_stream = probe

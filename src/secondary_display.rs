@@ -209,6 +209,7 @@ fn open(app: &mut App, tx: &mut Tx) {
     let mut spec = SharedWindowSpec::new(KEY, label(app.language()), (960.0, 540.0), window_view)
         .min_size((480.0, 270.0))
         .on_close(|app, _| {
+            app.audio.broadcast_video = None;
             app.audio.karaoke_trial = false;
             app.secondary_display.window = None;
         })
@@ -702,6 +703,7 @@ pub(crate) fn refresh(app: &mut App) {
 fn poll(app: &mut App, _: f64, tx: &mut Tx) -> bool {
     let was_current = app.secondary_display.current;
     refresh(app);
+    let video_changed = app.audio.poll_broadcast_video(true, tx);
     if was_current != app.secondary_display.current
         && app.catalog.as_ref().is_ok_and(|(_, settings)| {
             settings.secondary_display.shows(Item::Fade)
@@ -722,7 +724,7 @@ fn poll(app: &mut App, _: f64, tx: &mut Tx) -> bool {
         let karaoke = app.secondary_display.lyrics.as_ref().is_some_and(|(path, _)| crate::karaoke::is_backing(path));
         tx.wake_after(Duration::from_millis(if karaoke { 16 } else { 50 }));
     }
-    animating || trial || was_current != app.secondary_display.current
+    video_changed || animating || trial || was_current != app.secondary_display.current
 }
 
 pub(crate) fn window_view(app: &App, cx: &mut Cx<App>) -> El {
@@ -906,6 +908,27 @@ fn stage_with_motion(app: &App, width: f32, height: f32, motion: bool) -> El {
         line(frame.after, 1. - t, t, ink.mix(accent, t), 1.);
         line(frame.following, 1.5 - 0.5 * t, 0., ink, (2. * t - 1.).max(0.));
         return screen.children(lines);
+    }
+    if let Some((entry, pixels)) = current.zip(playing.and_then(|player| {
+        app.audio.broadcast_video.as_ref()?.pixels(&player.path)
+    })) {
+        let credit = if entry.cortina || entry.orchestra_name.is_empty() {
+            entry.credit()
+        } else {
+            &entry.orchestra_name
+        };
+        let title = p.shows(Title).then(|| entry.title(lang));
+        let orchestra = (p.shows(Orchestra) && !credit.is_empty()).then_some(credit);
+        return col().size(width, height).fill(Color::BLACK)
+            .child(el().absolute(0., 0.).size(width, height).pixels_fit(pixels, SurfaceFit::Fit))
+            .child(el().grow(1.))
+            .children((title.is_some() || orchestra.is_some()).then(|| {
+                col().w_full().padding(unit).fill(Color::BLACK.alpha(0.72))
+                    .children(title.map(|value| text(value.to_owned()).font(style_for(2.6, true, false))
+                        .color(Color::WHITE).w_full().align(Align::Center).truncate()))
+                    .children(orchestra.map(|value| text(value.to_owned()).font(style_for(1.7, false, false))
+                        .color(Color::WHITE).w_full().align(Align::Center).truncate()))
+            }));
     }
     let shown_lyrics = playing
         .filter(|_| !cortina && p.shows(Lyrics))

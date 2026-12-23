@@ -274,6 +274,7 @@ struct ExistingTrack {
 }
 
 pub(crate) struct Saved {
+    added_mp4: bool,
     catalog: Catalog,
     added: usize,
     skipped: usize,
@@ -1287,6 +1288,7 @@ impl Review {
         let existing = existing_paths(&tx)?;
         let mut writer = TrackWriter::default();
         let mut added = Vec::new();
+        let mut added_mp4 = false;
         let mut tanda_tracks = Vec::new();
         let mut skipped = 0;
         for row in self.rows.iter().flatten() {
@@ -1406,6 +1408,7 @@ impl Review {
             } else {
                 row.path.as_path()
             };
+            added_mp4 |= audio::is_mp4(path);
             let path = path.to_str().expect("validated import path");
             crate::library_repair::save_fingerprint(&tx, path, fingerprints[&row.path])?;
             if let Some(id) = already.and_then(|track| track.user_id) {
@@ -1504,6 +1507,7 @@ impl Review {
             }
         }
         Ok(Saved {
+            added_mp4,
             catalog,
             added: added.len(),
             skipped,
@@ -1768,6 +1772,7 @@ fn save(app: &mut App) {
 fn finish_save(app: &mut App, mut review: Review, result: Result<Saved, String>) {
     match result {
         Ok(Saved {
+            added_mp4,
             catalog: updated,
             added,
             skipped,
@@ -1783,6 +1788,9 @@ fn finish_save(app: &mut App, mut review: Review, result: Result<Saved, String>)
                 *catalog = updated;
             }
             app.tracks_imported();
+            if added_mp4 {
+                app.audio.video_component.request();
+            }
             if playlist.is_some() {
                 music_ui::load_playlists(app);
             }

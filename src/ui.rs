@@ -1203,6 +1203,14 @@ impl App {
             return notices_changed;
         };
         let audio_changed = self.audio.poll(db, settings, tx);
+        // The two windows share one broadcast decoder. The secondary window
+        // keeps it running when the DJ switches away from the broadcast tab.
+        let large = self.secondary_display.is_open();
+        let video_changed = if self.active_tab == Tab::Broadcast {
+            self.audio.poll_broadcast_video(large, tx)
+        } else {
+            !large && self.audio.broadcast_video.take().is_some()
+        };
         let broadcast = &mut self.audio.broadcast;
         let monitoring_changed = broadcast.monitor.poll(
             self.active_tab == Tab::Broadcast,
@@ -1289,6 +1297,7 @@ impl App {
             || music_changed
             || files_changed
             || audio_changed
+            || video_changed
             || preview_changed
             || scan_changed.is_some()
             || bpm_scan_changed.is_some()
@@ -1817,6 +1826,9 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             .build(&app.dialog_kit(), &mut layers);
     }
     track_import::view(app, &mut layers);
+    if layers.is_empty() && app.tour.is_none() {
+        app.audio.video_component.dialog(app, &mut layers);
+    }
     if let Some(tour) = &app.tour {
         // Suspend existing dialogs and leave their drafts intact. Do not offer
         // navigation away from a dialog until it has been closed by the user.

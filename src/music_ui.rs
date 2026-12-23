@@ -1848,6 +1848,9 @@ fn finish_import(
                 format_args!("Import complete: playlists={}", imported.len()),
             );
             catalog.music_tracks = tracks;
+            if imports.iter().flat_map(|i| &i.tracks).any(|entry| crate::audio::is_mp4(std::path::Path::new(&entry.file))) {
+                app.audio.video_component.request();
+            }
             app.music.playlists = playlists;
             let tab = if cortinas_only { Tab::Cortinas } else { Tab::Music };
             let search = app.music.search_mut(tab);

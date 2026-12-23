@@ -13,6 +13,7 @@ use crate::{
     reference_ui::{self, SettingsSection},
     track_audio_ui::{equalizer_sliders, EQUALIZER_ICON},
     ui::{self, action, copy, App, BROADCAST_TAB_ICON, HEADPHONES_ICON},
+    video::Video,
 };
 use rune::{
     col, icon, row, spacer, text, Color, Cursor, Cx, El, FileDialogOptions, HasPopup, Icon, ScrollSpec,
@@ -41,6 +42,7 @@ mod metadata;
 mod organize;
 pub(crate) mod waveform;
 pub(crate) mod local_models;
+pub(crate) mod video_component;
 
 const PLAYERS: &str = "audio-players";
 const PLAYER_INSET: f32 = 10.0;
@@ -104,10 +106,13 @@ pub struct AudioUi {
     backup: backup::Backup,
     bpm_scan: bpm::Scan,
     local_models: local_models::Panel,
+    pub(crate) video_component: video_component::Panel,
     metadata_scan: metadata::Scan,
     organize: organize::Organize,
     pub(crate) repair: Repair,
     preview: Playback,
+    preview_video: Option<Video>,
+    pub(crate) broadcast_video: Option<Video>,
     durations: durations::Durations,
     pub(crate) durations_revision: u64,
     duplicate_audio: Option<rodio::Player>,
@@ -475,6 +480,17 @@ impl AudioUi {
         let preview_before = self.preview_track.map(|track| track.id);
         let search_changed = self.poll_search(settings);
         let models_changed = self.local_models.poll(settings.language());
+        let show_models = matches!(&self.dialog, Some(AudioDialog::Settings { references, .. })
+            if matches!(references.section, SettingsSection::LocalModels));
+        let video_ready = self.video_component.video_ready();
+        let video_changed = self.video_component.poll(settings, show_models, self.waker.clone(), &mut self.operation_notices);
+        if !video_ready && self.video_component.video_ready() {
+            for slot in [&mut self.preview_video, &mut self.broadcast_video] {
+                if slot.as_ref().is_some_and(Video::failed) {
+                    *slot = None;
+                }
+            }
+        }
         let backup_changed = self.backup.poll(settings.language());
         let current = self.broadcast.current();
         let broadcast_changed = self.broadcast.poll(settings, Instant::now(), tx);
@@ -497,11 +513,15 @@ impl AudioUi {
             diagnostics::error("audio.preview", "Output stream interrupted");
         }
         self.status = status;
+        let preview = self.preview.playing.as_ref().filter(|_| self.active_preview().is_some());
+        let preview_video_changed = Video::poll(&mut self.preview_video, preview, false, tx);
         advanced
+            || preview_video_changed
             || durations_changed
             || normalization_changed
             || search_changed
             || models_changed
+            || video_changed
             || backup_changed
             || status_changed
             || broadcast_changed
@@ -541,6 +561,12 @@ impl AudioUi {
             .as_mut()
             .is_some_and(|waveform| waveform.poll(tx));
         started || completed
+    }
+
+    pub(crate) fn poll_broadcast_video(&mut self, large: bool, tx: &mut Tx) -> bool {
+        let queue = &self.broadcast;
+        let source = queue.playback.playing.as_ref().filter(|_| queue.current().is_some());
+        Video::poll(&mut self.broadcast_video, source, large, tx)
     }
 
     fn preview_status(&self, tx: &mut Tx) -> Option<PlayerStatus> {
@@ -623,6 +649,9 @@ impl AudioUi {
             error.to_string()
         }).and(result);
         if let Ok(report) = &result {
+            if report.added_mp4 {
+                self.video_component.request();
+            }
             diagnostics::info(
                 "library",
                 format_args!(
@@ -1407,6 +1436,7 @@ impl AudioUi {
                             marked_local,
                             skipped,
                             missing,
+                            ..
                         } = report;
                         let summary = match lang {
                             Language::English => format!(
@@ -1743,17 +1773,25 @@ impl AudioUi {
         let kit = &app.panel_kit(Role::Surface);
         let preview = self.preview_track?;
         let width = cx.layout_size(PLAYERS).map_or(640.0, |size| size[0]);
-        let artwork = (width >= PREVIEW_MIN_BODY_WIDTH + PREVIEW_ARTWORK_SIZE)
-            .then(|| {
-                let (catalog, _) = app.catalog.as_ref().ok()?;
-                let track = catalog.find_track(preview.id)?;
-                app.player_artwork(
-                    track.primary_orchestra_id,
-                    preview.as_cortina || track.is_cortina,
-                )
-            })
-            .flatten();
-        let artwork_width = artwork.as_ref().map_or(0.0, |_| PREVIEW_ARTWORK_SIZE);
+        let playing = self.preview.playing.as_ref()?;
+        let available = (width - PREVIEW_MIN_BODY_WIDTH).max(0.);
+        let artwork = if available >= PREVIEW_ARTWORK_SIZE {
+            self.preview_video.as_ref().and_then(|v| v.thumbnail(playing))
+                .or_else(|| {
+                    let track = app.catalog.as_ref().ok()?.0.find_track(preview.id)?;
+                    app.player_artwork(track.primary_orchestra_id, preview.as_cortina || track.is_cortina)
+                })
+                .or_else(|| app.player_artwork(0, true))
+        } else {
+            None
+        };
+        let artwork_width = if artwork.is_none() {
+            0.
+        } else if audio::is_mp4(&playing.path) {
+            (PREVIEW_ARTWORK_SIZE * 16. / 9.).min((available - 72.).max(PREVIEW_ARTWORK_SIZE))
+        } else {
+            PREVIEW_ARTWORK_SIZE
+        };
         let waveform_margin = if artwork.is_some() {
             8.0
         } else {
@@ -1784,7 +1822,7 @@ impl AudioUi {
                         .center_y()
                         .children(artwork.map(|art| {
                             crate::motion::fade(rune::el().key(format!("preview-art-{}", preview.id)), 0.21)
-                                .size(PREVIEW_ARTWORK_SIZE, PREVIEW_ARTWORK_SIZE)
+                                .size(artwork_width, PREVIEW_ARTWORK_SIZE)
                                 .child(art.key("preview-player-artwork").w_full().h_full())
                         }))
                         .children(waveform)
@@ -2398,6 +2436,7 @@ impl AudioUi {
         self.karaoke_end=None;
         self.lyrics.close();
         self.preview = Playback::default();
+        self.preview_video = None;
         self.preview_waveform = None;
         self.preview_track = None;
         self.preview_source = None;
@@ -3141,6 +3180,7 @@ fn scan_selected(app: &mut App, tx: &mut Tx, selected:[bool;2]) {
                 match library::scan_with_progress(&database, &root, lang, &mut progress) {
                     Ok(r) => {
                         report.added += r.added;
+                        report.added_mp4 |= r.added_mp4;
                         report.existing += r.existing;
                         report.duplicates += r.duplicates;
                         report.skipped += r.skipped;

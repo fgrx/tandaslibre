@@ -64,6 +64,14 @@ Les paroles restent sur cet appareil, séparément du catalogue. Les anciennes t
 
 Modèles : [Whisper small](https://huggingface.co/Systran/faster-whisper-small), [Marian français](https://huggingface.co/gaudi/opus-mt-es-fr-ctranslate2) et [Marian anglais](https://huggingface.co/gaudi/opus-mt-es-en-ctranslate2).
 
+## Vidéos MP4
+
+Importez un `.mp4` comme un morceau de musique. En préécoute, la vidéo s’affiche à gauche de la forme d’onde, à la place du portrait de l’orchestre ou du logo. Le son reste au casque. En diffusion, la vidéo apparaît dans le lecteur et sur l’écran secondaire s’il est ouvert, y compris pendant une cortina. La préécoute reste indépendante de la diffusion. Sur l’écran secondaire, le titre et l’orchestre apparaissent en bas de l’image selon les réglages de cet écran. La touche **F** active le plein écran et **Échap** le quitte.
+
+Le MP4 doit contenir une piste audio, de préférence en AAC. Certaines vidéos sont téléchargées sans le son : dans ce cas, récupérez une version qui réunit la vidéo et l’audio dans le même fichier. Au premier import MP4, si FFmpeg manque, Tanda Libre propose de le télécharger. **Plus tard** conserve la lecture audio et l’affichage habituel. Pour installer le composant par la suite, ouvrez **Paramètres → Modèles locaux → FFmpeg**. L’IA locale peut rester désactivée.
+
+Le téléchargement inclut FFmpeg et FFprobe ([version portable Jellyfin](https://github.com/jellyfin/jellyfin-ffmpeg/releases/tag/v8.1.3-2)). Vous pouvez fermer la fenêtre pendant l’installation. En cas d’interruption, choisissez **Réessayer** dans les paramètres. Les outils sont vérifiés puis installés dans le dossier de données de l’utilisateur, sans droits administrateur. Ils fonctionnent ensuite hors connexion et servent aussi au karaoké et à la restauration audio.
+
 ## Karaoké collectif
 
 Cliquez sur **Créer le karaoké** dans **Réglages de la piste → Paroles et karaoké** ou dans le panneau **Paroles** de la préécoute. Pour préparer plusieurs titres, sélectionnez-les dans la bibliothèque et choisissez **Créer les versions karaoké** dans les actions groupées.
@@ -82,7 +90,7 @@ Dans **Diffusion**, utilisez l’interrupteur **Karaoké** avant le départ du m
 
 ## Amélioration du son
 
-La restauration locale se trouve dans **Réglages de la piste → Amélioration du son** et nécessite `ffmpeg` et `ffprobe` (sur macOS : `brew install ffmpeg`). **Analyser le signal** propose trois préréglages ajustables. **Télécharger et installer les modèles IA** ajoute le diagnostic IA (BEATs et SQUIM).
+La restauration locale se trouve dans **Réglages de la piste → Amélioration du son** et nécessite `ffmpeg` et `ffprobe`, disponibles dans **Paramètres → Modèles locaux**. **Analyser le signal** propose trois préréglages ajustables. **Télécharger et installer les modèles IA** ajoute le diagnostic IA (BEATs et SQUIM).
 
 L’installation des modèles musicaux et de restauration nécessite Internet. Tanda Libre installe automatiquement son moteur d’analyse dans le dossier de données de l’utilisateur, sans installation préalable de Python ni droits administrateur. Les tailles des modèles excluent ce moteur et ses bibliothèques. Systèmes pris en charge pour une nouvelle installation : Linux x64 ou ARM64 avec glibc 2.28 ou ultérieure, Windows x64 et macOS 14 ou ultérieur sur Apple Silicon. En cas d’interruption, choisir **Réessayer** dans **Modèles locaux**. Les modèles déjà téléchargés, y compris par PerfectSound, sont réutilisés après vérification. L’analyse reste sur la machine et fonctionne hors connexion.
 

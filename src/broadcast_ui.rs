@@ -809,7 +809,11 @@ fn player(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     let width = cx.layout_size(PLAYER_ROW).map_or(386.0, |size| size[0]);
     let artwork = current
         .filter(|_| width >= PLAYER_MIN_BODY_WIDTH + PLAYER_ARTWORK_WIDTH)
-        .and_then(|entry| app.player_artwork(entry.orchestra_id, entry.cortina));
+        .and_then(|entry| {
+            playing.and_then(|player| app.audio.broadcast_video.as_ref()?.thumbnail(player))
+                .or_else(|| app.player_artwork(entry.orchestra_id, entry.cortina))
+                .or_else(|| app.player_artwork(0, true))
+        });
     let body_width = width - artwork.as_ref().map_or(0.0, |_| PLAYER_ARTWORK_WIDTH);
     let mut body = col()
         .key(PLAYER)
