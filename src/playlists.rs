@@ -614,23 +614,38 @@ fn file_key(path: &str) -> String {
 pub(crate) struct ImportAudio {
     tags: audio::TrackTags,
     bpm: FileBpm,
+    cortina_digest: Option<[u8;32]>,
+    duplicate: Option<i64>,
 }
 
 pub(crate) fn analyze_import_audio(
     db: &Connection,
     imports: &[Import],
+    cortinas_only: bool,
 ) -> rusqlite::Result<HashMap<String, ImportAudio>> {
     let existing = music_files(db)?;
+    let root = library::roots::cortinas(db)?;
+    let mut index = None;
     let mut files = HashMap::new();
     for entry in imports.iter().flat_map(|import| &import.tracks) {
         let key = file_key(&entry.file);
         if existing.contains_key(&key) {
             continue;
         }
+        let cortina = root.as_ref().is_some_and(|p| cortinas_only || Path::new(&key).starts_with(p)
+            || entry.mixxx.as_ref().is_some_and(|meta|meta.is_cortina));
+        if cortina && index.is_none() {
+            index = Some(library::roots::AudioIndex::load(db,root.as_ref().unwrap())?);
+        }
         files.entry(key).or_insert_with(|| {
             let path = Path::new(&entry.file);
             if !audio::local_file_available(path) {
                 return ImportAudio::default();
+            }
+            let cortina_digest = index.as_mut().filter(|_|cortina).and_then(|i|i.digest(path));
+            let duplicate = cortina_digest.and_then(|key|index.as_ref()?.ids.get(&key).copied());
+            if duplicate.is_some() {
+                return ImportAudio { cortina_digest,duplicate,..Default::default() };
             }
             let tags = audio::track_tags(path);
             let bpm = FileBpm::detect(
@@ -638,7 +653,7 @@ pub(crate) fn analyze_import_audio(
                 entry.mixxx.as_ref().and_then(|meta| meta.bpm).or(tags.bpm),
                 true,
             );
-            ImportAudio { tags, bpm }
+            ImportAudio { tags, bpm, cortina_digest, duplicate }
         });
     }
     Ok(files)
@@ -1009,6 +1024,7 @@ impl Settings {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut tracks_by_file = music_files(&tx)?;
+        let mut cortina_ids = HashMap::new();
         let mut imported = Vec::with_capacity(imports.len());
         let mut writer = TrackWriter::default();
         let credits = FileCredits::load(&tx)?;
@@ -1021,11 +1037,23 @@ impl Settings {
                 let playlist = create_playlist(&tx, &import.name, None, None, cortinas_only)?;
                 for (position, entry) in import.tracks.iter().enumerate() {
                     let key = file_key(&entry.file);
+                    let in_cortinas = self.cortina_directory.as_ref().is_some_and(|p| Path::new(&key).starts_with(p));
+                    let info=audio.get(&key).unwrap_or(&unavailable);
+                    if let Some(id) = info.duplicate.or_else(||cortina_ids.get(&info.cortina_digest?).copied()) {
+                        if tx.query_row("SELECT EXISTS(SELECT 1 FROM tracks WHERE id=?1 AND is_local AND is_cortina)",
+                            [id],|row|row.get::<_,bool>(0))? {
+                            link.execute(params![playlist,id,position as i64+1])?;
+                            continue;
+                        }
+                    }
                     let track = match tracks_by_file.get_mut(&key) {
                         Some(track) => {
                             if cortinas_only {
                                 library::mark_imported_cortina(&tx, track.id)?;
-                            } else if !track.is_local {
+                            } else if in_cortinas {
+                                library::roots::classify(&tx, track.id)?;
+                            }
+                            if !track.is_local && !cortinas_only {
                                 tx.execute("UPDATE tracks SET is_local = 1 WHERE id = ?1", [track.id])?;
                             }
                             track.is_local = true;
@@ -1043,13 +1071,14 @@ impl Settings {
                                 &credits,
                                 directory.as_deref(),
                                 entry,
-                                cortinas_only,
-                                audio.get(&key).unwrap_or(&unavailable),
+                                cortinas_only || in_cortinas,
+                                info,
                             )?;
                             tracks_by_file.insert(key, MusicFile { id, is_local: true });
                             id
                         }
                     };
+                    if let Some(digest)=info.cortina_digest { cortina_ids.insert(digest,track); }
                     if let Some(added_at) = entry.mixxx.as_ref().and_then(|meta| meta.added_at.as_deref())
                     {
                         tx.prepare_cached(
@@ -1201,6 +1230,31 @@ mod tests {
     }
 
     #[test]
+    fn cortina_playlist_reuses_the_scanned_recording_under_a_different_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let database = base.join("test.sqlite");
+        catalog::seed_user_tracks(&database, &[]).unwrap();
+        let (_, settings) = catalog::open(&database).unwrap();
+        let root = base.join("Breaks");
+        fs::create_dir(&root).unwrap();
+        settings.write("cortina_directory", root.to_str().unwrap()).unwrap();
+        let original = root.join("Original.mp3");
+        fs::write(&original, include_bytes!("test_audio/tone.mp3")).unwrap();
+        library::scan(&database, &root, Language::French).unwrap();
+        let (catalog, mut settings) = catalog::open(&database).unwrap();
+        let id = catalog.music_tracks[0].id;
+        fs::copy(&original, base.join("Copy.mp3")).unwrap();
+        let playlist = base.join("Set.m3u8");
+        fs::write(&playlist, "#EXTM3U\nCopy.mp3\n").unwrap();
+        let imports = [crate::playlist_import::read(&playlist, Language::French).unwrap()];
+        let audio = analyze_import_audio(&settings.db, &imports, true).unwrap();
+        let result = settings.import_playlists(&imports, true, &audio).unwrap();
+        assert_eq!(result.tracks.len(), 1);
+        assert_eq!(result.playlists.items[0].tracks[0].track, id);
+    }
+
+    #[test]
     fn imports_credits_from_playlist_filenames_catalog_and_extended_labels() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("music.sqlite");
@@ -1216,7 +1270,7 @@ mod tests {
         )
         .unwrap();
         let imports = [crate::playlist_import::read(&playlist, Language::French).unwrap()];
-        let audio = analyze_import_audio(&settings.db, &imports).unwrap();
+        let audio = analyze_import_audio(&settings.db, &imports, false).unwrap();
         let result = settings.import_playlists(&imports, false, &audio).unwrap();
         let mut tracks = result.playlists.items[0].tracks.iter().map(|entry| {
             result
@@ -1281,7 +1335,7 @@ mod tests {
             skipped: 0,
         };
         let imports = [import];
-        let audio = analyze_import_audio(&settings.db, &imports).unwrap();
+        let audio = analyze_import_audio(&settings.db, &imports, true).unwrap();
         let result = settings.import_playlists(&imports, true, &audio).unwrap();
         let playlist = &result.playlists.items[0];
         assert!(playlist.is_cortina);

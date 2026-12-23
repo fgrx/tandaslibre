@@ -20,6 +20,7 @@ use std::{
 use walkdir::WalkDir;
 
 mod recording_date;
+pub(crate) mod roots;
 
 pub(crate) const UNKNOWN_ORCHESTRA: &str = "Unknown";
 pub(crate) const OTHER_TYPE: &str = "Other";
@@ -38,6 +39,7 @@ pub(crate) fn mark_imported_cortina(db: &Connection, id: i64) -> rusqlite::Resul
 
 #[derive(Default)]
 pub struct ScanReport {
+    pub missing: usize,
     pub added: usize,
     pub existing: usize,
     pub duplicates: usize,
@@ -94,6 +96,17 @@ fn scan_with_tags(
     read_tags: impl Fn(&Path) -> TrackTags + std::panic::RefUnwindSafe,
 ) -> Result<ScanReport, Box<dyn Error>> {
     let directory = directory.canonicalize()?;
+    let db = catalog::connect(database)?;
+    let root = roots::cortinas(&db)?;
+    let dedicated = root.as_ref() == Some(&directory);
+    let incremental = root.is_some();
+    let mut audio_index = if dedicated {
+        roots::AudioIndex::load(&db, &directory)?
+    } else {
+        roots::AudioIndex::default()
+    };
+    let cache = if incremental { roots::cache(&db)? } else { HashMap::new() };
+    drop(db);
     if !directory.is_dir() {
         return Err(lang
             .tr(
@@ -106,7 +119,8 @@ fn scan_with_tags(
 
     let mut report = ScanReport::default();
     let mut candidates = Vec::new();
-    for entry in WalkDir::new(&directory).min_depth(1).sort_by_file_name() {
+    for entry in WalkDir::new(&directory).min_depth(1).sort_by_file_name().into_iter()
+        .filter_entry(|e| dedicated || Some(e.path()) != root.as_deref()) {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) if error.depth() == 0 => return Err(error.into()),
@@ -123,6 +137,8 @@ fn scan_with_tags(
 
     let total = candidates.len();
     let mut files = Vec::new();
+    let mut unchanged = Vec::new();
+    let mut stamps = HashMap::new();
     for (done, candidate) in candidates.into_iter().enumerate() {
         // Count every previous attempt, including skipped or unreadable files.
         progress(done, total);
@@ -132,6 +148,23 @@ fn scan_with_tags(
             report.skipped += 1;
             continue;
         };
+        if incremental {
+            if let Some(stamp) = roots::stamp(path) {
+                if cache.get(filename) == Some(&stamp) {
+                    unchanged.push(filename.to_owned());
+                    continue;
+                }
+                stamps.insert(filename.to_owned(), stamp);
+            }
+        }
+        let new_audio = if dedicated && !audio_index.paths.contains(path) {
+            let key = audio_index.digest(path);
+            if key.is_some_and(|k| audio_index.ids.contains_key(&k)) {
+                report.duplicates += 1;
+                continue;
+            }
+            key
+        } else { None };
         let Some(key) = library_repair::fingerprint(path).filter(|key| key.size > 0) else {
             report.skipped += 1;
             continue;
@@ -156,6 +189,7 @@ fn scan_with_tags(
                 tagged: tags.bpm,
                 tempo: None,
             });
+        if let Some(k) = new_audio { audio_index.ids.insert(k, 0); }
         files.push((filename.to_owned(), bpm, tags, key, file));
     }
     progress(total, total);
@@ -174,6 +208,16 @@ fn scan_with_tags(
         .map(|(path, _, _, key, _)| (path.clone(), *key))
         .collect();
     for (path, known) in linked_fingerprints(&db)? {
+        if let Some(root) = &root {
+            let file = Path::new(&path);
+            if file.starts_with(root) != dedicated || !file.starts_with(&directory) {
+                continue;
+            }
+            if !measured.contains_key(&path) && !file.is_file() {
+                report.missing += 1;
+                continue;
+            }
+        }
         if known.is_none() && !measured.contains_key(&path) {
             if let Some(key) = library_repair::fingerprint(Path::new(&path)) {
                 measured.insert(path, key);
@@ -182,6 +226,7 @@ fn scan_with_tags(
     }
     // Keep decoding outside the transaction; resolve and write every association atomically.
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    audio_index.save(&tx)?;
     catalog::migrate_track_voice(&tx)?;
     let credits = FileCredits::load(&tx)?;
     let mut writer = TrackWriter::default();
@@ -199,11 +244,20 @@ fn scan_with_tags(
     let linked = linked_fingerprints(&tx)?;
     let mut seen = HashSet::new();
     for (path, stored) in &linked {
+        if root.as_ref().is_some_and(|r| Path::new(path).starts_with(r) != dedicated) {
+            continue;
+        }
         if let Some(key) = measured.get(path).copied().or(*stored) {
             seen.insert(key);
             if Some(key) != *stored {
                 library_repair::save_fingerprint(&tx, path, Some(key))?;
             }
+        }
+    }
+    for path in unchanged {
+        if let Some(&id) = existing_files.get(&path) {
+            if dedicated { roots::classify(&tx, id)?; }
+            report.existing += 1;
         }
     }
     for (file, file_bpm, tags, fingerprint, context) in files {
@@ -223,7 +277,7 @@ fn scan_with_tags(
         }
         // Only recover around read-only work. A failed write must roll back the transaction.
         let Ok((identified, bpm)) = context.try_stage(path, "identify", || {
-            let identified = credits.identify(path, Some(&directory), &[&tags], false);
+            let identified = credits.identify(path, Some(&directory), &[&tags], dedicated);
             let bpm = file_bpm.value(credits.tempo_style(&identified.classification));
             (identified, bpm)
         }) else {
@@ -238,6 +292,7 @@ fn scan_with_tags(
             classification.orchestra = None;
         }
         if let Some(id) = existing_files.get(&file) {
+            if dedicated { roots::classify(&tx, *id)?; }
             tx.prepare_cached(
                 "UPDATE tracks SET is_local = 1, bpm = coalesce(bpm, ?2) WHERE id = ?1",
             )?
@@ -245,8 +300,15 @@ fn scan_with_tags(
             report.existing += 1;
         } else {
             library_repair::save_fingerprint(&tx, &file, Some(fingerprint))?;
-            writer.insert(&tx, &file, &identified.title, classification, bpm)?;
+            let title = if dedicated {
+                path.file_stem().and_then(|s| s.to_str()).unwrap_or(&identified.title)
+            } else { &identified.title };
+            writer.insert(&tx, &file, title, classification, bpm)?;
             report.added += 1;
+        }
+        if let Some((size, modified)) = stamps.get(&file) {
+            tx.prepare_cached("INSERT OR REPLACE INTO scan_cache VALUES (?1,?2,?3)")?
+                .execute(params![file,size,modified])?;
         }
         if let [recording] = identified.recordings.as_slice() {
             report.marked_local += tx
@@ -1416,6 +1478,32 @@ fn stored_file_stem(file: &str) -> Option<&str> {
 pub(crate) mod tests {
     use super::*;
     use std::{fs, io::Write};
+
+    #[test]
+    fn cortina_scan_keeps_names_and_ignores_different_tags() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("catalog.sqlite");
+        catalog::seed_user_tracks(&database,&[]).unwrap();
+        let (_, settings) = catalog::open(&database).unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        settings.write("cortina_directory",root.to_str().unwrap()).unwrap();
+        let original = root.join("Z - Mon titre.mp3");
+        let mut data = include_bytes!("test_audio/tone.mp3").to_vec();
+        fs::write(&original,&data).unwrap();
+        let run = || scan(&database,&root,Language::French).unwrap();
+        assert_eq!(run().added,1);
+        let copy = root.join("A - Autre titre.mp3");
+        data.extend_from_slice(b"TAG");
+        data.extend_from_slice(&[0;125]);
+        fs::write(&copy,&data).unwrap();
+        for _ in 0..2 {
+            let r = run();
+            assert_eq!((r.added,r.existing,r.duplicates),(0,1,1));
+        }
+        let (catalog,_) = catalog::open(&database).unwrap();
+        assert_eq!(catalog.music_tracks[0].title,"Z - Mon titre");
+        assert!(original.exists() && copy.exists());
+    }
 
     #[test]
     fn scan_continues_after_a_tag_reader_panics() {

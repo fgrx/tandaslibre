@@ -228,6 +228,40 @@ fn probe_audio(path: &Path) -> Option<symphonia::core::probe::ProbeResult> {
         .ok()
 }
 
+// Compare the encoded audio stream, independently of ID3, artwork and container tags.
+// Keep whole-file fingerprints separate: relocation still needs byte identity.
+pub(crate) fn audio_digest(path: &Path) -> Option<[u8; 32]> {
+    let mut probe = probe_audio(path)?;
+    let track = probe.format.default_track()?;
+    let id = track.id;
+    let mut digest = blake3::Hasher::new();
+    digest.update(&track.codec_params.sample_rate.unwrap_or_default().to_le_bytes());
+    let mut bytes = 0;
+    let mut last = None;
+    loop {
+        match probe.format.next_packet() {
+            Ok(packet) if packet.track_id() == id => {
+                if let Some(previous) = last.replace(packet.data) {
+                    digest.update(&previous);
+                    bytes += previous.len();
+                }
+            }
+            Ok(_) => {}
+            Err(symphonia::core::errors::Error::IoError(e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(_) => return None,
+        }
+    }
+    let last = last?;
+    // Some MP3 encoders include ID3v1 in the last frame's ancillary data.
+    let tail = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp3"))
+        && last.len() >= 128 && last[last.len()-128..].starts_with(b"TAG") {
+        &last[..last.len()-128]
+    } else { &last[..] };
+    digest.update(tail);
+    (bytes + tail.len() > 0).then(|| *digest.finalize().as_bytes())
+}
+
 pub(crate) struct Name {
     pub key: String,
     boundaries: Vec<usize>,

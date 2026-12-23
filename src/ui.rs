@@ -635,7 +635,7 @@ pub fn spec() -> AppSpec<App> {
         ..AppSpec::new(
             crate::APP_NAME,
             (1080.0, 740.0),
-            || App::new(catalog::load(None)),
+            || App::new(catalog::load(None)).with_libraries(),
             view,
         )
     }
@@ -946,6 +946,7 @@ impl App {
         if self.tour.is_some() {
             return tour::key(self, event, tx);
         }
+        if crate::audio_ui::folders::required(self) {return false;}
         if event.is_command(',') && self.catalog.is_ok() {
             if self.track_import.is_none() && !self.audio.organization_open() {
                 self.open_settings();
@@ -1182,6 +1183,7 @@ impl App {
     }
 
     fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let libraries_changed = crate::audio_ui::folders::poll(self, tx);
         let import_changed = track_import::poll(self);
         let playlist_import_changed = music_ui::poll_import(self);
         let restoration_changed = crate::track_edit::restore::poll(self,tx);
@@ -1269,6 +1271,7 @@ impl App {
             }
         }
         tab_changed
+            || libraries_changed
             || monitoring_changed
             || restoration_changed
             || eq_diagnostic_changed
@@ -1663,6 +1666,7 @@ pub(crate) fn select_tx(
 }
 
 fn view(app: &App, cx: &mut Cx<App>) -> El {
+    let configuring = crate::audio_ui::folders::required(app);
     if let Ok((_, settings)) = &app.catalog {
         cx.zoom(f32::from(settings.interface_zoom()) / 100.0);
     }
@@ -1725,7 +1729,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             }
             app.audio.dialog(app, settings, window_size, &mut layers);
             crate::karaoke::dialog(app, &mut layers);
-            if app.support.open {
+            if app.support.open && !configuring {
                 support::dialog(app, &mut layers);
             }
             if let Some(page) = app.credits {
@@ -1750,8 +1754,11 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
     if app.about_open {
         about::dialog(app, &mut layers);
     }
-    if let Some(page) = app.release_notes {
+    if let Some(page) = app.release_notes.filter(|_| !configuring) {
         release_notes::dialog(app, page, &mut layers);
+    }
+    if configuring && app.tour.is_none() && app.error.is_none() {
+        crate::audio_ui::folders::dialog(app, &mut layers);
     }
     if let Some((heading, message)) = &app.error {
         Dialog::new("app-error", *heading)
@@ -4206,7 +4213,7 @@ mod tests {
         assert!(general.1 < management.1 && management.1 < appearance.1);
         assert_eq!(general.0, management.0);
         click(&mut rt, "t-management");
-        for label in ["Music library folder", "Choose a folder", "Scan library"] {
+        for label in ["Music library folder", "Choose a folder", "Scan libraries"] {
             assert!(has_label(&rt, label), "Missing control: {label}");
         }
         let music = tempfile::tempdir().unwrap();

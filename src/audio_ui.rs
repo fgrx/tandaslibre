@@ -34,6 +34,7 @@ use std::{
 };
 
 mod backup;
+pub(crate) mod folders;
 mod bpm;
 mod durations;
 mod metadata;
@@ -98,6 +99,7 @@ pub struct AudioUi {
     pub(crate) operation_notices: crate::ui::OperationNotices,
     dialog: Option<AudioDialog>,
     scan: Option<LibraryScan>,
+    folders: folders::State,
     backup: backup::Backup,
     bpm_scan: bpm::Scan,
     local_models: local_models::Panel,
@@ -161,6 +163,7 @@ fn preview_volume_button(app: &App, layers: &mut Vec<El>) -> El {
 }
 
 enum ScanUpdate {
+    Counting(usize),
     Progress(usize, usize),
     Finished(Result<ScanReport, String>),
 }
@@ -168,6 +171,7 @@ enum ScanUpdate {
 enum LibraryScan {
     Running {
         receiver: Receiver<ScanUpdate>,
+        folder: usize,
         progress: Option<(usize, usize)>,
     },
     Finished(Result<ScanReport, String>),
@@ -574,13 +578,18 @@ impl AudioUi {
                 .map(|error| LibraryScan::FolderError(error.to_string()));
             return Some(true);
         }
-        let Some(LibraryScan::Running { receiver, progress }) = &mut self.scan else {
+        let Some(LibraryScan::Running { receiver, folder, progress }) = &mut self.scan else {
             return None;
         };
         let lang = settings.language();
         let mut changed = false;
         let result = loop {
             match receiver.try_recv() {
+                Ok(ScanUpdate::Counting(index)) => {
+                    *folder = index;
+                    *progress = None;
+                    changed = true;
+                }
                 Ok(ScanUpdate::Progress(done, total)) => {
                     *progress = Some((done, total));
                     changed = true;
@@ -599,13 +608,12 @@ impl AudioUi {
                 }
             }
         };
-        let result = result.and_then(|report| {
-            settings
-                .refresh_local_tracks(catalog)
-                .map_err(|error| {
-                    diagnostics::failure("library", "Catalog refresh after scan failed", &error);
-                    error.to_string()
-                })?;
+        // A scan of one folder may have committed even if the other was offline.
+        let result = settings.refresh_local_tracks(catalog).map_err(|error| {
+            diagnostics::failure("library", "Catalog refresh after scan failed", &error);
+            error.to_string()
+        }).and(result);
+        if let Ok(report) = &result {
             diagnostics::info(
                 "library",
                 format_args!(
@@ -613,8 +621,14 @@ impl AudioUi {
                     report.added, report.existing, report.duplicates, report.marked_local, report.skipped,
                 ),
             );
-            Ok(report)
-        });
+        }
+        if let Err(message) = &result {
+            self.operation_notices.push_notice(lang.tr("Scan incomplete","Analyse incomplète","Análisis incompleto").into(),Some(message.clone()),ui::NoticeKind::Warning);
+        } else if let Ok(report) = &result {
+            if report.missing > 0 {
+                self.operation_notices.push_notice(lang.tr("Missing files","Fichiers introuvables","Archivos no encontrados").into(),Some(report.missing.to_string()),ui::NoticeKind::Warning);
+            }
+        }
         self.scan = Some(LibraryScan::Finished(result));
         Some(true)
     }
@@ -1282,9 +1296,9 @@ impl AudioUi {
                             )
                             .child(
                                 action(lang.tr(
-                                    "Scan library",
-                                    "Scanner la bibliothèque",
-                                    "Escanear biblioteca",
+                                    "Scan libraries",
+                                    "Analyser les bibliothèques",
+                                    "Analizar bibliotecas",
                                 ))
                                 .disabled(
                                     scanning
@@ -1297,6 +1311,7 @@ impl AudioUi {
                                 .build(kit),
                             ),
                     );
+                body = body.child(folders::controls(app,settings,kit));
                 match &self.scan {
                     Some(LibraryScan::Checking(_)) => {
                         body = body.child(row().gap(8.0).center_y()
@@ -1348,9 +1363,7 @@ impl AudioUi {
                         body = body.child(copy(error.clone(), kit).wrap_anywhere().color(kit.c.danger.fg));
                     }
                     Some(LibraryScan::FolderChanged) => {}
-                    Some(LibraryScan::Running { progress, .. }) => {
-                        body = body.child(library_scan_progress(*progress, lang, kit));
-                    }
+                    Some(LibraryScan::Running { .. }) => {}
                     Some(LibraryScan::Finished(Ok(report))) => {
                         let ScanReport {
                             added,
@@ -1358,6 +1371,7 @@ impl AudioUi {
                             duplicates,
                             marked_local,
                             skipped,
+                            missing,
                         } = report;
                         let summary = match lang {
                             Language::English => format!(
@@ -1371,6 +1385,9 @@ impl AudioUi {
                             ),
                         };
                         body = body.child(copy(summary, kit));
+                        if *missing > 0 {
+                            body=body.child(copy(format!("{} : {missing}",lang.tr("Missing files","Fichiers introuvables","Archivos no encontrados")),kit));
+                        }
                     }
                     Some(LibraryScan::Finished(Err(error))) => {
                         let message = lang.tr(
@@ -2245,7 +2262,7 @@ impl AudioUi {
     }
 
     fn library_busy(&self) -> bool {
-        matches!(self.scan, Some(LibraryScan::Running { .. } | LibraryScan::Checking(_) | LibraryScan::Review(_) | LibraryScan::FolderChanged))
+        self.folders.busy() || matches!(self.scan, Some(LibraryScan::Running { .. } | LibraryScan::Checking(_) | LibraryScan::Review(_) | LibraryScan::FolderChanged))
     }
 
     pub(crate) fn can_reset(&self, app: &App) -> bool {
@@ -2258,6 +2275,7 @@ impl AudioUi {
     }
 
     pub(crate) fn database_restored(&mut self, settings: &Settings) {
+        if self.folders.enabled { self.folders = folders::State::startup(); }
         self.clear_preview();
         self.preview_track_draft = None;
         self.preview_volume_open = false;
@@ -2994,7 +3012,8 @@ fn language_picker(app: &App, kit: &Kit, lang: Language, layers: &mut Vec<El>) -
         .child(field)
 }
 
-fn library_scan_progress(progress: Option<(usize, usize)>, lang: Language, kit: &Kit) -> El {
+fn library_scan_progress(folder: usize, progress: Option<(usize, usize)>, lang: Language, kit: &Kit) -> El {
+    let name = ["Tangos", "Cortinas"][folder];
     let (label, value) = match progress {
         None => (lang.tr(
             "Counting audio files",
@@ -3019,11 +3038,15 @@ fn library_scan_progress(progress: Option<(usize, usize)>, lang: Language, kit: 
     col().key("library-scan-status").w_full().gap(6.0)
         .child(row().center_y().gap(8.0)
             .child(crate::loading::dancers(kit))
-            .child(copy(label, kit).wrap()))
+            .child(copy(format!("{name} · {label}"), kit).wrap()))
         .child(rune_kit::Progress::new(value).build(kit))
 }
 
 fn scan_library(app: &mut App, tx: &mut Tx) {
+    scan_selected(app,tx,[true,true]);
+}
+
+fn scan_selected(app: &mut App, tx: &mut Tx, selected:[bool;2]) {
     if app.audio.library_busy()
         || app.audio.repair.busy()
         || app.audio.bpm_scan.running()
@@ -3038,6 +3061,10 @@ fn scan_library(app: &mut App, tx: &mut Tx) {
         return;
     };
     let database = settings.database_path().to_owned();
+    let roots = [Some(directory),settings.cortina_directory.clone()];
+    let Some(folder) = (0..roots.len()).find(|&i| selected[i] && roots[i].is_some()) else {
+        return;
+    };
     let lang = settings.language();
     let wake = app.audio.waker.clone();
     let (sender, receiver) = mpsc::channel();
@@ -3046,7 +3073,7 @@ fn scan_library(app: &mut App, tx: &mut Tx) {
         .name("library-scan".into())
         .spawn(move || {
             let mut last_update = Instant::now();
-            let progress = |done, total| {
+            let mut progress = |done, total| {
                 if done == 0 || done == total || last_update.elapsed() >= Duration::from_millis(100) {
                     last_update = Instant::now();
                     let _ = sender.send(ScanUpdate::Progress(done, total));
@@ -3055,17 +3082,34 @@ fn scan_library(app: &mut App, tx: &mut Tx) {
                     }
                 }
             };
-            let result = library::scan_with_progress(&database, &directory, lang, progress).map_err(|error| {
-                diagnostics::failure("library", "Scan failed", error.as_ref());
-                format!("{}: {error}", directory.display())
-            });
+            let mut report = ScanReport::default();
+            let mut errors = Vec::new();
+            for (index, (root, enabled)) in roots.into_iter().zip(selected).enumerate() {
+                let Some(root) = root.filter(|_| enabled) else { continue };
+                let _ = sender.send(ScanUpdate::Counting(index));
+                if let Some(wake) = &wake {
+                    wake();
+                }
+                match library::scan_with_progress(&database, &root, lang, &mut progress) {
+                    Ok(r) => {
+                        report.added += r.added;
+                        report.existing += r.existing;
+                        report.duplicates += r.duplicates;
+                        report.skipped += r.skipped;
+                        report.marked_local += r.marked_local;
+                        report.missing += r.missing;
+                    }
+                    Err(e) => errors.push(format!("{}: {e}",root.display())),
+                }
+            }
+            let result = if errors.is_empty() { Ok(report) } else { Err(errors.join("\n")) };
             let _ = sender.send(ScanUpdate::Finished(result));
             if let Some(wake) = wake {
                 wake();
             }
         });
     app.audio.scan = Some(match worker {
-        Ok(_) => LibraryScan::Running { receiver, progress: None },
+        Ok(_) => LibraryScan::Running { receiver, folder, progress: None },
         Err(error) => {
             diagnostics::failure("library", "Could not start scan worker", &error);
             LibraryScan::Finished(Err(error.to_string()))
@@ -3092,17 +3136,17 @@ fn library_scan_displays_progress_in_management() {
     }
     let (sender, receiver) = mpsc::channel();
     rt.update(move |app, tx| {
-        app.audio.scan = Some(LibraryScan::Running { receiver, progress: None });
+        app.audio.scan = Some(LibraryScan::Running { receiver, folder: 0, progress: None });
         tx.scroll_into_view("library-scan-status");
     });
     for (update, label) in [
-        (None, "Counting audio files"),
-        (Some((1, 4)), "Files scanned: 1 of 4 · 25%"),
-        (Some((4, 4)), "Scan complete (100%). Saving the library"),
+        (ScanUpdate::Counting(0), "Tangos · Counting audio files"),
+        (ScanUpdate::Progress(1, 4), "Tangos · Files scanned: 1 of 4 · 25%"),
+        (ScanUpdate::Progress(4, 4), "Tangos · Scan complete (100%). Saving the library"),
+        (ScanUpdate::Counting(1), "Cortinas · Counting audio files"),
+        (ScanUpdate::Progress(1, 2), "Cortinas · Files scanned: 1 of 2 · 50%"),
     ] {
-        if let Some((done, total)) = update {
-            sender.send(ScanUpdate::Progress(done, total)).unwrap();
-        }
+        sender.send(update).unwrap();
         rt.frame(0.3);
         assert!(rt.elements().iter().any(|item| {
             !item.exiting && item.visible[3] > 0.0 && item.text.as_deref() == Some(label)
@@ -3193,6 +3237,8 @@ fn pick_folder(app: &mut App, tx: &mut Tx) {
             };
             if let Some(AudioDialog::Settings { error, .. }) = &mut s.audio.dialog {
                 *error = failure;
+            } else if let Some(message) = failure {
+                s.error = Some((lang.settings(), message));
             }
         },
     );

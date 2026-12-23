@@ -27,9 +27,9 @@ impl Step {
     fn content(self, l: Language) -> (&'static str, &'static str) {
         match self {
             Self::Settings => (l.settings(), l.tr(
-                "Start here. After the tour, open Settings to choose your music library folder and audio outputs for headphones and speakers.",
-                "Tout commence ici. Après la visite, ouvrez les paramètres pour choisir le dossier de votre bibliothèque musicale et vos sorties audio pour le casque et les enceintes.",
-                "Todo empieza aquí. Después de la visita, abre los ajustes para elegir la carpeta de tu biblioteca musical y las salidas de audio para auriculares y altavoces.")),
+                "After the tour, choose your music and cortina folders. In Settings, you can change them and select your audio outputs.",
+                "Après la visite, choisissez vos dossiers de musique et de cortinas. Dans les paramètres, vous pourrez les modifier et choisir vos sorties audio.",
+                "Después de la visita, elige tus carpetas de música y cortinas. En los ajustes podrás cambiarlas y elegir las salidas de audio.")),
             Self::Tab(tab) => (tab_label(tab, l), match tab {
                 Tab::Database => l.tr(
                     "Explore the repertoire of tango orchestras to find hidden gems for your tandas and DJ sets. Search by title or singer, even before adding your music.",
@@ -102,6 +102,12 @@ fn close(app: &mut App) {
 }
 
 fn navigate(app: &mut App, delta: isize) {
+    if delta > 0 && app.tour.as_ref().is_some_and(|t| t.page == STEPS.len())
+        && crate::audio_ui::folders::required(app)
+    {
+        close(app);
+        return;
+    }
     let Some(tour) = &mut app.tour else { return };
     tour.page = tour.page.saturating_add_signed(delta).min(STEPS.len() + 1);
     let tab = match tour.step() {
@@ -549,6 +555,44 @@ mod tests {
             let (fx, fy) = rt.find("tour-focus").unwrap();
             assert!((x - fx).abs() < 2. && (y - fy).abs() < 2.);
             assert!(rt.find("tour-actions-icon").is_some());
+        }
+    }
+
+    #[test]
+    fn first_launch_folder_setup_after_tour_or_skip() {
+        for skip in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("setup.sqlite");
+            catalog::seed_user_tracks(&path, &[]).unwrap();
+            let (db, mut settings) = catalog::open(&path).unwrap();
+            settings.first_launch = true;
+            settings.set_language(Language::French).unwrap();
+            if skip {
+                settings.set_interface_zoom(150).unwrap();
+                settings.set_dark_mode(true).unwrap();
+            }
+            let mut rt = rune::App::new(spec())
+                .init(move || App::new(Ok((db, settings))).with_libraries())
+                .headless_runtime((640., 480.), rune::Env::default());
+            rt.frame(0.);
+            assert!(rt.find("setup-music").is_none());
+            if skip {
+                click(&mut rt, "tour-quit");
+            } else {
+                for _ in 0..=STEPS.len() {
+                    click(&mut rt, "tour-next");
+                }
+            }
+            assert!(rt.state.tour.is_none());
+            assert!(rt.find("setup-cortinas").is_some());
+            click(&mut rt, "setup-music");
+            rt.resolve_file_dialog(Some(dir.path().to_owned())).unwrap();
+            rt.frame(0.3);
+            click(&mut rt, "setup-later");
+            assert!(rt.find("setup-music").is_none());
+            let next = App::new(catalog::open(&path)).with_libraries();
+            assert!(!crate::audio_ui::folders::required(&next));
+            assert!(next.catalog.unwrap().1.music_directory().is_none());
         }
     }
 

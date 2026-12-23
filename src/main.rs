@@ -70,7 +70,7 @@ fn main() {
         Ok(_) => diagnostics::info("catalog", "Catalog opened"),
         Err(error) => diagnostics::failure("catalog", "Catalog open failed", error.as_ref()),
     }
-    let app = ui::App::new(catalog).with_support_reminder().with_updates();
+    let app = ui::App::new(catalog).with_libraries().with_support_reminder().with_updates();
     #[cfg(target_os = "macos")]
     let mut app = app;
     if rune::set_app_icon(APP_LOGO).is_err() {

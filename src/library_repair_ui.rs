@@ -798,6 +798,7 @@ fn search(app: &mut App, folder: Option<PathBuf>) {
         .music_directory()
         .map(Path::to_owned)
         .into_iter()
+        .chain(settings.cortina_directory.clone())
         .chain(folder)
         .collect::<Vec<_>>();
     app.open_select = None;

@@ -342,6 +342,9 @@ pub struct Settings {
     pub(crate) db: Connection,
     database_path: PathBuf,
     music_directory: Option<PathBuf>,
+    pub(crate) cortina_directory: Option<PathBuf>,
+    pub(crate) startup_scans: [bool; 2],
+    pub(crate) folders_deferred: bool,
     audio_outputs: [Option<String>; 2],
     audio_volumes: [u8; 2],
     normalize_playback: bool,
@@ -749,11 +752,32 @@ impl Settings {
         self.music_directory.as_deref()
     }
 
+    pub(crate) fn toggle_scan(&mut self, index: usize) -> rusqlite::Result<()> {
+        let value = !self.startup_scans[index];
+        self.write(["scan_music", "scan_cortinas"][index], &value.to_string())?;
+        self.startup_scans[index] = value;
+        Ok(())
+    }
+
+    pub(crate) fn validate_roots(&self, music: &Path, cortinas: &Path) -> Result<(), Box<dyn Error>> {
+        if music.starts_with(cortinas) || same_file::is_same_file(music, cortinas).unwrap_or(false) {
+            return Err(self.language.tr(
+                "Choose a cortina folder separate from or inside the music folder.",
+                "Choisissez un dossier de cortinas distinct ou situé dans le dossier musical.",
+                "Elige una carpeta de cortinas independiente o dentro de la carpeta musical.",
+            ).into());
+        }
+        Ok(())
+    }
+
     pub fn database_path(&self) -> &Path {
         &self.database_path
     }
 
     pub(crate) fn relocate_music(&mut self, plan: crate::library_repair::relocation::Plan) -> Result<(), Box<dyn Error>> {
+        if let Some(root) = &self.cortina_directory {
+            self.validate_roots(&plan.directory, root)?;
+        }
         let lang = self.language();
         std::fs::read_dir(&plan.directory)?;
         let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -768,10 +792,31 @@ impl Settings {
             ).into());
         }
         plan.write(&tx)?;
+        if let Some(path) = &plan.nested_cortinas {
+            tx.execute("UPDATE settings SET value=?1 WHERE key='cortina_directory'",
+                [path.to_str().ok_or("Invalid UTF-8 path")?])?;
+        }
         tx.execute("UPDATE settings SET value = ?1 WHERE key = 'music_directory'",
             [plan.directory.to_str().ok_or("Invalid UTF-8 path")?])?;
         tx.commit()?;
+        if let Some(path) = plan.nested_cortinas {
+            self.cortina_directory = Some(path);
+        }
         self.music_directory = Some(plan.directory);
+        Ok(())
+    }
+
+    pub(crate) fn initialize_folders(&mut self, music: PathBuf, cortinas: PathBuf) -> Result<(), Box<dyn Error>> {
+        std::fs::read_dir(&music)?;
+        std::fs::read_dir(&cortinas)?;
+        self.validate_roots(&music, &cortinas)?;
+        // A single statement prevents a partial setup if either insert fails.
+        self.db.execute(
+            "INSERT INTO settings (key, value) VALUES ('music_directory', ?1), ('cortina_directory', ?2)",
+            [music.to_str().ok_or("Invalid UTF-8 path")?, cortinas.to_str().ok_or("Invalid UTF-8 path")?],
+        )?;
+        self.music_directory = Some(music);
+        self.cortina_directory = Some(cortinas);
         Ok(())
     }
 
@@ -1098,6 +1143,12 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
         .optional()
     };
     let music_directory = read_setting("music_directory")?.map(PathBuf::from);
+    let cortina_directory = read_setting("cortina_directory")?.map(PathBuf::from);
+    let folders_deferred = read_setting("folders_deferred")?.as_deref() == Some("true");
+    let startup_scans = [
+        read_setting("scan_music")?.as_deref() == Some("true"),
+        read_setting("scan_cortinas")?.as_deref() == Some("true"),
+    ];
     let audio_outputs = [
         read_setting(PlaybackMode::Preview.output_key())?,
         read_setting(PlaybackMode::Broadcast.output_key())?,
@@ -1176,6 +1227,9 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
             db,
             database_path: path,
             music_directory,
+            cortina_directory,
+            startup_scans,
+            folders_deferred,
             audio_outputs,
             audio_volumes,
             normalize_playback,
@@ -1544,6 +1598,17 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     };
     builtin_tracks::migrate(&transaction)?;
     remove_legacy_lyrics(&transaction)?;
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS manual_classification (
+            track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS cortina_audio (
+            path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified TEXT NOT NULL, digest BLOB NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS scan_cache (
+            path TEXT PRIMARY KEY, size INTEGER NOT NULL, modified TEXT NOT NULL
+         );"
+    )?;
     transaction.execute_batch(
         "CREATE TABLE IF NOT EXISTS liked_tracks (
             track_id INTEGER PRIMARY KEY REFERENCES builtin_tracks(id) ON DELETE CASCADE

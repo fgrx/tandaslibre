@@ -528,6 +528,8 @@ impl TrackForm {
             [id],
             |row| row.get(0),
         )?;
+        db.execute("INSERT OR IGNORE INTO manual_classification
+            SELECT id FROM tracks WHERE id=?1 AND is_cortina != ?2", params![id,self.is_cortina])?;
         if db.execute(
             "UPDATE tracks SET title = ?2, date = ?3, musical_type_id = ?4,
                 primary_orchestra_id = ?5, bpm = ?6, rating = ?7, artist = ?8, is_cortina = ?9,
@@ -1148,6 +1150,7 @@ pub(crate) fn set_cortina_status(
             if !is_cortina {
                 check_can_unmark_cortina(&tx, id, lang)?;
             }
+            tx.execute("INSERT OR IGNORE INTO manual_classification VALUES (?1)", [id])?;
             if update.execute(params![id, is_cortina])? == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows.into());
             }

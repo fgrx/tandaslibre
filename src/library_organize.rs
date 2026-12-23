@@ -137,8 +137,12 @@ fn plan(db: &Connection, root: &Path) -> Result<Plan> {
     };
     let mut groups = HashMap::<_, Vec<usize>>::new();
     let mut reserved = HashSet::new();
+    let dedicated = crate::library::roots::cortinas(db)?;
     for (track, actual) in tracks.into_iter().filter(|(track, _)| track.user) {
         let saved = PathBuf::from(&track.path);
+        if dedicated.as_ref().is_some_and(|p| track.cortina || saved.starts_with(p)) {
+            continue;
+        }
         let (source, fingerprint) = match candidate(&plan.root, &saved, actual, &track, &counts) {
             Ok(candidate) => candidate,
             Err(reason) => {

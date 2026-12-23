@@ -205,6 +205,7 @@ fn references(db: &Connection) -> rusqlite::Result<Files> {
 }
 
 pub(crate) struct Plan {
+    pub(crate) nested_cortinas: Option<PathBuf>,
     pub previous: PathBuf,
     pub directory: PathBuf,
     pub missing: usize,
@@ -225,7 +226,17 @@ impl Plan {
         std::fs::read_dir(&directory)?;
         // The original directory may already have disappeared.
         let root = old.canonicalize().unwrap_or_else(|_| old.to_owned());
-        let original = references(&catalog::connect(database)?)?;
+        let db = catalog::connect(database)?;
+        let other = crate::library::roots::cortinas(&db)?;
+        let dedicated = other.as_deref() == Some(old);
+        // A moved parent can carry the cortina library with it. Match each
+        // subtree separately so identical recordings cannot swap identities.
+        let nested_cortinas = other.as_ref()
+            .filter(|p| !dedicated && !p.exists())
+            .and_then(|p| p.strip_prefix(old).ok())
+            .map(|suffix| directory.join(suffix))
+            .filter(|p| p.is_dir() && p.canonicalize().is_ok_and(|actual| actual == *p));
+        let original = references(&db)?;
         let mut moves = Vec::new();
         let mut pending = HashMap::<Fingerprint, Vec<String>>::new();
         let mut missing = 0;
@@ -238,6 +249,9 @@ impl Plan {
         let mut names = HashMap::<String, Vec<PathBuf>>::new();
         for entry in WalkDir::new(&directory) {
             let entry = entry?;
+            if !dedicated && nested_cortinas.as_ref().or(other.as_ref()).is_some_and(|p| entry.path().starts_with(p)) {
+                continue;
+            }
             if entry.file_type().is_file() && audio::is_audio(entry.path()) {
                 if let Some(key) = name(entry.path()) {
                     names.entry(key).or_default().push(entry.into_path());
@@ -246,6 +260,9 @@ impl Plan {
         }
         for (path, known) in &original {
             let source = Path::new(path);
+            if other.as_ref().is_some_and(|p| source.starts_with(p) != dedicated) {
+                continue;
+            }
             let relative = source.strip_prefix(&root).ok();
             if (source.starts_with(&directory) || relative.is_none()) && source.is_file() {
                 continue;
@@ -320,7 +337,16 @@ impl Plan {
                 }
             }
         }
+        if let (Some(from), Some(to)) = (&other, &nested_cortinas) {
+            let nested = Self::prepare(database, from, to)?;
+            moves.extend(nested.moves);
+            missing += nested.missing;
+            conflicts += nested.conflicts;
+            by_path_only += nested.by_path_only;
+            example = example.or(nested.example);
+        }
         Ok(Self {
+            nested_cortinas,
             previous: old.to_owned(),
             directory,
             original,

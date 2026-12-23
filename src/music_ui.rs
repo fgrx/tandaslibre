@@ -1666,7 +1666,7 @@ fn prepare_import(
     start_import_job(app, cortinas_only, origin, progress, move || {
         let imports = read()?;
         let db = catalog::connect(&database)?;
-        let audio = playlists::analyze_import_audio(&db, &imports)?;
+        let audio = playlists::analyze_import_audio(&db, &imports, cortinas_only)?;
         Ok(ImportResult::Tracks { imports, audio })
     });
 }

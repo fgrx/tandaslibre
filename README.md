@@ -18,6 +18,12 @@ Cliquez sur le logo de l’application ou, sur macOS, choisissez **Tanda Libre �
 
 ## Utilisation
 
+Après la visite, même si vous choisissez **Explorer librement**, sélectionnez le dossier musical et celui des cortinas puis cliquez sur **Analyser ma bibliothèque**. Le dossier de cortinas peut être séparé ou se trouver dans le dossier musical. Pour essayer l’application sans importer de morceaux, cliquez sur **Configurer plus tard**. L’écran ne reviendra pas au prochain démarrage. Vous pourrez choisir vos dossiers dans **Paramètres → Gestion**.
+
+Si votre bibliothèque contient déjà des cortinas, Tanda Libre propose de les déplacer en conservant leurs sous-dossiers. Vous pouvez aussi les laisser en place.
+
+Par défaut, l’analyse au démarrage est désactivée pour les tangos et les cortinas. Dans **Paramètres → Gestion**, activez-la séparément pour chaque dossier ou cliquez sur **Analyser les bibliothèques**. La progression s’affiche sous le dossier en cours d’analyse. Le classement automatique inclut les sous-dossiers et respecte les changements manuels. Les copies d’un même titre dans les deux dossiers restent indépendantes. Les fichiers introuvables restent enregistrés ; reconnectez le disque puis relancez l’analyse.
+
 Au premier lancement, choisissez votre langue puis **Commencer la visite** ou **Explorer librement**. Les flèches gauche et droite permettent de parcourir les huit étapes. **Échap** quitte la visite. Les aperçus de l’amélioration du son et du karaoké fonctionnent sans fichier musical ni téléchargement.
 
 Pour relancer la visite, ouvrez **Paramètres → Général → Visite guidée**. Sur macOS, choisissez aussi **Aide → Visite guidée** ou faites un clic droit sur l’icône de Tanda Libre dans le Dock pendant que l’application est ouverte. Une mise à jour ne déclenche pas la visite.

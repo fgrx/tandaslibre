@@ -85,9 +85,9 @@ impl Backup {
             .child(copy(
                 if has_library {
                     lang.tr(
-                        "A full backup includes the database and the entire music library folder.",
-                        "La sauvegarde complète inclut la base de données et tout le dossier de la bibliothèque musicale.",
-                        "La copia completa incluye la base de datos y toda la carpeta de la biblioteca musical.",
+                        "A full backup includes the database and both library folders.",
+                        "La sauvegarde complète inclut la base de données et les deux dossiers des bibliothèques.",
+                        "La copia completa incluye la base de datos y ambas carpetas de biblioteca.",
                     )
                 } else {
                     lang.tr(
@@ -568,17 +568,26 @@ fn write_archive(
 ) -> Result<(), Box<dyn Error>> {
     let mut zip = ZipWriter::new(BufWriter::new(output));
     add_file(&mut zip, ARCHIVED_DATABASE, snapshot)?;
-    for entry in WalkDir::new(library) {
-        let entry = entry?;
-        let path = entry.path();
-        if excluded.iter().any(|file| {
-            file == path
-                || (same_path(file, path) && same_file::is_same_file(file, path).unwrap_or(false))
-        }) {
-            continue;
+    let db = crate::catalog::connect(snapshot)?;
+    let cortinas = crate::library::roots::cortinas(&db)?
+        .map(|p| p.canonicalize()).transpose()?;
+    let mut roots = vec![(library, "library")];
+    if let Some(path) = cortinas.as_deref().filter(|p| !p.starts_with(library)) {
+        roots.push((path,"cortinas"));
+    }
+    for (library, prefix) in roots {
+        for entry in WalkDir::new(library) {
+            let entry = entry?;
+            let path = entry.path();
+            if excluded.iter().any(|file| {
+                file == path
+                    || (same_path(file, path) && same_file::is_same_file(file, path).unwrap_or(false))
+            }) {
+                continue;
+            }
+            add_library_entry(&mut zip, library, prefix, &entry)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
         }
-        add_library_entry(&mut zip, library, &entry)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
     }
     zip.finish()?.flush()?;
     Ok(())
@@ -587,10 +596,11 @@ fn write_archive(
 fn add_library_entry(
     zip: &mut ZipWriter<impl Write + Seek>,
     library: &Path,
+    prefix: &str,
     entry: &walkdir::DirEntry,
 ) -> Result<(), Box<dyn Error>> {
     let path = entry.path();
-    let name = Path::new("library").join(path.strip_prefix(library)?);
+    let name = Path::new(prefix).join(path.strip_prefix(library)?);
     let name = name.to_str().ok_or("File name is not valid UTF-8")?;
     let name = name.replace(std::path::MAIN_SEPARATOR, "/");
     let file_type = entry.file_type();
@@ -663,6 +673,8 @@ mod tests {
         click(&mut runtime, "settings");
         click(&mut runtime, "t-management");
         for (choice, extension) in [("backup-database", "sqlite"), ("backup-with-files", "zip")] {
+            runtime.update(move |_,tx|tx.scroll_into_view(choice));
+            runtime.frame(0.3);
             click(&mut runtime, choice);
             let (kind, options) = runtime.file_dialog().unwrap();
             assert_eq!(kind, FileDialogKind::Save);
@@ -680,6 +692,8 @@ mod tests {
                 [],
             )
             .unwrap();
+        runtime.update(|_,tx|tx.scroll_into_view("restore-database"));
+        runtime.frame(0.3);
         click(&mut runtime, "restore-database");
         let (kind, options) = runtime.file_dialog().unwrap();
         assert_eq!(kind, FileDialogKind::Open);
@@ -781,13 +795,40 @@ mod tests {
     }
 
     #[test]
+    fn full_backup_includes_external_cortinas_once() {
+        let temp=tempfile::tempdir().unwrap();
+        let base=temp.path().canonicalize().unwrap();
+        let db=base.join("test.sqlite");
+        let music=base.join("music");
+        let root=base.join("Breaks");
+        fs::create_dir(&music).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.mp3"),b"audio").unwrap();
+        let path=base.join("backup.zip");
+        let conn=Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)").unwrap();
+        conn.execute("INSERT INTO settings VALUES ('cortina_directory',?1)",[root.to_str()]).unwrap();
+        create(&db,Some(&music),&path,Language::English).unwrap();
+        let mut archive=ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        assert!(archive.by_name("cortinas/a.mp3").is_ok());
+        drop(archive);
+        let nested=music.join("Breaks");
+        fs::rename(&root,&nested).unwrap();
+        conn.execute("UPDATE settings SET value=?1",[nested.to_str()]).unwrap();
+        create(&db,Some(&music),&path,Language::English).unwrap();
+        let mut archive=ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        assert!(archive.by_name("library/Breaks/a.mp3").is_ok());
+        assert!(archive.by_name("cortinas/a.mp3").is_err());
+    }
+
+    #[test]
     fn full_backup_includes_library_contents_without_archiving_itself() {
         let directory = tempfile::tempdir().unwrap();
         let library = directory.path();
         let database = library.join("live.sqlite");
         Connection::open(&database)
             .unwrap()
-            .execute_batch("CREATE TABLE settings (value TEXT);")
+            .execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);")
             .unwrap();
         fs::create_dir_all(library.join("Albums/Empty")).unwrap();
         fs::write(library.join("Albums/01 – Tango.flac"), b"audio").unwrap();
