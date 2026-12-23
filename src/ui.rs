@@ -2489,7 +2489,11 @@ pub(crate) fn music_track_filters(app: &App, layers: &mut Vec<El>) -> El {
                     ),
             )
             .child(
-                Button::new(lang.tr("Tracks", "Morceaux", "Temas"))
+                Button::new(if app.active_tab == Tab::Cortinas {
+                    "Cortinas"
+                } else {
+                    lang.tr("Tracks", "Morceaux", "Temas")
+                })
                     .control_size(ControlSize::Large)
                     .icon(&music_ui::ADD_ICON)
                     .variant(ButtonVariant::Submit)
