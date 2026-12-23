@@ -41,7 +41,7 @@ const NEXT_TRACK_ICON: Icon = Icon::svg(
     "edit-next-track",
     r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-7-7 7 7-7 7"/></svg>"#,
 );
-const RESTORATION_ICON: rune::Icon = rune::Icon::svg(
+pub(crate) const RESTORATION_ICON: rune::Icon = rune::Icon::svg(
     "track-sound-restoration",
     r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3.3 18.2 11-11 3.5 3.5-11 11zM11.5 10l3.5 3.5M19 2v5m-2.5-2.5h5M7 3v4M5 5h4m10 11v4m-2-2h4"/></svg>"#,
 );

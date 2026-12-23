@@ -736,9 +736,10 @@ mod tests {
     fn music_filter_appears_after_creation_and_disappears_after_deletion() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("catalog.sqlite");
-        catalog::seed_user_tracks(&path, &[-2005925]).unwrap();
+        catalog::seed_user_tracks(&path, &[-2005925, 1]).unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         settings.set_language(Language::English)?;
+        settings.db.execute("UPDATE tracks SET is_local=1 WHERE id=1", [])?;
         let original = dir.path().join("Bal.wav");
         fs::write(&original, [])?;
         settings.db.execute(
