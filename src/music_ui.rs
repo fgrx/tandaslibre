@@ -2771,10 +2771,18 @@ fn sidebar(app: &App, layers: &mut Vec<El>) -> El {
     } else {
         all_tracks(app)
     };
+    let active = music.active.is_none();
+    let mut root_button = sidebar_button(root_label, &LIBRARY_ICON, active, false);
+    if active && music.drag.is_none() {
+        let check = kit.glyph.check;
+        root_button = root_button.trailing_with(move |color| {
+            icon(check, 16.0).color(color).key("music-all-tracks-check")
+        });
+    }
     let root_button = group_drop_zone(
         app,
         None,
-        sidebar_button(root_label, &LIBRARY_ICON, music.active.is_none(), false)
+        root_button
             .help(lang.tr(
                 "Drop a playlist here to take it out of its folder",
                 "Déposer une playlist ici pour la sortir de son dossier",
@@ -2863,9 +2871,9 @@ fn sidebar(app: &App, layers: &mut Vec<El>) -> El {
                 .build(&app.field_kit(kit, Role::Search))
                 .key("music-playlist-search"),
         )
-        .child(playlist_create_button(app, layers, kit))
         .child(root_button)
         .child(kit.scroll_bar(viewport).grow(1.0).min_h(0.0))
+        .child(playlist_create_button(app, layers, kit))
 }
 
 #[derive(Clone, Copy)]
@@ -3367,7 +3375,7 @@ fn playlist_create_button(app: &App, layers: &mut Vec<El>, kit: &Kit) -> El {
         Menu::new("music-playlist-create")
             .label(label)
             .open(true)
-            .placement(Placement::BottomStart)
+            .placement(Placement::TopStart)
             .on_close(|s: &mut App| s.music.playlist_create_menu = false)
             .item(
                 MenuItem::new(lang.tr("Create a playlist", "Créer une playlist", "Crear una lista"))
@@ -3391,7 +3399,7 @@ fn playlist_create_button(app: &App, layers: &mut Vec<El>, kit: &Kit) -> El {
             )
             .build(&app.menu_kit(), layers);
     }
-    let chevron = if open { kit.glyph.chevron_up } else { kit.glyph.chevron_down };
+    let chevron = if open { kit.glyph.chevron_down } else { kit.glyph.chevron_up };
     Button::new(label)
         .variant(ButtonVariant::Submit)
         .icon(&ADD_ICON)
@@ -7273,9 +7281,13 @@ mod tests {
         };
         click(&mut rt, "t-music");
         let (_, trigger_y) = rt.find("music-playlist-create-trigger").unwrap();
-        assert!(rt.find("music-playlist-search").unwrap().1 < trigger_y);
-        assert!(trigger_y < rt.find("music-all-tracks").unwrap().1);
+        let root_y = rt.find("music-all-tracks").unwrap().1;
+        assert!(rt.find("music-playlist-search").unwrap().1 < root_y);
+        assert!(root_y < rt.find("music-playlists-empty").unwrap().1);
+        assert!(rt.find("music-playlists-empty").unwrap().1 < trigger_y);
+        assert!(rt.find("music-all-tracks-check").is_some());
         click(&mut rt, "music-playlist-create-trigger");
+        assert!(rt.find("music-import-playlist").unwrap().1 < trigger_y);
         assert!(rt.find("music-new-playlist").unwrap().1 < rt.find("music-import-playlist").unwrap().1);
         click(&mut rt, "music-import-playlist");
         click(&mut rt, "music-import-file");
@@ -7332,7 +7344,9 @@ mod tests {
             settings.playlists().unwrap().items[0].tracks,
             playlist.tracks
         );
+        assert!(rt.find("music-all-tracks-check").is_none());
         click(&mut rt, "music-all-tracks");
+        assert!(rt.find("music-all-tracks-check").is_some());
         assert!(rt.elements().iter().any(|element| {
             !element.exiting
                 && element.text.as_deref().is_some_and(|text| {
