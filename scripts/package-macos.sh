@@ -57,23 +57,7 @@ codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 
 dmg="Tandas-Libre-$version-macos-$arch.dmg"
-ln -s /Applications "$work/image/Applications"
-# Leave 64 MiB for filesystem metadata and temporary copies during creation.
-image_kib=$(du -sk "$work/image")
-image_mib=$(( (${image_kib%%[[:space:]]*} + 1023) / 1024 + 64 ))
-df -h "$work"
-# A runner may briefly keep the temporary disk image busy.
-for attempt in 1 2 3; do
-    echo "Creating $dmg ($image_mib MiB, attempt $attempt/3)"
-    if hdiutil create -size "${image_mib}m" -volname "Tanda Libre" -srcfolder "$work/image" \
-        -format UDZO "$work/$attempt.dmg"; then
-        mv "$work/$attempt.dmg" "$work/$dmg"
-        break
-    fi
-    [ "$attempt" -lt 3 ] || exit 1
-    sleep "$((attempt * 5))"
-done
-hdiutil verify "$work/$dmg"
+sh scripts/create-dmg.sh "$app" "$work/$dmg"
 mkdir -p dist
 ditto "$app" "dist/Tanda Libre.app"
 mv "$work/$dmg" "dist/$dmg"
