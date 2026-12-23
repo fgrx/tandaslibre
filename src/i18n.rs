@@ -31,6 +31,14 @@ impl Language {
         }
     }
 
+    pub fn track_processing_time(self) -> &'static str {
+        self.tr(
+            "Depending on your computer, processing can take several seconds to a few minutes per track.",
+            "Selon la puissance de votre ordinateur, le traitement peut durer de plusieurs secondes à quelques minutes par morceau.",
+            "Según tu equipo, el procesamiento puede tardar de varios segundos a unos minutos por tema.",
+        )
+    }
+
     pub fn settings(self) -> &'static str {
         self.tr("Settings", "Paramètres", "Configuración")
     }

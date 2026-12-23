@@ -138,6 +138,7 @@ pub(super) fn controls(app: &App, form: &TrackForm) -> El {
             .wrap()
             .role("status"),
         );
+        panel = panel.child(ui::copy(lang.track_processing_time(), kit));
     } else {
         if let Some(message) = unavailable {
             panel = panel.child(ui::copy(message, kit).wrap());

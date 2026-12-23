@@ -233,7 +233,8 @@ pub(crate) fn controls(app: &App, id: i64, preview: bool, kit: &Kit) -> El {
             body=body.child(row().gap(8.).items_center()
                 .child(crate::loading::dancers(kit))
                 .child(rune::text(l.tr("Loading lyrics","Chargement des paroles","Cargando letra"))
-                    .font(kit.ty.body).color(kit.c.text_base)).key("karaoke-lyrics-loading"));
+                    .font(kit.ty.body).color(kit.c.text_base)).key("karaoke-lyrics-loading"))
+                .child(ui::copy(l.track_processing_time(), kit));
         }
         return body.child(row().child(
             lyrics::blue_button(
@@ -527,6 +528,7 @@ pub(crate) fn dialog(app: &App, layers: &mut Vec<El>) {
                 .build(kit),
         );
         if count > 0 {
+            body = body.child(ui::copy(l.track_processing_time(), kit));
             let label = if count > 1 {
                 format!("{label} ({count})")
             } else {
@@ -584,6 +586,9 @@ pub(crate) fn dialog(app: &App, layers: &mut Vec<El>) {
                         .key("karaoke-phase"),
                 ),
         );
+        if k.worker.is_some() {
+            body = body.child(ui::copy(l.track_processing_time(), kit));
+        }
         if k.queue.len() > usize::from(k.worker.is_some()) {
             body = body.child(
                 row()

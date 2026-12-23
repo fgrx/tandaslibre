@@ -720,6 +720,7 @@ fn content(app: &App, state: &State, preview: bool, kit: &Kit) -> El {
             .child(row().center_y().gap(8.)
                 .child(crate::loading::dancers(kit))
                 .child(ui::copy(status, kit).color(kit.c.text_base).key("lyrics-status")))
+            .child(ui::copy(lang.track_processing_time(), kit))
             .child(
                 row().child(
                     Button::new(lang.cancel())

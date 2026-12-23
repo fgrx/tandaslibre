@@ -1,0 +1,20 @@
+{
+  "fr": [
+    "Gestion séparée des bibliothèques de tangos et de cortinas, avec progression de l’analyse et réduction des doublons.",
+    "Ajout direct de tandas et de cortinas à la file de diffusion.",
+    "Réglage en direct du volume du chant, mémorisé par morceau.",
+    "Nouveau filtre « Restaurés » et améliorations de l’interface, de la visite guidée et des indications de durée de traitement."
+  ],
+  "en": [
+    "Separate tango and cortina libraries, with scan progress and fewer duplicates.",
+    "Add tandas and cortinas directly to the broadcast queue.",
+    "Adjust vocal volume live, with settings saved per track.",
+    "New “Restored” filter and improvements to the interface, guided tour and processing time information."
+  ],
+  "es": [
+    "Bibliotecas independientes de tangos y cortinas, con progreso del análisis y menos duplicados.",
+    "Añade tandas y cortinas directamente a la cola de difusión.",
+    "Ajusta el volumen de la voz en directo, con ajustes guardados para cada tema.",
+    "Nuevo filtro «Restaurados» y mejoras en la interfaz, la visita guiada y las indicaciones del tiempo de procesamiento."
+  ]
+}

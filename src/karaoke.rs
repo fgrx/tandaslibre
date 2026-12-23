@@ -891,6 +891,10 @@ mod tests {
         assert!(rt.find("lyrics-transcribe").is_none());
         click(&mut rt, "create-karaoke");
         assert!(rt.find("karaoke-confirm").is_some());
+        let duration = rt.state.language().track_processing_time();
+        assert!(rt.elements().iter().any(|e| {
+            e.text.as_deref() == Some(duration) && !e.text_cut && e.visible[3] > 0.
+        }));
         assert!(!rt.elements().iter().any(|e| e
             .text
             .as_ref()
@@ -911,6 +915,9 @@ mod tests {
         rt.frame(0.4);
         check_button(&rt, "karaoke-minimize", "Réduire");
         assert!(rt.find("karaoke-loader").is_some());
+        assert!(rt.elements().iter().any(|e| {
+            e.text.as_deref() == Some(duration) && !e.text_cut && e.visible[3] > 0.
+        }));
         assert!(rt.find("karaoke-follow").is_some());
         fs::write(j.output(), [])?;
         store(&db(&rt.state.karaoke.database)?, &j, &sample())?;

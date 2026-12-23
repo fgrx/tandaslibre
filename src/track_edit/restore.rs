@@ -388,6 +388,7 @@ pub(super) fn fields(app: &App, form: &TrackForm, cx: &rune::Cx<App>) -> El {
                     .child(crate::loading::dancers(kit))
                     .child(ui::copy(task.status(lang), kit).shrink()),
             )
+            .child(ui::copy(lang.track_processing_time(), kit))
             .into();
     }
 
@@ -462,6 +463,9 @@ pub(super) fn fields(app: &App, form: &TrackForm, cx: &rune::Cx<App>) -> El {
         };
         return fields
             .children(content)
+            .children(matches!(step, Step::Settings | Step::Restore).then(|| {
+                ui::copy(lang.track_processing_time(), kit)
+            }))
             .child(row().gap(8.).flex_wrap().children(actions))
             .into();
     };
@@ -869,6 +873,10 @@ mod tests {
             });
             runtime.frame(0.3);
             assert!(runtime.find("restoration-loading").is_some());
+            assert!(runtime.elements().iter().any(|e| {
+                e.text.as_deref() == Some(runtime.state.language().track_processing_time())
+                    && !e.text_cut && e.visible[3] > 0.
+            }));
             assert!(runtime.find("restoration-run").is_none());
             assert!(runtime.find("restoration-retry").is_none());
             sender.send(Err("Render failed".into())).unwrap();
