@@ -193,32 +193,36 @@ pub(crate) fn controls(app: &App, id: i64, preview: bool, kit: &Kit) -> El {
             kit,
         );
     };
-    if k.queued(&j) && k.queue.iter().any(|q|!q.lyrics_only && q.output()==j.output()) {
-        let label = if k.queue.front().is_some_and(|q| q.original == j.original) {
+    let first = k.queue.front().is_some_and(|q| q.original == j.original);
+    let active = first && k.worker.is_some();
+    let track_status = || {
+        let label = if first {
             progress(app)
         } else {
             l.tr("Queued", "En attente", "En espera").into()
         };
-        return row()
+        let line = row()
             .items_center()
             .gap(8.)
             .flex_wrap()
-            .children(
-                k.worker
-                    .is_some()
-                    .then(|| crate::loading::dancers(kit)),
-            )
-            .child(rune::text(label).font(kit.ty.body).color(kit.c.text_base))
-            .child(
-                Button::new(l.tr("View queue", "Voir le suivi", "Ver cola"))
-                    .variant(ButtonVariant::Outline)
-                    .on_press(show)
-                    .build(kit)
-                    .key("karaoke-follow"),
-            );
+            .children(active.then(|| crate::loading::dancers(kit).a11y_hidden()))
+            .child(rune::text(label.clone()).font(kit.ty.body).color(kit.c.text_base).wrap());
+        (line, active.then(|| crate::loading::processing_bar(kit, label)))
+    };
+    if k.queue.iter().any(|q| !q.lyrics_only && q.output() == j.output()) {
+        let (line, bar) = track_status();
+        let actions = line.child(
+            Button::new(l.tr("View queue", "Voir le suivi", "Ver cola"))
+                .variant(ButtonVariant::Outline)
+                .on_press(show)
+                .build(kit)
+                .key("karaoke-follow"),
+        );
+        return col().w_full().gap(6.).child(actions)
+            .children(bar.map(|b| b.key("karaoke-track-progress")));
     }
     if !k.available(&j) {
-        let mut body = col().gap(4.);
+        let mut body = col().w_full().gap(6.);
         if k.known.contains(&j.original) {
             body = body.child(ui::copy(
                 l.tr(
@@ -230,11 +234,13 @@ pub(crate) fn controls(app: &App, id: i64, preview: bool, kit: &Kit) -> El {
             ));
         }
         if k.queued(&j) {
-            body=body.child(row().gap(8.).items_center()
-                .child(crate::loading::dancers(kit))
-                .child(rune::text(l.tr("Loading lyrics","Chargement des paroles","Cargando letra"))
-                    .font(kit.ty.body).color(kit.c.text_base)).key("karaoke-lyrics-loading"))
-                .child(ui::copy(l.track_processing_time(), kit));
+            let (line, bar) = track_status();
+            body = body.child(line.key("karaoke-lyrics-loading"));
+            if let Some(bar) = bar {
+                body = body
+                    .child(bar.key("lyrics-progress"))
+                    .child(ui::copy(l.track_processing_time(), kit));
+            }
         }
         return body.child(row().child(
             lyrics::blue_button(
@@ -574,7 +580,7 @@ pub(crate) fn dialog(app: &App, layers: &mut Vec<El>) {
                 .children(
                     k.worker
                         .is_some()
-                        .then(|| crate::loading::dancers(kit).key("karaoke-loader")),
+                        .then(|| crate::loading::dancers(kit).a11y_hidden().key("karaoke-loader")),
                 )
                 .child(
                     rune::text(progress(app))
@@ -587,7 +593,9 @@ pub(crate) fn dialog(app: &App, layers: &mut Vec<El>) {
                 ),
         );
         if k.worker.is_some() {
-            body = body.child(ui::copy(l.track_processing_time(), kit));
+            body = body
+                .child(crate::loading::processing_bar(kit, progress(app)).key("karaoke-progress"))
+                .child(ui::copy(l.track_processing_time(), kit));
         }
         if k.queue.len() > usize::from(k.worker.is_some()) {
             body = body.child(

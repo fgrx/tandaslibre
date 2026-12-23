@@ -719,8 +719,9 @@ fn content(app: &App, state: &State, preview: bool, kit: &Kit) -> El {
             );
         panel = panel
             .child(row().center_y().gap(8.)
-                .child(crate::loading::dancers(kit))
+                .child(crate::loading::dancers(kit).a11y_hidden())
                 .child(ui::copy(status, kit).color(kit.c.text_base).key("lyrics-status")))
+            .child(crate::loading::processing_bar(kit, status).key("translation-progress"))
             .child(ui::copy(lang.track_processing_time(), kit))
             .child(
                 row().child(

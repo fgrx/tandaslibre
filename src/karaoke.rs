@@ -911,10 +911,23 @@ mod tests {
         rt.state.karaoke.worker = Some(recv);
         rt.state.karaoke.queue.push_back(j.clone());
         rt.state.karaoke.stage = Some(Phase::Separate);
+        rt.state.karaoke.open = false;
+        rt.state.karaoke.queue.front_mut().unwrap().lyrics_only = true;
+        rt.update(|_, _| {});
+        rt.frame(0.4);
+        assert!(rt.find("lyrics-progress").is_some());
+        let bar = rt.capture_subtree_pixels("lyrics-progress").unwrap().rgba();
+        rt.frame(0.3);
+        assert!(bar != rt.capture_subtree_pixels("lyrics-progress").unwrap().rgba());
+        rt.state.karaoke.queue.front_mut().unwrap().lyrics_only = false;
+        rt.state.karaoke.open = true;
         rt.update(|_, _| {});
         rt.frame(0.4);
         check_button(&rt, "karaoke-minimize", "Réduire");
         assert!(rt.find("karaoke-loader").is_some());
+        assert!(rt.find("karaoke-progress").is_some());
+        assert!(rt.find("karaoke-track-progress").is_some());
+        assert!(rt.find("lyrics-progress").is_none());
         assert!(rt.elements().iter().any(|e| {
             e.text.as_deref() == Some(duration) && !e.text_cut && e.visible[3] > 0.
         }));
@@ -926,6 +939,8 @@ mod tests {
         send.send(Event::Finished(Ok(2)))?;
         rt.frame(0.5);
         assert!(!rt.state.karaoke.open);
+        assert!(rt.find("karaoke-progress").is_none());
+        assert!(rt.find("karaoke-track-progress").is_none());
         assert!(rt.find("karaoke-listen").is_none());
         check_button(&rt, "karaoke-delete", "Supprimer le karaoké");
         check_button(&rt, "karaoke-try", "Essayer le karaoké");

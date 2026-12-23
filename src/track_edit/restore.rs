@@ -385,9 +385,10 @@ pub(super) fn fields(app: &App, form: &TrackForm, cx: &rune::Cx<App>) -> El {
                     .gap(10.)
                     .center_y()
                     .key("restoration-loading")
-                    .child(crate::loading::dancers(kit))
+                    .child(crate::loading::dancers(kit).a11y_hidden())
                     .child(ui::copy(task.status(lang), kit).shrink()),
             )
+            .child(crate::loading::processing_bar(kit, task.status(lang)).key("restoration-progress"))
             .child(ui::copy(lang.track_processing_time(), kit))
             .into();
     }
@@ -873,6 +874,7 @@ mod tests {
             });
             runtime.frame(0.3);
             assert!(runtime.find("restoration-loading").is_some());
+            assert!(runtime.find("restoration-progress").is_some());
             assert!(runtime.elements().iter().any(|e| {
                 e.text.as_deref() == Some(runtime.state.language().track_processing_time())
                     && !e.text_cut && e.visible[3] > 0.
@@ -882,6 +884,7 @@ mod tests {
             sender.send(Err("Render failed".into())).unwrap();
             runtime.frame(0.3);
             assert!(runtime.find("restoration-loading").is_none());
+            assert!(runtime.find("restoration-progress").is_none());
             assert!(runtime.find("restoration-retry").is_some());
             click(&mut runtime, "restoration-back");
             assert!(runtime.find("restore-declip").is_some());

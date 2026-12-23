@@ -5,6 +5,10 @@ use std::f32::consts::TAU;
 const FRAMES: usize = 32;
 const FPS: f32 = 16.;
 
+pub(crate) fn processing_bar(kit: &Kit, status: impl Into<String>) -> El {
+    rune_kit::Progress::new(None).build(kit).label(status.into())
+}
+
 // Keep the poses on Rune's shared animation clock. Only the side view remains
 // visible with reduced motion, and no application timer is needed.
 fn cycle(index: usize) -> Cycle {
