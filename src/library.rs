@@ -68,18 +68,29 @@ fn linked_fingerprints(db: &Connection) -> rusqlite::Result<HashMap<String, Opti
     rows.collect()
 }
 
+#[cfg(test)]
 pub fn scan(
     database: &Path,
     directory: &Path,
     lang: Language,
 ) -> Result<ScanReport, Box<dyn Error>> {
-    scan_with_tags(database, directory, lang, audio::track_tags)
+    scan_with_progress(database, directory, lang, |_, _| {})
+}
+
+pub(crate) fn scan_with_progress(
+    database: &Path,
+    directory: &Path,
+    lang: Language,
+    progress: impl FnMut(usize, usize),
+) -> Result<ScanReport, Box<dyn Error>> {
+    scan_with_tags(database, directory, lang, progress, audio::track_tags)
 }
 
 fn scan_with_tags(
     database: &Path,
     directory: &Path,
     lang: Language,
+    mut progress: impl FnMut(usize, usize),
     read_tags: impl Fn(&Path) -> TrackTags + std::panic::RefUnwindSafe,
 ) -> Result<ScanReport, Box<dyn Error>> {
     let directory = directory.canonicalize()?;
@@ -94,8 +105,7 @@ fn scan_with_tags(
     }
 
     let mut report = ScanReport::default();
-    let mut files = Vec::new();
-    let mut index = 0;
+    let mut candidates = Vec::new();
     for entry in WalkDir::new(&directory).min_depth(1).sort_by_file_name() {
         let entry = match entry {
             Ok(entry) => entry,
@@ -108,8 +118,16 @@ fn scan_with_tags(
         if !entry.file_type().is_file() || !audio::is_audio(entry.path()) {
             continue;
         }
-        index += 1;
-        let path = entry.path();
+        candidates.push(entry.into_path());
+    }
+
+    let total = candidates.len();
+    let mut files = Vec::new();
+    for (done, candidate) in candidates.into_iter().enumerate() {
+        // Count every previous attempt, including skipped or unreadable files.
+        progress(done, total);
+        let index = done + 1;
+        let path = candidate.as_path();
         let Some(filename) = path.to_str() else {
             report.skipped += 1;
             continue;
@@ -140,11 +158,12 @@ fn scan_with_tags(
             });
         files.push((filename.to_owned(), bpm, tags, key, file));
     }
+    progress(total, total);
 
     diagnostics::info(
         "library",
         format_args!(
-            "Audio analysis complete: candidates={index}, ready={}, skipped={}",
+            "Audio analysis complete: candidates={total}, ready={}, skipped={}",
             files.len(), report.skipped
         ),
     );
@@ -1409,12 +1428,16 @@ pub(crate) mod tests {
         for name in ["A.mp3", "B.mp3"] {
             fs::write(music.join(name), include_bytes!("test_audio/tone.mp3")).unwrap();
         }
-        let report = scan_with_tags(&database, &music, Language::English, |path| {
+        fs::write(music.join("notes.txt"), "ignored").unwrap();
+        let mut updates = Vec::new();
+        let progress = |done, total| updates.push((done, total));
+        let report = scan_with_tags(&database, &music, Language::English, progress, |path| {
             if path.ends_with("A.mp3") {
                 panic!("simulated decoder error");
             }
             audio::track_tags(path)
         }).unwrap();
+        assert_eq!(updates, [(0, 2), (1, 2), (2, 2)]);
         assert_eq!((report.skipped, report.added), (1, 1));
         let db = catalog::connect(&database).unwrap();
         let file: String = db.query_row(

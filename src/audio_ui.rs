@@ -160,8 +160,16 @@ fn preview_volume_button(app: &App, layers: &mut Vec<El>) -> El {
     popover.build(&app.panel_kit(Role::Surface), layers)
 }
 
+enum ScanUpdate {
+    Progress(usize, usize),
+    Finished(Result<ScanReport, String>),
+}
+
 enum LibraryScan {
-    Running(Receiver<Result<ScanReport, String>>),
+    Running {
+        receiver: Receiver<ScanUpdate>,
+        progress: Option<(usize, usize)>,
+    },
     Finished(Result<ScanReport, String>),
     Checking(Receiver<Result<FolderPlan, String>>),
     Review(FolderPlan),
@@ -550,37 +558,45 @@ impl AudioUi {
         })
     }
 
-    pub(crate) fn poll_library_scan(&mut self, settings: &Settings, catalog: &mut Catalog) -> bool {
+    // Progress only redraws the settings; completion also invalidates the library views.
+    pub(crate) fn poll_library_scan(&mut self, settings: &Settings, catalog: &mut Catalog) -> Option<bool> {
         if let Some(LibraryScan::Checking(receiver)) = &self.scan {
             self.scan = Some(match receiver.try_recv() {
-                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Empty) => return None,
                 Err(error) => LibraryScan::FolderError(error.to_string()),
                 Ok(Err(error)) => LibraryScan::FolderError(error),
                 Ok(Ok(plan)) => LibraryScan::Review(plan),
             });
-            return true;
+            return Some(true);
         }
         if matches!(self.scan, Some(LibraryScan::FolderChanged)) {
             self.scan = settings.refresh_local_tracks(catalog).err()
                 .map(|error| LibraryScan::FolderError(error.to_string()));
-            return true;
+            return Some(true);
         }
-        let Some(LibraryScan::Running(receiver)) = &self.scan else {
-            return false;
+        let Some(LibraryScan::Running { receiver, progress }) = &mut self.scan else {
+            return None;
         };
         let lang = settings.language();
-        let result = match receiver.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => {
-                diagnostics::error("library", "Scan worker disconnected");
-                Err(lang
-                    .tr(
-                        "The scan was interrupted.",
-                        "L’analyse a été interrompue.",
-                        "El escaneo se interrumpió.",
-                    )
-                    .into())
+        let mut changed = false;
+        let result = loop {
+            match receiver.try_recv() {
+                Ok(ScanUpdate::Progress(done, total)) => {
+                    *progress = Some((done, total));
+                    changed = true;
+                }
+                Ok(ScanUpdate::Finished(result)) => break result,
+                Err(TryRecvError::Empty) => return changed.then_some(false),
+                Err(TryRecvError::Disconnected) => {
+                    diagnostics::error("library", "Scan worker disconnected");
+                    break Err(lang
+                        .tr(
+                            "The scan was interrupted.",
+                            "L’analyse a été interrompue.",
+                            "El escaneo se interrumpió.",
+                        )
+                        .into());
+                }
             }
         };
         let result = result.and_then(|report| {
@@ -600,7 +616,7 @@ impl AudioUi {
             Ok(report)
         });
         self.scan = Some(LibraryScan::Finished(result));
-        true
+        Some(true)
     }
 
     pub(crate) fn poll_bpm_scan(
@@ -1277,7 +1293,7 @@ impl AudioUi {
                                         || self.metadata_scan.running()
                                         || settings.music_directory().is_none(),
                                 )
-                                .on_press(scan_library)
+                                .on_press_tx(scan_library)
                                 .build(kit),
                             ),
                     );
@@ -1332,21 +1348,8 @@ impl AudioUi {
                         body = body.child(copy(error.clone(), kit).wrap_anywhere().color(kit.c.danger.fg));
                     }
                     Some(LibraryScan::FolderChanged) => {}
-                    Some(LibraryScan::Running(_)) => {
-                        body = body.child(
-                            row()
-                                .center_y()
-                                .gap(8.0)
-                                .child(crate::loading::dancers(kit))
-                                .child(copy(
-                                    lang.tr(
-                                        "Scanning the music library…",
-                                        "Scan de la bibliothèque musicale…",
-                                        "Escaneando la biblioteca musical…",
-                                    ),
-                                    kit,
-                                )),
-                        );
+                    Some(LibraryScan::Running { progress, .. }) => {
+                        body = body.child(library_scan_progress(*progress, lang, kit));
                     }
                     Some(LibraryScan::Finished(Ok(report))) => {
                         let ScanReport {
@@ -2237,7 +2240,7 @@ impl AudioUi {
     }
 
     fn library_busy(&self) -> bool {
-        matches!(self.scan, Some(LibraryScan::Running(_) | LibraryScan::Checking(_) | LibraryScan::Review(_) | LibraryScan::FolderChanged))
+        matches!(self.scan, Some(LibraryScan::Running { .. } | LibraryScan::Checking(_) | LibraryScan::Review(_) | LibraryScan::FolderChanged))
     }
 
     pub(crate) fn can_reset(&self, app: &App) -> bool {
@@ -2986,7 +2989,36 @@ fn language_picker(app: &App, kit: &Kit, lang: Language, layers: &mut Vec<El>) -
         .child(field)
 }
 
-fn scan_library(app: &mut App) {
+fn library_scan_progress(progress: Option<(usize, usize)>, lang: Language, kit: &Kit) -> El {
+    let (label, value) = match progress {
+        None => (lang.tr(
+            "Counting audio files",
+            "Comptage des fichiers audio",
+            "Contando archivos de audio",
+        ).to_owned(), None),
+        Some((done, total)) if done < total => {
+            let percent = done * 100 / total;
+            let label = match lang {
+                Language::French => format!("Fichiers analysés : {done} sur {total} · {percent} %"),
+                Language::English => format!("Files scanned: {done} of {total} · {percent}%"),
+                Language::Spanish => format!("Archivos analizados: {done} de {total} · {percent} %"),
+            };
+            (label, Some(done as f32 / total as f32))
+        }
+        Some(_) => (lang.tr(
+            "Scan complete (100%). Saving the library",
+            "Analyse terminée (100 %). Enregistrement de la bibliothèque",
+            "Análisis completado (100 %). Guardando la biblioteca",
+        ).to_owned(), Some(1.0)),
+    };
+    col().key("library-scan-status").w_full().gap(6.0)
+        .child(row().center_y().gap(8.0)
+            .child(crate::loading::dancers(kit))
+            .child(copy(label, kit).wrap()))
+        .child(rune_kit::Progress::new(value).build(kit))
+}
+
+fn scan_library(app: &mut App, tx: &mut Tx) {
     if app.audio.library_busy()
         || app.audio.repair.busy()
         || app.audio.bpm_scan.running()
@@ -3008,22 +3040,69 @@ fn scan_library(app: &mut App) {
     let worker = thread::Builder::new()
         .name("library-scan".into())
         .spawn(move || {
-            let result = library::scan(&database, &directory, lang).map_err(|error| {
+            let mut last_update = Instant::now();
+            let progress = |done, total| {
+                if done == 0 || done == total || last_update.elapsed() >= Duration::from_millis(100) {
+                    last_update = Instant::now();
+                    let _ = sender.send(ScanUpdate::Progress(done, total));
+                    if let Some(wake) = &wake {
+                        wake();
+                    }
+                }
+            };
+            let result = library::scan_with_progress(&database, &directory, lang, progress).map_err(|error| {
                 diagnostics::failure("library", "Scan failed", error.as_ref());
                 format!("{}: {error}", directory.display())
             });
-            let _ = sender.send(result);
+            let _ = sender.send(ScanUpdate::Finished(result));
             if let Some(wake) = wake {
                 wake();
             }
         });
     app.audio.scan = Some(match worker {
-        Ok(_) => LibraryScan::Running(receiver),
+        Ok(_) => LibraryScan::Running { receiver, progress: None },
         Err(error) => {
             diagnostics::failure("library", "Could not start scan worker", &error);
             LibraryScan::Finished(Err(error.to_string()))
         }
     });
+    tx.scroll_into_view("library-scan-status");
+}
+
+#[test]
+fn library_scan_displays_progress_in_management() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("catalog.sqlite");
+    std::fs::write(&database, crate::catalog::SHIPPED_DATABASE).unwrap();
+    let mut rt = rune::App::new(ui::spec())
+        .init(move || App::new(crate::catalog::open(&database)))
+        .headless_runtime((640.0, 480.0), rune::Env::default());
+    rt.frame(0.0);
+    for key in ["settings", "t-management"] {
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.3);
+    }
+    let (sender, receiver) = mpsc::channel();
+    rt.update(move |app, tx| {
+        app.audio.scan = Some(LibraryScan::Running { receiver, progress: None });
+        tx.scroll_into_view("library-scan-status");
+    });
+    for (update, label) in [
+        (None, "Counting audio files"),
+        (Some((1, 4)), "Files scanned: 1 of 4 · 25%"),
+        (Some((4, 4)), "Scan complete (100%). Saving the library"),
+    ] {
+        if let Some((done, total)) = update {
+            sender.send(ScanUpdate::Progress(done, total)).unwrap();
+        }
+        rt.frame(0.3);
+        assert!(rt.elements().iter().any(|item| {
+            !item.exiting && item.visible[3] > 0.0 && item.text.as_deref() == Some(label)
+        }), "{label}");
+    }
 }
 
 fn confirm_folder(app: &mut App) {

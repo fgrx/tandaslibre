@@ -1199,12 +1199,12 @@ impl App {
             &broadcast.playback, settings, tx,
         );
         let preview_changed = self.music.sync_preview(self.audio.active_preview(), db);
-        let scan_finished = self.audio.poll_library_scan(settings, db);
+        let scan_changed = self.audio.poll_library_scan(settings, db);
         let bpm_scan_changed = self.audio.poll_bpm_scan(settings, db, tx);
         let metadata_scan_changed = self.audio.poll_metadata_scan(settings, db);
         let repair_finished = self.audio.repair.poll(settings, db);
         let organized = self.audio.poll_organization(settings, db);
-        if scan_finished
+        if scan_changed == Some(true)
             || repair_finished == Some(true)
             || organized == Some(true)
             || metadata_scan_changed == Some(true)
@@ -1279,7 +1279,7 @@ impl App {
             || files_changed
             || audio_changed
             || preview_changed
-            || scan_finished
+            || scan_changed.is_some()
             || bpm_scan_changed.is_some()
             || metadata_scan_changed.is_some()
             || repair_finished.is_some()
