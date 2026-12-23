@@ -253,7 +253,6 @@ pub(crate) fn controls(app: &App, id: i64, preview: bool, kit: &Kit) -> El {
         ));
     }
     let path = j.output();
-    let trial_path = path.clone();
     let mut body = col().gap(8.).w_full();
     let key = if preview { "karaoke-preview-voice" } else { "karaoke-voice" };
     if let Some(slider) = voice_slider(app, &path, key.into(), kit) {
@@ -280,16 +279,16 @@ pub(crate) fn controls(app: &App, id: i64, preview: bool, kit: &Kit) -> El {
     }
     let mut actions = row().w_full().items_center().flex_wrap().gap(8.).child(
         lyrics::blue_button(
-            Button::new(l.tr("Preview karaoke", "Écouter le karaoké", "Escuchar karaoke"))
-                .icon(&ui::HEADPHONES_ICON)
+            Button::new(l.tr("Delete karaoke", "Supprimer le karaoké", "Eliminar karaoke"))
+                .icon(&crate::music_ui::TRASH_ICON)
                 .on_press(move |app: &mut App| {
-                    if let Ok((_, s)) = &app.catalog {
-                        app.audio.karaoke_preview(id, path.clone(), s, None);
-                    }
+                    app.karaoke.more = None;
+                    app.karaoke.delete = Some(j.clone());
+                    show(app)
                 }),
             kit,
         )
-        .key("karaoke-listen"),
+        .key("karaoke-delete"),
     );
     let blocked = crate::secondary_display::karaoke_blocked(
         &app.audio.broadcast.transport,
@@ -310,7 +309,7 @@ pub(crate) fn controls(app: &App, id: i64, preview: bool, kit: &Kit) -> El {
                 .icon(&crate::secondary_display::ICON)
                 .disabled(blocked)
                 .on_press_tx(move |app: &mut App, tx| {
-                    crate::secondary_display::try_karaoke(app, id, trial_path.clone(), tx);
+                    crate::secondary_display::try_karaoke(app, id, path.clone(), tx);
                 }),
             kit,
         ).help(help).key("karaoke-try"),
@@ -368,16 +367,6 @@ pub(crate) fn controls(app: &App, id: i64, preview: bool, kit: &Kit) -> El {
                         }
                     })
                     .build(kit),
-                )
-                .child(
-                    Button::new(l.tr("Delete karaoke", "Supprimer le karaoké", "Eliminar karaoke"))
-                        .variant(ButtonVariant::Outline)
-                        .on_press(move |app: &mut App| {
-                            app.karaoke.more = None;
-                            app.karaoke.delete = Some(j.clone());
-                            show(app)
-                        })
-                        .build(kit),
                 ),
         );
     }
@@ -565,7 +554,7 @@ pub(crate) fn dialog(app: &App, layers: &mut Vec<El>) {
         body = body.child(track_label(j, kit)).child(
             Button::new(l.tr(
                 "Delete audio and timing",
-                "Supprimer le fichier et les repères",
+                "Supprimer les fichiers et les repères",
                 "Eliminar audio y tiempos",
             ))
             .on_press(delete)

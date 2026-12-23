@@ -919,7 +919,8 @@ mod tests {
         send.send(Event::Finished(Ok(2)))?;
         rt.frame(0.5);
         assert!(!rt.state.karaoke.open);
-        check_button(&rt, "karaoke-listen", "Écouter le karaoké");
+        assert!(rt.find("karaoke-listen").is_none());
+        check_button(&rt, "karaoke-delete", "Supprimer le karaoké");
         check_button(&rt, "karaoke-try", "Essayer le karaoké");
         use rune::a11y::{Action, ActionData};
         assert!(rt.accessibility_action("karaoke-voice", Action::SetValue,
@@ -936,9 +937,17 @@ mod tests {
         assert!(rt.find("karaoke-more").is_some());
         assert!(!rt.elements().iter().any(|e| {
             e.text.as_ref().is_some_and(|t| {
-                t.contains("no_voice_version") || t.contains("Supprimer le karaoké")
+                t.contains("no_voice_version") || t.contains("Écouter le karaoké")
             })
         }));
+        click(&mut rt, "karaoke-delete");
+        assert_eq!(rt.state.karaoke.delete.as_ref().unwrap().output(), j.output());
+        assert!(j.output().is_file() && vocals(&j.output()).is_file());
+        rt.update(|app, _| {
+            app.karaoke.delete = None;
+            app.karaoke.open = false;
+        });
+        rt.frame(0.3);
         click(&mut rt, "karaoke-edit");
         assert!(rt.find("karaoke-0-2").is_some());
         for _ in 0..50 {

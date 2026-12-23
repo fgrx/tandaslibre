@@ -64,7 +64,9 @@ Le traitement utilise la version restaurée si elle est disponible. L’accompag
 
 Le curseur **Volume du chant** règle la voix de 0 à 100 % par pas de 10 %. À 0 % (par défaut), seul l’accompagnement est lu. Le réglage est mémorisé par morceau et s’applique immédiatement en préécoute et en diffusion, y compris si les deux lisent le même karaoké. Gardez le fichier `.flac.vocals` avec l’accompagnement. Pour un ancien karaoké, choisissez **Actions du karaoké → Recréer le karaoké** dans la fiche du morceau pour ajouter la piste vocale.
 
-**Écouter le karaoké** lance la préécoute au casque. **Essayer le karaoké** affiche aussi le décompte et les paroles synchronisées sur l’écran secondaire. Pendant une diffusion, l’essai reste possible si cet écran est fermé : le bouton l’ouvre pour l’essai. L’orchestre et le titre restent en haut de l’écran. Chaque phrase remonte au centre au moment de la chanter.
+**Essayer le karaoké** lance la préécoute au casque et affiche le décompte et les paroles synchronisées sur l’écran secondaire. Pendant une diffusion, l’essai reste possible si cet écran est fermé : le bouton l’ouvre pour l’essai. L’orchestre et le titre restent en haut de l’écran. Chaque phrase remonte au centre au moment de la chanter.
+
+**Supprimer le karaoké** demande confirmation avant d’effacer l’accompagnement, la piste vocale et les repères de synchronisation. Le morceau original est conservé.
 
 Dans **Diffusion**, activez l’interrupteur **Karaoké** avant le départ du morceau. Le choix s’applique uniquement à ce passage. Ouvrez l’écran secondaire pour afficher le décompte et les phrases à chanter. L’affichage habituel revient au morceau suivant.
 
