@@ -21,6 +21,7 @@ mod library_repair;
 mod library_repair_ui;
 #[cfg(any(target_os = "linux", test))]
 mod linux_icon;
+mod loading;
 mod mixxx;
 mod music_ui;
 mod playlist_import;

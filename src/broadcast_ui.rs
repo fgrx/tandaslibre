@@ -423,7 +423,9 @@ fn sidebar(app: &App) -> El {
             kit,
         ))
         .child(
-            Button::new(if history.is_loading() {
+            row().w_full().center_y().gap(8.)
+            .children(history.is_loading().then(|| crate::loading::dancers(kit)))
+            .child(Button::new(if history.is_loading() {
                 lang.tr("Loading", "Chargement", "Cargando")
             } else {
                 lang.tr(
@@ -437,8 +439,8 @@ fn sidebar(app: &App) -> El {
             .disabled(history.is_loading())
             .on_press_tx(pick_history)
             .build(&button_kit)
-            .w_full()
-            .key("broadcast-load-history"),
+            .grow(1.)
+            .key("broadcast-load-history")),
         )
         .child(ui::copy(
             lang.tr(

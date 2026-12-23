@@ -20,7 +20,7 @@ use rune::{
 };
 use rune_kit::{
     ButtonVariant, ControlSize, Dialog, Divider, IconButtonVariant, Kit,
-    Placement, Popover, SelectAppearance, Slider, Spinner, Switch, TextInput,
+    Placement, Popover, SelectAppearance, Slider, Switch, TextInput,
 };
 use std::{
     path::{Path, PathBuf},
@@ -1284,7 +1284,7 @@ impl AudioUi {
                 match &self.scan {
                     Some(LibraryScan::Checking(_)) => {
                         body = body.child(row().gap(8.0).center_y()
-                            .child(Spinner::new().build(kit))
+                            .child(crate::loading::dancers(kit))
                             .child(copy(lang.tr("Checking files", "Vérification des fichiers", "Verificando archivos"), kit)));
                     }
                     Some(LibraryScan::Review(plan)) => {
@@ -1337,7 +1337,7 @@ impl AudioUi {
                             row()
                                 .center_y()
                                 .gap(8.0)
-                                .child(Spinner::new().build(kit))
+                                .child(crate::loading::dancers(kit))
                                 .child(copy(
                                     lang.tr(
                                         "Scanning the music library…",
@@ -1578,7 +1578,7 @@ impl AudioUi {
                             row()
                                 .center_y()
                                 .gap(8.0)
-                                .child(Spinner::new().build(kit))
+                                .child(crate::loading::dancers(kit))
                                 .child(copy(message, kit).shrink()),
                         )
                         .child(

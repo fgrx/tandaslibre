@@ -717,8 +717,9 @@ fn content(app: &App, state: &State, preview: bool, kit: &Kit) -> El {
                 "Traducción con Marian",
             );
         panel = panel
-            .child(ui::copy(status, kit).color(kit.c.text_base).key("lyrics-status"))
-            .child(rune_kit::Progress::new(None).build(kit))
+            .child(row().center_y().gap(8.)
+                .child(crate::loading::dancers(kit))
+                .child(ui::copy(status, kit).color(kit.c.text_base).key("lyrics-status")))
             .child(
                 row().child(
                     Button::new(lang.cancel())

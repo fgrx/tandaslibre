@@ -10,7 +10,7 @@ use crate::{
     ui::{self, App},
 };
 use rune::{col, row, text, El, FileDialogOptions, ScrollSpec, TextEdit, Tx};
-use rune_kit::{ButtonVariant, Checkbox, Dialog, Divider, SelectAppearance, Spinner, TextInput};
+use rune_kit::{ButtonVariant, Checkbox, Dialog, Divider, SelectAppearance, TextInput};
 use rusqlite::{Connection, TransactionBehavior};
 use std::{
     collections::{HashMap, HashSet},
@@ -2083,7 +2083,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
             .child(if let Some(progress) = installing {
                 progress.view(lang, kit)
             } else {
-                row().padding(12.0).justify_center().child(Spinner::new().build(kit))
+                row().padding(12.0).justify_center().child(crate::loading::dancers(kit))
             })
             .build(kit, layers),
         State::Review(review) if review.organizing => organize_view(app, review, dialog, layers),
@@ -2100,7 +2100,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
                 row()
                     .padding(12.0)
                     .justify_center()
-                    .child(Spinner::new().build(kit)),
+                    .child(crate::loading::dancers(kit)),
             )
             .build(kit, layers),
         &State::Complete {

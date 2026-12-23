@@ -5,7 +5,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use rune::{col, row, text, El, FileDialogOptions, Tx};
-use rune_kit::{ButtonVariant, Dialog, Kit, Spinner};
+use rune_kit::{ButtonVariant, Dialog, Kit};
 use rusqlite::{Connection, OpenFlags, MAIN_DB};
 use std::{
     error::Error,
@@ -144,7 +144,7 @@ impl Backup {
                     row()
                         .gap(8.0)
                         .center_y()
-                        .child(Spinner::new().build(kit))
+                        .child(crate::loading::dancers(kit))
                         .child(copy(
                             lang.tr(
                                 "Creating backup…",

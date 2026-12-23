@@ -34,6 +34,8 @@ pub(crate) fn pending(kit: &Kit, lang: Language, loading: bool) -> El {
         .h(PLAYER_HEIGHT)
         .center_y()
         .justify_center()
+        .gap(6.)
+        .children(loading.then(|| crate::loading::dancers(kit)))
         .child(
             text(status)
                 .font(kit.ty.ui_compact)

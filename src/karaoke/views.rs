@@ -172,7 +172,7 @@ pub(crate) fn controls(app: &App, id: i64, preview: bool, kit: &Kit) -> El {
             .children(
                 k.worker
                     .is_some()
-                    .then(|| rune_kit::Spinner::new().build(kit)),
+                    .then(|| crate::loading::dancers(kit)),
             )
             .child(rune::text(label).font(kit.ty.body).color(kit.c.text_base))
             .child(
@@ -197,7 +197,7 @@ pub(crate) fn controls(app: &App, id: i64, preview: bool, kit: &Kit) -> El {
         }
         if k.queued(&j) {
             body=body.child(row().gap(8.).items_center()
-                .child(rune_kit::Spinner::new().build(kit))
+                .child(crate::loading::dancers(kit))
                 .child(rune::text(l.tr("Loading lyrics","Chargement des paroles","Cargando letra"))
                     .font(kit.ty.body).color(kit.c.text_base)).key("karaoke-lyrics-loading"));
         }
@@ -534,7 +534,7 @@ pub(crate) fn dialog(app: &App, layers: &mut Vec<El>) {
                 .children(
                     k.worker
                         .is_some()
-                        .then(|| rune_kit::Spinner::new().build(kit).key("karaoke-loader")),
+                        .then(|| crate::loading::dancers(kit).key("karaoke-loader")),
                 )
                 .child(
                     rune::text(progress(app))

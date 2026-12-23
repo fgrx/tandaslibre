@@ -7,7 +7,7 @@ use crate::{
     ui::{action, copy, App},
 };
 use rune::{col, row, text, El, FileDialogOptions, Tx, Waker};
-use rune_kit::{ButtonVariant, ControlSize, Divider, Spinner};
+use rune_kit::{ButtonVariant, ControlSize, Divider};
 use std::{
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -230,7 +230,7 @@ impl Repair {
                 row()
                     .gap(8.0)
                     .center_y()
-                    .child(Spinner::new().build(kit))
+                    .child(crate::loading::dancers(kit))
                     .child(copy(job.running(lang), kit)),
             );
         }

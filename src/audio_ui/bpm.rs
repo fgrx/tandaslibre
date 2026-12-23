@@ -1,4 +1,4 @@
-use super::{action, copy, AudioDialog, ButtonVariant, Dialog, El, Kit, Spinner};
+use super::{action, copy, AudioDialog, ButtonVariant, Dialog, El, Kit};
 use crate::{
     catalog::{Catalog, Settings},
     diagnostics,
@@ -207,7 +207,7 @@ impl Scan {
                     row()
                         .center_y()
                         .gap(8.0)
-                        .child(Spinner::new().build(kit))
+                        .child(crate::loading::dancers(kit))
                         .child(copy(message, kit))
                         .key("bpm-scan-status"),
                 );

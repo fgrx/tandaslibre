@@ -414,6 +414,17 @@ fn controls(app: &App, u: &Updates, kit: &Kit, toast: bool) -> El {
     buttons.into()
 }
 
+fn update_status(kit: &Kit, status: String, active: bool) -> El {
+    let label = text(status).role("status").color(kit.c.text_muted).wrap();
+    if active {
+        row().center_y().gap(8.)
+            .child(crate::loading::dancers(kit))
+            .child(label.shrink())
+    } else {
+        label.into()
+    }
+}
+
 fn content(app: &App, u: &Updates, kit: &Kit, toast: bool) -> El {
     let lang = app.language();
     let mut body = col().gap(8.0).w_full();
@@ -444,7 +455,8 @@ fn content(app: &App, u: &Updates, kit: &Kit, toast: bool) -> El {
     }
     let status = u.status(lang);
     if !status.is_empty() {
-        body = body.child(text(status).role("status").color(kit.c.text_muted).wrap());
+        let active = matches!(u.state, State::Checking | State::Downloading(_) | State::Preparing);
+        body = body.child(update_status(kit, status, active));
     }
     if u.available.is_some() {
         body = body.child(controls(app, u, kit, toast));
@@ -518,7 +530,8 @@ fn catalogue_panel(c: &Catalogue, lang: Language, kit: &Kit, toast: bool) -> El 
         CatalogueState::Idle => String::new(),
     };
     if !status.is_empty() {
-        body = body.child(text(status).color(kit.c.text_muted).wrap());
+        let active = matches!(c.state, CatalogueState::Checking(_) | CatalogueState::Downloading(_));
+        body = body.child(update_status(kit, status, active));
     }
     let mut buttons = row().gap(8.0).flex_wrap();
     if matches!(c.state, CatalogueState::Available(_)) {

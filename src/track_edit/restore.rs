@@ -8,7 +8,7 @@ use std::time::Duration;
 mod controls;
 mod player;
 use crate::restoration::{self, Render};
-use rune_kit::{Loader, SegmentedControl};
+use rune_kit::SegmentedControl;
 use std::{
     fs,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -385,7 +385,7 @@ pub(super) fn fields(app: &App, form: &TrackForm, cx: &rune::Cx<App>) -> El {
                     .gap(10.)
                     .center_y()
                     .key("restoration-loading")
-                    .child(Loader::new().color(kit.c.text_base).build(kit))
+                    .child(crate::loading::dancers(kit))
                     .child(ui::copy(task.status(lang), kit).shrink()),
             )
             .into();

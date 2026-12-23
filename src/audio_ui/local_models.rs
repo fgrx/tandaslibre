@@ -73,7 +73,7 @@ impl Progress {
         col()
             .w_full()
             .gap(6.)
-            .child(label)
+            .child(row().center_y().gap(8.).child(crate::loading::dancers(kit)).child(label))
             .child(rune_kit::Progress::new(value).build(kit))
     }
 

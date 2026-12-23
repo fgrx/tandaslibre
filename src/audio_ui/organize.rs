@@ -1,4 +1,4 @@
-use super::{action, backup, copy, ButtonVariant, Dialog, El, Kit, ScrollSpec, Spinner};
+use super::{action, backup, copy, ButtonVariant, Dialog, El, Kit, ScrollSpec};
 use crate::{
     catalog::{Catalog, Settings},
     diagnostics,
@@ -502,7 +502,7 @@ fn spinner(kit: &Kit, message: impl Into<String>) -> El {
     row()
         .center_y()
         .gap(8.0)
-        .child(Spinner::new().build(kit))
+        .child(crate::loading::dancers(kit))
         .child(copy(message.into(), kit))
         .into()
 }

@@ -1,4 +1,4 @@
-use super::{action, copy, AudioDialog, ButtonVariant, Dialog, El, Kit, Spinner};
+use super::{action, copy, AudioDialog, ButtonVariant, Dialog, El, Kit};
 use crate::{
     catalog::{Catalog, Settings},
     diagnostics,
@@ -112,7 +112,7 @@ impl Scan {
                 row()
                     .gap(8.0)
                     .center_y()
-                    .child(Spinner::new().build(kit))
+                    .child(crate::loading::dancers(kit))
                     .child(
                         copy(
                             lang.tr(
