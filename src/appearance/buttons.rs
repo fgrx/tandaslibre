@@ -82,7 +82,7 @@ impl Button {
     }
 
     pub fn build(self, kit: &Kit) -> El {
-        if matches!(
+        let button = if matches!(
             self.variant,
             ButtonVariant::Neutral | ButtonVariant::Danger | ButtonVariant::Warning
         ) {
@@ -95,7 +95,8 @@ impl Button {
             self.inner.build(&kit)
         } else {
             self.inner.build(kit)
-        }
+        };
+        crate::motion::button(button, kit)
     }
 }
 
@@ -125,11 +126,12 @@ impl IconButton {
     }
 
     pub fn build(self, kit: &Kit) -> El {
-        if matches!(self.variant, IconButtonVariant::Neutral) {
+        let button = if matches!(self.variant, IconButtonVariant::Neutral) {
             self.inner.build(&neutral_kit(kit, ButtonVariant::Neutral))
         } else {
             self.inner.build(kit)
-        }
+        };
+        crate::motion::button(button, kit)
     }
 }
 

@@ -97,6 +97,7 @@ pub struct AudioUi {
     pub(crate) karaoke_trial: bool,
     pub(crate) waker: Option<Waker>,
     pub(crate) operation_notices: crate::ui::OperationNotices,
+    pub(crate) addition: crate::motion::Addition,
     dialog: Option<AudioDialog>,
     scan: Option<LibraryScan>,
     folders: folders::State,
@@ -471,10 +472,18 @@ impl AudioUi {
                 .as_ref()
                 .is_none_or(|playing| playing.player.empty() && !self.preview.output_failed())
             && self.advance_preview(catalog, settings);
+        let preview_before = self.preview_track.map(|track| track.id);
         let search_changed = self.poll_search(settings);
         let models_changed = self.local_models.poll(settings.language());
         let backup_changed = self.backup.poll(settings.language());
+        let current = self.broadcast.current();
         let broadcast_changed = self.broadcast.poll(settings, Instant::now(), tx);
+        if (advanced || current != self.broadcast.current()
+            || preview_before != self.preview_track.map(|track| track.id))
+            && settings.animations != crate::motion::Mode::Off
+        {
+            tx.animated();
+        }
         let waveform_changed = self
             .broadcast
             .poll_waveform(settings, tx, self.waker.as_ref());
@@ -783,6 +792,9 @@ impl AudioUi {
                 "temas añadidos a la lista de difusión",
             )
         };
+        if count > 0 {
+            self.addition.start(count);
+        }
         if count > 0 && duplicates.is_empty() {
             self.operation_notices.push(format!("{count} {label}"), None);
         }
@@ -1384,7 +1396,11 @@ impl AudioUi {
                                 "Escaneo completado. Temas añadidos: {added} · Ya importados: {existing} · Duplicados ignorados: {duplicates} · Temas del catálogo marcados como locales: {marked_local} · Entradas omitidas: {skipped}"
                             ),
                         };
-                        body = body.child(copy(summary, kit));
+                        body = body.child(row().gap(8.).items_start()
+                            .child(crate::motion::feedback(
+                                icon(kit.glyph.check, 18.).color(kit.c.text_accent).a11y_hidden(), false,
+                            ))
+                            .child(copy(summary, kit).min_w(0.).grow(1.)));
                         if *missing > 0 {
                             body=body.child(copy(format!("{} : {missing}",lang.tr("Missing files","Fichiers introuvables","Archivos no encontrados")),kit));
                         }
@@ -1744,8 +1760,9 @@ impl AudioUi {
                         .w_full()
                         .center_y()
                         .children(artwork.map(|art| {
-                            art.key("preview-player-artwork")
+                            crate::motion::fade(rune::el().key(format!("preview-art-{}", preview.id)), 0.21)
                                 .size(PREVIEW_ARTWORK_SIZE, PREVIEW_ARTWORK_SIZE)
+                                .child(art.key("preview-player-artwork").w_full().h_full())
                         }))
                         .children(waveform)
                         .child(player),
@@ -1912,7 +1929,7 @@ impl AudioUi {
                         .help(label),
                 )
                 .child(
-                    text(&playing.title)
+                    crate::motion::fade(text(&playing.title).key(format!("preview-title-{}", self.preview_track?.id)), 0.2)
                         .font(kit.ty.body_medium)
                         .color(kit.c.text_base)
                         .grow(1.0)
@@ -1931,18 +1948,19 @@ impl AudioUi {
                 .child(music_ui::preview_actions(app, kit))
                 .children(crate::track_edit::lyrics::button(app, kit))
                 .child(
-                    IconButton::new(&BROADCAST_TAB_ICON)
-                        .control_size(ControlSize::Large)
-                        .variant(IconButtonVariant::Submit)
-                        .label(broadcast_label)
-                        .help(broadcast_label)
-                        .on_press(|app: &mut App| {
+                    crate::motion::add_button(
+                        IconButton::new(&BROADCAST_TAB_ICON)
+                            .control_size(ControlSize::Large)
+                            .variant(IconButtonVariant::Submit)
+                            .label(broadcast_label)
+                            .help(broadcast_label),
+                        kit,
+                        |app: &mut App| {
                             if let Ok((_, settings)) = &app.catalog {
                                 app.audio.queue_preview_for_broadcast(settings);
                             }
-                        })
-                        .build(kit)
-                        .key("preview-add-to-broadcast"),
+                        },
+                    ).key("preview-add-to-broadcast"),
                 )
                 .child(
                     IconButton::new(kit.glyph.close)
@@ -2526,7 +2544,7 @@ pub(crate) fn volume_control(app: &App, mode: PlaybackMode) -> El {
                 .a11y_hidden()
         }))
         .child(
-            Slider::new(key, f32::from(percent))
+            crate::motion::slider(Slider::new(key, f32::from(percent))
                 .range(0.0..=100.0)
                 .step(1.0)
                 .width(118.0)
@@ -2553,15 +2571,17 @@ pub(crate) fn volume_control(app: &App, mode: PlaybackMode) -> El {
                         app.audio.report_audio_setting_error(lang, error);
                     }
                 })
-                .build(&kit),
+                .build(&kit), &kit),
         )
         .child(
             text(value)
                 .font(kit.ty.ui)
                 .color(kit.c.text_base)
+                .group_color(kit.c.text_accent)
                 .w(40.0)
                 .a11y_hidden(),
         )
+        .hover_group()
 }
 
 fn set_reset_confirmation(app: &mut App, open: bool) {

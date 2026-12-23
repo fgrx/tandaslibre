@@ -702,6 +702,14 @@ pub(crate) fn refresh(app: &mut App) {
 fn poll(app: &mut App, _: f64, tx: &mut Tx) -> bool {
     let was_current = app.secondary_display.current;
     refresh(app);
+    if was_current != app.secondary_display.current
+        && app.catalog.as_ref().is_ok_and(|(_, settings)| {
+            settings.secondary_display.shows(Item::Fade)
+                && settings.animations != crate::motion::Mode::Off
+        })
+    {
+        tx.animated();
+    }
     let animating = app.catalog.as_ref().is_ok_and(|(_, settings)| {
         let p = &settings.secondary_display;
         (app.secondary_display.lyrics.as_ref().is_some_and(|(path,_)|crate::karaoke::is_backing(path))
@@ -718,12 +726,13 @@ fn poll(app: &mut App, _: f64, tx: &mut Tx) -> bool {
 }
 
 pub(crate) fn window_view(app: &App, cx: &mut Cx<App>) -> El {
+    crate::motion::mode(app).apply(cx);
     let (width, height) = cx.window_size();
     stage_with_motion(
         app,
         width.max(1.0),
         height.max(1.0),
-        !cx.system_reduced_motion(),
+        !cx.is_reduced_motion(),
     )
 }
 
@@ -1263,10 +1272,19 @@ fn stage_with_motion(app: &App, width: f32, height: f32, motion: bool) -> El {
                     .align(Align::Start)
             }))
     });
-    let entrance = if motion && !idle && p.shows(Fade) {
-        (elapsed / 0.6).clamp(0.0, 1.0)
+    let featured = row()
+        .grow(1.0)
+        .min_h(0.0)
+        .center_y()
+        .gap(unit * 4.0)
+        .children(portrait)
+        .child(hero);
+    // Keep timed lyrics and the playhead out of the outgoing track's fade.
+    let featured = if motion && !idle && p.shows(Fade) && !has_lyrics {
+        crate::motion::fade(featured.key(format!("audience-track-{current_id:?}")), 0.6)
+            .enter_in_instant()
     } else {
-        1.0
+        featured.transition(rune::Transition::none())
     };
     col()
         .fill(bg)
@@ -1288,16 +1306,7 @@ fn stage_with_motion(app: &App, width: f32, height: f32, motion: bool) -> El {
                 )
                 .child(heading(dj, 1.65, accent).grow(1.0).w(0.0).align(Align::End))
         }))
-        .child(
-            row()
-                .grow(1.0)
-                .min_h(0.0)
-                .center_y()
-                .gap(unit * 4.0)
-                .opacity(1.0 - (1.0 - entrance).powi(3))
-                .children(portrait)
-                .child(hero),
-        )
+        .child(featured)
         .children(lyrics)
         .children(timeline)
         .children(

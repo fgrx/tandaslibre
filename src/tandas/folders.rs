@@ -453,7 +453,7 @@ pub(super) fn sidebar(app: &App) -> El {
     let state = &app.music.tanda_folders;
     let parent = state.selected_folder();
     let label = new_label(lang, parent);
-    let entries = col().w_full().gap(3.0).pr(5.0).children(
+    let entries = col().growth(crate::motion::growth()).w_full().gap(3.0).pr(5.0).children(
         state
             .library
             .tree(|id| state.expanded.contains(&id))
@@ -548,12 +548,7 @@ fn folder_row(app: &App, kit: &Kit, folder: &Folder, depth: usize) -> El {
         } else {
             lang.tr("Expand folder", "Déplier le dossier", "Desplegar carpeta")
         };
-        let glyph = if open {
-            kit.glyph.triangle_down
-        } else {
-            kit.glyph.triangle_right
-        };
-        IconButton::new(glyph)
+        IconButton::new(kit.glyph.triangle_right)
             .label(format!("{label} : {}", folder.name))
             .help(label)
             .variant(IconButtonVariant::Ghost)
@@ -567,11 +562,16 @@ fn folder_row(app: &App, kit: &Kit, folder: &Folder, depth: usize) -> El {
             })
             .build(kit)
             .key(format!("tanda-folder-expand-{id}"))
+            .rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0. })
+            .rotate_motion(crate::motion::ease(0.18))
             .expanded(open)
             .w(20.0)
             .h(ROW_HEIGHT)
     });
     row()
+        .key(format!("folder-row-{id}"))
+        .transition(rune::Transition::opacity())
+        .transition_motion(crate::motion::ease(0.18), crate::motion::ease(0.12))
         .w_full()
         .pl(depth.min(5) as f32 * 9.0)
         .center_y()

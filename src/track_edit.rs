@@ -1489,7 +1489,9 @@ pub(crate) fn dialog(
             col()
                 .padding(FIELDS_PADDING)
                 .gap(8.0)
-                .children(form.error.as_ref().map(|error| ui::copy(error, kit).wrap()))
+                .children(form.error.as_ref().map(|error| {
+                    crate::motion::feedback(ui::copy(error, kit).wrap().color(kit.c.danger.fg), true)
+                }))
                 .child(lyrics::edit_actions(app, &form.lyrics, kit)
                     .unwrap_or_else(|| footer(form.sequence.as_ref(), kit, lang))),
         )

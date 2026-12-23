@@ -37,7 +37,9 @@ impl Panel {
     pub fn view(&self, app: &App, settings: &Settings, kit: &Kit) -> El {
         let lang = settings.language();
         let mut body = col().padding(16.0).gap(12.0).w_full();
-        let error = self.error.as_ref().map(|error| copy(error, kit).color(kit.c.danger.fg));
+        let error = self.error.as_ref().map(|error| {
+            crate::motion::feedback(copy(error, kit).color(kit.c.danger.fg), true)
+        });
         if let Some(editor) = &self.editor {
             let label = label(editor.role, lang);
             body = body
@@ -113,7 +115,7 @@ impl Panel {
             } else {
                 lang.tr("Light palette", "Palette claire", "Paleta clara")
             };
-            body = body
+            let switches = col().gap(12.)
                 .child(
                     Switch::new(settings.dark_mode())
                         .label(lang.tr("Dark mode", "Mode sombre", "Modo oscuro"))
@@ -141,7 +143,11 @@ impl Panel {
                         })
                         .build(kit)
                         .key("appearance-show-track-colors"),
-                )
+                );
+            body = body
+                .child(row().w_full().gap(12.).flex_wrap().center_y()
+                    .child(switches)
+                    .child(animation_controls(settings, kit)))
                 .child(zoom_controls(settings, kit))
                 .children(error)
                 .child(app.divider(kit, Divider::horizontal()))
@@ -199,6 +205,32 @@ impl Panel {
         }
         body.into()
     }
+}
+
+fn animation_controls(settings: &Settings, kit: &Kit) -> El {
+    use crate::motion::Mode;
+    let lang = settings.language();
+    col().gap(6.0).min_w(0.).shrink()
+        .child(text(lang.tr("Animations", "Animations", "Animaciones"))
+            .font(kit.ty.body_medium).color(kit.c.text_base))
+        .child(row().gap(6.0).flex_wrap().children([
+            (Mode::System, lang.tr("Follow system", "Suivre le système", "Seguir el sistema")),
+            (Mode::Full, lang.tr("Full", "Complètes", "Completas")),
+            (Mode::Reduced, lang.tr("Reduced", "Réduites", "Reducidas")),
+            (Mode::Off, lang.tr("Off", "Désactivées", "Desactivadas")),
+        ].map(|(mode, label)| {
+            let selected = settings.animations == mode;
+            action(label)
+                .variant(if selected { ButtonVariant::Submit } else { ButtonVariant::Outline })
+                .on_press_tx(move |app, tx| {
+                    if !selected {
+                        save(app, tx, |settings| settings.set_animations(mode));
+                    }
+                })
+                .build(kit)
+                .key(format!("animations-{}", mode.id()))
+                .a11y_selected(selected)
+        })))
 }
 
 fn zoom_controls(settings: &Settings, kit: &Kit) -> El {

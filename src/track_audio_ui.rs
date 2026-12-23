@@ -323,7 +323,7 @@ fn track_gain_slider(app: &App, gain_db: i8) -> El {
         .gap(8.0)
         .child(text(label).font(kit.ty.ui).color(kit.c.text_muted).w(72.0).wrap())
         .child(
-            Slider::new("track-audio-gain", f32::from(gain_db))
+            crate::motion::slider(Slider::new("track-audio-gain", f32::from(gain_db))
                 .range(-max..=max)
                 .step(1.0)
                 .width(118.0)
@@ -336,9 +336,10 @@ fn track_gain_slider(app: &App, gain_db: i8) -> El {
                         form.playback.draft.gain_db = gain as i8;
                     }
                 })
-                .build(kit),
+                .build(kit), kit),
         )
-        .child(text(value).font(kit.ty.ui).color(kit.c.text_base).key("track-audio-gain-value"))
+        .hover_group()
+        .child(text(value).font(kit.ty.ui).color(kit.c.text_base).group_color(kit.c.text_accent).key("track-audio-gain-value"))
 }
 
 pub(crate) fn speed_slider(
@@ -360,7 +361,7 @@ pub(crate) fn speed_slider(
         .gap(8.0)
         .child(text(label).font(kit.ty.ui).color(kit.c.text_muted).w(72.0))
         .child(
-            Slider::new("track-audio-speed", f32::from(speed))
+            crate::motion::slider(Slider::new("track-audio-speed", f32::from(speed))
                 .range(f32::from(MIN_SPEED)..=f32::from(MAX_SPEED))
                 .step(1.0)
                 .width(118.0)
@@ -369,12 +370,14 @@ pub(crate) fn speed_slider(
                 .hide_label()
                 .value_text(&value)
                 .on_change(move |app: &mut App, speed, _| on_change(app, speed as u8))
-                .build(kit),
+                .build(kit), kit),
         )
+        .hover_group()
         .child(
             text(value)
                 .font(kit.ty.ui)
                 .color(kit.c.text_base)
+                .group_color(kit.c.text_accent)
                 .key("track-audio-speed-value"),
         )
 }
@@ -412,7 +415,7 @@ pub(crate) fn equalizer_sliders(
                 .gap(8.0)
                 .child(text(label).font(kit.ty.ui).color(kit.c.text_muted).w(72.0))
                 .child(
-                    Slider::new(keys[band], f32::from(gain))
+                    crate::motion::slider(Slider::new(keys[band], f32::from(gain))
                         .range(-max..=max)
                         .step(1.0)
                         .width(width)
@@ -424,9 +427,10 @@ pub(crate) fn equalizer_sliders(
                         .on_change(move |app: &mut App, gain, done| {
                             on_change(app, band, gain as i8, done)
                         })
-                        .build(kit),
+                        .build(kit), kit),
                 )
-                .child(text(value).font(kit.ty.ui).color(kit.c.text_base).w(52.0))
+                .hover_group()
+                .child(text(value).font(kit.ty.ui).color(kit.c.text_base).group_color(kit.c.text_accent).w(52.0))
         }))
 }
 

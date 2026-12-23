@@ -2483,7 +2483,9 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(sidebar(app, layers))
+                .child(sidebar(app, layers)
+                    .transition(rune::Transition::offset(-12., 0.).combined(rune::Transition::opacity()))
+                    .transition_motion(crate::motion::ease(0.2), crate::motion::ease(0.14)))
                 .child(app.divider(kit, Divider::vertical()))
                 .child(content),
         )
@@ -2579,7 +2581,7 @@ fn playlist_track_row(app: &App, i: usize) -> El {
             && result
                 .entry
                 .is_some_and(|entry| drag.ids.contains(&entry.id)));
-    row.opacity(if dragging { 0.55 } else { 1.0 })
+    crate::motion::lift(row, dragging).opacity(if dragging { 0.8 } else { 1.0 })
         .children(insertion.map(|(_, after)| {
             el().key("music-track-insertion")
                 .absolute(
@@ -3038,7 +3040,7 @@ impl<'a> PlaylistTree<'a> {
                 .gap(3.0)
                 .key(key)
                 .child(header)
-                .children(contents),
+                .children(contents.map(|content| crate::motion::fade(content, 0.16))),
         )
     }
 }

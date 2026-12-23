@@ -24,6 +24,7 @@ mod linux_icon;
 mod loading;
 mod mixxx;
 mod music_ui;
+mod motion;
 mod playlist_import;
 mod playlists;
 mod reference_data;

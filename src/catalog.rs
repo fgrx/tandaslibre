@@ -354,6 +354,7 @@ pub struct Settings {
     custom_listening_url: Option<url::Url>,
     dark_mode: bool,
     interface_zoom: u8,
+    pub(crate) animations: crate::motion::Mode,
     show_track_colors: bool,
     pub(crate) always_restored: bool,
     palettes: [crate::appearance::Palette; 2],
@@ -695,6 +696,12 @@ impl Settings {
 
     pub(crate) fn interface_zoom(&self) -> u8 {
         self.interface_zoom
+    }
+
+    pub(crate) fn set_animations(&mut self, mode: crate::motion::Mode) -> rusqlite::Result<()> {
+        self.write("animations", mode.id())?;
+        self.animations = mode;
+        Ok(())
     }
 
     pub(crate) fn set_interface_zoom(&mut self, percent: u8) -> rusqlite::Result<()> {
@@ -1188,6 +1195,7 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
         .as_deref()
         .and_then(parse_custom_listening_url);
     let dark_mode = read_setting("dark_mode")?.as_deref() == Some("true");
+    let animations = crate::motion::Mode::read(read_setting("animations")?.as_deref());
     let interface_zoom = read_setting("interface_zoom")?
         .and_then(|value| value.parse::<u8>().ok())
         .filter(|value| {
@@ -1239,6 +1247,7 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
             custom_listening_url,
             dark_mode,
             interface_zoom,
+            animations,
             show_track_colors,
             always_restored,
             palettes,

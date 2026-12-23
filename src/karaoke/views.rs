@@ -153,7 +153,7 @@ pub(crate) fn voice_slider(app: &App, path: &Path, key: String, kit: &Kit) -> Op
     let value = format!("{level} %");
     Some(row().items_center().gap(8.)
         .child(rune::text(label).font(kit.ty.ui).color(kit.c.text_base))
-        .child(rune_kit::Slider::new(key, f32::from(level))
+        .child(crate::motion::slider(rune_kit::Slider::new(key, f32::from(level))
             .range(0.0..=100.0)
             .step(10.)
             .width(140.)
@@ -180,7 +180,7 @@ pub(crate) fn voice_slider(app: &App, path: &Path, key: String, kit: &Kit) -> Op
                     }
                 }
             })
-            .build(kit))
+            .build(kit), kit))
         .child(rune::text(value).font(kit.ty.ui).color(kit.c.text_base).w(48.)))
 }
 

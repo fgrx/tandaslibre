@@ -297,6 +297,18 @@ fn can_move_tanda(queue: &Broadcast, source: i64, anchor: i64, after: bool) -> b
         || (source > last && (anchor > last || (anchor == last && after)))
 }
 
+// Arm the exit while confirmation is open. Cancelling leaves the keyed row
+// mounted; a successful edit can remove it immediately, even during playback.
+fn tanda_exit(view: El) -> El {
+    use rune::{Curve, Easing, Edge, Transition};
+    let exit = Transition::reveal(Edge::Top)
+        .combined(Transition::offset(0., -12.))
+        .combined(Transition::scale(0.96))
+        .fade_last(0.65);
+    view.transition(Transition::asymmetric(Transition::opacity(), exit))
+        .transition_motion(crate::motion::ease(0.18), Curve::tween(0.32, Easing::EASE_IN_OUT))
+}
+
 pub(super) fn view(
     app: &App,
     keys: Vec<TitleKey>,
@@ -326,6 +338,14 @@ pub(super) fn view(
         let mut offset = range.start;
         let groups: Vec<_> = graph_groups(&entries[range]).collect();
         let slot = groups.as_slice();
+        let finish = |row: El| {
+            if slot.len() == 1 && queue.pending_removal == Some(Removal::Tanda(slot[0][0].id)) {
+                tanda_exit(row)
+            } else {
+                row.transition(rune::Transition::opacity())
+                    .transition_motion(crate::motion::ease(0.18), crate::motion::ease(0.14))
+            }
+        };
         let parallel_drag = queue.drag.as_ref().filter(|drag| {
             drag.whole_tanda && !entries.iter().any(|e| drag.ids.contains(&e.id) && e.played)
         });
@@ -345,7 +365,7 @@ pub(super) fn view(
         for group in slot {
             let group_keys = &keys[offset..offset + group.len()];
             offset += group.len();
-            cards.push(card(
+            let card = card(
                 app,
                 group,
                 group_keys,
@@ -354,7 +374,10 @@ pub(super) fn view(
                 slot,
                 locked,
                 &|entry, key| render_track(app, entry, key),
-            ));
+            );
+            let removing_branch = slot.len() > 1
+                && queue.pending_removal == Some(Removal::Tanda(group[0].id));
+            cards.push(if removing_branch { tanda_exit(card) } else { card });
         }
         let content = if cards.len() == 1 {
             cards.pop().unwrap()
@@ -395,7 +418,7 @@ pub(super) fn view(
         };
         let append = (index + 1 == slots.len()).then(|| add_button(app, None));
         if locked || slot.len() >= 3 {
-            return graph.child(content).children(append);
+            return finish(graph.child(content).children(append));
         }
         // Include the margin outside a centered card. The overlay never
         // changes card positions while the pointer is moving.
@@ -408,7 +431,7 @@ pub(super) fn view(
                     .iter()
                     .any(|e| e.id == drag.source && e.cortina == slot[0][0].cortina)
         });
-        graph
+        let graph = graph
             .child(
                 col()
                     .key(format!("broadcast-slot-{}", slot[0][0].id))
@@ -459,20 +482,22 @@ pub(super) fn view(
                             )
                     })),
             )
-            .children(append)
+            .children(append);
+        finish(graph)
     };
     let graph = col().key("broadcast-graph").w_full();
-    // Short lists don't benefit from windowing or animated height estimates.
+    // Short lists don't benefit from windowing.
     if heads.len() <= 10 {
         return graph.children(
             heads
                 .iter()
                 .enumerate()
-                .map(|(index, id)| build(app, index).key(format!("broadcast-row-{id}"))),
+                .map(|(index, id)| build(app, index).key(format!("broadcast-row-{id}"))
+                    .animate_layout().frame_motion(rune::Curve::tween(0.30, rune::Easing::EASE_IN_OUT))),
         );
     }
     graph
-        .growth(rune::GrowthSpec::default())
+        .growth(crate::motion::growth())
         .virtual_rows(
             heads.len(),
             if compact { 320.0 } else { 240.0 },
@@ -541,15 +566,7 @@ fn card(
         .as_ref()
         .filter(|drag| drag.whole_tanda || collapsed)
         .and_then(|drag| drag.target);
-    let line = |anchor, after| {
-        el().w_full().h(2.0).fill(kit.c.text_accent).opacity(
-            if insertion == Some((anchor, after)) {
-                1.0
-            } else {
-                0.0
-            },
-        )
-    };
+    let line = |anchor, after| crate::motion::insertion(insertion == Some((anchor, after)), kit);
     let rect = Live::new([0.0; 4]);
     let heading = col()
         .grow(1.0)
@@ -869,7 +886,10 @@ fn card(
     } else {
         header
     };
-    let card = col()
+    let moving = queue.drag.as_ref().is_some_and(|drag| {
+        drag.whole_tanda && drag.moving && drag.ids.contains(&first)
+    });
+    let card = crate::motion::lift(col(), moving)
         .key(if tanda {
             format!("broadcast-tanda-{first}")
         } else {
@@ -909,13 +929,13 @@ fn card(
                 .fill(background)
                 .children(choice)
                 .child(header)
-                .children(
+                .children((!collapsed).then(|| col().w_full().gap(4.)
+                    .growth(crate::motion::growth()).children(
                     entries
                         .iter()
                         .zip(keys)
-                        .filter(|_| !collapsed)
                         .map(|(entry, key)| render_track(entry, key)),
-                )
+                )))
                 .children(add),
         )
         .child(line(last, true));

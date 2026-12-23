@@ -3292,7 +3292,7 @@ fn search_controls<'a>(
         .gap(8.0)
         .child(toolbar)
         .child(
-            row()
+            crate::motion::rise(row().key("tandas-filters-panel"), -5.)
                 .w_full()
                 .items_end()
                 .flex_wrap()
@@ -3685,16 +3685,20 @@ fn card<'a>(
                 .key("delete"),
         )
         .child(
-            IconButton::new(&ui::BROADCAST_TAB_ICON)
-                .variant(IconButtonVariant::Submit)
-                .label(broadcast_tanda_label)
-                .help(broadcast_tanda_label)
-                .on_press(move |app| add_to_broadcast(app, id))
-                .build(kit)
-                .key("broadcast"),
+            crate::motion::add_button(
+                IconButton::new(&ui::BROADCAST_TAB_ICON)
+                    .variant(IconButtonVariant::Submit)
+                    .label(broadcast_tanda_label)
+                    .help(broadcast_tanda_label),
+                kit,
+                move |app| add_to_broadcast(app, id),
+            ).key("broadcast"),
         );
     col()
         .key(format!("tanda-{id}"))
+        .reflow_motion(crate::motion::ease(0.2))
+        .transition(rune::Transition::asymmetric(rune::Transition::identity(), rune::Transition::opacity()))
+        .transition_motion(rune::Anim::INSTANT, crate::motion::ease(0.17))
         .hit()
         .data(TandaCardHit(id))
         .cursor(if moving { Cursor::Grabbing } else { Cursor::Grab })
@@ -3751,7 +3755,7 @@ fn card<'a>(
                     .shrink(),
             )
         }))
-        .children(expanded.then(|| card_details(lang, kit, tanda)))
+        .children(expanded.then(|| crate::motion::rise(card_details(lang, kit, tanda), -4.)))
         .child(card_tracks(app, kit, id, &tracks))
 }
 
@@ -3782,6 +3786,7 @@ fn card_tracks(
         .w_full()
         .gap(2.0)
         .py(4.0)
+        .growth(crate::motion::growth())
         .children(tracks.iter().enumerate().map(|(index, &(track_id, track, color))| {
             let color = if track.is_some_and(|track| app.track_scheduled(track)) {
                 Some(ui::scheduled_background(color.unwrap_or(card_kit.c.layer_01)))
@@ -3846,8 +3851,11 @@ fn card_tracks(
                 .child(number)
                 .child(title);
             let rect = Live::new([0.0; 4]);
-            row()
+            crate::motion::lift(row(), is_source)
                 .key(format!("tanda-track-{index}"))
+                .motion(kit.motion.control)
+                .transition(rune::Transition::opacity())
+                .transition_motion(crate::motion::ease(0.15), crate::motion::ease(0.15))
                 .hit()
                 .drawn_rect_into(&rect)
                 .data(CardTrackHit { index, rect })

@@ -35,8 +35,10 @@ impl App {
         }
         if liked {
             db.liked_tracks.insert(id);
+            self.liked_feedback = Some((id, std::time::Instant::now()));
         } else {
             db.liked_tracks.remove(&id);
+            self.liked_feedback = None;
         }
         self.results_revision += 1;
         self.results_dirty |= self.liked_only;
@@ -78,13 +80,27 @@ pub(super) fn toggle(app: &App, kit: &Kit, id: i64, liked: bool) -> El {
             lang.tr("Like track", "Aimer ce morceau", "Me gusta"),
         )
     };
-    IconButton::new(icon)
+    let button = IconButton::new(icon)
         .variant(IconButtonVariant::Ghost)
         .label(label)
         .help(label)
         .on_press(move |app: &mut App| app.toggle_like(id))
         .build(&kit)
-        .key(format!("like-{id}"))
+        .key(format!("like-{id}"));
+    if kit.motion.control == rune::Spring::NONE {
+        button
+    } else if liked {
+        if app.liked_feedback.is_some_and(|(track, time)| {
+            track == id && time.elapsed() < std::time::Duration::from_millis(260)
+        }) {
+            crate::motion::feedback(button, false)
+        } else {
+            button
+        }
+    } else {
+        button.press_scale(0.85)
+            .press_motion(crate::motion::ease(0.07), rune::Spring::new(0.25, 0.45))
+    }
 }
 
 pub(super) fn empty(app: &App, kit: &Kit) -> El {

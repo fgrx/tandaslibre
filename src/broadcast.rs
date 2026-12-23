@@ -214,6 +214,7 @@ pub(crate) enum Transport {
 }
 
 pub(crate) struct QueueDrag {
+    pub moving: bool,
     pub alternative: Option<i64>,
     pub source: i64,
     pub ids: HashSet<i64>,

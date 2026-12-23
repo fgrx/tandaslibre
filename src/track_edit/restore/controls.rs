@@ -149,15 +149,17 @@ fn slider(
     }
     col()
         .gap(2.)
+        .hover_group()
         .child(
             text(caption)
                 .font(kit.ty.body_medium)
                 .color(kit.c.text_base)
+                .group_color(kit.c.text_accent)
                 .wrap(),
         )
         .child(ui::copy(l.tr(en, fr, es), kit).wrap())
         .child(
-            Slider::new(control.key, f32::from(value))
+            crate::motion::slider(Slider::new(control.key, f32::from(value))
                 .range(0.0..=100.0)
                 .step(1.)
                 .width(width)
@@ -169,7 +171,7 @@ fn slider(
                         *param(&mut f.restoration.settings) = v.round() as u8;
                     }
                 })
-                .build(kit),
+                .build(kit), kit),
         )
         .into()
 }

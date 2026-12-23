@@ -18,6 +18,8 @@ Cliquez sur le logo de l’application ou, sur macOS, choisissez **Tanda Libre �
 
 ## Utilisation
 
+Dans **Paramètres → Apparence → Animations**, choisissez **Suivre le système** (par défaut), **Complètes**, **Réduites** ou **Désactivées**. Le mode réduit conserve les fondus courts et supprime les déplacements. Le réglage s’applique aussi à l’écran secondaire. Ses options de fondu et de zoom restent indépendantes lorsque les animations complètes sont actives.
+
 Après la visite, même si vous choisissez **Explorer librement**, sélectionnez le dossier musical et celui des cortinas puis cliquez sur **Analyser ma bibliothèque**. Le dossier de cortinas peut être séparé ou se trouver dans le dossier musical. Pour essayer l’application sans importer de morceaux, cliquez sur **Configurer plus tard**. L’écran ne reviendra pas au prochain démarrage. Vous pourrez choisir vos dossiers dans **Paramètres → Gestion**.
 
 Si votre bibliothèque contient déjà des cortinas, Tanda Libre propose de les déplacer en conservant leurs sous-dossiers. Vous pouvez aussi les laisser en place.

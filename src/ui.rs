@@ -350,6 +350,7 @@ pub struct App {
     discovery_advanced: bool,
     review: review::State,
     liked_only: bool,
+    liked_feedback: Option<(i64, Instant)>,
     browsed_orchestra: Option<i64>,
     last: Option<Filters>,
     results_dirty: bool,
@@ -502,7 +503,7 @@ impl OperationNotices {
             let (key, glyph) = if notice.kind == NoticeKind::Warning {
                 ("broadcast-duplicate-warning".to_owned(), Some(&WARNING))
             } else {
-                (format!("operation-{id}"), None)
+                (format!("operation-{id}"), (notice.kind == NoticeKind::Success).then_some(app.kit.glyph.check))
             };
             notification_card(
                 key,
@@ -569,7 +570,7 @@ pub(crate) fn notification_card(
                 .items_center()
                 .gap(12.0)
                 .children(leading_icon.map(|glyph| {
-                    icon(glyph, 22.0).color(kit.c.text_base).a11y_hidden()
+                    crate::motion::feedback(icon(glyph, 22.0).color(kit.c.text_base).a11y_hidden(), false)
                 }))
                 .child(content)
                 .child(
@@ -704,6 +705,7 @@ impl App {
             discovery_advanced: false,
             review: review::State::default(),
             liked_only: false,
+            liked_feedback: None,
             browsed_orchestra: None,
             last: None,
             results_dirty: false,
@@ -1188,7 +1190,7 @@ impl App {
         let playlist_import_changed = music_ui::poll_import(self);
         let restoration_changed = crate::track_edit::restore::poll(self,tx);
         let eq_diagnostic_changed = crate::track_edit::eq_diagnostic::poll(self);
-        let notices_changed = self.audio.operation_notices.poll(tx);
+        let notices_changed = self.audio.operation_notices.poll(tx) | self.audio.addition.poll(tx);
         let notices_changed = updates::poll(self, tx) || notices_changed;
         let track_details_changed = self.music.poll_track_details(now, tx);
         let Ok((db, settings)) = &mut self.catalog else {
@@ -1465,10 +1467,12 @@ impl App {
 }
 
 fn appearance(settings: Option<&Settings>) -> (Kit, crate::appearance::BroadcastColors) {
-    settings
+    let (mut kit, colors) = settings
         .map(Settings::palette)
         .unwrap_or_else(|| Palette::default().with_defaults(false))
-        .build(settings.is_some_and(Settings::dark_mode))
+        .build(settings.is_some_and(Settings::dark_mode));
+    settings.map(|s| s.animations).unwrap_or_default().configure(&mut kit);
+    (kit, colors)
 }
 
 pub(crate) fn copy(label: impl Into<String>, kit: &Kit) -> El {
@@ -1666,6 +1670,8 @@ pub(crate) fn select_tx(
 }
 
 fn view(app: &App, cx: &mut Cx<App>) -> El {
+    let mode = crate::motion::mode(app);
+    mode.apply(cx);
     let configuring = crate::audio_ui::folders::required(app);
     if let Ok((_, settings)) = &app.catalog {
         cx.zoom(f32::from(settings.interface_zoom()) / 100.0);
@@ -1697,6 +1703,11 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             } else {
                 crate::tandas::view(app, cx, &mut layers)
             };
+            let content = match app.active_tab {
+                Tab::Database if !app.review.open => content.key("discovery-page"),
+                Tab::Tandas => content.key("tandas-page"),
+                _ => content,
+            };
             let window_size = cx.layout_size("app-page");
             music_ui::track_overlays(app, cx, &mut layers);
             let preview = app.audio.preview_player(app, cx, &mut layers);
@@ -1713,7 +1724,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 .on_key(App::page_shortcut)
                 .child(header(app, settings, cx))
                 .child(
-                    content
+                    crate::motion::fade(content, 0.14)
                         .fill(app.tab_background())
                         .role("tabpanel")
                         .label(tab_label(app.active_tab, lang)),
@@ -1725,7 +1736,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 if let Some(panel) = crate::track_edit::lyrics::panel(app, window_size, player_height) {
                     layers.insert(0, panel);
                 }
-                page = page.child(player.key("preview-player"));
+                page = page.child(crate::motion::rise(player.key("preview-player"), 18.));
             }
             app.audio.dialog(app, settings, window_size, &mut layers);
             crate::karaoke::dialog(app, &mut layers);
@@ -1773,7 +1784,8 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
     if let Some(tour) = &app.tour {
         // Suspend existing dialogs and leave their drafts intact. Do not offer
         // navigation away from a dialog until it has been closed by the user.
-        return rune_kit::root(base.fill(kit.c.page), vec![tour.view(app, cx, layers.is_empty())]);
+        let root = rune_kit::root(base.fill(kit.c.page), vec![tour.view(app, cx, layers.is_empty())]);
+        return if mode == crate::motion::Mode::Off { root.instant_changes() } else { root };
     }
     let toasts = app
         .audio
@@ -1791,7 +1803,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 .pin(Some(16.0), None, Some(16.0), Some(toast_bottom))
                 .items_center()
                 .gap(8.0)
-                .children(toasts),
+                .children(toasts.into_iter().map(|toast| crate::motion::rise(toast, 8.))),
         );
     }
     if app.active_tab == Tab::Tandas {
@@ -1799,7 +1811,13 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             crate::tandas::folders::drag_preview(app, size)
         }));
     }
-    rune_kit::root(base.fill(kit.c.page), layers)
+    if mode != crate::motion::Mode::Off {
+        crate::motion::overlays(&mut layers);
+        layers.extend(app.audio.addition.flight(app, cx));
+    }
+    let root = rune_kit::root(base.fill(kit.c.page), layers);
+    let root = if mode == crate::motion::Mode::Off { root.instant_changes() } else { root };
+    root
         .on_drop_files(track_import::drop_files)
         .accepts_files(track_import::accepts)
 }
@@ -1882,15 +1900,21 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
             };
             let active = tab == app.active_tab;
             let ink = if active { selected_ink } else { inactive_ink };
-            let item = TabItem::new(tab.id(), title.clone()).closable(false);
+            let label = text(title.to_string()).font(tab_font).color(ink)
+                .motion(kit.motion.control).w_full().truncate();
+            let label = if tab == Tab::Broadcast && !cx.is_reduced_motion() {
+                app.audio.addition.pulse(label)
+            } else { label };
+            let item = TabItem::new(tab.id(), title).closable(false);
             let item = if compact {
                 item
             } else {
                 item.icon(tab_icon(tab))
             };
             item.decorate(move |item, _| {
-                item.child(
+                item.animate_layout().frame_motion(crate::motion::ease(0.18)).child(
                     row()
+                        .key(if tab == Tab::Broadcast { "broadcast-destination" } else { "tab-caption" })
                         .pin(
                             Some(if compact { 8.0 } else { 28.0 }),
                             Some(0.0),
@@ -1898,18 +1922,14 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
                             Some(0.0),
                         )
                         .center_y()
-                        .child(
-                            text(title.into_owned())
-                                .font(tab_font)
-                                .color(ink)
-                                .w_full()
-                                .truncate(),
-                        )
+                        .child(label)
                         .a11y_hidden()
                         .inert(),
                 )
                 .children(active.then(|| {
                     el().pin(Some(4.0), None, Some(4.0), Some(0.0))
+                        .matched("main-tab-indicator")
+                        .matched_motion(crate::motion::ease(0.2))
                         .h(2.0)
                         .radius(1.0)
                         .fill(accent)
@@ -2519,7 +2539,7 @@ pub(crate) fn music_track_filters(app: &App, layers: &mut Vec<El>) -> El {
     let (tag_label, all_tags) = tag_labels(lang);
     let labeled = |label, control| filter_field(kit, label, control);
     search.child(
-        row()
+        crate::motion::rise(row().key("music-filters-panel"), -5.)
             .w_full()
             .items_end()
             .flex_wrap()
@@ -2613,7 +2633,9 @@ fn discovery_search(app: &App, layers: &mut Vec<El>) -> El {
         .w_full()
         .gap(8.0)
         .child(toolbar)
-        .children(app.discovery_advanced.then(|| discovery_filters(app, layers)))
+        .children(app.discovery_advanced.then(|| {
+            crate::motion::rise(discovery_filters(app, layers).key("discover-filters-panel"), -5.)
+        }))
 }
 
 fn discovery_filters(app: &App, layers: &mut Vec<El>) -> El {
@@ -3111,14 +3133,13 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         } else {
             lang.tr("Add to Broadcast", "Ajouter à la diffusion", "Añadir a la difusión")
         };
-        IconButton::new(&BROADCAST_TAB_ICON)
+        let button = IconButton::new(&BROADCAST_TAB_ICON)
             .control_size(ControlSize::Large)
             .variant(if scheduled { IconButtonVariant::Ghost } else { IconButtonVariant::Submit })
             .label(label)
             .help(label)
-            .disabled(!playable)
-            .on_press(play(PlaybackMode::Broadcast))
-            .build(kit)
+            .disabled(!playable);
+        crate::motion::add_button(button, kit, play(PlaybackMode::Broadcast))
             .key(PlaybackMode::Broadcast.output_key())
     };
     let heading = heading.color(if missing_file {
@@ -3259,6 +3280,8 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         .child(app.divider(kit, Divider::horizontal()))
         .children((previewing && playlist_entry.is_some()).then(|| {
             el().key("track-preview-frame")
+                .matched("preview-highlight")
+                .matched_motion(crate::motion::ease(0.16))
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -4380,6 +4403,36 @@ mod tests {
     }
 
     #[test]
+    fn animation_preferences_follow_the_host_and_survive_reopening() {
+        use crate::motion::Mode;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("motion.sqlite");
+        catalog::seed_user_tracks(&path, &[]).unwrap();
+        let app = App::new(catalog::open(&path));
+        let mut rt = rune::App::new(spec()).init(move || app)
+            .headless_runtime((1050., 800.), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.);
+        assert!(rt.reduced_motion());
+        for key in ["settings", "t-appearance", "animations-full"] {
+            rt.click(key);
+            rt.frame(0.35);
+        }
+        assert!(!rt.reduced_motion());
+        assert_eq!(catalog::open(&path).unwrap().1.animations, Mode::Full);
+        for mode in [Mode::Reduced, Mode::Off, Mode::System] {
+            rt.click(&format!("animations-{}", mode.id()));
+            rt.frame(0.35);
+            assert!(rt.reduced_motion());
+            assert_eq!(rt.state.kit.motion.control == rune::Spring::NONE, mode == Mode::Off);
+            assert_eq!(crate::motion::mode(&rt.state), mode);
+        }
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.35);
+        assert!(!rt.reduced_motion());
+    }
+
+    #[test]
     fn appearance_applies_persists_and_resets_palettes_independently() {
         use rune::{Key, KeyEvent, Mods};
 
@@ -4395,7 +4448,7 @@ mod tests {
             rt
         };
         let click = |rt: &mut rune::Runtime<App>, key: &str| {
-            let (x, y) = rt.find(key).unwrap();
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing control: {key}"));
             rt.pointer_move(x, y);
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);

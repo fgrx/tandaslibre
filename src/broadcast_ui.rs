@@ -131,7 +131,7 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         graph::cortina_picker(app, target, layers);
     }
     let content = if queue.entries.is_empty() {
-        col().w_full().child(ui::copy(
+        col().key("broadcast-graph").w_full().child(ui::copy(
             lang.tr(
                 "Load a playlist or use Add to Broadcast in Tangos or Discover.",
                 "Chargez une playlist ou utilisez Ajouter à la diffusion dans Tangos ou Découverte.",
@@ -178,7 +178,9 @@ pub(crate) fn view(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
                 .child(app.divider(kit, Divider::horizontal()))
                 .child(kit.scroll_bar(viewport).grow(1.0).min_h(0.0)),
         )
-        .child(sidebar(app))
+        .child(sidebar(app)
+            .transition(rune::Transition::offset(12., 0.).combined(rune::Transition::opacity()))
+            .transition_motion(crate::motion::ease(0.2), crate::motion::ease(0.14)))
 }
 
 fn sidebar(app: &App) -> El {
@@ -836,7 +838,7 @@ fn player(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text(title)
+                            crate::motion::fade(text(title).key(format!("on-air-title-{:?}", queue.current())), 0.24)
                                 .font(TextStyle::new(17.0, 700.0))
                                 .color(kit.c.text_base)
                                 .truncate(),
@@ -950,7 +952,7 @@ fn player(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         .clip_rounded(PLAYER_RADIUS)
         .children(artwork.map(|artwork| {
             // Stretch the slot to the controls; the portrait's intrinsic size must not set the row height.
-            el()
+            crate::motion::fade(el().key(format!("on-air-art-{:?}", queue.current())), 0.25)
                 .w(PLAYER_ARTWORK_WIDTH)
                 .self_stretch()
                 .child(
@@ -1265,6 +1267,7 @@ fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut
             HashSet::from([id])
         };
         queue.drag = Some(QueueDrag {
+            moving: false,
             alternative: None,
             source: id,
             ids,
@@ -1280,11 +1283,13 @@ fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut
         if dropping {
             queue.drag = None;
         } else {
+            state.moving = false;
             state.target = None;
             state.alternative = None;
         }
         return;
     }
+    state.moving = true;
     let [x, y] = drag.window_point();
     if !dropping {
         queue.viewport.scroll_near_edge(LIST, [x, y], tx);
@@ -1432,23 +1437,14 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
     let moving = queue
         .drag
         .as_ref()
-        .is_some_and(|drag| drag.ids.contains(&id));
+        .is_some_and(|drag| drag.moving && !drag.whole_tanda && drag.ids.contains(&id));
     let insertion = queue
         .drag
         .as_ref()
         .filter(|drag| !drag.whole_tanda)
         .and_then(|drag| drag.target)
         .filter(|(anchor, _)| *anchor == id && !current);
-    let line = |after| {
-        el().w_full()
-            .h(2.0)
-            .opacity(if insertion == Some((id, after)) {
-                1.0
-            } else {
-                0.0
-            })
-            .fill(kit.c.text_accent)
-    };
+    let line = |after| crate::motion::insertion(insertion == Some((id, after)), kit);
     let description = row()
         .key("broadcast-drag-track")
         .hit()
@@ -1630,21 +1626,30 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
     let rect = Live::new([0.0; 4]);
     col()
         .key(format!("broadcast-track-{id}"))
+        .reflow_motion(crate::motion::ease(0.18))
+        .transition(rune::Transition::opacity())
+        .transition_motion(crate::motion::ease(0.15), crate::motion::ease(0.17))
         .hit()
         .drawn_rect_into(&rect)
         .data(TrackDrop { id, rect })
         .w_full()
         .child(line(false))
         .child(
-            content
+            crate::motion::lift(content, moving)
                 .px(10.0)
                 .py(if current { 10.0 } else { 5.0 })
                 .fill(background)
+                .motion(kit.motion.control)
                 .border(
                     if played_border.is_some() { 1.0 } else { 0.0 },
                     played_border.unwrap_or(background),
                 )
-                .opacity(if moving { 0.55 } else { 1.0 }),
+                .opacity(if moving { 0.82 } else { 1.0 })
+                .children(current.then(|| {
+                    el().pin(Some(0.), Some(3.), None, Some(3.)).w(3.).radius(1.5)
+                        .fill(kit.c.text_accent).inert().a11y_hidden()
+                        .matched("on-air-marker").matched_motion(crate::motion::ease(0.22))
+                })),
         )
         .child(line(true))
 }
@@ -1718,9 +1723,14 @@ fn removal_dialog(app: &App, removal: Removal, layers: &mut Vec<El>) {
                     ui::action(confirm)
                         .variant(ButtonVariant::Danger)
                         .disabled(disabled)
-                        .on_press(move |app: &mut App| {
+                        .on_press_tx(move |app: &mut App, tx| {
                             close(app);
                             edit_queue(app, Edit::Remove(removal));
+                            if matches!(removal, Removal::Tanda(_))
+                                && crate::motion::mode(app) != crate::motion::Mode::Off
+                            {
+                                tx.animated();
+                            }
                         })
                         .build(kit)
                         .key("broadcast-remove-confirm"),
@@ -1866,6 +1876,43 @@ mod tests {
             .unwrap(),
             3,
         );
+    }
+
+    #[test]
+    fn removing_a_tanda_animates_only_after_confirmation() {
+        use crate::motion::Mode;
+        for (count, mode) in [(1, Mode::Full), (3, Mode::Full), (11, Mode::Full),
+                              (14, Mode::Full), (2, Mode::Off)] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("remove.sqlite");
+            crate::catalog::seed_user_tracks(&path, &[]).unwrap();
+            catalog::open(&path).unwrap().1.set_animations(mode).unwrap();
+            let mut app = App::new(catalog::open(&path));
+            let (_, settings) = app.catalog.as_ref().unwrap();
+            let file = directory.path().join("track.flac");
+            fs::write(&file, []).unwrap();
+            for _ in 0..count {
+                app.audio.broadcast.add_tanda(settings, &[(1, &file), (2, &file)], None).unwrap();
+            }
+            let first = app.audio.broadcast.entries[0].id;
+            let card = format!("broadcast-tanda-{first}");
+            app.active_tab = catalog::Tab::Broadcast;
+            let mut rt = rune::App::new(ui::spec()).init(move || app)
+                .headless_runtime((1120., 900.), Env::default());
+            rt.frame(0.);
+            rt.frame(0.5);
+            rt.click(&format!("{card}/broadcast-remove-tanda"));
+            rt.frame(0.4);
+            assert!(rt.find(&card).is_some());
+            rt.click("broadcast-remove-confirm");
+            rt.frame(0.02);
+            assert_eq!(rt.state.audio.broadcast.entries.len(), (count - 1) * 2);
+            rt.frame(0.15);
+            let exiting = rt.elements().iter().any(|e| e.key.as_deref() == Some(&card) && e.exiting);
+            assert_eq!(exiting, mode != Mode::Off, "exit for {count} tandas in {mode:?}");
+            rt.frame(0.4);
+            assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some(&card)));
+        }
     }
 
     #[test]
