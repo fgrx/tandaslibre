@@ -263,6 +263,7 @@ pub(crate) struct TandaForm {
     tracks: Vec<i64>,
     folder: Option<i64>,
     broadcast_entries: Option<Vec<Entry>>,
+    from_drop: bool,
     name: TextEdit,
     orchestras: Vec<(i64, String)>,
     types: Vec<(i64, String)>,
@@ -409,9 +410,21 @@ fn choices(db: &Connection, table: &str) -> rusqlite::Result<Vec<(i64, String)>>
     .collect()
 }
 
+enum CreateSource {
+    Menu,
+    Drop,
+    Broadcast(BroadcastTanda),
+}
+
 pub(crate) fn open(app: &mut App, tracks: Vec<i64>) {
     if !tracks.is_empty() {
-        open_create(app, tracks, None);
+        open_create(app, tracks, CreateSource::Menu);
+    }
+}
+
+pub(crate) fn open_dropped(app: &mut App, tracks: Vec<i64>) {
+    if !tracks.is_empty() {
+        open_create(app, tracks, CreateSource::Drop);
     }
 }
 
@@ -440,11 +453,11 @@ pub(crate) fn open_broadcast(app: &mut App, tanda: BroadcastTanda) {
     open_create(
         app,
         tanda.entries.iter().map(|entry| entry.track).collect(),
-        Some(tanda),
+        CreateSource::Broadcast(tanda),
     );
 }
 
-fn open_create(app: &mut App, tracks: Vec<i64>, broadcast: Option<BroadcastTanda>) {
+fn open_create(app: &mut App, tracks: Vec<i64>, source: CreateSource) {
     if app.active_tab != Tab::Tandas {
         folders::load(app);
     }
@@ -456,14 +469,15 @@ fn open_create(app: &mut App, tracks: Vec<i64>, broadcast: Option<BroadcastTanda
             if app.active_tab == Tab::Tandas {
                 form.folder = app.music.tanda_folders.selected_folder();
             }
-            if let Some(tanda) = broadcast {
+            form.from_drop = matches!(source, CreateSource::Drop);
+            if let CreateSource::Broadcast(tanda) = source {
                 form.name = TextEdit::new(&tanda.title);
                 form.orchestra = form.orchestras.iter().position(|(id, _)| *id == tanda.orchestra);
                 form.musical_type = form.types.iter().position(|(id, _)| *id == tanda.musical_type);
                 form.broadcast_entries = Some(tanda.entries);
             } else if form.tracks.is_empty() {
                 form.editor = Some(TandaEditor::default());
-            } else if form.tracks.len() > 1 || app.active_tab == Tab::Music {
+            } else if form.from_drop || form.tracks.len() > 1 || app.active_tab == Tab::Music {
                 form.suggest_from_selection(catalog);
             }
             app.music.tanda_form = Some(form);
@@ -541,6 +555,7 @@ impl TandaForm {
             tracks,
             folder: None,
             broadcast_entries: None,
+            from_drop: false,
             name: TextEdit::new(
                 original
                     .as_ref()
@@ -926,6 +941,8 @@ fn submit_create(app: &mut App, confirmed: bool) {
             app.open_select = None;
         }
         Ok(CreateOutcome::Created(library)) => {
+            let from_drop = form.from_drop;
+            let folder = form.folder;
             if let Some(library) = library {
                 catalog.music_tracks = library;
                 app.music.invalidate();
@@ -933,7 +950,14 @@ fn submit_create(app: &mut App, confirmed: bool) {
                 app.music.clear_selection();
             }
             close(app);
-            load(app);
+            if from_drop {
+                app.music.tanda_filters = Default::default();
+                app.music.tanda_folders.show_created(folder);
+                app.forget_tab_scroll(Tab::Tandas, TANDAS_SCROLL);
+                app.select_tab(Tab::Tandas);
+            } else {
+                load(app);
+            }
             let lang = app.language();
             app.notify(lang.tr("Tanda created", "Tanda créée", "Tanda creada"));
         }
@@ -3190,7 +3214,7 @@ fn create_menu(app: &App, layers: &mut Vec<El>) -> El {
                     .key("tandas-create-manual")
                     .on_select(|app: &mut App| {
                         app.music.tanda_create_menu = false;
-                        open_create(app, Vec::new(), None);
+                        open_create(app, Vec::new(), CreateSource::Menu);
                     }),
             )
             .item(
@@ -3508,7 +3532,7 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         );
     // Keep pointer capture when the source card scrolls out of the virtual list.
     let items = app.music.tanda_viewport.bind(items).on_drag(drag_card);
-    let items = app.tab_scroll(TANDAS_SCROLL, items);
+    let items = app.tab_scroll_for(Tab::Tandas, TANDAS_SCROLL, items);
     content = content.child(kit.scroll_bar(items).grow(1.0).min_h(0.0));
     content
 }
@@ -4076,7 +4100,7 @@ fn add_to_broadcast(app: &mut App, id: i64) {
     enqueue_tanda(app, id, QueueTarget::End);
 }
 
-fn enqueue_tanda(app: &mut App, id: i64, target: QueueTarget) {
+pub(crate) fn enqueue_tanda(app: &mut App, id: i64, target: QueueTarget) {
     let lang = app.language();
     let Ok((catalog, settings)) = &app.catalog else {
         return;
@@ -5064,6 +5088,105 @@ mod tests {
         click(&mut runtime, remove);
         assert!(runtime.state.music.tanda_track_removal.is_none());
         assert_eq!(stored_tracks(), [2]);
+    }
+
+    #[test]
+    fn cross_tab_drag_creates_then_inserts_a_tanda() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("drag.sqlite");
+        catalog::seed_user_tracks(&path, &[1, 2]).unwrap();
+        let file = directory.path().join("track.flac");
+        std::fs::write(&file, []).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        settings.db.execute(
+            "UPDATE tracks SET is_local=1, is_cortina=0, file_path=?1 WHERE id IN (1, 2)",
+            [file.to_str().unwrap()],
+        ).unwrap();
+        let mut app = App::new(catalog::open(&path));
+        app.audio.broadcast.add_tracks(&settings, &[(3, &file)]).unwrap();
+        let head = app.audio.broadcast.entries[0].id;
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || app)
+            .headless_runtime((1200.0, 1000.0), Env::default());
+        rt.frame(0.0);
+        rt.click("t-music");
+        rt.frame(0.3);
+        let start = |rt: &mut Runtime<App>, source: &str, tab: &str| {
+            let (x, y) = rt.find(source).unwrap_or_else(|| panic!("missing {source}"));
+            let (u, v) = rt.find(tab).unwrap();
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_move(u, v);
+            rt.frame(0.05);
+            (u, v)
+        };
+        let (u, v) = start(&mut rt, "track-description", "t-tandas");
+        rt.pointer_up(u, v);
+        rt.frame(0.3);
+        let form = rt.state.music.tanda_form.as_ref().unwrap();
+        assert_eq!(form.tracks.len(), 1);
+        assert!(!form.name.text.is_empty());
+        rt.click("tanda-cancel");
+        rt.frame(0.3);
+        assert!(rt.state.active_tab == Tab::Music);
+        assert!(read(&settings.db, None).unwrap().is_empty());
+        for key in ["music-select-track-1", "music-select-track-0"] {
+            rt.click(key);
+            rt.frame(0.3);
+        }
+        let (u, v) = start(&mut rt, "track-description", "t-tandas");
+        rt.pointer_up(u, v);
+        rt.frame(0.3);
+        let form = rt.state.music.tanda_form.as_ref().unwrap();
+        assert_eq!(form.tracks.len(), 2);
+        assert!(!form.name.text.is_empty());
+        let tracks = form.tracks.clone();
+        assert!(read(&settings.db, None).unwrap().is_empty());
+        rt.click("tanda-create");
+        rt.frame(0.5);
+        assert!(rt.state.active_tab == Tab::Tandas);
+        let id = read(&settings.db, None).unwrap()[0].id;
+        let source = format!("tanda-{id}/tanda-details");
+        start(&mut rt, &source, "t-broadcast");
+        assert!(rt.state.active_tab == Tab::Tandas);
+        rt.frame(0.4);
+        assert!(rt.state.active_tab == Tab::Broadcast);
+        assert!(rt.state.music.tanda_folders.dragging_card(), "lost drag on tab switch");
+        let ([x, y, w, _], _) = rt.presented(&format!("broadcast-row-{head}")).unwrap();
+        let (x, y) = (x + w / 2.0, y + 12.0);
+        rt.pointer_move(x, y);
+        rt.frame(0.1);
+        assert_eq!(rt.state.music.tanda_folders.insertion(), Some(QueueTarget::Before(head)));
+        assert!(rt.find("broadcast-tanda-insertion").is_some());
+        rt.pointer_up(x, y);
+        rt.frame(0.4);
+        let order = |rt: &Runtime<App>| rt.state.audio.broadcast.entries.iter()
+            .map(|entry| entry.track).collect::<Vec<_>>();
+        assert_eq!(order(&rt), [tracks[0], tracks[1], 3]);
+        rt.click("t-tandas");
+        rt.frame(0.4);
+        let (u, v) = start(&mut rt, &source, "t-broadcast");
+        rt.pointer_up(u, v);
+        rt.frame(0.4);
+        assert_eq!(order(&rt), [tracks[0], tracks[1], 3, tracks[0], tracks[1]]);
+
+        rt.click("t-tandas");
+        rt.frame(0.4);
+        let track = format!("tanda-track-description-{id}-0");
+        start(&mut rt, &track, "t-broadcast");
+        rt.frame(0.4);
+        assert!(rt.state.active_tab == Tab::Broadcast);
+        let (x, y) = rt.find(&format!("broadcast-before-{head}")).unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(0.1);
+        assert_eq!(rt.state.music.tanda_folders.insertion(), Some(QueueTarget::Before(head)));
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.1);
+        assert!(!rt.state.music.tanda_folders.dragging_card());
+        rt.pointer_up(x, y);
+        rt.frame(0.4);
+        assert_eq!(order(&rt), [tracks[0], tracks[1], 3, tracks[0], tracks[1]]);
+        assert_eq!(read(&settings.db, Some(id)).unwrap()[0].tracks, tracks);
     }
 
     #[test]

@@ -28,6 +28,7 @@ use std::{
 };
 
 mod about;
+pub(crate) mod drag_cards;
 mod likes;
 mod release_notes;
 mod review;
@@ -333,6 +334,8 @@ pub struct App {
     search_select: rune_kit::ComboboxState,
     pub(crate) active_tab: Tab,
     tab_drag: TabDragState,
+    tanda_tab_rect: Live<[f32; 4]>,
+    broadcast_tab_rect: Live<[f32; 4]>,
     last_tab: Tab,
     gallery_visible: bool,
     tab_offsets: Rc<RefCell<HashMap<(&'static str, &'static str), [f32; 2]>>>,
@@ -678,6 +681,8 @@ impl App {
             search_select: Default::default(),
             active_tab: Tab::default(),
             tab_drag: TabDragState::default(),
+            tanda_tab_rect: Live::new([0.0; 4]),
+            broadcast_tab_rect: Live::new([0.0; 4]),
             last_tab: Tab::default(),
             gallery_visible: false,
             tab_offsets: Rc::default(),
@@ -1185,6 +1190,7 @@ impl App {
     }
 
     fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        music_ui::poll_drag(self, now, tx);
         let libraries_changed = crate::audio_ui::folders::poll(self, tx);
         let import_changed = track_import::poll(self);
         let playlist_import_changed = music_ui::poll_import(self);
@@ -1296,14 +1302,18 @@ impl App {
     }
 
     pub(crate) fn tab_scroll(&self, key: &'static str, viewport: El) -> El {
+        self.tab_scroll_for(self.active_tab, key, viewport)
+    }
+
+    pub(crate) fn tab_scroll_for(&self, tab: Tab, key: &'static str, viewport: El) -> El {
+        let viewport = viewport.key(key).scroll(ScrollSpec::default());
+        if tab != self.active_tab {
+            return viewport;
+        }
         let offsets = self.tab_offsets.clone();
-        let tab = self.active_tab.id();
-        viewport
-            .key(key)
-            .scroll(ScrollSpec::default())
-            .chain_scroll_offset(move |position| {
-                offsets.borrow_mut().insert((tab, key), position.offset);
-            })
+        viewport.chain_scroll_offset(move |position| {
+            offsets.borrow_mut().insert((tab.id(), key), position.offset);
+        })
     }
 
     pub(crate) fn forget_tab_scroll(&self, tab: Tab, key: &'static str) {
@@ -1356,6 +1366,15 @@ impl App {
         }
         self.language_changed();
         self.appearance_changed(tx);
+    }
+
+    pub(crate) fn over_tab(&self, tab: Tab, [x, y]: [f32; 2]) -> bool {
+        let [left, top, width, height] = match tab {
+            Tab::Tandas => self.tanda_tab_rect.get(),
+            Tab::Broadcast => self.broadcast_tab_rect.get(),
+            _ => return false,
+        };
+        (left..left + width).contains(&x) && (top..top + height).contains(&y)
     }
 
     pub(crate) fn select_tab(&mut self, tab: Tab) {
@@ -1723,6 +1742,23 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 .min_h(0.0)
                 .on_key(App::page_shortcut)
                 .child(header(app, settings, cx))
+                // Rune cancels pointer capture when the pressed card leaves the tree.
+                // Keep its virtual list mounted offscreen only until this drag ends.
+                .children((app.active_tab == Tab::Broadcast &&
+                    (app.music.tanda_folders.dragging_card() || app.music.dragging_tracks())).then(|| {
+                    let (key, source) = if app.music.dragging_tracks() {
+                        (app.music.library_tab().id(), music_ui::view(app, &mut Vec::new()))
+                    } else {
+                        ("tandas-page", crate::tandas::view(app, cx, &mut Vec::new()))
+                    };
+                    let [width, height] = cx.layout_size(key)
+                        .or(window_size).unwrap_or([1000.0, 700.0]);
+                    source.key(key)
+                        .absolute(-width - 16.0, 0.0)
+                        .size(width, height)
+                        .a11y_hidden()
+                        .instant_changes()
+                }))
                 .child(
                     crate::motion::fade(content, 0.14)
                         .fill(app.tab_background())
@@ -1806,11 +1842,11 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 .children(toasts.into_iter().map(|toast| crate::motion::rise(toast, 8.))),
         );
     }
-    if app.active_tab == Tab::Tandas {
-        layers.extend(cx.layout_size("app-page").and_then(|size| {
-            crate::tandas::folders::drag_preview(app, size)
-        }));
-    }
+    layers.extend(cx.layout_size("app-page").and_then(|size| {
+        music_ui::drag_preview(app, size)
+            .or_else(|| crate::tandas::folders::drag_preview(app, size))
+            .or_else(|| broadcast_ui::drag_preview(app, size))
+    }));
     if mode != crate::motion::Mode::Off {
         crate::motion::overlays(&mut layers);
         layers.extend(app.audio.addition.flight(app, cx));
@@ -1899,7 +1935,17 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
                 Cow::Borrowed(label)
             };
             let active = tab == app.active_tab;
-            let ink = if active { selected_ink } else { inactive_ink };
+            let drop_rect = match tab {
+                Tab::Tandas => Some(app.tanda_tab_rect.clone()),
+                Tab::Broadcast => Some(app.broadcast_tab_rect.clone()),
+                _ => None,
+            };
+            let destination = match tab {
+                Tab::Tandas => app.music.dragging_tracks() && app.active_tab.is_music_library(),
+                Tab::Broadcast => app.music.dragging_tracks() || app.music.tanda_folders.dragging_card(),
+                _ => false,
+            };
+            let ink = if destination { accent } else if active { selected_ink } else { inactive_ink };
             let label = text(title.to_string()).font(tab_font).color(ink)
                 .motion(kit.motion.control).w_full().truncate();
             let label = if tab == Tab::Broadcast && !cx.is_reduced_motion() {
@@ -1912,6 +1958,13 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
                 item.icon(tab_icon(tab))
             };
             item.decorate(move |item, _| {
+                let item = if let Some(rect) = &drop_rect {
+                    item.drawn_rect_into(rect)
+                } else { item };
+                let item = item.children(destination.then(|| {
+                    el().pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
+                        .radius(6.0).border(2.0, accent).inert().a11y_hidden()
+                }));
                 item.animate_layout().frame_motion(crate::motion::ease(0.18)).child(
                     row()
                         .key(if tab == Tab::Broadcast { "broadcast-destination" } else { "tab-caption" })
@@ -2395,7 +2448,8 @@ pub(crate) fn track_list(
                 .virtual_rows(count, TRACK_ROW_HEIGHT, key, render)
                 .virtual_rows_version(revision),
         );
-    let viewport = app.tab_scroll(scroll_key, configure_viewport(viewport));
+    let tab = if scroll_key == music_ui::TRACK_SCROLL { app.music.library_tab() } else { app.active_tab };
+    let viewport = app.tab_scroll_for(tab, scroll_key, configure_viewport(viewport));
     kit.scroll_bar(viewport).grow(1.0).min_h(0.0)
 }
 

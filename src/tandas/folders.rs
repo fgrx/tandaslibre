@@ -8,7 +8,7 @@ use crate::{
     ui::{self, App, DragViewport},
 };
 use rune::{
-    col, el, icon, row, text, Anim, Drag, El, HasPopup, Phase, Pick, ScrollSpec, TextEdit, Tx,
+    col, el, row, text, Drag, El, HasPopup, Phase, Pick, ScrollSpec, TextEdit, Tx,
 };
 use rune_kit::{
     ButtonVariant, Checkbox, Dialog, IconButtonVariant, Kit, Menu, MenuItem, Placement,
@@ -16,6 +16,7 @@ use rune_kit::{
 };
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
+use crate::broadcast::QueueTarget;
 
 const SIDEBAR: &str = "tanda-sidebar";
 const SCROLL: &str = "tanda-folder-scroll";
@@ -179,6 +180,18 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(super) fn show_created(&mut self, folder: Option<i64>) {
+        self.scope = folder.map_or(Scope::All, Scope::Folder);
+    }
+
+    pub(crate) fn dragging_card(&self) -> bool {
+        self.drag.as_ref().is_some_and(|drag| drag.preview_at.is_some())
+    }
+
+    pub(crate) fn insertion(&self) -> Option<QueueTarget> {
+        self.drag.as_ref()?.broadcast.insertion
+    }
+
     pub(crate) fn close_overlays(&mut self) {
         self.edit = None;
         self.actions = None;
@@ -459,7 +472,8 @@ pub(super) fn sidebar(app: &App) -> El {
             .tree(|id| state.expanded.contains(&id))
             .map(|(folder, depth)| folder_row(app, kit, folder, depth)),
     );
-    let viewport = app.tab_scroll(
+    let viewport = app.tab_scroll_for(
+        Tab::Tandas,
         SCROLL,
         state
             .viewport
@@ -606,25 +620,61 @@ fn folder_row(app: &App, kit: &Kit, folder: &Folder, depth: usize) -> El {
 struct DropFolder(i64);
 
 struct CardDrag {
+    broadcast: music_ui::BroadcastDrag,
     tanda: i64,
+    musical_type: String,
+    titles: Vec<String>,
     from: Option<i64>,
     target: Option<i64>,
     preview_at: Option<[f32; 2]>,
 }
 
 pub(super) fn start_drag(app: &mut App, tanda: Option<i64>) {
+    let source = tanda.and_then(|id| app.music.tandas.iter().find(|t| t.id == id));
+    let lang = app.language();
     let state = &mut app.music.tanda_folders;
-    state.drag = tanda
-        .filter(|_| !state.library.folders.is_empty())
-        .map(|tanda| CardDrag {
-            tanda,
+    state.drag = source.and_then(|tanda| {
+        // Resolve labels once, so pointer movement never scans the music library.
+        let catalog = &app.catalog.as_ref().ok()?.0;
+        let tracks: Vec<_> = tanda.tracks.iter().map(|&id| catalog.find_track(id)).collect();
+        let musical_type = super::card_type(&tanda.musical_type, tracks.iter().flatten()
+            .map(|track| (track.track_type.as_str(), track.is_cortina)));
+        Some(CardDrag {
+            broadcast: music_ui::BroadcastDrag::default(),
+            tanda: tanda.id,
+            musical_type: musical_type.to_owned(),
+            titles: tracks.iter().take(4).map(|&track| super::track_title(track, lang).to_owned()).collect(),
             from: state.selected_folder(),
             target: None,
             preview_at: None,
-        });
+        })
+    });
+}
+
+pub(crate) fn poll_drag(app: &mut App, now: f64, tx: &mut Tx) {
+    if !app.music.tanda_folders.drag.as_mut().is_some_and(|d| d.broadcast.ready(now, tx)) {
+        return;
+    }
+    // Switching tabs closes the library overlays, including their drag state.
+    let source = app.music.tanda_folders.drag.take();
+    app.music.tanda_drag = None;
+    app.select_tab(Tab::Broadcast);
+    app.music.tanda_folders.drag = source;
+}
+
+pub(crate) fn broadcast_target(app: &mut App, target: Option<QueueTarget>, dropping: bool) {
+    let state = &mut app.music.tanda_folders;
+    if dropping {
+        if let (Some(source), Some(target)) = (state.drag.take(), target) {
+            super::enqueue_tanda(app, source.tanda, target);
+        }
+    } else if let Some(source) = &mut state.drag {
+        source.broadcast.insertion = target;
+    }
 }
 
 pub(super) fn drag(app: &mut App, drag: &Drag, tx: &mut Tx) -> bool {
+    let over_tab = app.over_tab(Tab::Broadcast, drag.window_point());
     let dragging_track = app.music.tanda_drag.is_some();
     let state = &mut app.music.tanda_folders;
     let Some(source) = &mut state.drag else {
@@ -636,7 +686,28 @@ pub(super) fn drag(app: &mut App, drag: &Drag, tx: &mut Tx) -> bool {
     let [left, top, width, height] = state.viewport.rect.get();
     let over_folders = (left..left + width).contains(&x) && (top..top + height).contains(&y);
     let moved = drag.dx.hypot(drag.dy) > 4.0;
-    if drag.cancelled() || (dropping && (!moved || !over_folders)) {
+    if drag.cancelled() {
+        state.drag = None;
+        return false;
+    }
+    source.broadcast.update(moved && over_tab, app.active_tab == Tab::Broadcast, tx);
+    if moved && over_tab {
+        source.preview_at = Some([x, y]);
+        source.target = None;
+        if dropping {
+            let id = source.tanda;
+            state.drag = None;
+            app.select_tab(Tab::Broadcast);
+            super::enqueue_tanda(app, id, QueueTarget::End);
+        }
+        return true;
+    }
+    if app.active_tab == Tab::Broadcast {
+        source.preview_at = Some([x, y]);
+        crate::broadcast_ui::drag_from_library(app, [x, y], dropping, tx);
+        return true;
+    }
+    if dropping && (!moved || !over_folders) {
         state.drag = None;
         return false;
     }
@@ -678,7 +749,7 @@ pub(super) fn drag(app: &mut App, drag: &Drag, tx: &mut Tx) -> bool {
     true
 }
 
-pub(crate) fn drag_preview(app: &App, [width, height]: [f32; 2]) -> Option<El> {
+pub(crate) fn drag_preview(app: &App, size: [f32; 2]) -> Option<El> {
     let state = &app.music.tanda_folders;
     let drag = state.drag.as_ref()?;
     let [x, y] = drag.preview_at?;
@@ -694,65 +765,21 @@ pub(crate) fn drag_preview(app: &App, [width, height]: [f32; 2]) -> Option<El> {
         .or(tanda.orchestra.as_deref())
         .unwrap_or_else(|| super::untitled(lang));
     let target = drag.target.and_then(|id| state.library.folders.get(&id));
-    let subtitle = target.map_or_else(
-        || {
-            lang.tr(
-                "Drag to a folder",
-                "Glisser vers un dossier",
-                "Arrastrar a una carpeta",
-            )
-            .to_owned()
-        },
-        |folder| lang.tr("Drop in", "Déposer dans", "Soltar en").to_owned() + " " + &folder.name,
-    );
-    let kit = &app.panel_kit(Role::Cards);
-    let preview_width = 232.0_f32.min((width - 16.0).max(1.0));
-    let preview_height = 54.0;
-    let left = if x + 14.0 + preview_width > width {
-        x - 14.0 - preview_width
+    let musical_type = drag.musical_type.as_str();
+    let color = app.track_color(None, musical_type, musical_type.eq_ignore_ascii_case("Cortina"));
+    let subtitle = if app.over_tab(Tab::Broadcast, [x, y]) {
+        lang.tr("Append to Broadcast", "Fin de diffusion", "Final de la difusión")
+    } else if app.active_tab == Tab::Broadcast {
+        lang.tr("Broadcast", "Diffusion", "Difusión")
+    } else if let Some(folder) = target {
+        &folder.name
     } else {
-        x + 14.0
+        tanda.orchestra.as_deref().filter(|name| *name != title).unwrap_or(musical_type)
     };
-    let top = if y + 14.0 + preview_height > height {
-        y - 14.0 - preview_height
-    } else {
-        y + 14.0
-    };
-    let preview = row()
-        .key("tanda-drag-preview")
-        .transition_motion(Anim::INSTANT, Anim::INSTANT)
-        .instant_changes()
-        .pin(Some(left.max(8.0)), Some(top.max(8.0)), None, None)
-        .a11y_hidden()
-        .w(preview_width)
-        .h(preview_height)
-        .center_y()
-        .px(10.0)
-        .gap(9.0)
-        .radius(8.0)
-        .fill(kit.c.layer_01)
-        .border(1.0, kit.c.border_focus)
-        .child(icon(&FOLDER_ICON, 18.0).color(kit.c.text_accent))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .shrink()
-                .gap(2.0)
-                .child(
-                    text(title)
-                        .font(kit.ty.body_medium)
-                        .color(kit.c.text_base)
-                        .truncate(),
-                )
-                .child(
-                    text(subtitle)
-                        .font(kit.ty.ui)
-                        .color(kit.c.text_muted)
-                        .truncate(),
-                ),
-        );
-    Some(kit.elevate(preview, &kit.elevation.floating))
+    let titles = drag.titles.iter().map(String::as_str).collect();
+    Some(ui::drag_cards::preview(
+        app, size, [x, y], ui::drag_cards::Hand::Tanda(tanda.tracks.len(), titles), color, title, subtitle,
+    ))
 }
 
 fn membership_label(lang: Language) -> &'static str {
@@ -1415,6 +1442,10 @@ mod tests {
                 "drag from {source} at ({x}, {y})",
             );
             let ([preview_x, preview_y, _, _], _) = rt.presented("tanda-drag-preview").unwrap();
+            assert!(rt.presented("drag-card-front").is_some());
+            assert!(rt.presented("drag-card-left").is_none());
+            assert!(rt.elements().iter().any(|e| e.path.contains("tanda-drag-preview")
+                && e.text.as_deref() == Some("Example tanda")));
             assert!((preview_x - (target_x + 14.0)).abs() <= 1.0);
             assert!((preview_y - (target_y + 14.0)).abs() <= 1.0);
             rt.pointer_up(target_x, target_y);

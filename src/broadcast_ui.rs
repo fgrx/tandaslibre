@@ -1243,6 +1243,56 @@ struct TrackDrop {
     rect: Live<[f32; 4]>,
 }
 
+pub(crate) fn drag_from_library(app: &mut App, [x, y]: [f32; 2], dropping: bool, tx: &mut Tx) {
+    use crate::{broadcast::QueueTarget, music_ui::broadcast_target};
+    let viewport = &app.audio.broadcast.viewport;
+    let [left, top, width, height] = viewport.rect.get();
+    if !(left..left + width).contains(&x) || !(top..top + height).contains(&y) {
+        broadcast_target(app, None, dropping);
+        return;
+    }
+    if !dropping {
+        viewport.scroll_near_edge(LIST, [x, y], tx);
+    }
+    tx.element_at_in_with(LIST, x, y, Pick::new().interactive(true), move |app: &mut App, hit, _| {
+        let target = hit.and_then(|hit| {
+            if app.music.dragging_tracks() {
+                if let Some(track) = hit.data::<TrackDrop>() {
+                    let [_, top, _, height] = track.rect.get();
+                    let after = y >= top + height / 2.0;
+                    let entry = app.audio.broadcast.entries.iter().find(|e| e.id == track.id)?;
+                    if entry.slot.is_none() || (app.music.library_tab() != catalog::Tab::Cortinas && !entry.cortina) {
+                        return Some(QueueTarget::Track { anchor: track.id, after });
+                    }
+                }
+            }
+            hit.data::<QueueTarget>().copied()
+                .or_else(|| Some(hit.data::<graph::SavedTandaDrop>()?.target(y)))
+        }).unwrap_or(QueueTarget::End);
+        broadcast_target(app, Some(target), dropping);
+    });
+}
+
+pub(crate) fn drag_preview(app: &App, size: [f32; 2]) -> Option<El> {
+    use ui::drag_cards::{preview, Hand};
+    let queue = &app.audio.broadcast;
+    let drag = queue.drag.as_ref()?;
+    let point = drag.preview_at?;
+    let lang = app.language();
+    let entry = queue.entries.iter().find(|e| e.id == drag.source)?;
+    if drag.whole_tanda && !entry.cortina {
+        let group = crate::broadcast::graph_groups(&queue.entries).find(|g| g[0].id == drag.source)?;
+        let titles = group.iter().take(4).map(|e| e.title(lang)).collect();
+        let title = graph::tanda_title(group, lang).0;
+        Some(preview(app, size, point, Hand::Tanda(group.len(), titles), graph::card_color(app, group),
+            &title, &entry.orchestra_name))
+    } else {
+        let color = app.track_color(entry.color, &entry.musical_type, entry.cortina);
+        Some(preview(app, size, point, Hand::Tracks(drag.ids.len()), color,
+            entry.title(lang), &entry.orchestra_name))
+    }
+}
+
 fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut Tx) {
     let queue = &mut app.audio.broadcast;
     if queue.current() == Some(id) || drag.cancelled() {
@@ -1267,7 +1317,7 @@ fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut
             HashSet::from([id])
         };
         queue.drag = Some(QueueDrag {
-            moving: false,
+            preview_at: None,
             alternative: None,
             source: id,
             ids,
@@ -1283,14 +1333,14 @@ fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut
         if dropping {
             queue.drag = None;
         } else {
-            state.moving = false;
+            state.preview_at = None;
             state.target = None;
             state.alternative = None;
         }
         return;
     }
-    state.moving = true;
     let [x, y] = drag.window_point();
+    state.preview_at = Some([x, y]);
     if !dropping {
         queue.viewport.scroll_near_edge(LIST, [x, y], tx);
     }
@@ -1437,13 +1487,17 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
     let moving = queue
         .drag
         .as_ref()
-        .is_some_and(|drag| drag.moving && !drag.whole_tanda && drag.ids.contains(&id));
+        .is_some_and(|drag| drag.preview_at.is_some() && !drag.whole_tanda && drag.ids.contains(&id));
     let insertion = queue
         .drag
         .as_ref()
         .filter(|drag| !drag.whole_tanda)
         .and_then(|drag| drag.target)
-        .filter(|(anchor, _)| *anchor == id && !current);
+        .filter(|(anchor, _)| *anchor == id && !current)
+        .or_else(|| match app.music.broadcast_insertion() {
+            Some(crate::broadcast::QueueTarget::Track { anchor, after }) if anchor == id => Some((id, after)),
+            _ => None,
+        });
     let line = |after| crate::motion::insertion(insertion == Some((id, after)), kit);
     let description = row()
         .key("broadcast-drag-track")
@@ -2436,6 +2490,8 @@ mod tests {
         rt.pointer_move(target_x, target_y + 12.0);
         rt.frame(0.05);
         assert_eq!(rt.state.audio.broadcast.drag.as_ref().unwrap().target, Some((ids[6], true)));
+        assert!(rt.presented("tanda-drag-preview").is_some());
+        assert!(rt.presented("drag-card-right").is_none());
         rt.pointer_up(target_x, target_y + 12.0);
         rt.frame(0.3);
         let order = [0, 6, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12];
@@ -2679,6 +2735,8 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_move(x, current_y);
         rt.frame(0.05);
+        assert!(rt.presented("drag-card-left").is_some());
+        assert!(rt.presented("drag-card-right").is_some());
         assert_eq!(rt.state.audio.broadcast.drag.as_ref().unwrap().target, None);
         rt.pointer_move(x, anchor_y + 5.0);
         rt.frame(0.05);

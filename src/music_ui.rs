@@ -2,6 +2,7 @@
 use crate::apple_music;
 use crate::{
     audio_ui::{PreviewSource, PreviewTrack, FOLDER_ICON},
+    broadcast::QueueTarget,
     catalog::{self, ListeningService, Tab, Track},
     diagnostics,
     i18n::Language,
@@ -666,13 +667,72 @@ struct PlaylistDrag {
 }
 
 struct TrackDrag {
+    preview_at: Option<[f32; 2]>,
+    broadcast: BroadcastDrag,
+    tracks: Vec<MusicResult>,
     source: MusicResult,
     ids: HashSet<i64>,
     target: Option<(i64, bool)>, // (entry, insert after)
     playlist_target: Option<(i64, Option<i64>)>, // (playlist, folder)
 }
 
+#[derive(Default)]
+pub(crate) struct BroadcastDrag {
+    switch_at: Option<f64>,
+    pub(crate) insertion: Option<QueueTarget>,
+}
+
+impl BroadcastDrag {
+    pub(crate) fn update(&mut self, over_tab: bool, switched: bool, tx: &mut Tx) {
+        if !over_tab || switched {
+            self.switch_at = None;
+        } else if self.switch_at.is_none() {
+            let delay = Duration::from_millis(300);
+            self.switch_at = Some(tx.clock() + delay.as_secs_f64());
+            tx.wake_after(delay);
+        }
+        if over_tab {
+            self.insertion = None;
+        }
+    }
+
+    pub(crate) fn ready(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let Some(deadline) = self.switch_at else { return false };
+        if now < deadline {
+            tx.wake_after(Duration::from_secs_f64(deadline - now));
+            return false;
+        }
+        self.switch_at = None;
+        true
+    }
+}
+
+pub(crate) fn poll_drag(app: &mut App, now: f64, tx: &mut Tx) {
+    if let Some(drag) = &mut app.music.track_drag {
+        if drag.broadcast.ready(now, tx) {
+            let source = app.music.track_drag.take();
+            app.select_tab(Tab::Broadcast);
+            app.music.track_drag = source;
+        }
+    } else {
+        tandas::folders::poll_drag(app, now, tx);
+    }
+}
+
 impl MusicUi {
+    pub(crate) fn dragging_tracks(&self) -> bool {
+        self.track_drag.as_ref().is_some_and(|drag| drag.preview_at.is_some())
+    }
+
+    pub(crate) fn broadcast_insertion(&self) -> Option<QueueTarget> {
+        self.track_drag.as_ref().and_then(|drag| drag.broadcast.insertion)
+            .or_else(|| self.tanda_folders.insertion())
+    }
+
+    pub(crate) fn library_tab(&self) -> Tab {
+        self.library_tab
+    }
+
     pub(crate) fn playlists(&self) -> impl Iterator<Item = &Playlist> {
         self.playlists.items.iter()
     }
@@ -2198,15 +2258,19 @@ fn edit_selection(app: &mut App) {
 
 fn add_selection_to_broadcast(app: &mut App) {
     app.music.selection_menu = false;
+    let tracks = app.music.selection().collect();
+    enqueue_selection(app, tracks, QueueTarget::End);
+}
+
+fn enqueue_selection(app: &mut App, tracks: Vec<MusicResult>, target: QueueTarget) {
     let lang = app.language();
     let Ok((catalog, settings)) = &app.catalog else {
         return;
     };
-    let files = app
-        .music
-        .selection()
+    let files = tracks.iter()
         .map(|result| {
-            let track = &catalog.music_tracks[result.index];
+            let track = catalog.music_tracks.get(result.index).filter(|track| track.id == result.track)
+                .ok_or_else(|| lang.tr("Track unavailable", "Morceau indisponible", "Tema no disponible").to_owned())?;
             track
                 .playback_path()
                 .filter(|path| path.is_absolute() && path.is_file())
@@ -2222,11 +2286,13 @@ fn add_selection_to_broadcast(app: &mut App) {
         })
         .collect::<Result<Vec<_>, _>>();
     match files.and_then(|files| {
-        let duplicates = app.audio.broadcast.add_tracks(settings, &files)?;
+        let duplicates = app.audio.broadcast.enqueue_tracks(settings, &files, false, None, target)?;
         Ok((files.len(), duplicates))
     }) {
         Ok((count, duplicates)) => {
-            app.music.clear_selection();
+            if tracks.iter().any(|result| app.music.selected.contains(&result.key())) {
+                app.music.clear_selection();
+            }
             app.audio.notify_broadcast_added(settings, count, &duplicates);
         }
         Err(error) => {
@@ -2509,7 +2575,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
         ));
     }
     col()
-        .key(app.active_tab.id())
+        .key(app.music.library_tab.id())
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -2647,15 +2713,15 @@ fn track_list_interactions(app: &App, viewport: El) -> El {
         })
         .help(if app.music.can_reorder_tracks(app.active_tab) {
             app.language().tr(
-                "Drag to reorder or add to another playlist",
-                "Faire glisser pour changer l’ordre ou ajouter à une autre playlist",
-                "Arrastra para cambiar el orden o añadir a otra lista",
+                "Drag to reorder, or drop on a playlist, Tandas or Broadcast",
+                "Faire glisser pour réordonner ou déposer sur une playlist, Tandas ou Diffusion",
+                "Arrastra para reordenar o suelta en una lista, Tandas o Difusión",
             )
         } else {
             app.language().tr(
-                "Drag onto a playlist to add this track",
-                "Faire glisser sur une playlist pour y ajouter ce morceau",
-                "Arrastra sobre una lista para añadir este tema",
+                "Drag onto a playlist, Tandas or Broadcast",
+                "Faire glisser sur une playlist, Tandas ou Diffusion",
+                "Arrastra a una lista, Tandas o Difusión",
             )
         })
         .on_background_press(|app: &mut App, tx: &mut rune::Tx| {
@@ -2679,7 +2745,44 @@ fn track_at(music: &MusicUi, [x, y]: [f32; 2]) -> Option<(usize, bool)> {
     (row < music.results.len()).then_some((row, after))
 }
 
+pub(crate) fn drag_preview(app: &App, size: [f32; 2]) -> Option<El> {
+    let drag = app.music.track_drag.as_ref()?;
+    let point = drag.preview_at?;
+    let lang = app.language();
+    let track = app.catalog.as_ref().ok()?.0.music_tracks.get(drag.source.index)?;
+    let color = app.track_color(track.color, &track.track_type, track.is_cortina);
+    let subtitle = if app.over_tab(Tab::Broadcast, point) {
+        lang.tr("Append", "Ajouter à la fin", "Añadir al final")
+    } else if app.active_tab == Tab::Broadcast {
+        lang.tr("Broadcast", "Diffusion", "Difusión")
+    } else if app.over_tab(Tab::Tandas, point) {
+        lang.tr("New tanda", "Nouvelle tanda", "Nueva tanda")
+    } else {
+        &track.primary
+    };
+    Some(ui::drag_cards::preview(
+        app, size, point, ui::drag_cards::Hand::Tracks(drag.tracks.len()),
+        color, &track.title, subtitle,
+    ))
+}
+
+pub(crate) fn broadcast_target(app: &mut App, target: Option<QueueTarget>, dropping: bool) {
+    if app.music.track_drag.is_none() {
+        tandas::folders::broadcast_target(app, target, dropping);
+    } else if dropping {
+        let source = app.music.track_drag.take().unwrap();
+        app.music.revision += 1;
+        if let Some(target) = target {
+            enqueue_selection(app, source.tracks, target);
+        }
+    } else if let Some(source) = &mut app.music.track_drag {
+        source.broadcast.insertion = target;
+    }
+}
+
 fn drag_track(app: &mut App, drag: &Drag, tx: &mut Tx) {
+    let over_tandas = app.over_tab(Tab::Tandas, drag.window_point());
+    let over_broadcast = app.over_tab(Tab::Broadcast, drag.window_point());
     let music = &mut app.music;
     if drag.cancelled() {
         if music.track_drag.take().is_some() {
@@ -2691,15 +2794,16 @@ fn drag_track(app: &mut App, drag: &Drag, tx: &mut Tx) {
     let target = track_at(music, [x, y]).map(|(row, after)| (music.results[row], after));
     if drag.phase == Phase::Down {
         if let Some((source, _)) = target {
-            let ids = if music.selected.contains(&source.key()) {
-                music
-                    .selection()
-                    .filter_map(|result| result.entry.map(|entry| entry.id))
-                    .collect()
+            let tracks: Vec<_> = if music.selected.contains(&source.key()) {
+                music.selection().collect()
             } else {
-                source.entry.map(|entry| entry.id).into_iter().collect()
+                vec![source]
             };
+            let ids = tracks.iter().filter_map(|result| result.entry.map(|entry| entry.id)).collect();
             music.track_drag = Some(TrackDrag {
+                preview_at: None,
+                broadcast: BroadcastDrag::default(),
+                tracks,
                 source,
                 ids,
                 target: None,
@@ -2709,13 +2813,35 @@ fn drag_track(app: &mut App, drag: &Drag, tx: &mut Tx) {
         }
         return;
     }
-    let Some(state) = &music.track_drag else {
+    let reorder = music.can_reorder_tracks(app.active_tab);
+    let Some(state) = &mut music.track_drag else {
         return;
     };
     let dropping = drag.phase == Phase::Up;
     let moved = drag.dx.hypot(drag.dy) > 4.0;
-    let track = state.source.track;
-    let reorder = music.can_reorder_tracks(app.active_tab);
+    let switched = app.active_tab == Tab::Broadcast;
+    state.preview_at = (moved || switched).then_some([x, y]);
+    state.broadcast.update(moved && over_broadcast, switched, tx);
+    if moved && over_broadcast {
+        state.target = None;
+        state.playlist_target = None;
+        if dropping {
+            broadcast_target(app, Some(QueueTarget::End), true);
+            app.select_tab(Tab::Broadcast);
+        }
+        return;
+    }
+    if switched {
+        crate::broadcast_ui::drag_from_library(app, [x, y], dropping, tx);
+        return;
+    }
+    if moved && dropping && over_tandas {
+        let tracks = state.tracks.iter().map(|result| result.track).collect();
+        music.track_drag = None;
+        music.revision += 1;
+        tandas::open_dropped(app, tracks);
+        return;
+    }
     let insertion = target
         .and_then(|(result, after)| Some((result.entry?.id, after)))
         .filter(|(entry, _)| moved && reorder && !state.ids.contains(entry));
@@ -2737,11 +2863,14 @@ fn drag_track(app: &mut App, drag: &Drag, tx: &mut Tx) {
                 let DropZone::Playlist { id, folder } = *hit.data::<DropZone>()? else {
                     return None;
                 };
+                let tracks = &s.music.track_drag.as_ref()?.tracks;
                 s.music
                     .playlists_for(s.active_tab == Tab::Cortinas)
                     .find(|playlist| {
                         playlist.id == id
-                            && (dropping || !playlist.tracks.iter().any(|entry| entry.track == track))
+                            && (dropping || tracks.iter().any(|track| {
+                                !playlist.tracks.iter().any(|entry| entry.track == track.track)
+                            }))
                     })
                     .map(|_| (id, folder))
             });
@@ -2751,13 +2880,8 @@ fn drag_track(app: &mut App, drag: &Drag, tx: &mut Tx) {
                 };
                 s.music.revision += 1;
                 if let Some((playlist, _)) = playlist_target {
-                    save(
-                        s,
-                        Edit::AddTracks {
-                            playlist,
-                            tracks: &[track],
-                        },
-                    );
+                    let tracks: Vec<_> = state.tracks.iter().map(|result| result.track).collect();
+                    save(s, Edit::AddTracks { playlist, tracks: &tracks });
                 } else if let (Some(playlist), Some((anchor, after))) = (s.music.active, insertion)
                 {
                     save(
@@ -2897,7 +3021,7 @@ fn sidebar(app: &App, layers: &mut Vec<El>) -> El {
             .min_h(0.0)
             .child(entries),
     );
-    let viewport = app.tab_scroll(PLAYLIST_SCROLL, viewport);
+    let viewport = app.tab_scroll_for(app.music.library_tab, PLAYLIST_SCROLL, viewport);
     col()
         .key(PLAYLIST_SIDEBAR)
         .w(224.0)
@@ -6125,16 +6249,97 @@ mod tests {
     }
 
     #[test]
+    fn cross_tab_drag_inserts_music_inside_a_tanda_and_appends_cortinas() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("drag.sqlite");
+        catalog::seed_user_tracks(&path, &[1, 2, 3]).unwrap();
+        let file = directory.path().join("music.flac");
+        std::fs::write(&file, []).unwrap();
+        let mut app = App::new(catalog::open(&path));
+        let (_, settings) = app.catalog.as_ref().unwrap();
+        settings.db.execute(
+            "UPDATE tracks SET is_local=1, is_cortina=(id=3), file_path=?1 WHERE id IN (1,2,3)",
+            [file.to_str().unwrap()],
+        ).unwrap();
+        app.audio.broadcast.add_tanda(settings, &[(4, &file), (5, &file)], None).unwrap();
+        let anchor = app.audio.broadcast.entries[1].id;
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((1200.0, 1000.0), Env::default());
+        rt.frame(0.0);
+        for key in ["t-music", "music-select-track-1", "music-select-track-0"] {
+            rt.click(key);
+            rt.frame(0.3);
+        }
+        let selected: Vec<_> = rt.state.music.selection().map(|r| r.track).collect();
+        assert_eq!(selected.len(), 2);
+        let start = |rt: &mut Runtime<App>| {
+            let (x, y) = rt.find("track-description").unwrap();
+            let (u, v) = rt.find("t-broadcast").unwrap();
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.frame(0.02);
+            assert!(rt.presented("track-drag-preview").is_none());
+            rt.pointer_move(x + 12.0, y);
+            rt.frame(0.05);
+            let multiple = rt.state.music.selected.len() > 1;
+            assert!(rt.presented("drag-card-front").is_some());
+            assert_eq!(rt.presented("drag-card-left").is_some(), multiple);
+            assert_eq!(rt.presented("drag-card-right").is_some(), multiple);
+            assert_eq!(rt.presented("drag-card-count").is_some(), multiple);
+            rt.pointer_move(u, v);
+            rt.frame(0.05);
+            assert!(rt.find("track-drag-preview").is_some());
+            (u, v)
+        };
+        start(&mut rt);
+        rt.frame(0.4);
+        assert!(rt.state.active_tab == Tab::Broadcast);
+        assert!(rt.state.music.dragging_tracks());
+        assert!(rt.presented("drag-card-left").is_some());
+        let ([x, y, w, h], _) = rt.presented(&format!("broadcast-track-{anchor}")).unwrap();
+        let (x, y) = (x + w / 2.0, y + h / 4.0);
+        rt.pointer_move(x, y);
+        rt.frame(0.1);
+        assert_eq!(rt.state.music.broadcast_insertion(), Some(QueueTarget::Track { anchor, after: false }));
+        rt.pointer_up(x, y);
+        rt.frame(0.4);
+        let order = |rt: &Runtime<App>| rt.state.audio.broadcast.entries.iter()
+            .map(|entry| entry.track).collect::<Vec<_>>();
+        assert_eq!(order(&rt), [4, selected[0], selected[1], 5]);
+        assert_eq!(crate::broadcast::graph_groups(&rt.state.audio.broadcast.entries).count(), 1);
+        assert!(!rt.state.music.dragging_tracks());
+        assert!(rt.presented("track-drag-preview").is_none());
+        rt.click("t-cortinas");
+        rt.frame(0.4);
+        start(&mut rt);
+        rt.frame(0.4);
+        assert!(rt.state.music.dragging_tracks());
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.3);
+        rt.pointer_up(x, y);
+        rt.frame(0.3);
+        assert_eq!(order(&rt), [4, selected[0], selected[1], 5]);
+        rt.click("t-cortinas");
+        rt.frame(0.4);
+        let (u, v) = start(&mut rt);
+        rt.pointer_up(u, v);
+        rt.frame(0.4);
+        assert_eq!(order(&rt), [4, selected[0], selected[1], 5, 3]);
+        assert!(rt.state.audio.broadcast.entries.last().unwrap().cortina);
+    }
+
+    #[test]
     fn drops_tangos_and_cortinas_on_sidebar_playlists() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        crate::catalog::seed_user_tracks(&path, &[1, 2]).unwrap();
+        crate::catalog::seed_user_tracks(&path, &[1, 2, 3]).unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         settings.set_language(Language::French).unwrap();
         let db = catalog::connect(&path).unwrap();
         db.execute_batch(
             "UPDATE tracks SET is_local = 1, is_cortina = (id = 2)
-             WHERE id IN (1, 2);
+             WHERE id IN (1, 2, 3);
              INSERT INTO playlists (id, name, is_cortina)
              VALUES (21, 'Tangos', 0), (22, 'Cortinas', 1), (23, 'Other tangos', 0);",
         )
@@ -6223,6 +6428,19 @@ mod tests {
         assert_eq!(tracks_in(23), [1]);
         assert_eq!(tracks_in(21), [1]);
         assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
+
+        click(&mut rt, "music-all-tracks");
+        click(&mut rt, "music-select-track-0");
+        click(&mut rt, "music-select-track-1");
+        let row = rt.state.music.results.iter().position(|result| result.track == 1).unwrap();
+        let index = rt.state.music.results[row].index;
+        let source = format!("music-track-{index}-{row}/track-description");
+        let (x, y) = drag_to(&mut rt, &source, target);
+        assert!(rt.presented("drag-card-right").is_some());
+        assert!(rt.find("music-track-drop-highlight").is_some());
+        rt.pointer_up(x, y);
+        rt.frame(0.3);
+        assert_eq!(tracks_in(23), [1, 3]);
     }
 
     #[test]

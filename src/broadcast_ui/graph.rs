@@ -44,6 +44,29 @@ pub(super) struct CardDrop {
 
 pub(super) struct AlternativeDrop(pub i64);
 
+pub(super) struct SavedTandaDrop {
+    before: i64,
+    after: QueueTarget,
+    rect: Live<[f32; 4]>,
+}
+
+impl SavedTandaDrop {
+    pub(super) fn target(&self, y: f32) -> QueueTarget {
+        let [_, top, _, height] = self.rect.get();
+        if y < top + height / 2.0 {
+            QueueTarget::Before(self.before)
+        } else {
+            self.after
+        }
+    }
+}
+
+fn insertion_line(app: &App) -> El {
+    el().key("broadcast-tanda-insertion")
+        .pin(Some(0.0), Some(0.0), Some(0.0), None)
+        .h(3.0).fill(app.kit.c.text_accent).inert().a11y_hidden()
+}
+
 pub(super) struct SlotDrop {
     target: i64,
     rect: Live<[f32; 4]>,
@@ -143,7 +166,7 @@ pub(super) fn add_menu(app: &App, target: QueueTarget) -> Menu {
     let key = match target {
         QueueTarget::Before(id) => format!("broadcast-add-before-{id}"),
         QueueTarget::End => "broadcast-add-end".into(),
-        QueueTarget::Parallel(_) => unreachable!("parallel additions have their own picker"),
+        QueueTarget::Parallel(_) | QueueTarget::Track { .. } => unreachable!("no add menu here"),
     };
     Menu::new(key)
         .label("Tanda / Cortina")
@@ -197,6 +220,9 @@ pub(super) fn add_button(app: &App, before: Option<i64>) -> El {
         .w_full()
         .items_center()
         .pb(if before.is_none() { 8.0 } else { 0.0 })
+        .data(target)
+        .children((before.is_none() && app.music.broadcast_insertion() == Some(target))
+            .then(|| insertion_line(app)))
         .child(el().w(1.5).h(8.0).fill(ink))
         .child(add_menu(app, target).trigger(button).build_trigger(&app.kit))
         .children(before.map(|_| icon(&CONNECTOR, 16.0).color(ink).a11y_hidden()))
@@ -350,12 +376,23 @@ pub(super) fn view(
             drag.whole_tanda && !entries.iter().any(|e| drag.ids.contains(&e.id) && e.played)
         });
         let mut graph = col().w_full().items_center();
+        let before = slot[0][0].id;
+        if app.music.tanda_folders.dragging_card() || app.music.dragging_tracks() {
+            let rect = Live::new([0.0; 4]);
+            let after = slots.get(index + 1)
+                .map_or(QueueTarget::End, |next| QueueTarget::Before(entries[next.start].id));
+            graph = graph.hit().drawn_rect_into(&rect)
+                .data(SavedTandaDrop { before, after, rect });
+        }
         let neighbors = [
             index.checked_sub(1).map(|i| entries[slots[i].start].id),
             slots.get(index + 1).map(|next| entries[next.end - 1].id),
         ];
         if index != 0 {
             graph = graph.child(add_button(app, Some(slot[0][0].id)));
+        }
+        if app.music.broadcast_insertion() == Some(QueueTarget::Before(before)) {
+            graph = graph.child(insertion_line(app));
         }
         let mut cards = Vec::new();
         let locked = slot
@@ -507,6 +544,15 @@ pub(super) fn view(
         .virtual_overscan(0.75, 0.5)
 }
 
+pub(super) fn card_color(app: &App, entries: &[Entry]) -> Option<Color> {
+    if entries[0].cortina {
+        app.track_color(None, &entries[0].musical_type, true)
+    } else {
+        track_color::most_common(entries.iter()
+            .filter_map(|entry| app.track_color(entry.color, &entry.musical_type, false)))
+    }
+}
+
 fn card(
     app: &App,
     entries: &[Entry],
@@ -538,25 +584,14 @@ fn card(
     } else {
         "Cortina".to_owned()
     };
-    let cortina_color = cortina
-        .then(|| app.track_color(None, &entries[0].musical_type, true))
-        .flatten();
-    let card_color = if cortina {
-        cortina_color
-    } else {
-        track_color::most_common(
-            entries
-                .iter()
-                .filter_map(|entry| app.track_color(entry.color, &entry.musical_type, false)),
-        )
-    };
+    let card_color = card_color(app, entries);
     let background = card_color.unwrap_or_else(|| {
         app.palette()
             .color(Role::Cards)
             .unwrap_or(app.kit.c.layer_01)
     });
     let kit = &app.surface_kit(background);
-    let border = if cortina_color.is_some() {
+    let border = if cortina && card_color.is_some() {
         app.broadcast_colors.cortina_border
     } else {
         kit.c.text_accent
@@ -887,7 +922,7 @@ fn card(
         header
     };
     let moving = queue.drag.as_ref().is_some_and(|drag| {
-        drag.whole_tanda && drag.moving && drag.ids.contains(&first)
+        drag.whole_tanda && drag.preview_at.is_some() && drag.ids.contains(&first)
     });
     let card = crate::motion::lift(col(), moving)
         .key(if tanda {

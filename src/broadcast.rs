@@ -79,7 +79,40 @@ pub(crate) fn graph_tandas(entries: &[Entry]) -> impl Iterator<Item = &[Entry]> 
 pub(crate) enum QueueTarget {
     End,
     Before(i64),
+    Track { anchor: i64, after: bool },
     Parallel(i64),
+}
+
+#[test]
+fn dropped_tracks_respect_the_playback_position_and_tanda_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("drop.sqlite");
+    crate::catalog::seed_user_tracks(&db, &[]).unwrap();
+    let (_, settings) = crate::catalog::open(&db).unwrap();
+    settings.db.execute("UPDATE builtin_tracks SET is_cortina=0 WHERE id BETWEEN 1 AND 6", []).unwrap();
+    let path = dir.path().join("track.wav");
+    let mut queue = Broadcast::default();
+    queue.add_tanda(&settings, &[(1, &path)], None).unwrap();
+    queue.add_tanda(&settings, &[(2, &path), (3, &path)], None).unwrap();
+    let anchor = queue.entries[1].id;
+    queue.transport = Transport::Preparing(queue.entries[0].id);
+    assert!(queue.complete_current(&settings));
+    queue.transport = Transport::Preparing(anchor);
+    for (after, track) in [(false, 4), (true, 5)] {
+        queue.enqueue_tracks(&settings, &[(track, &path)], false, None,
+            QueueTarget::Track { anchor, after }).unwrap();
+    }
+    assert_eq!(queue.current(), Some(anchor));
+    assert_eq!(queue.next().unwrap().track, 5);
+    assert!(queue.entries[1].played);
+    assert!(!queue.entries[3].played);
+    let groups: Vec<Vec<_>> = graph_groups(&queue.entries)
+        .map(|group| group.iter().map(|e| e.track).collect()).collect();
+    assert_eq!(groups, [vec![1], vec![4, 2, 5, 3]]);
+    assert!(queue.enqueue_tracks(&settings, &[(6, &path)], false, None,
+        QueueTarget::Track { anchor: -1, after: true }).is_err());
+    queue.refresh(&settings);
+    assert_eq!(queue.entries.len(), 5);
 }
 
 #[test]
@@ -214,7 +247,7 @@ pub(crate) enum Transport {
 }
 
 pub(crate) struct QueueDrag {
-    pub moving: bool,
+    pub preview_at: Option<[f32; 2]>,
     pub alternative: Option<i64>,
     pub source: i64,
     pub ids: HashSet<i64>,
@@ -882,9 +915,11 @@ impl Broadcast {
         let existing = read_entries(&tx).map_err(|error| error.to_string())?;
         // Between tracks, the last played entry marks how far playback has advanced.
         let played = match destination {
-            QueueTarget::Before(target) => {
+            QueueTarget::Before(target) | QueueTarget::Track { anchor: target, .. } => {
                 let current = self.current();
+                let after = matches!(destination, QueueTarget::Track { after: true, .. });
                 existing.iter().skip_while(|e| e.id != target)
+                    .skip(usize::from(after))
                     .any(|e| current.map_or(e.played, |id| e.id == id))
             }
             QueueTarget::End | QueueTarget::Parallel(_) => false,
@@ -937,7 +972,18 @@ impl Broadcast {
                 .map_err(|error| error.to_string())?;
         }
         drop(insert);
-        if let QueueTarget::Before(target) = destination {
+        if let QueueTarget::Track { anchor, after } = destination {
+            // Reuse the queue's track move rules in the same undoable insertion.
+            if !existing.iter().any(|e| e.id == anchor) {
+                return Err(settings.language().tr(
+                    "This position is no longer available.",
+                    "Cet emplacement n’est plus disponible.",
+                    "Esta posición ya no está disponible.",
+                ).into());
+            }
+            move_entries_in(&tx, &added, anchor, after, None, false)
+                .map_err(|error| error.to_string())?;
+        } else if let QueueTarget::Before(target) = destination {
             // A tanda after a cortina may have no explicit start marker.
             let head = graph_groups(&existing)
                 .find(|group| group[0].id == target)
@@ -1741,12 +1787,25 @@ fn move_entries(
     whole_tanda: bool,
 ) -> rusqlite::Result<bool> {
     let tx = settings.record(crate::history::Action::QueueMove)?;
+    let changed = move_entries_in(&tx, ids, anchor, after, current, whole_tanda)?;
+    tx.commit()?;
+    Ok(changed)
+}
+
+fn move_entries_in(
+    tx: &rusqlite::Transaction<'_>,
+    ids: &HashSet<i64>,
+    anchor: i64,
+    after: bool,
+    current: Option<i64>,
+    whole_tanda: bool,
+) -> rusqlite::Result<bool> {
     let playlist: i64 = tx.query_row(
         "SELECT id FROM playlists WHERE name = 'broadcast' AND is_system = 1",
         [],
         |row| row.get(0),
     )?;
-    let previous = read_entries(&tx)?;
+    let previous = read_entries(tx)?;
     let Some(destination) = previous.iter().find(|e| e.id == anchor) else {
         return Ok(false);
     };
@@ -1778,7 +1837,7 @@ fn move_entries(
         moving.iter().any(|e| e.active)
             && !previous.iter().any(|e| e.id == *id && e.slot.is_some())
     });
-    let changed = playlists::move_tracks(&tx, playlist, ids, anchor, after, pinned)?;
+    let changed = playlists::move_tracks(tx, playlist, ids, anchor, after, pinned)?;
     let (slot, active) = if whole_tanda {
         (None, true)
     } else {
@@ -1792,7 +1851,7 @@ fn move_entries(
             reassigned = true;
         }
     }
-    let reordered = read_entries(&tx)?;
+    let reordered = read_entries(tx)?;
     if reassigned || changed || (!whole_tanda && slot.is_some()) {
         let old_heads: HashSet<_> = previous
             .iter()
@@ -1823,8 +1882,7 @@ fn move_entries(
             reassigned = true;
         }
     }
-    alternatives::repair(&tx, &previous)?;
-    tx.commit()?;
+    alternatives::repair(tx, &previous)?;
     Ok(changed || reassigned)
 }
 
