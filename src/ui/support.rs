@@ -61,9 +61,9 @@ fn next_month(settings: &Settings) -> rusqlite::Result<String> {
 
 pub(super) fn title(lang: Language) -> &'static str {
     lang.tr(
-        "Support Tandas Libre",
-        "Soutenir Tandas Libre",
-        "Apoyar a Tandas Libre",
+        "Support Tanda Libre",
+        "Soutenir Tanda Libre",
+        "Apoyar a Tanda Libre",
     )
 }
 
@@ -120,9 +120,9 @@ pub(super) fn dialog(app: &App, layers: &mut Vec<El>) {
     ];
     let body = col().px(16.0).pb(16.0).gap(12.0)
         .child(copy(lang.tr(
-            "If Tandas Libre helps you prepare your milongas and discover wonderful music, your support gives me more time to develop it.",
-            "Si Tandas Libre vous aide à préparer vos milongas et à découvrir de merveilleux morceaux, votre soutien me permet de consacrer plus de temps à son développement.",
-            "Si Tandas Libre te ayuda a preparar tus milongas y a descubrir temas maravillosos, tu apoyo me permite dedicar más tiempo a su desarrollo."
+            "If Tanda Libre helps you prepare your milongas and discover wonderful music, your support gives me more time to develop it.",
+            "Si Tanda Libre vous aide à préparer vos milongas et à découvrir de merveilleux morceaux, votre soutien me permet de consacrer plus de temps à son développement.",
+            "Si Tanda Libre te ayuda a preparar tus milongas y a descubrir temas maravillosos, tu apoyo me permite dedicar más tiempo a su desarrollo."
         ), kit))
         .child(col().gap(4.0)
             .child(text(lang.tr("Thank you! 🐣", "Merci ! 🐣", "¡Gracias! 🐣")).font(kit.ty.body).color(kit.c.text_base))
@@ -136,9 +136,9 @@ pub(super) fn dialog(app: &App, layers: &mut Vec<El>) {
                     .child(text(price).font(kit.ty.body_medium).color(kit.c.text_base))
             })))
         .child(copy(lang.tr(
-            "Tandas Libre will stay free for everyone.",
-            "Tandas Libre restera gratuit pour tous·tes.",
-            "Tandas Libre seguirá siendo gratis para todo el mundo."
+            "Tanda Libre will stay free for everyone.",
+            "Tanda Libre restera gratuit pour tous·tes.",
+            "Tanda Libre seguirá siendo gratis para todo el mundo."
         ), kit))
         .child(Button::new(lang.tr("Support on Ko-fi","Soutenir sur Ko-fi","Apoyar en Ko-fi"))
                 .on_press(open_kofi).build(kit).key("support-kofi"))

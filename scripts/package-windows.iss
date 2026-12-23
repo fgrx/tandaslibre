@@ -2,11 +2,11 @@
 #define Root SourcePath + "\..\"
 [Setup]
 AppId=org.tangodb.catalogue
-AppName=Tandas Libre
+AppName=Tanda Libre
 AppVersion={#AppVersion}
 AppPublisher=Fabien Grignoux
 AppPublisherURL=https://github.com/fgrx/tandaslibre
-DefaultDirName={localappdata}\Programs\Tandas Libre
+DefaultDirName={localappdata}\Programs\Tanda Libre
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -24,7 +24,11 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 
+[InstallDelete]
+Type: files; Name: "{autoprograms}\Tandas Libre.lnk"
+
 [Files]
+; Older updaters restart the existing executable by path.
 Source: "{#Root}target\release\tangodb.exe"; DestDir: "{app}"; DestName: "Tandas Libre.exe"; Flags: ignoreversion
 Source: "{#Root}target\app.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
@@ -32,4 +36,4 @@ Source: "{#Root}src\restoration\beats\LICENSE"; DestDir: "{app}"; DestName: "BEA
 Source: "{#Root}discography\classics\LICENSE-Tango-Discographies.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Tandas Libre"; Filename: "{app}\Tandas Libre.exe"; IconFilename: "{app}\app.ico"
+Name: "{autoprograms}\Tanda Libre"; Filename: "{app}\Tandas Libre.exe"; IconFilename: "{app}\app.ico"

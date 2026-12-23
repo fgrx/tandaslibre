@@ -125,7 +125,7 @@ pub(crate) fn agent(seconds: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
         .tls_config(tls)
         .https_only(true)
-        .user_agent("Tandas-Libre")
+        .user_agent("Tanda-Libre")
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(seconds)))
         .build()

@@ -2,7 +2,7 @@
 <html lang="fr">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Écran secondaire · Tandas Libre</title>
+<title>Écran secondaire · Tanda Libre</title>
 <style>
 *{box-sizing:border-box}
 [hidden]{display:none!important}
@@ -93,7 +93,7 @@ aside p{color:#c3bfc9;font-size:14px}
   </div>
   <canvas width="2400" height="120" aria-label="Progression simulée"></canvas>
   <div id="queue"></div>
-  <footer><span id="position" class="caps"></span><div class="brand"><img src="assets/tands-libre.png" alt="">Tandas Libre</div>
+  <footer><span id="position" class="caps"></span><div class="brand"><img src="assets/tands-libre.png" alt="">Tanda Libre</div>
     <div id="upNext"><small>Prochaine tanda</small><span id="nextDetails"></span></div>
   </footer>
 </div>
@@ -146,7 +146,7 @@ aside p{color:#c3bfc9;font-size:14px}
 const $ = id => document.getElementById(id);
 const controller=location.hash==='#reglages';
 $('panel').hidden=!controller;
-if(controller)document.title='Réglages · Tandas Libre';
+if(controller)document.title='Réglages · Tanda Libre';
 else $('panel').inert=true;
 const channel=typeof BroadcastChannel==='function'?new BroadcastChannel('tandas-libre-demo'):null;
 const mark=new Image();

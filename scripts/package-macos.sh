@@ -20,7 +20,7 @@ esac
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/tandas-libre-package.XXXXXX")
 trap 'rm -r "$work"' EXIT
-app="$work/image/Tandas Libre.app"
+app="$work/image/Tanda Libre.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/TangoDB"
 cp LICENSE "$app/Contents/Resources/LICENSE.txt"
@@ -40,8 +40,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleName</key><string>Tandas Libre</string>
-<key>CFBundleDisplayName</key><string>Tandas Libre</string>
+<key>CFBundleName</key><string>Tanda Libre</string>
+<key>CFBundleDisplayName</key><string>Tanda Libre</string>
 <key>CFBundleIconFile</key><string>AppIcon.icns</string>
 <key>CFBundleExecutable</key><string>TangoDB</string>
 <key>CFBundleIdentifier</key><string>org.tangodb.catalogue</string>
@@ -49,8 +49,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleShortVersionString</key><string>${version%%[-+]*}</string>
 <key>CFBundleVersion</key><string>${version%%[-+]*}</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSMicrophoneUsageDescription</key><string>Tandas Libre uses the microphone to display the sound level in the room during playback.</string>
-<key>NSAppleEventsUsageDescription</key><string>Tandas Libre reads playlists and local file paths from Music to import your playlists.</string>
+<key>NSMicrophoneUsageDescription</key><string>Tanda Libre uses the microphone to display the sound level in the room during playback.</string>
+<key>NSAppleEventsUsageDescription</key><string>Tanda Libre reads playlists and local file paths from Music to import your playlists.</string>
 </dict></plist>
 PLIST
 codesign --force --sign - "$app"
@@ -65,7 +65,7 @@ df -h "$work"
 # A runner may briefly keep the temporary disk image busy.
 for attempt in 1 2 3; do
     echo "Creating $dmg ($image_mib MiB, attempt $attempt/3)"
-    if hdiutil create -size "${image_mib}m" -volname "Tandas Libre" -srcfolder "$work/image" \
+    if hdiutil create -size "${image_mib}m" -volname "Tanda Libre" -srcfolder "$work/image" \
         -format UDZO "$work/$attempt.dmg"; then
         mv "$work/$attempt.dmg" "$work/$dmg"
         break
@@ -75,8 +75,11 @@ for attempt in 1 2 3; do
 done
 hdiutil verify "$work/$dmg"
 mkdir -p dist
-ditto "$app" "dist/Tandas Libre.app"
+ditto "$app" "dist/Tanda Libre.app"
 mv "$work/$dmg" "dist/$dmg"
+# Older updaters extract this exact bundle path from the ZIP.
+mv "$app" "$work/Tandas Libre.app"
+app="$work/Tandas Libre.app"
 ditto -c -k --sequesterRsrc --keepParent "$app" "dist/${dmg%.dmg}.zip"
 unzip -tq "dist/${dmg%.dmg}.zip"
 printf 'Created dist/%s\n' "$dmg"

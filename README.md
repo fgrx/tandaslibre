@@ -1,30 +1,30 @@
-# Tandas Libre
+# Tanda Libre
 
 [Publication : procédure et avancement du projet](PUBLICATION.md)
 
 [![Licence : GNU GPL v3 ou ultérieure](https://img.shields.io/badge/licence-GPL--3.0--or--later-blue)](LICENSE)
 
-[♡ Soutenir Tandas Libre sur Ko-fi](https://ko-fi.com/fabiengrignoux)
+[♡ Soutenir Tanda Libre sur Ko-fi](https://ko-fi.com/fabiengrignoux)
 
-Si Tandas Libre vous accompagne en milonga, votre soutien m’aide à enrichir le catalogue et à améliorer les outils de musicalisation. Le montant est libre, ponctuel ou mensuel. Tandas Libre restera gratuit pour tous. Merci ! — Fabien
+Si Tanda Libre vous accompagne en milonga, votre soutien m’aide à enrichir le catalogue et à améliorer les outils de musicalisation. Le montant est libre, ponctuel ou mensuel. Tanda Libre restera gratuit pour tous. Merci ! — Fabien
 
 La fenêtre de soutien s’ouvre au premier lancement de chaque mois. Lors d’une première installation, elle attend le lancement suivant pour laisser place à la visite guidée. Cochez **Ne plus afficher au démarrage** pour désactiver ce rappel. Les cœurs près des paramètres permettent de rouvrir la fenêtre et de réactiver le rappel en décochant la case. Cliquez sur **Soutenir sur Ko-fi** pour choisir votre montant dans le navigateur.
 
 ## Licence
 
-© 2026 Fabien Grignoux. Le code de Tandas Libre est distribué sous la [GNU GPL version 3](LICENSE) ou, à votre choix, toute version ultérieure, sans aucune garantie. Les composants tiers, les photographies et les données du catalogue conservent leurs licences respectives.
+© 2026 Fabien Grignoux. Le code de Tanda Libre est distribué sous la [GNU GPL version 3](LICENSE) ou, à votre choix, toute version ultérieure, sans aucune garantie. Les composants tiers, les photographies et les données du catalogue conservent leurs licences respectives.
 
-Cliquez sur le logo de l’application ou, sur macOS, choisissez **Tandas Libre → À propos de Tandas Libre** pour consulter la version, la licence et le lien vers le code source.
+Cliquez sur le logo de l’application ou, sur macOS, choisissez **Tanda Libre → À propos de Tanda Libre** pour consulter la version, la licence et le lien vers le code source.
 
 ## Utilisation
 
 Au premier lancement, choisissez votre langue puis **Commencer la visite** ou **Explorer librement**. Les flèches gauche et droite permettent de parcourir les huit étapes. **Échap** quitte la visite. Les aperçus de l’amélioration du son et du karaoké fonctionnent sans fichier musical ni téléchargement.
 
-Pour relancer la visite, ouvrez **Paramètres → Général → Visite guidée**. Sur macOS, choisissez aussi **Aide → Visite guidée** ou faites un clic droit sur l’icône de Tandas Libre dans le Dock pendant que l’application est ouverte. Une mise à jour ne déclenche pas la visite.
+Pour relancer la visite, ouvrez **Paramètres → Général → Visite guidée**. Sur macOS, choisissez aussi **Aide → Visite guidée** ou faites un clic droit sur l’icône de Tanda Libre dans le Dock pendant que l’application est ouverte. Une mise à jour ne déclenche pas la visite.
 
-Catalogue de tango en Rust (Rune, `rune-kit` et SQLite). Ouvrir `dist/Tandas Libre.app` sur le Mac de développement, ou copier cette application dans le dossier Applications. La base et les vignettes sont intégrées au binaire. Le bouton **Photo credits**, en bas de la grille des orchestres, donne accès aux crédits et aux licences.
+Catalogue de tango en Rust (Rune, `rune-kit` et SQLite). Ouvrir `dist/Tanda Libre.app` sur le Mac de développement, ou copier cette application dans le dossier Applications. La base et les vignettes sont intégrées au binaire. Le bouton **Photo credits**, en bas de la grille des orchestres, donne accès aux crédits et aux licences.
 
-Le catalogue se trouve dans l’onglet **Découverte** (**Discover** en anglais). L’application s’ouvre sur **Tangos**. L’ordre par défaut est **Tangos**, **Cortinas**, **Tandas**, **Diffusion**, **Découverte**. Faire glisser les onglets pour changer leur ordre ; Tandas Libre le mémorise. L’interface démarre en anglais par défaut. Dans **Settings → Language**, choisir **Français**, **English** ou **Español**.
+Le catalogue se trouve dans l’onglet **Découverte** (**Discover** en anglais). L’application s’ouvre sur **Tangos**. L’ordre par défaut est **Tangos**, **Cortinas**, **Tandas**, **Diffusion**, **Découverte**. Faire glisser les onglets pour changer leur ordre ; Tanda Libre le mémorise. L’interface démarre en anglais par défaut. Dans **Settings → Language**, choisir **Français**, **English** ou **Español**.
 
 Choisir un orchestre dans la grille classée par rang, ou saisir un titre, un orchestre ou un chanteur dans la recherche globale. Le filtre **Orchestra** permet de limiter les résultats à un orchestre. Les mots peuvent correspondre à plusieurs champs d’un même morceau. La flèche à côté du titre ramène à la grille. L’onglet ne montre que les enregistrements dont `is_user_track` vaut `0`.
 
@@ -34,7 +34,7 @@ Dans **Découverte**, les boutons d’écoute en ligne s’affichent directement
 
 Au même endroit, **URL personnalisée** permet d’ajouter un bouton de lien vers un autre site. Activer l’option et enregistrer le début de l’URL, par exemple `https://example.com/search?q=`. L’application y ajoute le nom de l’orchestre et le titre du morceau, séparés par `%20`.
 
-La roue dentée ouvre les paramètres (⌘, sur macOS). Choisir le dossier de la bibliothèque musicale et les sorties pour l’écoute et la diffusion. Ces choix sont conservés dans la base SQLite. Le bouton casque et **Ajouter à la diffusion** cherchent les fichiers dont le nom contient le titre et dont le nom ou un sous-dossier indique l’orchestre sélectionné. Si plusieurs fichiers correspondent, Tandas Libre propose de choisir une version. Dans le lecteur de préécoute en bas de la fenêtre, cliquer ou faire glisser le curseur sur la barre pour choisir un passage du morceau. L’icône de dossier permet de retrouver le fichier.
+La roue dentée ouvre les paramètres (⌘, sur macOS). Choisir le dossier de la bibliothèque musicale et les sorties pour l’écoute et la diffusion. Ces choix sont conservés dans la base SQLite. Le bouton casque et **Ajouter à la diffusion** cherchent les fichiers dont le nom contient le titre et dont le nom ou un sous-dossier indique l’orchestre sélectionné. Si plusieurs fichiers correspondent, Tanda Libre propose de choisir une version. Dans le lecteur de préécoute en bas de la fenêtre, cliquer ou faire glisser le curseur sur la barre pour choisir un passage du morceau. L’icône de dossier permet de retrouver le fichier.
 
 Dans **Diffusion**, faire glisser les pistes pour ordonner la file. Le bouton **Actions de la piste** permet de marquer les cortinas en bleu et de retirer une piste après confirmation. La piste en cours ne peut être ni déplacée ni retirée. Les titres en double sont signalés en rouge et les morceaux joués en gris. Les commandes de lecture sont au centre du lecteur. L’icône de haut-parleur à droite du lecteur ouvre le volume de diffusion. Dans le panneau de droite, régler le fondu et la pause entre les morceaux, ou enregistrer la file comme nouvelle playlist dans **Tangos**. La pause entre les morceaux s’applique aux fins naturelles ; les commandes de changement de piste l’ignorent.
 
@@ -58,7 +58,7 @@ Modèles : [Whisper small](https://huggingface.co/Systran/faster-whisper-small),
 
 Cliquez sur **Créer le karaoké** dans **Réglages de la piste → Paroles et karaoké** ou dans le panneau **Paroles** de la préécoute. Pour préparer plusieurs titres, sélectionnez-les dans la bibliothèque et choisissez **Créer les versions karaoké** dans les actions groupées.
 
-La création nécessite `ffmpeg`. Tandas Libre propose d’installer les modèles manquants : HTDemucs sépare la voix et Whisper small transcrit le chant espagnol. Les morceaux sont traités localement, un par un. Le microphone de la barre supérieure permet de suivre le traitement et de reprendre la file après un redémarrage.
+La création nécessite `ffmpeg`. Tanda Libre propose d’installer les modèles manquants : HTDemucs sépare la voix et Whisper small transcrit le chant espagnol. Les morceaux sont traités localement, un par un. Le microphone de la barre supérieure permet de suivre le traitement et de reprendre la file après un redémarrage.
 
 Le traitement utilise la version restaurée si elle est disponible. L’accompagnement est enregistré à côté de l’original sous le nom `Titre - karaoke version.flac`. Vérifiez le résultat au casque, surtout sur les enregistrements anciens. Dans **Modifier la synchronisation**, cliquez ou faites glisser le curseur sur la forme d’onde pour choisir un passage. Le compteur affiche la position et la durée totale. Les champs de début et de fin sont exprimés en secondes. Les boutons de décalage déplacent toutes les phrases de 0,1 seconde.
 
@@ -70,7 +70,7 @@ Dans **Diffusion**, activez l’interrupteur **Karaoké** avant le départ du mo
 
 La restauration locale se trouve dans **Réglages de la piste → Amélioration du son** et nécessite `ffmpeg` et `ffprobe` (sur macOS : `brew install ffmpeg`). **Analyser le signal** propose trois préréglages ajustables. **Télécharger et installer les modèles IA** ajoute le diagnostic IA (BEATs et SQUIM).
 
-L’installation des modèles musicaux et de restauration nécessite Internet. Tandas Libre installe automatiquement son moteur d’analyse dans le dossier de données de l’utilisateur, sans installation préalable de Python ni droits administrateur. Les tailles des modèles excluent ce moteur et ses bibliothèques. Systèmes pris en charge pour une nouvelle installation : Linux x64 ou ARM64 avec glibc 2.28 ou ultérieure, Windows x64 et macOS 14 ou ultérieur sur Apple Silicon. En cas d’interruption, choisir **Réessayer** dans **Modèles locaux**. Les modèles déjà téléchargés, y compris par PerfectSound, sont réutilisés après vérification. L’analyse reste sur la machine et fonctionne hors connexion.
+L’installation des modèles musicaux et de restauration nécessite Internet. Tanda Libre installe automatiquement son moteur d’analyse dans le dossier de données de l’utilisateur, sans installation préalable de Python ni droits administrateur. Les tailles des modèles excluent ce moteur et ses bibliothèques. Systèmes pris en charge pour une nouvelle installation : Linux x64 ou ARM64 avec glibc 2.28 ou ultérieure, Windows x64 et macOS 14 ou ultérieur sur Apple Silicon. En cas d’interruption, choisir **Réessayer** dans **Modèles locaux**. Les modèles déjà téléchargés, y compris par PerfectSound, sont réutilisés après vérification. L’analyse reste sur la machine et fonctionne hors connexion.
 
 **Créer les rendus Fidèle et Moderne** ouvre le lecteur de comparaison : choisir un passage puis basculer entre Original, Fidèle, Moderne et Bruit retiré sans perdre sa position. Le volume des aperçus est ajusté pour la comparaison ; l’export conserve le niveau du master. La copie restaurée peut être enregistrée en **MP3 à 320 kb/s** ou en **WAV 24 bits** à côté de l’original. **Remplacer l’original** conserve son format et demande confirmation. Dans **Lecture**, choisir la version pour ce morceau. Le réglage global **Toujours prendre les morceaux restaurés** donne priorité aux restaurations disponibles sans effacer ces choix individuels.
 
@@ -185,15 +185,15 @@ Chaque orchestre est testé avec un modèle entraîné sans ses morceaux. Le rap
 
 ## Installation et mises à jour sur macOS
 
-1. Téléchargez le `.dmg` depuis les [versions de Tandas Libre](https://github.com/fgrx/tandaslibre/releases) : `macos-arm64` pour une puce Apple, `macos-x86_64` pour un Mac Intel.
-2. Ouvrez le `.dmg` et glissez **Tandas Libre** dans **Applications**.
+1. Téléchargez le `.dmg` depuis les [versions de Tanda Libre](https://github.com/fgrx/tandaslibre/releases) : `macos-arm64` pour une puce Apple, `macos-x86_64` pour un Mac Intel.
+2. Ouvrez le `.dmg` et glissez **Tanda Libre** dans **Applications**.
 3. Si macOS indique qu’il ne peut pas vérifier l’app, essayez de l’ouvrir une première fois, puis allez dans **Réglages Système → Confidentialité et sécurité → Ouvrir quand même**. Faites-le uniquement pour un téléchargement issu de la page officielle. L’app utilise une signature locale et n’est pas notarisée ; macOS peut redemander cette autorisation après une mise à jour.
 
 ### Mises à jour sur macOS, Windows et Linux
 
-Dans les versions installées, ouvrez **Paramètres → Général → Mises à jour de l’application**. Par défaut, Tandas Libre recherche les versions stables au démarrage puis toutes les 24 h. Vous pouvez désactiver cette recherche automatique ou lancer une vérification avec **Rechercher des mises à jour**.
+Dans les versions installées, ouvrez **Paramètres → Général → Mises à jour de l’application**. Par défaut, Tanda Libre recherche les versions stables au démarrage puis toutes les 24 h. Vous pouvez désactiver cette recherche automatique ou lancer une vérification avec **Rechercher des mises à jour**.
 
-L’alerte attend la fin de la diffusion. Choisissez **Télécharger la mise à jour**, puis **Installer et redémarrer** après vérification du fichier. **Plus tard** masque l’alerte ; **Ignorer cette version** mémorise le choix. Les réglages restent accessibles. Avant de quitter, Tandas Libre sauvegarde la base dans `backups/before-update.sqlite` à côté de la bibliothèque. Une seconde copie `backups/before-migration.sqlite` protège la bibliothèque par défaut au premier lancement d’une nouvelle version.
+L’alerte attend la fin de la diffusion. Choisissez **Télécharger la mise à jour**, puis **Installer et redémarrer** après vérification du fichier. **Plus tard** masque l’alerte ; **Ignorer cette version** mémorise le choix. Les réglages restent accessibles. Avant de quitter, Tanda Libre sauvegarde la base dans `backups/before-update.sqlite` à côté de la bibliothèque. Une seconde copie `backups/before-migration.sqlite` protège la bibliothèque par défaut au premier lancement d’une nouvelle version.
 
 Le paquet DEB demande une autorisation système. Sur Mac, placez l’app dans Applications avant de lancer une mise à jour. Si le système bloque le remplacement, utilisez l’installateur des [versions officielles](https://github.com/fgrx/tandaslibre/releases). Pour publier les fichiers et leur manifeste signé, suivre la [procédure de publication](PUBLICATION.md).
 
@@ -201,7 +201,7 @@ Le paquet DEB demande une autorisation système. Sur Mac, placez l’app dans Ap
 
 La recherche de mises à jour de l’application vérifie aussi le catalogue. Si une nouvelle version est disponible, choisissez **Télécharger le catalogue**. Les versions installées sur la bibliothèque par défaut vérifient la signature du catalogue téléchargé et l’appliquent au lancement suivant, sans réinstaller le logiciel.
 
-Tandas Libre conserve vos modifications personnelles et vos playlists. Avant la fusion, une copie de la base est enregistrée dans `backups/before-catalogue.sqlite` à côté de la bibliothèque. Si la fusion échoue, les changements sont annulés. Vous pouvez relancer la recherche depuis les paramètres.
+Tanda Libre conserve vos modifications personnelles et vos playlists. Avant la fusion, une copie de la base est enregistrée dans `backups/before-catalogue.sqlite` à côté de la bibliothèque. Si la fusion échoue, les changements sont annulés. Vous pouvez relancer la recherche depuis les paramètres.
 
 ## Compilation
 
@@ -213,7 +213,7 @@ cargo run --locked --release
 
 Sur Windows, utiliser la chaîne Rust MSVC et les outils de compilation Visual C++. Sur Linux, prévoir les [bibliothèques système requises par Rune](https://github.com/anomalyco/rune/blob/37278d5d507e3bf3a5e5a7ea30ae3025b56423d9/crates/rune/README.md#linux-system-packages), les en-têtes ALSA et un portail de bureau pour le sélecteur de dossier. SQLite est compilé avec le projet.
 
-Au premier lancement, Tandas Libre copie le catalogue embarqué dans son dossier de données utilisateur (`~/Library/Application Support/TangoDB/` sur macOS), puis réutilise cette copie et ses paramètres aux lancements suivants. Pour utiliser une autre base de même schéma sans recompiler, indiquer son chemin et s’assurer qu’elle est accessible en écriture :
+Au premier lancement, Tanda Libre copie le catalogue embarqué dans son dossier de données utilisateur (`~/Library/Application Support/TangoDB/` sur macOS), puis réutilise cette copie et ses paramètres aux lancements suivants. Pour utiliser une autre base de même schéma sans recompiler, indiquer son chemin et s’assurer qu’elle est accessible en écriture :
 
 ```sh
 cargo run --locked --release -- /chemin/vers/tangodb.sqlite

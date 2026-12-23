@@ -1004,7 +1004,7 @@ fn protect_migration(path: &Path) -> Result<bool, Box<dyn Error>> {
                 |row| row.get::<_, String>(0)).optional()
         };
         if value("library_format")?.unwrap_or_else(|| "0".into()).parse::<u32>()? > LIBRARY_FORMAT {
-            return Err("This library requires a newer version of Tandas Libre.".into());
+            return Err("This library requires a newer version of Tanda Libre.".into());
         }
         if value("last_app_version")?.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
             return Ok(false);

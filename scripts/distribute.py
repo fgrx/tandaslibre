@@ -88,7 +88,7 @@ def draft(run_id, version, commit, body):
     files = verify(directory, version, commit)
     flags = ["--prerelease"] if data["channel"] == "beta" else []
     subprocess.run(["gh", "release", "create", f"v{version}", "-R", REPO,
-                    "--draft", "--target", commit, "--title", f"Tandas Libre {version}",
+                    "--draft", "--target", commit, "--title", f"Tanda Libre {version}",
                     "--notes-file", "-", *flags, *(directory / f for f in sorted(files))],
                    input=body, text=True, check=True)
     print(f"Fichiers à tester : {directory}")

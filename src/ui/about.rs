@@ -2,9 +2,9 @@ use super::*;
 
 pub(super) fn title(lang: Language) -> &'static str {
     lang.tr(
-        "About Tandas Libre",
-        "À propos de Tandas Libre",
-        "Acerca de Tandas Libre",
+        "About Tanda Libre",
+        "À propos de Tanda Libre",
+        "Acerca de Tanda Libre",
     )
 }
 

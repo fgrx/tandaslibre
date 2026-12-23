@@ -173,9 +173,9 @@ impl Organize {
                 let versions = plan.files.iter().filter(|item| item.versioned).count();
                 let skipped = plan.skipped.len();
                 body = body.child(Self::move_warning(lang, kit)).child(copy(lang.tr(
-                    "Tandas Libre will rename files, rewrite their tags, and update the database, playlists, tandas and broadcast queue.",
-                    "Tandas Libre renommera les fichiers, réécrira leurs tags et actualisera la base, les playlists, les tandas et la file de diffusion.",
-                    "Tandas Libre renombrará los archivos, reescribirá sus etiquetas y actualizará la base, las listas, las tandas y la cola de difusión.",
+                    "Tanda Libre will rename files, rewrite their tags, and update the database, playlists, tandas and broadcast queue.",
+                    "Tanda Libre renommera les fichiers, réécrira leurs tags et actualisera la base, les playlists, les tandas et la file de diffusion.",
+                    "Tanda Libre renombrará los archivos, reescribirá sus etiquetas y actualizará la base, las listas, las tandas y la cola de difusión.",
                 ), kit)).child(copy(lang.tr(
                         "Files with matching track details, format and size are merged. The newest copy goes to the Trash. Other versions are numbered. Playback stops when you start organizing.",
                         "Les fichiers de même morceau, format et taille sont fusionnés. Le dernier ajouté part à la corbeille. Les autres versions sont numérotées. La lecture s’arrête au lancement du rangement.",

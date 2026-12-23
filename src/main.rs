@@ -39,7 +39,7 @@ mod traktor;
 mod ui;
 mod update;
 
-const APP_NAME: &str = "Tandas Libre";
+const APP_NAME: &str = "Tanda Libre";
 const APP_LOGO: &[u8] = include_bytes!("../assets/tands-libre.png");
 
 fn main() {

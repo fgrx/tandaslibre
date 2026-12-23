@@ -1,4 +1,4 @@
-"""Compare existing Tandas Libre restorations with Overtone Base locally."""
+"""Compare existing Tanda Libre restorations with Overtone Base locally."""
 
 import argparse
 import hashlib

@@ -1147,7 +1147,7 @@ fn stage_with_motion(app: &App, width: f32, height: f32, motion: bool) -> El {
                 .unwrap_or_else(el)
                 .size(unit * 2.8, unit * 2.8),
         )
-        .child(heading("Tandas Libre", 1.4, ink).w(unit * 10.0));
+        .child(heading("Tanda Libre", 1.4, ink).w(unit * 10.0));
     let mut footer = row()
         .center_y()
         .w_full()

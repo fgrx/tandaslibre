@@ -19,7 +19,7 @@ convert assets/tands-libre.png -resize 512x512 "$icon"
 cat > "$desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
-Name=Tandas Libre
+Name=Tanda Libre
 Exec=tandaslibre
 Icon=tandaslibre
 StartupWMClass=tandaslibre

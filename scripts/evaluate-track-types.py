@@ -271,7 +271,7 @@ def evaluate(features, assignments):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path, required=True, help="Tandas Libre SQLite catalog (read-only)")
+    parser.add_argument("--db", type=Path, required=True, help="Tanda Libre SQLite catalog (read-only)")
     parser.add_argument("--weights", type=Path, required=True, help="local beats.pt from restoration")
     parser.add_argument("--labels", type=Path, help="TSV with reviewed file, artist and type overrides")
     parser.add_argument("--exclude-orchestra", action="append", default=[], help="ignore unreviewed catalog labels for this orchestra")

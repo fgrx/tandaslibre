@@ -42,7 +42,7 @@ def fetch(path, artist, offset):
     query = urllib.parse.urlencode(dict(artist=artist, limit=100, offset=offset,
                                        inc="artist-credits artist-rels work-rels isrcs", fmt="json"))
     request = urllib.request.Request("https://musicbrainz.org/ws/2/recording?" + query,
-                                     headers={"User-Agent": "TandasLibre/1.0 (discography research)"})
+                                     headers={"User-Agent": "TandaLibre/1.0 (discography research)"})
     for attempt in range(5):
         time.sleep(1.1 * 2**attempt)
         try:

@@ -173,9 +173,9 @@ impl Panel {
                 "La IA local puede detectar el tempo, el canto y el tipo musical, sugerir etiquetas y ayudar a restaurar el sonido. El audio se queda en este dispositivo.",
             ), kit).wrap())
             .children(preference.is_none().then(|| ui::copy(lang.tr(
-                "Tandas Libre will ask at your first import that needs analysis.",
-                "Tandas Libre te proposera l’IA au premier import qui nécessite une analyse.",
-                "Tandas Libre te ofrecerá la IA en la primera importación que necesite análisis.",
+                "Tanda Libre will ask at your first import that needs analysis.",
+                "Tanda Libre te proposera l’IA au premier import qui nécessite une analyse.",
+                "Tanda Libre te ofrecerá la IA en la primera importación que necesite análisis.",
             ), kit).wrap()))
             .child(ui::copy(lang.tr(
                 "Sizes cover models only. The analysis engine downloads automatically during setup.",

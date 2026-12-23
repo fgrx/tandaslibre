@@ -159,7 +159,7 @@ fn welcome(app: &App, kit: &Kit, compact: bool) -> El {
     col().key("tour-welcome").items_center().gap(if compact { 7. } else { 14. })
         .children(app.logo.iter().map(|logo| el().size(size, size)
             .pixels_fit(logo.pixels(), SurfaceFit::Fill).a11y_hidden()))
-        .child(heading(l.tr("Welcome to Tandas Libre", "Bienvenue dans Tandas Libre", "Te damos la bienvenida a Tandas Libre"), kit))
+        .child(heading(l.tr("Welcome to Tanda Libre", "Bienvenue dans Tanda Libre", "Te damos la bienvenida a Tanda Libre"), kit))
         .child(copy(l.tr(
             "In eight steps, see how to explore the catalogue, build a tanda and prepare a milonga.",
             "En huit étapes, découvrez comment explorer le catalogue, composer une tanda et préparer une milonga.",

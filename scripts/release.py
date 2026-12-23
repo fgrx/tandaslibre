@@ -1,4 +1,4 @@
-"""Prepare or inspect a local Tandas Libre release. Never commit or publish."""
+"""Prepare or inspect a local Tanda Libre release. Never commit or publish."""
 
 import argparse
 import json

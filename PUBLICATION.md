@@ -1,4 +1,4 @@
-# Publication de Tandas Libre
+# Publication de Tanda Libre
 
 Feuille de route et procédure de reprise. Cocher une étape après vérification,
 en précisant la version ou le résultat utile. Première cible : `0.2.0-beta.1`.

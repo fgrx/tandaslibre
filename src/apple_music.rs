@@ -57,9 +57,9 @@ fn run<T: DeserializeOwned>(ids: &[String], lang: Language) -> anyhow::Result<T>
         let error = error.trim();
         if error.ends_with("(-1743)") || error.ends_with("(-1744)") {
             anyhow::bail!(lang.tr(
-                "In System Settings → Privacy & Security → Automation, allow Tandas Libre to control Music, then try again.",
-                "Dans Réglages Système → Confidentialité et sécurité → Automatisation, autorisez Tandas Libre à contrôler Musique, puis réessayez.",
-                "En Ajustes del Sistema → Privacidad y seguridad → Automatización, permite que Tandas Libre controle Música y vuelve a intentarlo.",
+                "In System Settings → Privacy & Security → Automation, allow Tanda Libre to control Music, then try again.",
+                "Dans Réglages Système → Confidentialité et sécurité → Automatisation, autorisez Tanda Libre à contrôler Musique, puis réessayez.",
+                "En Ajustes del Sistema → Privacidad y seguridad → Automatización, permite que Tanda Libre controle Música y vuelve a intentarlo.",
             ));
         }
         anyhow::bail!("{error}");
