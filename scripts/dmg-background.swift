@@ -48,7 +48,7 @@ func draw() {
         label(row.2, 68, y + 23, 15)
         label(row.3, 68, y + 45, 15, .medium, rose)
     }
-    label("Guide  /  Help  /  Ayuda      tandaslibre.netlify.app/mac/", 68, 447, 15, .bold)
+    label("Guide  /  Help  /  Ayuda      tandalibre.netlify.app/mac/", 68, 447, 15, .bold)
 }
 
 for scale in [1, 2] {

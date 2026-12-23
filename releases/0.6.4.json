@@ -1,0 +1,20 @@
+{
+  "fr": [
+    "Glisser-déposer des morceaux et des tandas entre les onglets, avec aperçu en cartes et mise en évidence des destinations.",
+    "Lecture des vidéos MP4 en préécoute, en diffusion et sur l’écran secondaire, y compris pendant les cortinas.",
+    "Installation facultative et simplifiée de FFmpeg directement depuis l’application.",
+    "Correction du lien vers le guide d’installation macOS."
+  ],
+  "en": [
+    "Drag and drop tracks and tandas between tabs, with card previews and highlighted drop targets.",
+    "MP4 video playback in preview, broadcast and on the secondary display, including during cortinas.",
+    "Simplified optional FFmpeg installation directly from the application.",
+    "Fixed the link to the macOS installation guide."
+  ],
+  "es": [
+    "Arrastrar y soltar temas y tandas entre pestañas, con vista previa en tarjetas y destinos resaltados.",
+    "Reproducción de vídeos MP4 en preescucha, emisión y pantalla secundaria, incluso durante las cortinas.",
+    "Instalación opcional y simplificada de FFmpeg directamente desde la aplicación.",
+    "Corrección del enlace a la guía de instalación de macOS."
+  ]
+}

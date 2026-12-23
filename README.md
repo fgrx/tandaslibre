@@ -207,7 +207,7 @@ Chaque orchestre est testé avec un modèle entraîné sans ses morceaux. Le rap
 
 ## Installation et mises à jour sur macOS
 
-[Guide illustré pour Mac en français, anglais et espagnol](https://tandaslibre.netlify.app/mac/)
+[Guide illustré pour Mac en français, anglais et espagnol](https://tandalibre.netlify.app/mac/)
 
 1. Téléchargez le `.dmg` depuis les [versions de Tanda Libre](https://github.com/fgrx/tandaslibre/releases) : `macos-arm64` pour une puce Apple, `macos-x86_64` pour un Mac Intel.
 2. Ouvrez le `.dmg` et glissez **Tanda Libre** dans **Applications**. Après la copie, éjectez le disque et ouvrez l’app depuis **Applications**.
