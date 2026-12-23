@@ -78,7 +78,7 @@ def seed_track(db, track_id, track, style):
 
 def main():
     parser = argparse.ArgumentParser(description="Review and seed sourced tango discographies.")
-    parser.add_argument("--database", type=Path, default=ROOT / "tangodb.sqlite")
+    parser.add_argument("--database", type=Path, default=ROOT / "tandalibredb.sqlite")
     parser.add_argument("--apply", action="store_true", help="Update the shipped SQLite database")
     parser.add_argument("manifests", type=Path, nargs="*")
     args = parser.parse_args()

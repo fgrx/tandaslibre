@@ -24,7 +24,7 @@ def classics():
     source = (ROOT / "src/reference_data.rs").read_text(encoding="utf-8")
     block = source.split("const MODERN_ORCHESTRAS:")[1].split("\n];")[0]
     modern = set(re.findall(r'\(\s*"([^"]+)"', block))
-    with sqlite3.connect((ROOT / "tangodb.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+    with sqlite3.connect((ROOT / "tandalibredb.sqlite").as_uri() + "?mode=ro", uri=True) as db:
         names = {name for name, in db.execute("SELECT name FROM orchestras")}
     if not modern or not modern <= names or not ARTISTS.keys() <= names - modern:
         raise ValueError("Check orchestra names against src/reference_data.rs")

@@ -53,7 +53,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
         let database = base.join("catalog.sqlite");
-        fs::write(&database, include_bytes!("../../tangodb.sqlite")).unwrap();
+        fs::write(&database, include_bytes!("../../tandalibredb.sqlite")).unwrap();
         let (_, mut settings) = catalog::open(&database).unwrap();
         let old = base.join("Music");
         let root = old.join("djing");
@@ -88,7 +88,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
         let database = base.join("catalog.sqlite");
-        fs::write(&database, include_bytes!("../../tangodb.sqlite")).unwrap();
+        fs::write(&database, include_bytes!("../../tandalibredb.sqlite")).unwrap();
         let (_, mut settings) = catalog::open(&database).unwrap();
         let old = base.join("Music");
         let new = base.join("Disque externe");

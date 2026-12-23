@@ -3178,7 +3178,7 @@ mod tests {
     fn shows_and_reads_real_audio_in_tangos_after_import() {
         let temp = tempfile::tempdir().unwrap();
         let database = temp.path().join("catalog.sqlite");
-        fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
+        fs::write(&database, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let (catalog, mut settings) = catalog::open(&database).unwrap();
         let library = temp.path().join("Music");
         fs::create_dir(&library).unwrap();
@@ -3282,7 +3282,7 @@ mod tests {
     fn import_buttons_accept_files_or_a_folder_and_copy_dropped_cortinas_directly() {
         let temp = tempfile::tempdir().unwrap();
         let database = temp.path().join("catalog.sqlite");
-        fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
+        fs::write(&database, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let (catalog, mut settings) = catalog::open(&database).unwrap();
         settings.set_local_ai(false).unwrap();
         let library = temp.path().join("Music");
@@ -3419,7 +3419,7 @@ mod tests {
     fn copies_external_files_on_confirmation_and_rolls_back_if_a_source_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("catalog.sqlite");
-        fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
+        fs::write(&database, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let (catalog, mut settings) = catalog::open(&database).unwrap();
         settings.set_local_ai(false).unwrap();
         let library = dir.path().join("Music");
@@ -3554,7 +3554,7 @@ mod tests {
     fn imports_a_mixed_drop_from_explore_and_saves_new_credits_for_the_batch() {
         let temp = tempfile::tempdir().unwrap();
         let database = temp.path().join("catalog.sqlite");
-        fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
+        fs::write(&database, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let music = temp.path().join("Music");
         let album = music.join("Vals/D’Arienzo Collection");
         fs::create_dir_all(&album).unwrap();
@@ -3807,7 +3807,7 @@ mod tests {
     fn imports_filename_credits_and_keeps_instrumentals_without_a_singer() {
         let temp = tempfile::tempdir().unwrap();
         let database = temp.path().join("catalog.sqlite");
-        fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
+        fs::write(&database, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let (_, mut settings) = catalog::open(&database).unwrap();
         let paths = [
             "D’Arienzo CON Fiorentíno - Vals.mp3",
@@ -3904,7 +3904,7 @@ mod tests {
     fn all_destinations_enforce_the_selected_category() {
         let temp = tempfile::tempdir().unwrap();
         let database = temp.path().join("catalog.sqlite");
-        fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
+        fs::write(&database, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let (catalog, mut settings) = catalog::open(&database).unwrap();
         settings.set_local_ai(false).unwrap();
         settings

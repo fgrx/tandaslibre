@@ -3762,7 +3762,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalogue.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        std::fs::write(&path, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let (_, settings) = catalog::open(&path).unwrap();
         let db = settings.db;
         db.execute_batch(
@@ -3907,7 +3907,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalogue.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        std::fs::write(&path, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let audio = directory.path().join("Julio De Caro - Quejas de bandoneón.mp3");
         std::fs::write(&audio, b"mp3").unwrap();
         std::fs::write(audio.with_extension("flac"), b"flac").unwrap();
@@ -4441,7 +4441,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalogue.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        std::fs::write(&path, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let start = || {
             let path = path.clone();
             let mut rt = rune::App::new(spec())

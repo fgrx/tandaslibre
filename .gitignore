@@ -4,7 +4,7 @@
 __pycache__/
 .DS_Store
 /tangodb copie.sqlite
-/tangodb.sqlite-journal
-/tangodb.sqlite-shm
-/tangodb.sqlite-wal
+/tandalibredb.sqlite-journal
+/tandalibredb.sqlite-shm
+/tandalibredb.sqlite-wal
 *.lyrics.sqlite*

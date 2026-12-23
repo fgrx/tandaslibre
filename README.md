@@ -107,7 +107,7 @@ Avec Rust, FFmpeg et un environnement Python 3.11 contenant `numpy scipy soundfi
 ```sh
 cargo build --locked --release --manifest-path scripts/overtone-restore/Cargo.toml --target-dir target/overtone
 python scripts/test_milonga.py
-python scripts/evaluate-overtone.py --db "$HOME/Library/Application Support/TangoDB/tangodb.sqlite" \
+python scripts/evaluate-overtone.py --db "$HOME/Library/Application Support/TangoDB/tandalibredb.sqlite" \
   --milonga target/overtone/release/overtone-restore --output "$HOME/Music/Milonga - Essai" ID1 ID2
 python scripts/evaluate-overtone.py --verify "$HOME/Music/Milonga - Essai"
 ```
@@ -135,7 +135,7 @@ Depuis la racine du dépôt, remplacer `ID1 ID2` par les identifiants numérique
 
 ```sh
 "$lab/venv/bin/python" scripts/evaluate-overtone.py \
-  --db "$HOME/Library/Application Support/TangoDB/tangodb.sqlite" \
+  --db "$HOME/Library/Application Support/TangoDB/tandalibredb.sqlite" \
   --models "$lab" --output "$HOME/Music/Overtone" ID1 ID2
 ```
 
@@ -148,7 +148,7 @@ Avec Rust installé, compiler le moteur de restauration du dépôt puis passer `
 ```sh
 cargo build --locked --release --manifest-path scripts/overtone-restore/Cargo.toml --target-dir target/overtone
 "$lab/venv/bin/python" scripts/evaluate-overtone.py \
-  --db "$HOME/Library/Application Support/TangoDB/tangodb.sqlite" \
+  --db "$HOME/Library/Application Support/TangoDB/tandalibredb.sqlite" \
   --models "$lab" --restore target/overtone/release/overtone-restore \
   --output "$HOME/Music/Overtone - 5 versions" ID1 ID2
 "$lab/venv/bin/python" scripts/evaluate-overtone.py --verify "$HOME/Music/Overtone - 5 versions"
@@ -170,7 +170,7 @@ Pour comparer 2 et 8 étapes avec la même graine aléatoire, utiliser les origi
 
 ```sh
 "$lab/venv/bin/python" scripts/evaluate-overtone.py \
-  --db "$HOME/Library/Application Support/TangoDB/tangodb.sqlite" \
+  --db "$HOME/Library/Application Support/TangoDB/tandalibredb.sqlite" \
   --models "$lab" --test-steps --output "$HOME/Music/Overtone - Tests" ID1 ID2
 "$lab/venv/bin/python" scripts/evaluate-overtone.py --verify "$HOME/Music/Overtone - Tests"
 ```
@@ -189,7 +189,7 @@ Après installation des modèles IA de restauration et de `ffmpeg`, lancer depui
 ps_dir="$HOME/Library/Application Support/PerfectSound"
 "$ps_dir/tandas-libre-analysis-v2/venv/bin/python" -B scripts/evaluate-track-types.py \
   --weights "$ps_dir/models-v2/beats.pt" \
-  --db "$HOME/Library/Application Support/TangoDB/tangodb.sqlite" \
+  --db "$HOME/Library/Application Support/TangoDB/tandalibredb.sqlite" \
   --labels /chemin/vers/types-verifies.tsv
 ```
 
@@ -229,10 +229,12 @@ cargo run --locked --release
 
 Sur Windows, utiliser la chaîne Rust MSVC et les outils de compilation Visual C++. Sur Linux, prévoir les [bibliothèques système requises par Rune](https://github.com/anomalyco/rune/blob/37278d5d507e3bf3a5e5a7ea30ae3025b56423d9/crates/rune/README.md#linux-system-packages), les en-têtes ALSA et un portail de bureau pour le sélecteur de dossier. SQLite est compilé avec le projet.
 
-Au premier lancement, Tanda Libre copie le catalogue embarqué dans son dossier de données utilisateur (`~/Library/Application Support/TangoDB/` sur macOS), puis réutilise cette copie et ses paramètres aux lancements suivants. Pour utiliser une autre base de même schéma sans recompiler, indiquer son chemin et s’assurer qu’elle est accessible en écriture :
+Tanda Libre utilise `tandalibredb.sqlite` dans son dossier de données utilisateur (`~/Library/Application Support/TangoDB/` sur macOS). Si ce fichier est absent, l’application reprend automatiquement l’ancien catalogue `tangodb.sqlite`, ses paramètres et la base de paroles éventuelle, en conservant les originaux. Sur une nouvelle installation, elle copie le catalogue embarqué.
+
+Pour utiliser une autre base de même schéma sans recompiler, indiquer son chemin et s’assurer qu’elle est accessible en écriture :
 
 ```sh
-cargo run --locked --release -- /chemin/vers/tangodb.sqlite
+cargo run --locked --release -- /chemin/vers/tandalibredb.sqlite
 ```
 
 Les morceaux de **Découverte** sont stockés dans `builtin_tracks`, ceux de la bibliothèque personnelle dans `tracks`. À l’ouverture d’une ancienne base, la migration conserve les identifiants et les associations. Un morceau du catalogue reste dans `builtin_tracks` même si un fichier local lui correspond. La vue `all_tracks` permet de consulter les deux tables, par exemple pour retrouver les morceaux d’une diffusion.

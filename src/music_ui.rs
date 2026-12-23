@@ -5585,7 +5585,7 @@ mod tests {
     fn files_a_playlist_from_its_editor() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("folders.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        std::fs::write(&path, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let (_, mut settings) = catalog::open(&path).unwrap();
         settings.set_language(Language::French).unwrap();
         let db = catalog::connect(&path).unwrap();
@@ -7060,7 +7060,7 @@ mod tests {
     fn imports_multiple_files_without_suggesting_or_creating_tandas() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        std::fs::write(&path, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let fixture = |name: &str, samples: u32| {
             let size = samples * 2;
             let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\0\0\0\0".to_vec();
@@ -7117,7 +7117,7 @@ mod tests {
     fn imports_only_selected_virtual_dj_playlists_into_nested_folders_in_track_order() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        std::fs::write(&path, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let (_, settings) = catalog::open(&path).unwrap();
         let parent: i64 = settings.db
             .query_row(
@@ -7220,7 +7220,7 @@ mod tests {
     fn imports_selected_traktor_playlist_with_nested_folder_and_track_order() {
         let directory = tempfile::tempdir().unwrap();
         let db_path = directory.path().join("music.sqlite");
-        std::fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
+        std::fs::write(&db_path, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let nml = directory.path().join("collection.nml");
         std::fs::write(
             directory.path().join("Café.wav"),
@@ -7968,7 +7968,7 @@ mod tests {
     fn dragging_near_the_sidebar_edge_reaches_playlists_below_the_fold() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("music.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        std::fs::write(&path, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let db = catalog::connect(&path).unwrap();
         db.execute_batch(
             "WITH RECURSIVE ids(id) AS (

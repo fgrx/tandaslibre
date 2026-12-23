@@ -9,7 +9,7 @@ python3 scripts/review-classics.py
 python3 scripts/prepare-classics.py target/classics/preview.sqlite
 ```
 
-Le chemin de sortie doit être neuf. `tangodb.sqlite` est lu en lecture seule.
+Le chemin de sortie doit être neuf. `tandalibredb.sqlite` est lu en lecture seule.
 La copie est reconstruite en remplaçant uniquement les pistes classiques de
 cette édition. `import-plan.tsv` indique pour chaque ligne de `catalog.tsv` le motif de mise
 en attente ou l’identifiant attribué dans la copie (`ready`). Ce dernier vaut
@@ -90,7 +90,7 @@ Depuis la racine du dépôt, avec Python 3.9 ou plus récent :
 python3 scripts/collect-classics.py target/classics --output discography/classics
 ```
 
-Le script lit `tangodb.sqlite` en lecture seule et exclut les noms de
+Le script lit `tandalibredb.sqlite` en lecture seule et exclut les noms de
 `MODERN_ORCHESTRAS` dans `src/reference_data.rs`. Les identifiants des artistes
 sont dans `artists.tsv`. Pour ajouter un orchestre classique, vérifier
 son identité sur MusicBrainz et renseigner son nom exact et son identifiant.

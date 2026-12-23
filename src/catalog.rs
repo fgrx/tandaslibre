@@ -15,7 +15,7 @@ pub(crate) mod distribution;
 mod split;
 pub(crate) mod review;
 
-pub(crate) const SHIPPED_DATABASE: &[u8] = include_bytes!("../tangodb.sqlite");
+pub(crate) const SHIPPED_DATABASE: &[u8] = include_bytes!("../tandalibredb.sqlite");
 
 pub struct Orchestra {
     pub id: i64,
@@ -1000,8 +1000,18 @@ pub fn load(path: Option<PathBuf>) -> Result<(Catalog, Settings), Box<dyn Error>
 }
 
 fn user_catalog(directory: &Path) -> Result<(PathBuf, bool), Box<dyn Error>> {
-    let path = directory.join("tangodb.sqlite");
+    let path = directory.join("tandalibredb.sqlite");
     if path.try_exists()? {
+        return Ok((path, false));
+    }
+    let legacy = directory.join("tangodb.sqlite");
+    if legacy.try_exists()? {
+        // Install the catalogue last so an interrupted migration can be retried.
+        let lyrics = legacy.with_extension("lyrics.sqlite");
+        if lyrics.try_exists()? {
+            migrate_database(&lyrics, &path.with_extension("lyrics.sqlite"))?;
+        }
+        migrate_database(&legacy, &path)?;
         return Ok((path, false));
     }
     fs::create_dir_all(directory)?;
@@ -1014,6 +1024,37 @@ fn user_catalog(directory: &Path) -> Result<(PathBuf, bool), Box<dyn Error>> {
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok((path, false)),
         Err(error) => Err(error.into()),
     }
+}
+
+fn migrate_database(source: &Path, target: &Path) -> Result<(), Box<dyn Error>> {
+    if target.try_exists()? {
+        return Ok(());
+    }
+    let db = Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let file = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
+    db.backup(rusqlite::MAIN_DB, file.path(), None::<fn(_)>)?;
+    match file.persist_noclobber(target) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[test]
+fn user_catalog_migrates_catalog_and_lyrics_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("tangodb.sqlite");
+    for path in [&legacy, &legacy.with_extension("lyrics.sqlite")] {
+        Connection::open(path).unwrap().execute_batch("CREATE TABLE saved(id INTEGER)").unwrap();
+    }
+    let (path, created) = user_catalog(dir.path()).unwrap();
+    assert!(!created);
+    assert_eq!(path, dir.path().join("tandalibredb.sqlite"));
+    for db in [&path, &path.with_extension("lyrics.sqlite")] {
+        assert!(Connection::open(db).unwrap().table_exists(None, "saved").unwrap());
+    }
+    fs::write(legacy, b"obsolete").unwrap();
+    assert_eq!(user_catalog(dir.path()).unwrap(), (path, false));
 }
 
 #[test]

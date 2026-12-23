@@ -1466,7 +1466,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let db = directory.path().join("broadcast.sqlite");
-        fs::write(&db, include_bytes!("../tangodb.sqlite")).unwrap();
+        fs::write(&db, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let mut wav = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
         wav.write_all(
             b"RIFF\x24\x7d\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x00\x7d\0\0",
@@ -1768,7 +1768,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let db_path = directory.path().join("audio-settings.sqlite");
-        fs::write(&db_path, include_bytes!("../tangodb.sqlite")).unwrap();
+        fs::write(&db_path, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let catalog = catalog::open(&db_path);
         assert_eq!(
             catalog.as_ref().unwrap().1.audio_volume(PlaybackMode::Broadcast),

@@ -1,0 +1,26 @@
+{
+  "fr": [
+    "Numérotation facultative des pistes selon leur ordre d’ajout dans les playlists et les cortinas.",
+    "Recensement des fichiers et analyse facultative des BPM avec suivi de progression.",
+    "Nouvelles animations désactivables et couleurs des morceaux plus douces, activées par défaut.",
+    "Barres de progression pour les traitements IA des paroles, du karaoké et du son.",
+    "Instructions d’installation macOS en trois langues.",
+    "Migration automatique du catalogue existant, avec conservation des données et réglages."
+  ],
+  "en": [
+    "Optional track numbering by order of addition in playlists and cortinas.",
+    "File scanning and optional BPM analysis with progress tracking.",
+    "New animations that can be disabled and softer track colors enabled by default.",
+    "Progress bars for AI-powered lyrics, karaoke and audio processing.",
+    "macOS installation instructions in three languages.",
+    "Automatic migration of the existing catalog, preserving data and settings."
+  ],
+  "es": [
+    "Numeración opcional de las pistas según el orden de incorporación en las listas de reproducción y las cortinas.",
+    "Exploración de archivos y análisis opcional de BPM con seguimiento del progreso.",
+    "Nuevas animaciones desactivables y colores más suaves para los temas, activados por defecto.",
+    "Barras de progreso para el procesamiento de letras, karaoke y audio mediante IA.",
+    "Instrucciones de instalación de macOS en tres idiomas.",
+    "Migración automática del catálogo existente, conservando los datos y ajustes."
+  ]
+}

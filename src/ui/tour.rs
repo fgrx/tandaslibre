@@ -600,7 +600,7 @@ mod tests {
     fn first_launch_tour_and_replay() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tour.sqlite");
-        std::fs::write(&path, include_bytes!("../../tangodb.sqlite")).unwrap();
+        std::fs::write(&path, include_bytes!("../../tandalibredb.sqlite")).unwrap();
         let (db, mut settings) = catalog::open(&path).unwrap();
         settings.first_launch = true;
         settings.move_tab(Tab::Database, 0).unwrap();
@@ -657,7 +657,7 @@ mod tests {
     fn compact_dark_tour_can_be_skipped_and_completed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tour.sqlite");
-        std::fs::write(&path, include_bytes!("../../tangodb.sqlite")).unwrap();
+        std::fs::write(&path, include_bytes!("../../tandalibredb.sqlite")).unwrap();
         let (db, mut settings) = catalog::open(&path).unwrap();
         settings.set_interface_zoom(150).unwrap();
         settings.set_dark_mode(true).unwrap();

@@ -567,7 +567,7 @@ mod tests {
     fn migration_locks_the_shipped_entries_and_keeps_existing_additions_personal() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalog.sqlite");
-        std::fs::write(&path, include_bytes!("../tangodb.sqlite")).unwrap();
+        std::fs::write(&path, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let original = catalog::connect(&path).unwrap();
         let shipped_singers: usize = original
             .query_row("SELECT count(*) FROM singers", [], |row| row.get(0))

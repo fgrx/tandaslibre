@@ -1854,7 +1854,7 @@ pub(crate) mod tests {
     fn imports_a_library_and_only_marks_unambiguous_catalog_recordings() {
         let temp = tempfile::tempdir().unwrap();
         let database = temp.path().join("catalog.sqlite");
-        fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
+        fs::write(&database, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let (mut before, settings) = catalog::open(&database).unwrap();
         let db = catalog::connect(&database).unwrap();
         db.execute(

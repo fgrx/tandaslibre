@@ -101,7 +101,7 @@ def populate(db, rows):
 def prepare(path):
     rows = selection()
     path.parent.mkdir(parents=True, exist_ok=True)
-    source = (ROOT / "tangodb.sqlite").as_uri() + "?mode=ro"
+    source = (ROOT / "tandalibredb.sqlite").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(source, uri=True)) as original:
         existing = {n for n, in original.execute(
             """SELECT DISTINCT name FROM orchestras JOIN builtin_tracks ON primary_orchestra_id=orchestras.id

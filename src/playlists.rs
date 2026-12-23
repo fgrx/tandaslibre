@@ -1258,7 +1258,7 @@ mod tests {
     fn imports_credits_from_playlist_filenames_catalog_and_extended_labels() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("music.sqlite");
-        fs::write(&database, include_bytes!("../tangodb.sqlite")).unwrap();
+        fs::write(&database, include_bytes!("../tandalibredb.sqlite")).unwrap();
         let (_, mut settings) = catalog::open(&database).unwrap();
         let playlist = directory.path().join("Set.m3u8");
         fs::write(
