@@ -116,7 +116,7 @@ impl Panel {
             } else {
                 lang.tr("Light palette", "Palette claire", "Paleta clara")
             };
-            let switches = row().w_full().gap(12.).flex_wrap().center_y()
+            let switches = col().w_full().max_w(280.0).gap(12.0)
                 .child(
                     Switch::new(settings.dark_mode())
                         .label(lang.tr("Dark mode", "Mode sombre", "Modo oscuro"))
@@ -127,6 +127,7 @@ impl Panel {
                             });
                         })
                         .build(kit)
+                        .w_full().justify_between()
                         .key("dark-mode"),
                 )
                 .child(
@@ -143,7 +144,21 @@ impl Panel {
                             });
                         })
                         .build(kit)
+                        .w_full().justify_between()
                         .key("appearance-show-track-colors"),
+                )
+                .child(
+                    Switch::new(settings.show_track_numbers())
+                        .label(lang.tr("Track numbers", "Numéros des pistes", "Números de pista"))
+                        .standard()
+                        .on_toggle_tx(|app: &mut App, tx| {
+                            save(app, tx, |settings| {
+                                settings.set_show_track_numbers(!settings.show_track_numbers())
+                            });
+                        })
+                        .build(kit)
+                        .w_full().justify_between()
+                        .key("appearance-show-track-numbers"),
                 )
                 .child(
                     Switch::new(settings.animations != Mode::Off)
@@ -159,6 +174,7 @@ impl Panel {
                             });
                         })
                         .build(kit)
+                        .w_full().justify_between()
                         .key("appearance-animations"),
                 );
             body = body

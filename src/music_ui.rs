@@ -430,6 +430,7 @@ pub(crate) struct MusicUi {
     quick_filters: u8,
     visible_filters: u8,
     scope: Option<Vec<MusicResult>>,
+    number_width: f32,
     last: Option<Filters>,
     results: Vec<MusicResult>,
     selected: HashSet<(i64, Option<i64>)>,
@@ -514,6 +515,7 @@ impl TrackSort {
 
 #[derive(Clone, Copy)]
 struct MusicResult {
+    number: usize,
     matches: u8,
     index: usize,
     track: i64,
@@ -1006,7 +1008,7 @@ impl MusicUi {
             let has_karaoke = |track: &Track| {
                 track.file_path.as_deref().is_some_and(|path| karaoke.has_version(path))
             };
-            let scope: Vec<_> = if let Some(playlist) = self.active_playlist() {
+            let mut scope: Vec<_> = if let Some(playlist) = self.active_playlist() {
                 // A playlist in Music can contain both music and cortinas.
                 let by_id: HashMap<_, _> =
                     tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
@@ -1015,6 +1017,7 @@ impl MusicUi {
                     .iter()
                     .filter_map(|entry| {
                         by_id.get(&entry.track).map(|&index| MusicResult {
+                            number: 0,
                             matches: 0,
                             index,
                             track: entry.track,
@@ -1061,13 +1064,32 @@ impl MusicUi {
                         matches |= RESTORED;
                     }
                     available |= matches;
-                    scope.push(MusicResult { index, track: track.id, entry: None, matches });
+                    scope.push(MusicResult { number: 0, index, track: track.id, entry: None, matches });
                 }
                 // Drop a filter if its last matching track was removed from the library.
                 self.quick_filters &= available;
-                scope.retain(|row| row.matches & self.quick_filters == self.quick_filters);
                 scope
             };
+            // Rank before filtering, keeping the display order intact. Playlist rowids
+            // identify individual additions even after a manual move or a repeat.
+            let playlist = self.active_playlist().is_some();
+            if playlist || cortinas_only {
+                self.number_width = 9.0 * (scope.len().max(1).ilog10() + 1) as f32;
+                let mut additions: Vec<_> = scope.iter_mut().collect();
+                additions.sort_unstable_by_key(|result| match result.entry {
+                    Some(entry) => (false, None, entry.id),
+                    None => {
+                        let date = tracks[result.index].added_at.as_deref();
+                        (date.is_none(), date, result.track)
+                    }
+                });
+                for (i, result) in additions.into_iter().enumerate() {
+                    result.number = i + 1;
+                }
+            }
+            if !playlist {
+                scope.retain(|row| row.matches & self.quick_filters == self.quick_filters);
+            }
             self.scope = Some(scope);
         }
         let sort = self.track_sort(tab);
@@ -1937,6 +1959,22 @@ fn add_track_label(lang: Language) -> &'static str {
         "Ajouter à une playlist",
         "Añadir a una lista",
     )
+}
+
+pub(crate) fn track_number(app: &App, kit: &Kit, index: usize) -> Option<El> {
+    let number = app.music.results[index].number;
+    if number == 0 {
+        return None;
+    }
+    Some(row()
+        .w(app.music.number_width)
+        .justify_end()
+        .child(
+            text(number.to_string())
+                .font(kit.ty.ui)
+                .color(kit.c.text_muted)
+                .key("music-track-number"),
+        ))
 }
 
 pub(crate) fn selection_checkbox(app: &App, kit: &Kit, row: usize, title: &str) -> El {
@@ -5859,7 +5897,7 @@ mod tests {
                                  WHEN 6 THEN 'Zapata Test' END;
               INSERT INTO playlists (id, name) VALUES (21, 'Source');
              INSERT INTO playlist_tracks (playlist_id, position, track_id)
-              VALUES (21, 1, 1), (21, 2, 2), (21, 3, 3);
+              VALUES (21, 3, 3), (21, 1, 1), (21, 2, 2);
               COMMIT;",
         )
         .unwrap();
@@ -5952,6 +5990,14 @@ mod tests {
 
         click(&mut rt, "t-music");
         check_library_header(&rt, 640.0, false);
+        assert!(rt.find("music-track-number").is_none());
+        let numbers = |rt: &Runtime<App>| {
+            rt.state.music.results.iter().map(|r| r.number).collect::<Vec<_>>()
+        };
+        rt.state.catalog.as_mut().unwrap().1.set_show_track_numbers(true).unwrap();
+        click(&mut rt, "music-restored-filter");
+        assert!(rt.find("music-track-number").is_none());
+        click(&mut rt, "music-restored-filter");
         rt.set_viewport((1024.0, 640.0), 1.0);
         rt.frame(0.3);
         check_library_header(&rt, 1024.0, true);
@@ -5981,9 +6027,11 @@ mod tests {
         assert!(!has_date(&rt, "2024-06-03"));
         click(&mut rt, "music-playlist-root-21/select-playlist");
         assert_eq!(visible(&rt), [1, 2, 3]);
+        assert!(rt.find("music-track-number").is_some());
         assert!(rt.state.music.can_reorder_tracks(Tab::Music));
         sort(&mut rt, "option1");
         assert_eq!(visible(&rt), [2, 3, 1]);
+        assert_eq!(numbers(&rt), [3, 1, 2]);
         let [_, count_y, _, _] = bounds(&rt, "music-select-all");
         let [_, preview_y, _, preview_h] = bounds(&rt, "playlist-preview");
         assert!(count_y >= preview_y + preview_h);
@@ -6007,6 +6055,7 @@ mod tests {
         click(&mut rt, "t-cortinas");
         assert!(rt.find("music-track-sort-trigger").is_some());
         assert_eq!(visible(&rt), [6, 4, 5]);
+        assert_eq!(numbers(&rt), [2, 1, 3]);
         assert!(rt.find("music-reset-filters").is_none());
         click(&mut rt, "music-advanced-search");
         check_search_layout(&rt);
@@ -6261,6 +6310,7 @@ mod tests {
 
         click(&mut rt, "t-music", 0.0, plain);
         click(&mut rt, "music-playlist-root-21/select-playlist", 0.0, plain);
+        assert_eq!(rt.state.music.results[39].number, 40);
         click(&mut rt, "music-select-track-0", 0.0, plain);
         click(&mut rt, "music-select-track-2", 15.0, plain);
         assert_eq!(selected(&rt), [1, 3]);

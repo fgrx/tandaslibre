@@ -20,6 +20,8 @@ Cliquez sur le logo de l’application ou, sur macOS, choisissez **Tanda Libre �
 
 Dans **Paramètres → Apparence**, l’interrupteur **Animations** active ou désactive les animations sur les deux écrans. À la réactivation, l’application respecte le réglage de réduction des animations du système. Les **Couleurs des morceaux** sont activées par défaut.
 
+Activez **Numéros des pistes** dans ce même panneau pour afficher le numéro à gauche de chaque case à cocher. La numérotation commence à 1 dans chaque playlist selon l’ordre d’ajout et dans **Toutes les cortinas** selon l’ordre d’import. Le tri et les filtres conservent ces numéros. Ils restent masqués dans **Tous les morceaux**. Cette option est désactivée par défaut.
+
 Après la visite, même si vous choisissez **Explorer librement**, sélectionnez le dossier musical et celui des cortinas puis cliquez sur **Analyser ma bibliothèque**. Le dossier de cortinas peut être séparé ou se trouver dans le dossier musical. Pour essayer l’application sans importer de morceaux, cliquez sur **Configurer plus tard**. L’écran ne reviendra pas au prochain démarrage. Vous pourrez choisir vos dossiers dans **Paramètres → Gestion**.
 
 Si votre bibliothèque contient déjà des cortinas, Tanda Libre propose de les déplacer en conservant leurs sous-dossiers. Vous pouvez aussi les laisser en place.

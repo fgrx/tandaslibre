@@ -356,6 +356,7 @@ pub struct Settings {
     interface_zoom: u8,
     pub(crate) animations: crate::motion::Mode,
     show_track_colors: bool,
+    show_track_numbers: bool,
     pub(crate) always_restored: bool,
     palettes: [crate::appearance::Palette; 2],
     tab_order: [Tab; Tab::ALL.len()],
@@ -718,6 +719,16 @@ impl Settings {
     pub(crate) fn set_show_track_colors(&mut self, enabled: bool) -> rusqlite::Result<()> {
         self.write("show_track_colors", if enabled { "true" } else { "false" })?;
         self.show_track_colors = enabled;
+        Ok(())
+    }
+
+    pub(crate) fn show_track_numbers(&self) -> bool {
+        self.show_track_numbers
+    }
+
+    pub(crate) fn set_show_track_numbers(&mut self, enabled: bool) -> rusqlite::Result<()> {
+        self.write("show_track_numbers", if enabled { "true" } else { "false" })?;
+        self.show_track_numbers = enabled;
         Ok(())
     }
 
@@ -1203,6 +1214,7 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
         })
         .unwrap_or(Settings::DEFAULT_INTERFACE_ZOOM);
     let show_track_colors = read_setting("show_track_colors")?.as_deref() != Some("false");
+    let show_track_numbers = read_setting("show_track_numbers")?.as_deref() == Some("true");
     let always_restored = read_setting("always_restored")?.as_deref() == Some("true");
     let normalize_playback = read_setting("normalize_playback")?.as_deref() != Some("false");
     let read_palette = |dark| -> rusqlite::Result<_> {
@@ -1249,6 +1261,7 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
             interface_zoom,
             animations,
             show_track_colors,
+            show_track_numbers,
             always_restored,
             palettes,
             tab_order,

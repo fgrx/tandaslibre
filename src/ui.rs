@@ -3169,6 +3169,11 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         .gap(8.0)
         .px(TRACK_ROW_PADDING)
         .fill(background)
+        .children(
+            music_row
+                .filter(|_| settings.show_track_numbers())
+                .and_then(|row| music_ui::track_number(app, kit, row)),
+        )
         .children(music_row.map(|row| music_ui::selection_checkbox(app, kit, row, title)))
         .children((!music).then(|| likes::toggle(app, kit, id, db.liked_tracks.contains(&id))))
         .child(
@@ -4476,6 +4481,16 @@ mod tests {
         click(&mut rt, "settings");
         assert!(rt.find("dark-mode").is_none());
         click(&mut rt, "t-appearance");
+        let switches = [
+            "dark-mode",
+            "appearance-show-track-colors",
+            "appearance-show-track-numbers",
+            "appearance-animations",
+        ].map(|key| rt.find(&format!("{key}/control")).unwrap());
+        for pair in switches.windows(2) {
+            let [(x, y), (next_x, next_y)] = [pair[0], pair[1]];
+            assert!((x - next_x).abs() <= 1.0 && next_y > y);
+        }
         click(&mut rt, "appearance-background");
         enter_hex(&mut rt, "invalid");
         assert_eq!(rt.state.kit.c.page, light_page);
@@ -4495,6 +4510,8 @@ mod tests {
         click(&mut rt, "appearance-tab-titles");
         enter_hex(&mut rt, "#6a2343");
         click(&mut rt, "appearance-back");
+        rt.update(|_, tx| tx.scroll_to_bottom_instant("appearance-scroll"));
+        rt.frame(0.3);
         click(&mut rt, "appearance-track-vals");
         enter_hex(&mut rt, "#216348");
         assert_eq!(
@@ -4505,7 +4522,7 @@ mod tests {
         );
         click(&mut rt, "appearance-back");
         assert!(rt.find("appearance-cortina").is_none());
-        rt.update(|_, tx| tx.scroll_to_instant("appearance-scroll", 0.0, 100.0));
+        rt.update(|_, tx| tx.scroll_to_bottom_instant("appearance-scroll"));
         rt.frame(0.3);
         click(&mut rt, "appearance-track-other");
         enter_hex(&mut rt, "#497eb2");
@@ -4785,15 +4802,24 @@ mod tests {
         click(&mut rt, "settings");
         click(&mut rt, "t-appearance");
         click(&mut rt, "appearance-show-track-colors");
+        click(&mut rt, "appearance-show-track-numbers");
         click(&mut rt, "audio-settings-dialog/header/close");
         let neutral = rt.state.panel_kit(Role::Cards).c.layer_01;
         for (tab, _) in colored_tabs {
             click(&mut rt, &format!("t-{}", tab.id()));
             let expected = if tab == Tab::Music { scheduled_background(neutral) } else { neutral };
             assert!(row_uses_color(&rt, tab, expected), "{tab:?}");
+            if tab == Tab::Music {
+                assert!(rt.find("music-track-number").is_none());
+            } else if tab == Tab::Cortinas {
+                let (x, y) = rt.find("music-track-number").unwrap();
+                let (check_x, check_y) = rt.find("music-select-track-0").unwrap();
+                assert!(x < check_x && (y - check_y).abs() <= 1.0);
+            }
         }
         let (catalog, settings) = catalog::open(&path).unwrap();
         assert!(!settings.show_track_colors());
+        assert!(settings.show_track_numbers());
         assert!(catalog.music_tracks.iter().any(|track| {
             track.id == 1 && track.color.is_some_and(|color| color.id == "turquoise")
         }));
