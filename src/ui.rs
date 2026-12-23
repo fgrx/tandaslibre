@@ -1934,6 +1934,7 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
         tab_kit.c.layer_03 = separator;
     }
     let accent = selected_kit.c.text_accent;
+    let drop_border = kit.c.bg_icon_button_contrast;
     let selected_ink =
         palette.text_color(Role::TabTitles, selected_background, selected_kit.c.text_base);
     let inactive_ink = palette.text_color(Role::TabTitles, background, kit.c.text_muted);
@@ -1975,7 +1976,7 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
                 } else { item };
                 let item = item.children(destination.then(|| {
                     el().pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
-                        .radius(6.0).border(2.0, accent).inert().a11y_hidden()
+                        .radius(6.0).border(2.0, drop_border).inert().a11y_hidden()
                 }));
                 item.animate_layout().frame_motion(crate::motion::ease(0.18)).child(
                     row()
