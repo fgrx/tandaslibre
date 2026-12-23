@@ -369,7 +369,8 @@ fn initial_dialog(app: &App, kit: &Kit, layers: &mut Vec<El>) {
                 .child(action(label).variant(ButtonVariant::Outline)
                     .on_press_tx(move |app, tx| pick_initial(app, tx, index, name))
                     .build(kit).label(format!("{label} : {name}")).key(["setup-music", "setup-cortinas"][index])))
-            .children(draft[index].as_ref().map(|p| copy(p.display().to_string(), kit).wrap_anywhere()));
+            .children(draft[index].as_ref().map(|p| copy(p.display().to_string(), kit)
+                .wrap_anywhere().key(["setup-music-path", "setup-cortinas-path"][index])));
     }
     body = body.child(copy(l.tr(
         "The cortina folder can also be inside your music folder. Its tracks will appear under Cortinas.",
@@ -576,6 +577,12 @@ mod tests {
         drop(rt);
         fs::write(base.join("Cortinas/test.mp3"), b"clip").unwrap();
         fs::write(base.join("other.mp3"), b"music").unwrap();
+        let mut rt = launch();
+        rt.frame(0.3);
+        assert!(rt.state.audio.scan.is_none());
+        assert_eq!(rt.state.catalog.as_ref().unwrap().0.music_tracks.len(), 2);
+        rt.update(|app, _| app.catalog.as_mut().unwrap().1.toggle_scan(1).unwrap());
+        drop(rt);
         let mut rt = launch();
         finish(&mut rt);
         let tracks = &rt.state.catalog.as_ref().unwrap().0.music_tracks;
