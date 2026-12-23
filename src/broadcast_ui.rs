@@ -1556,7 +1556,7 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
         .center_y()
         .gap(if compact { 6.0 } else { 8.0 })
         .child(music_ui::rating_summary(app, kit, entry.rating))
-        .children(crate::karaoke::broadcast_control(app, entry, current, kit))
+        .children(crate::karaoke::broadcast_control(app, entry, kit))
         .child(music_ui::track_details_button(
             app, kit, format!("broadcast-track-details-{id}"), entry.track,
         ))
@@ -1622,12 +1622,11 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
     } else {
         row().w_full().center_y().gap(8.0).child(summary).child(actions)
     };
-    let content = match entry.path.as_deref().and_then(|path| {
+    let voice_slider = entry.path.as_deref().and_then(|path| {
         crate::karaoke::voice_slider(app, path, format!("broadcast-voice-{id}"), kit)
-    }) {
-        Some(slider) => col().w_full().gap(4.).child(content).child(slider),
-        None => content,
-    };
+    });
+    // Keep the switch in the same widget tree when the vocal slider appears.
+    let content = col().w_full().gap(4.).child(content).children(voice_slider);
     let rect = Live::new([0.0; 4]);
     col()
         .key(format!("broadcast-track-{id}"))

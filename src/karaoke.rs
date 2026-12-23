@@ -997,21 +997,23 @@ mod tests {
 
     #[test]
     fn broadcast_switch_is_per_occurrence_and_persists() -> Result<()> {
+        use crate::broadcast::Transport;
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("catalog.sqlite");
         catalog::seed_user_tracks(&path, &[1]).unwrap();
         let (_, s) = catalog::open(&path).unwrap();
-        let original = dir.path().join("Canción.mp3");
-        fs::write(&original, [])?;
+        let tone = include_bytes!("test_audio/tone.flac");
+        let original = dir.path().join("Canción.flac");
+        fs::write(&original, tone)?;
         let j = Job {
             original: original.clone(),
             restored: None,
             legacy: false,
             lyrics_only: false,
         };
-        fs::write(j.output(), [])?;
+        fs::write(j.output(), tone)?;
         store(&db(&lyrics::database_path(&path))?, &j, &sample())?;
-        fs::write(vocals(&j.output()), [])?;
+        fs::write(vocals(&j.output()), tone)?;
         db(&lyrics::database_path(&path))?.execute("UPDATE karaoke SET voice_level=30", [])?;
         s.db.execute(
             "UPDATE tracks SET is_local=1,file_path=?1 WHERE id=1",
@@ -1040,10 +1042,52 @@ mod tests {
         assert_eq!(entries[0].path.as_ref(), Some(&j.output()));
         assert_eq!(entries[1].path.as_ref(), Some(&original));
         click(&mut rt, &format!("karaoke-toggle-{id}"));
+        assert!(rt.find(&format!("broadcast-voice-{id}")).is_none());
         assert_eq!(
             rt.state.audio.broadcast.entries[0].path.as_ref(),
             Some(&original)
         );
+        click(&mut rt, &format!("karaoke-toggle-{id}"));
+        assert!(rt.find(&format!("broadcast-voice-{id}")).is_some());
+        assert_eq!(rt.state.audio.broadcast.entries[0].path.as_ref(), Some(&j.output()));
+
+        let (mixer, mut samples) = rodio::mixer::mixer(rodio::nz!(1), rodio::nz!(44100));
+        let position = Duration::from_millis(31);
+        let queue = &mut rt.state.audio.broadcast;
+        queue.playback.start_test_source(mixer, j.output(), position);
+        queue.playback.set_volume(0.6);
+        for paused in [false, true] {
+            let queue = &mut rt.state.audio.broadcast;
+            queue.transport = Transport::Playing {
+                id,
+                fade: None,
+                paused_at: paused.then(std::time::Instant::now),
+            };
+            queue.playback.set_paused(paused);
+            rt.frame(0.1);
+            for expected in [&original, &j.output()] {
+                click(&mut rt, &format!("karaoke-toggle-{id}"));
+                let queue = &rt.state.audio.broadcast;
+                let playing = queue.playback.playing.as_ref().unwrap();
+                assert_eq!(&playing.path, expected, "{:?}", queue.error);
+                assert_eq!(queue.entries[0].path.as_ref(), Some(expected));
+                assert_eq!(playing.position(), position);
+                assert_eq!(playing.speed, 95);
+                assert_eq!(playing.player.volume(), 0.6);
+                assert_eq!(playing.player.is_paused(), paused);
+                assert_eq!(queue.is_paused(), paused);
+            }
+        }
+        fs::remove_file(&original)?;
+        click(&mut rt, &format!("karaoke-toggle-{id}"));
+        let queue = &rt.state.audio.broadcast;
+        assert!(queue.error.is_some());
+        assert_eq!(queue.playback.playing.as_ref().unwrap().path, j.output());
+        let entries = crate::broadcast::read_entries(&rt.state.catalog.as_ref().unwrap().1.db)?;
+        assert_eq!(entries[0].path.as_ref(), Some(&j.output()));
+        assert!(samples.by_ref().take(128).all(|s| s == 0.));
+        rt.state.audio.broadcast.playback.set_paused(false);
+        assert!(samples.take(1024).any(|s| s != 0.));
         Ok(())
     }
 }

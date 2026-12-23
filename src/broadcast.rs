@@ -715,6 +715,49 @@ impl Broadcast {
         }
     }
 
+    pub(crate) fn set_karaoke(
+        &mut self,
+        settings: &Settings,
+        id: i64,
+        track: i64,
+        backing: Option<&Path>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tx = settings.db.unchecked_transaction()?;
+        if tx.execute(
+            "UPDATE playlist_tracks SET broadcast_karaoke=?1 WHERE rowid=?2 AND track_id=?3 AND NOT is_cortina",
+            params![backing.and_then(Path::to_str), id, track],
+        )? != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+        }
+        if self.current() != Some(id) {
+            tx.commit()?;
+            self.refresh(settings);
+            return Ok(());
+        }
+
+        // Resolve the classic version through the same restoration preferences as playback.
+        let entries = read_entries(&tx)?;
+        let entry = entries.iter().find(|e| e.id == id).ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let path = entry.path.as_deref().ok_or("Missing audio file")?;
+        if backing.is_some_and(|p| p != path) || !Self::karaoke_available(settings, path) {
+            return Err(Self::karaoke_error(settings).into());
+        }
+        // Prepare a paused player before committing. A failed seek leaves the live audio intact.
+        let change = if matches!(self.transport, Transport::Playing { .. }) {
+            Some(self.playback.prepare_source(settings, path, entry.label(settings.language()))?)
+        } else {
+            None
+        };
+        tx.commit()?;
+        if let Some(change) = change {
+            self.playback.apply_source(change);
+        }
+        self.waveform = None;
+        self.set_entries(entries);
+        self.error = None;
+        Ok(())
+    }
+
     pub fn refresh(&mut self, settings: &Settings) {
         match read_entries(&settings.db) {
             Ok(mut entries) => {
@@ -1453,6 +1496,17 @@ impl Broadcast {
         self.start_track(settings, id, tx);
     }
 
+    fn karaoke_available(settings: &Settings, path: &Path) -> bool {
+        !crate::karaoke::is_backing(path) || (path.is_file()
+            && crate::karaoke::cues(settings, path).is_ok_and(|lines| !lines.is_empty()))
+    }
+
+    fn karaoke_error(settings: &Settings) -> &'static str {
+        settings.language().tr("Karaoke file or timed lyrics unavailable. Check track settings.",
+            "Fichier karaoké ou paroles minutées introuvables. Vérifie les réglages de la piste.",
+            "Falta el archivo de karaoke o la letra sincronizada. Revisa los ajustes del tema.")
+    }
+
     fn start_track(&mut self, settings: &Settings, id: i64, tx: &mut Tx) {
         self.pause_menu_open = false;
         self.pause_after = None;
@@ -1467,12 +1521,9 @@ impl Broadcast {
         }
         self.waveform = None;
         if self.entries.iter().find(|e|e.id==id).and_then(|e|e.path.as_deref())
-            .is_some_and(|path|crate::karaoke::is_backing(path) && (!path.is_file() ||
-                crate::karaoke::cues(settings,path).map_or(true,|lines|lines.is_empty()))) {
+            .is_some_and(|path| !Self::karaoke_available(settings, path)) {
             self.stop();
-            self.error=Some(settings.language().tr("Karaoke file or timed lyrics unavailable. Check track settings.",
-                "Fichier karaoké ou paroles minutées introuvables. Vérifie les réglages de la piste.",
-                "Falta el archivo de karaoke o la letra sincronizada. Revisa los ajustes del tema.").into());
+            self.error = Some(Self::karaoke_error(settings).into());
             return;
         }
         if self.trim_silence {

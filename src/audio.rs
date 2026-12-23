@@ -732,8 +732,15 @@ pub(crate) struct SpeedChange {
     percent: u8,
 }
 
+pub(crate) struct SourceChange {
+    playing: Playing,
+    voice: Option<Voice>,
+}
+
 #[derive(Default)]
 pub struct Playback {
+    #[cfg(test)]
+    test_mixer: Option<Mixer>,
     pub playing: Option<Playing>,
     voice: Option<Voice>,
     output: Option<Output>,
@@ -946,6 +953,75 @@ impl Playback {
         if let Some(equalizer) = self.equalizer.as_ref().and_then(Equalizer::output_stage) {
             equalizer.set(gains);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_test_source(&mut self, mixer: Mixer, path: PathBuf, position: Duration) {
+        let mut playing = Playing {
+            title: "Test".into(),
+            path,
+            player: Player::connect_new(&mixer),
+            duration: Some(Duration::from_millis(150)),
+            speed: 95,
+            initial_position: Duration::ZERO,
+            start: Duration::ZERO,
+            range: Some(Duration::from_millis(10)..Duration::from_millis(160)),
+        };
+        playing.seek(&mixer, position, None, None).unwrap();
+        self.test_mixer = Some(mixer);
+        self.playing = Some(playing);
+    }
+
+    pub(crate) fn prepare_source(
+        &self,
+        settings: &Settings,
+        path: &Path,
+        title: String,
+    ) -> Result<SourceChange, Box<dyn Error>> {
+        let mixer = self.output.as_ref().filter(|_| !self.output_failed()).map(|o| o.sink.mixer());
+        #[cfg(test)]
+        let mixer = mixer.or(self.test_mixer.as_ref());
+        let mixer = mixer.ok_or("Audio output unavailable")?;
+        let current = self.playing.as_ref().ok_or("No active track")?;
+        let voice = Voice::load(settings, path);
+        let decoder = open_decoder(path)?;
+        let duration = decoder_duration(path, &decoder);
+        // Keep the original trim boundaries so both versions share a source clock.
+        let range = current.range.clone();
+        let position = current.position();
+        let offset = range.as_ref().map_or(Duration::ZERO, |r| r.start);
+        if current.player.empty() || duration.is_some_and(|end| offset + position >= end) {
+            return Err(settings.language().tr(
+                "Playback position outside this version",
+                "La position de lecture dépasse la durée de cette version",
+                "La posición de reproducción supera la duración de esta versión",
+            ).into());
+        }
+        let decoder = seek_decoder(decoder, path, offset + position)?;
+        let source = voice::mix(decoder, voice.as_ref(), position, range.as_ref())?;
+        let remaining = range.as_ref().map(|r| (r.end - r.start).saturating_sub(position));
+        let player = queued_player(mixer, source, remaining, self.equalizer.as_ref(), current.speed);
+        player.set_volume(current.player.volume());
+        Ok(SourceChange {
+            playing: Playing {
+                title,
+                path: path.to_owned(),
+                player,
+                duration: range.as_ref().map(|r| r.end - r.start).or(duration),
+                speed: current.speed,
+                initial_position: current.initial_position,
+                start: position,
+                range,
+            },
+            voice,
+        })
+    }
+
+    pub(crate) fn apply_source(&mut self, change: SourceChange) {
+        let paused = self.is_paused();
+        self.voice = change.voice;
+        self.playing = Some(change.playing);
+        self.set_paused(paused);
     }
 
     pub(crate) fn prepare_speed(&self, percent: u8) -> Result<Option<SpeedChange>, Box<dyn Error>> {

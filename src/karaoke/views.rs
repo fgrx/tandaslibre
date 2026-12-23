@@ -96,7 +96,7 @@ pub(crate) fn status(app: &App, kit: &Kit) -> Option<El> {
     })
 }
 
-pub(crate) fn broadcast_control(app: &App, entry: &Entry, current: bool, kit: &Kit) -> Option<El> {
+pub(crate) fn broadcast_control(app: &App, entry: &Entry, kit: &Kit) -> Option<El> {
     if entry.cortina {
         return None;
     }
@@ -119,12 +119,10 @@ pub(crate) fn broadcast_control(app: &App, entry: &Entry, current: bool, kit: &K
             l.tr("Enable karaoke", "Activer le karaoké", "Activar karaoke")
         };
         return Some(Switch::new(enabled)
-            .disabled(current)
             .label(name(l))
             .on_toggle(move |app: &mut App| {
                 let Ok((_, settings)) = &app.catalog else { return };
                 let queue = &mut app.audio.broadcast;
-                if queue.current() == Some(id) { return }
                 let path = if enabled {
                     None
                 } else {
@@ -136,13 +134,8 @@ pub(crate) fn broadcast_control(app: &App, entry: &Entry, current: bool, kit: &K
                     }
                     Some(j.output())
                 };
-                let update = settings.db.execute(
-                    "UPDATE playlist_tracks SET broadcast_karaoke=?1 WHERE rowid=?2 AND track_id=?3",
-                    params![path.as_deref().and_then(Path::to_str), id, track],
-                );
-                match update {
-                    Ok(_) => queue.refresh(settings),
-                    Err(e) => queue.error = Some(e.to_string()),
+                if let Err(e) = queue.set_karaoke(settings, id, track, path.as_deref()) {
+                    queue.error = Some(e.to_string());
                 }
             })
             .build(kit).help(label).key(format!("karaoke-toggle-{id}")));

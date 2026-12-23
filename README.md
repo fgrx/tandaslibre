@@ -74,7 +74,7 @@ Le curseur **Volume du chant** règle la voix de 0 à 100 % par pas de 10 %. À 
 
 **Supprimer le karaoké** demande confirmation avant d’effacer l’accompagnement, la piste vocale et les repères de synchronisation. Le morceau original est conservé.
 
-Dans **Diffusion**, activez l’interrupteur **Karaoké** avant le départ du morceau. Le choix s’applique uniquement à ce passage. Ouvrez l’écran secondaire pour afficher le décompte et les phrases à chanter. L’affichage habituel revient au morceau suivant.
+Dans **Diffusion**, utilisez l’interrupteur **Karaoké** avant le départ du morceau, pendant la lecture ou en pause. Le passage entre les versions classique et karaoké conserve la position de lecture. Si le morceau est en pause, il le reste. Le choix s’applique uniquement à ce passage. Ouvrez l’écran secondaire pour afficher le décompte et les phrases à chanter. L’affichage habituel revient dès le retour en mode classique.
 
 ## Amélioration du son
 
