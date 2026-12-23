@@ -3060,6 +3060,11 @@ fn library_scan_progress(folder: usize, progress: Option<(usize, usize)>, lang: 
             .child(crate::loading::dancers(kit))
             .child(copy(format!("{name} · {label}"), kit).wrap()))
         .child(rune_kit::Progress::new(value).build(kit))
+        .child(copy(lang.tr(
+            "Your tracks will appear in the library once the scan is complete.",
+            "Vos morceaux apparaîtront dans la bibliothèque une fois l’analyse terminée.",
+            "Tus canciones aparecerán en la biblioteca cuando termine el análisis.",
+        ), kit).wrap())
 }
 
 fn scan_library(app: &mut App, tx: &mut Tx) {

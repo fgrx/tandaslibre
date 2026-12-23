@@ -346,16 +346,16 @@ fn initial_dialog(app: &App, kit: &Kit, layers: &mut Vec<El>) {
             "Choisissez les deux dossiers. Tandas Libre analyse aussi leurs sous-dossiers.",
             "Elige las dos carpetas. Tandas Libre también analiza sus subcarpetas.",
         ), kit).wrap());
-    for (index, (name, example, tab, color)) in [
+    for (index, (name, example, tab)) in [
         (l.tr("Music library", "Bibliothèque musicale", "Biblioteca musical"),
-         "Tangos, valses, milongas", "Tangos", Color::srgb(0x167f91)),
+         "Tangos, valses, milongas", "Tangos"),
         (l.tr("Cortina folder", "Dossier de cortinas", "Carpeta de cortinas"),
-         l.tr("Music between tandas", "Musique entre les tandas", "Música entre tandas"), "Cortinas", Color::srgb(0xb56321)),
+         l.tr("Music between tandas", "Musique entre les tandas", "Música entre tandas"), "Cortinas"),
     ].into_iter().enumerate() {
-        let label = if draft[index].is_some() {
-            l.tr("Change", "Modifier", "Cambiar")
+        let (label, color) = if draft[index].is_some() {
+            (l.tr("Change", "Modifier", "Cambiar"), Color::srgb(0x208447))
         } else {
-            l.tr("Choose", "Choisir", "Elegir")
+            (l.tr("Choose", "Choisir", "Elegir"), Color::srgb(0xb56321))
         };
         let ink = contrasting_tint(color, kit.c.layer_01, 4.5);
         body = body.child(app.divider(kit, Divider::horizontal()))
