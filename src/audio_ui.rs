@@ -634,6 +634,10 @@ impl AudioUi {
         if let Err(message) = &result {
             self.operation_notices.push_notice(lang.tr("Scan incomplete","Analyse incomplète","Análisis incompleto").into(),Some(message.clone()),ui::NoticeKind::Warning);
         } else if let Ok(report) = &result {
+            if report.added > 0 || (report.existing > 0 && self.management_open()
+                && catalog.music_tracks.iter().any(|t| t.bpm.is_none() && t.file_path.is_some())) {
+                self.bpm_scan = bpm::Scan::Offered;
+            }
             if report.missing > 0 {
                 self.operation_notices.push_notice(lang.tr("Missing files","Fichiers introuvables","Archivos no encontrados").into(),Some(report.missing.to_string()),ui::NoticeKind::Warning);
             }
@@ -651,7 +655,26 @@ impl AudioUi {
         self.bpm_scan.poll(settings, catalog, tx)
     }
 
+    fn management_open(&self) -> bool {
+        matches!(&self.dialog, Some(AudioDialog::Settings { references, .. })
+            if matches!(references.section, SettingsSection::Management))
+    }
+
     pub(crate) fn bpm_scan_toast(&self, lang: Language, app: &App) -> Option<El> {
+        if !self.management_open() {
+            let kit = &app.dialog_kit();
+            let status = match &self.scan {
+                Some(LibraryScan::Running { folder, progress, .. }) =>
+                    Some(library_scan_progress(*folder, *progress, lang, kit)),
+                _ if self.bpm_scan.running() => self.bpm_scan.progress_view(lang, kit),
+                _ => None,
+            };
+            if let Some(status) = status {
+                return Some(col().key("scan-progress").role("status").w_full().max_w(420.)
+                    .radius(8.).fill(kit.c.layer_01).border(1., kit.c.text_base.alpha(0.65))
+                    .padding(12.).child(status).into());
+            }
+        }
         self.bpm_scan.toast(lang, app)
     }
 
@@ -1418,11 +1441,11 @@ impl AudioUi {
                 }
                 body = body
                     .child(app.divider(kit, Divider::horizontal()))
+                    .child(self.bpm_scan.view(lang, kit, can_reset))
+                    .child(app.divider(kit, Divider::horizontal()))
                     .child(self.backup.view(app, kit, settings.music_directory().is_some()))
                     .child(app.divider(kit, Divider::horizontal()))
                     .child(self.metadata_scan.view(lang, kit, self.can_organize(app)))
-                    .child(app.divider(kit, Divider::horizontal()))
-                    .child(self.bpm_scan.view(lang, kit, can_reset))
                     .child(app.divider(kit, Divider::horizontal()))
                     .child(self.repair.view(app, settings, can_reset))
                     .child(app.divider(kit, Divider::horizontal()))
@@ -3133,6 +3156,9 @@ fn scan_selected(app: &mut App, tx: &mut Tx, selected:[bool;2]) {
                 wake();
             }
         });
+    if matches!(app.audio.bpm_scan, bpm::Scan::Offered) {
+        app.audio.bpm_scan = bpm::Scan::Idle;
+    }
     app.audio.scan = Some(match worker {
         Ok(_) => LibraryScan::Running { receiver, folder, progress: None },
         Err(error) => {

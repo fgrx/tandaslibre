@@ -99,13 +99,12 @@ fn scan_with_tags(
     let db = catalog::connect(database)?;
     let root = roots::cortinas(&db)?;
     let dedicated = root.as_ref() == Some(&directory);
-    let incremental = root.is_some();
     let mut audio_index = if dedicated {
         roots::AudioIndex::load(&db, &directory)?
     } else {
         roots::AudioIndex::default()
     };
-    let cache = if incremental { roots::cache(&db)? } else { HashMap::new() };
+    let cache = roots::cache(&db)?;
     drop(db);
     if !directory.is_dir() {
         return Err(lang
@@ -148,14 +147,12 @@ fn scan_with_tags(
             report.skipped += 1;
             continue;
         };
-        if incremental {
-            if let Some(stamp) = roots::stamp(path) {
-                if cache.get(filename) == Some(&stamp) {
-                    unchanged.push(filename.to_owned());
-                    continue;
-                }
-                stamps.insert(filename.to_owned(), stamp);
+        if let Some(stamp) = roots::stamp(path) {
+            if cache.get(filename) == Some(&stamp) {
+                unchanged.push(filename.to_owned());
+                continue;
             }
+            stamps.insert(filename.to_owned(), stamp);
         }
         let new_audio = if dedicated && !audio_index.paths.contains(path) {
             let key = audio_index.digest(path);
@@ -183,14 +180,8 @@ fn scan_with_tags(
             report.skipped += 1;
             continue;
         };
-        let bpm = file
-            .try_stage(path, "tempo", || FileBpm::detect(path, tags.bpm, true))
-            .unwrap_or(FileBpm {
-                tagged: tags.bpm,
-                tempo: None,
-            });
         if let Some(k) = new_audio { audio_index.ids.insert(k, 0); }
-        files.push((filename.to_owned(), bpm, tags, key, file));
+        files.push((filename.to_owned(), tags, key, file));
     }
     progress(total, total);
 
@@ -205,7 +196,7 @@ fn scan_with_tags(
     library_repair::migrate(&db)?;
     // Include legacy tracks outside the scanned folder without holding a write lock.
     let mut measured: HashMap<_, _> = files.iter()
-        .map(|(path, _, _, key, _)| (path.clone(), *key))
+        .map(|(path, _, key, _)| (path.clone(), *key))
         .collect();
     for (path, known) in linked_fingerprints(&db)? {
         if let Some(root) = &root {
@@ -260,7 +251,7 @@ fn scan_with_tags(
             report.existing += 1;
         }
     }
-    for (file, file_bpm, tags, fingerprint, context) in files {
+    for (file, tags, fingerprint, context) in files {
         if linked.contains_key(&file) && !existing_files.contains_key(&file) {
             report.existing += 1;
             continue;
@@ -276,10 +267,8 @@ fn scan_with_tags(
             continue;
         }
         // Only recover around read-only work. A failed write must roll back the transaction.
-        let Ok((identified, bpm)) = context.try_stage(path, "identify", || {
-            let identified = credits.identify(path, Some(&directory), &[&tags], dedicated);
-            let bpm = file_bpm.value(credits.tempo_style(&identified.classification));
-            (identified, bpm)
+        let Ok(identified) = context.try_stage(path, "identify", || {
+            credits.identify(path, Some(&directory), &[&tags], dedicated)
         }) else {
             report.skipped += 1;
             continue;
@@ -293,17 +282,15 @@ fn scan_with_tags(
         }
         if let Some(id) = existing_files.get(&file) {
             if dedicated { roots::classify(&tx, *id)?; }
-            tx.prepare_cached(
-                "UPDATE tracks SET is_local = 1, bpm = coalesce(bpm, ?2) WHERE id = ?1",
-            )?
-            .execute(params![id, bpm])?;
+            tx.prepare_cached("UPDATE tracks SET is_local = 1 WHERE id = ?1")?
+                .execute([id])?;
             report.existing += 1;
         } else {
             library_repair::save_fingerprint(&tx, &file, Some(fingerprint))?;
             let title = if dedicated {
                 path.file_stem().and_then(|s| s.to_str()).unwrap_or(&identified.title)
             } else { &identified.title };
-            writer.insert(&tx, &file, title, classification, bpm)?;
+            writer.insert(&tx, &file, title, classification, None)?;
             report.added += 1;
         }
         if let Some((size, modified)) = stamps.get(&file) {
@@ -502,6 +489,7 @@ pub(crate) fn update_orchestra_link(
 
 pub(crate) fn scan_bpms(
     database: &Path,
+    missing_only: bool,
     mut progress: impl FnMut(usize, usize),
 ) -> rusqlite::Result<BpmScanReport> {
     let mut db = catalog::connect(database)?;
@@ -509,9 +497,10 @@ pub(crate) fn scan_bpms(
         .prepare(
             "SELECT t.id, t.file_path, mt.name, t.is_cortina, t.bpm
              FROM tracks t LEFT JOIN musical_types mt ON mt.id = t.musical_type_id
-             WHERE t.file_path IS NOT NULL AND trim(t.file_path) != '' ORDER BY t.id",
+             WHERE t.file_path IS NOT NULL AND trim(t.file_path) != ''
+               AND (NOT ?1 OR t.bpm IS NULL) ORDER BY t.id",
         )?
-        .query_map([], |row| {
+        .query_map([missing_only], |row| {
             let style = TempoStyle::from_type_name(
                 &row.get::<_, Option<String>>(2)?.unwrap_or_default(),
                 row.get(3)?,
@@ -1743,7 +1732,7 @@ pub(crate) mod tests {
         }
 
         let mut steps = Vec::new();
-        let report = scan_bpms(&database, |done, total| {
+        let report = scan_bpms(&database, false, |done, total| {
             steps.push((done, total));
             if done == total {
                 db.execute_batch(
@@ -1910,7 +1899,7 @@ pub(crate) mod tests {
         assert!(before.music_tracks.iter().all(|track| {
             track.is_local && track.file_path.as_ref().is_some_and(|path| path.is_file())
         }));
-        let (orchestra, track_type, bpm): (i64, String, f64) = db
+        let (orchestra, track_type, bpm): (i64, String, Option<f64>) = db
             .query_row(
                 "SELECT primary_orchestra_id, ty.name, bpm FROM tracks t
                   JOIN musical_types ty ON ty.id = t.musical_type_id
@@ -1921,7 +1910,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!((orchestra, track_type.as_str()), (7, "Tango"));
-        assert!((bpm - 120.0).abs() < 1.0);
+        assert_eq!(bpm, None);
         let unclassified: (String, String, bool) = db
             .query_row(
                 "SELECT o.name, ty.name, bpm IS NULL
@@ -1933,8 +1922,19 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(unclassified, ("Unknown".into(), "Tango".into(), true));
+        db.execute("UPDATE tracks SET bpm = 81 WHERE title = 'Inconnu'", []).unwrap();
+        scan_bpms(&database, true, |_, total| assert_eq!(total, 4)).unwrap();
 
-        let again = scan(&database, &music, Language::English).unwrap();
+        let again = scan_with_tags(&database, &music, Language::English, |_, _| {}, |_| {
+            panic!("unchanged files should be cached even without a cortina folder")
+        }).unwrap();
+        assert_eq!(again.skipped, 0);
+        assert_eq!(db.query_row("SELECT bpm FROM tracks WHERE title = 'Inconnu'", [],
+            |row| row.get::<_, f64>(0)).unwrap(), 81.0);
+        let bpm: f64 = db.query_row(
+            "SELECT bpm FROM tracks WHERE file_path LIKE '%.wav'", [], |row| row.get(0)
+        ).unwrap();
+        assert!((bpm - 120.0).abs() < 1.0);
         assert_eq!((again.added, again.existing, again.marked_local), (0, 5, 0));
         let (after, _) = catalog::open(&database).unwrap();
         assert_eq!(before.orchestras.len(), after.orchestras.len());

@@ -574,6 +574,9 @@ mod tests {
         let tracks = &rt.state.catalog.as_ref().unwrap().0.music_tracks;
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks.iter().filter(|t| t.is_cortina).count(), 1);
+        assert!(matches!(rt.state.audio.bpm_scan, bpm::Scan::Offered));
+        click(&mut rt, "toast-region/bpm-offer/bpm-later");
+        assert!(matches!(rt.state.audio.bpm_scan, bpm::Scan::Idle));
         drop(rt);
         fs::write(base.join("Cortinas/test.mp3"), b"clip").unwrap();
         fs::write(base.join("other.mp3"), b"music").unwrap();
@@ -588,6 +591,11 @@ mod tests {
         let tracks = &rt.state.catalog.as_ref().unwrap().0.music_tracks;
         assert_eq!(tracks.len(), 3);
         assert_eq!(tracks.iter().filter(|t| t.is_cortina).count(), 2);
+        click(&mut rt, "toast-region/bpm-offer/bpm-missing");
+        assert!(rt.state.audio.management_open());
+        assert!(matches!(rt.state.audio.bpm_scan,
+            bpm::Scan::Running { operation: bpm::Operation::Missing, .. }
+            | bpm::Scan::Finished { operation: bpm::Operation::Missing, .. }));
         drop(rt);
         fs::rename(base.join("Cortinas"), base.join("offline")).unwrap();
         let mut rt = launch();

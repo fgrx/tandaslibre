@@ -16,6 +16,7 @@ use std::{
 #[derive(Clone, Copy)]
 pub(super) enum Operation {
     Scan,
+    Missing,
     Reset,
 }
 
@@ -28,6 +29,7 @@ pub(super) enum Report {
 pub(super) enum Scan {
     #[default]
     Idle,
+    Offered,
     Running {
         operation: Operation,
         receiver: Receiver<Update>,
@@ -114,6 +116,30 @@ impl Scan {
     }
 
     pub(super) fn toast(&self, lang: Language, app: &App) -> Option<El> {
+        if matches!(self, Self::Offered) && app.audio.can_reset(app)
+            && (app.audio.dialog.is_none() || app.audio.management_open())
+        {
+            let kit = &app.dialog_kit();
+            return Some(col().key("bpm-offer").w_full().max_w(420.).gap(8.)
+                .radius(8.).fill(kit.c.layer_01).border(1., kit.c.text_base.alpha(0.65))
+                .padding(12.)
+                .child(copy(lang.tr(
+                    "Scan complete. Analyze missing BPM now?",
+                    "Recensement terminé. Calculer les BPM manquants ?",
+                    "Exploración terminada. ¿Calcular los BPM que faltan?",
+                ), kit).wrap())
+                .child(row().gap(8.).justify_end()
+                    .child(action(lang.tr("Later", "Plus tard", "Más tarde"))
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|app: &mut App| app.audio.bpm_scan = Self::Idle)
+                        .build(kit).key("bpm-later"))
+                    .child(action(lang.tr("Analyze BPM", "Analyser les BPM", "Analizar BPM"))
+                        .on_press_tx(|app: &mut App, tx| {
+                            app.audio.settings(Some(super::SettingsSection::Management));
+                            start(Operation::Missing, app, tx);
+                        }).build(kit).key("bpm-missing")))
+                .into());
+        }
         let Self::Finished {
             operation,
             result,
@@ -145,17 +171,17 @@ impl Scan {
             .child(text("BPM").font(kit.ty.body_medium).color(kit.c.text_base))
             .child(copy(
                 lang.tr(
-                    "Read the tempo from each linked audio file’s tags or estimate it from the audio.",
-                    "Récupérez le tempo dans les tags de chaque fichier audio associé ou estimez-le à partir du son.",
-                    "Lee el tempo en las etiquetas de cada archivo de audio vinculado o estímalo a partir del sonido.",
+                    "Analyze all linked tracks using tags or audio. This can replace saved BPM values.",
+                    "L’analyse de tous les morceaux associés lit les tags ou estime le tempo à partir du son. Elle peut remplacer les BPM enregistrés.",
+                    "El análisis de todos los temas vinculados lee las etiquetas o estima el tempo del audio. Puede sustituir los BPM guardados.",
                 ),
                 kit,
-            ))
+            ).wrap())
             .child(
                 row()
                     .gap(8.0)
                     .child(
-                        action(lang.tr("Update BPM", "Mettre à jour les BPM", "Actualizar BPM"))
+                        action(lang.tr("Analyze BPM", "Analyser les BPM", "Analizar BPM"))
                             .disabled(!available)
                             .on_press(|app: &mut App| set_confirmation(app, Some(Operation::Scan)))
                             .build(kit)
@@ -175,8 +201,15 @@ impl Scan {
                     ),
             );
 
+        if let Some(status) = self.progress_view(lang, kit) {
+            section = section.child(status);
+        }
+        section.into()
+    }
+
+    pub(super) fn progress_view(&self, lang: Language, kit: &Kit) -> Option<El> {
         match self {
-            Self::Idle => {}
+            Self::Idle | Self::Offered => None,
             Self::Running {
                 operation,
                 progress,
@@ -189,11 +222,12 @@ impl Scan {
                         "Restableciendo los BPM…",
                     )
                     .into()
-                } else if let Some((done, total)) = progress {
+                } else if let Some((done, total)) = progress.filter(|&(_, total)| total > 0) {
+                    let percent = done * 100 / total;
                     match lang {
-                        Language::English => format!("Analyzing tracks: {done} / {total}"),
-                        Language::French => format!("Analyse des morceaux : {done} / {total}"),
-                        Language::Spanish => format!("Analizando temas: {done} / {total}"),
+                        Language::English => format!("Analyzing tracks: {done} / {total} · {percent}%"),
+                        Language::French => format!("Analyse des morceaux : {done} / {total} · {percent} %"),
+                        Language::Spanish => format!("Analizando temas: {done} / {total} · {percent} %"),
                     }
                 } else {
                     lang.tr(
@@ -203,14 +237,19 @@ impl Scan {
                     )
                     .into()
                 };
-                section = section.child(
+                let mut status = col().w_full().gap(6.0).key("bpm-scan-status").child(
                     row()
                         .center_y()
                         .gap(8.0)
                         .child(crate::loading::dancers(kit))
-                        .child(copy(message, kit))
-                        .key("bpm-scan-status"),
+                        .child(copy(message, kit).wrap()),
                 );
+                if !matches!(operation, Operation::Reset) {
+                    let value = progress.filter(|&(_, total)| total > 0)
+                        .map(|(done, total)| done as f32 / total as f32);
+                    status = status.child(rune_kit::Progress::new(value).build(kit).key("bpm-progress"));
+                }
+                Some(status.into())
             }
             Self::Finished {
                 operation, result, ..
@@ -220,10 +259,9 @@ impl Scan {
                 if result.is_err() {
                     status = status.color(kit.c.danger.fg);
                 }
-                section = section.child(status);
+                Some(status)
             }
         }
-        section.into()
     }
 }
 
@@ -248,7 +286,7 @@ fn completion_message(
         Err(error) => {
             return (
                 match operation {
-                    Operation::Scan => lang.tr(
+                    Operation::Scan | Operation::Missing => lang.tr(
                         "Could not update BPM",
                         "Impossible de mettre à jour les BPM",
                         "No se pudieron actualizar los BPM",
@@ -300,6 +338,9 @@ fn completion_message(
 
 fn set_confirmation(app: &mut App, operation: Option<Operation>) {
     if let Some(AudioDialog::Settings { confirm_bpm, .. }) = &mut app.audio.dialog {
+        if matches!(app.audio.bpm_scan, Scan::Offered) {
+            app.audio.bpm_scan = Scan::Idle;
+        }
         *confirm_bpm = operation;
         app.open_select = None;
     }
@@ -314,15 +355,16 @@ pub(super) fn confirmation(
 ) {
     let cancel = |app: &mut App| set_confirmation(app, None);
     let (id, title, description, label, variant, cancel_key, confirm_key) = match operation {
+        Operation::Missing => return,
         Operation::Scan => (
             "bpm-scan-confirmation",
-            lang.tr("Update BPM?", "Mettre à jour les BPM ?", "¿Actualizar los BPM?"),
+            lang.tr("Analyze BPM?", "Analyser les BPM ?", "¿Analizar BPM?"),
             lang.tr(
                 "Any BPM found will replace the saved value, including manually entered values. Tracks whose tempo cannot be determined keep their current BPM. Audio files are left untouched.",
                 "Chaque BPM trouvé remplacera la valeur enregistrée, y compris si elle a été saisie à la main. Si le tempo ne peut pas être déterminé, le BPM actuel sera conservé. Les fichiers audio ne seront pas modifiés.",
                 "Cada valor de BPM encontrado sustituirá al guardado, incluso si se introdujo a mano. Si no se puede determinar el tempo, se conservará el valor actual. Los archivos de audio no se modificarán.",
             ),
-            lang.tr("Update BPM", "Mettre à jour les BPM", "Actualizar BPM"),
+            lang.tr("Analyze BPM", "Analyser les BPM", "Analizar BPM"),
             ButtonVariant::Neutral,
             "cancel-bpm-scan",
             "confirm-bpm-scan",
@@ -403,9 +445,9 @@ fn start(operation: Operation, app: &mut App, tx: &mut Tx) {
                 }
             };
             let result = match operation {
-                Operation::Scan => {
+                Operation::Scan | Operation::Missing => {
                     let mut last_update = Instant::now();
-                    library::scan_bpms(&database, |done, total| {
+                    library::scan_bpms(&database, matches!(operation, Operation::Missing), |done, total| {
                         if done == 0
                             || done == total
                             || last_update.elapsed() >= Duration::from_millis(100)
@@ -456,6 +498,37 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.3);
+    }
+
+    #[test]
+    fn management_shows_bpm_progress() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("catalog.sqlite");
+        std::fs::write(&database, catalog::SHIPPED_DATABASE).unwrap();
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&database)))
+            .headless_runtime((640.0, 480.0), Env::default());
+        rt.frame(0.0);
+        click(&mut rt, "settings");
+        click(&mut rt, "t-management");
+        let (sender, receiver) = mpsc::channel();
+        rt.update(move |app, tx| {
+            app.audio.bpm_scan = Scan::Running {
+                operation: Operation::Scan,
+                receiver,
+                progress: None,
+            };
+            tx.scroll_into_view("bpm-scan-status");
+        });
+        rt.frame(0.3);
+        assert!(rt.find("bpm-progress").is_some());
+        sender.send(Update::Progress(1, 4)).unwrap();
+        rt.frame(0.3);
+        assert!(rt.find("bpm-progress").is_some());
+        assert!(rt.elements().iter().any(|item| {
+            !item.exiting && item.visible[3] > 0.0
+                && item.text.as_deref() == Some("Analyzing tracks: 1 / 4 · 25%")
+        }));
     }
 
     #[test]
