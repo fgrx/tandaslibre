@@ -39,7 +39,7 @@ pub(crate) fn mark_imported_cortina(db: &Connection, id: i64) -> rusqlite::Resul
 
 #[derive(Default)]
 pub struct ScanReport {
-    pub added_mp4: bool,
+    pub added_video: bool,
     pub missing: usize,
     pub added: usize,
     pub existing: usize,
@@ -292,7 +292,7 @@ fn scan_with_tags(
                 path.file_stem().and_then(|s| s.to_str()).unwrap_or(&identified.title)
             } else { &identified.title };
             writer.insert(&tx, &file, title, classification, None)?;
-            report.added_mp4 |= crate::audio::is_mp4(path);
+            report.added_video |= crate::audio::is_video(path);
             report.added += 1;
         }
         if let Some((size, modified)) = stamps.get(&file) {

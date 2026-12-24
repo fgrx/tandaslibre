@@ -162,9 +162,9 @@ impl Panel {
             .child(
                 ui::copy(
                     l.tr(
-                        "MP4 video on the secondary display, karaoke and audio restoration.",
-                        "Vidéo MP4 sur l’écran secondaire, karaoké et restauration audio.",
-                        "Vídeo MP4 en la pantalla secundaria, karaoke y restauración de audio.",
+                        "MP4, AVI and MOV video, karaoke and audio restoration.",
+                        "Vidéos MP4, AVI et MOV, karaoké et restauration audio.",
+                        "Vídeos MP4, AVI y MOV, karaoke y restauración de audio.",
                     ),
                     kit,
                 )
@@ -213,20 +213,20 @@ impl Panel {
             )
             .to_owned()
         } else {
-            format!("{} ({})\n{}",l.tr("Install FFmpeg to show MP4 video on the secondary display?",
-                "Installer FFmpeg pour afficher les vidéos MP4 sur l’écran secondaire ?",
-                "¿Instalar FFmpeg para mostrar vídeos MP4 en la pantalla secundaria?"),
+            format!("{} ({})\n{}",l.tr("Install FFmpeg to display MP4 video and play AVI and MOV files?",
+                "Installer FFmpeg pour afficher les vidéos MP4 et lire les fichiers AVI et MOV ?",
+                "¿Instalar FFmpeg para mostrar vídeos MP4 y reproducir archivos AVI y MOV?"),
                 size(ffmpeg::download_bytes().unwrap_or_default(),l),
                 l.tr("You can install FFmpeg later in Settings → Local models.",
                      "Vous pourrez installer FFmpeg plus tard dans Paramètres → Modèles locaux.",
                      "Puedes instalar FFmpeg más tarde en Ajustes → Modelos locales."))
         };
         Dialog::new(
-            "mp4-video",
+            "video-playback",
             l.tr(
-                "MP4 playback",
-                "Lecture des vidéos MP4",
-                "Reproducción de vídeos MP4",
+                "MP4, AVI and MOV playback",
+                "Lecture des vidéos MP4, AVI et MOV",
+                "Reproducción de vídeos MP4, AVI y MOV",
             ),
         )
         .open(true)

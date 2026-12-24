@@ -1,4 +1,4 @@
-use crate::audio::{is_mp4, Playing};
+use crate::audio::{is_video, Playing};
 use rune::{el, Color, El, Pixels, SurfaceFit, Tx};
 use std::{
     io::{self, BufRead, BufReader},
@@ -64,8 +64,9 @@ fn decode(
     let filter = format!(
         "fps={FPS}:start_time=0,scale='min({width},min(iw*sar,{height}*dar))':'min({height},ow/dar)',setsar=1"
     );
+    let format = crate::audio::video_demuxer(path);
     let mut child = cmd
-        .args(["-protocol_whitelist", "file,pipe", "-f", "mov", "-ss"])
+        .args(["-protocol_whitelist", "file,pipe", "-f", format, "-ss"])
         .arg(start.as_secs_f64().to_string())
         .arg("-i")
         .arg(path)
@@ -121,7 +122,7 @@ impl Video {
         let file = path.to_owned();
         std::thread::spawn(move || {
             if let Err(error) = decode(&file, start, large, tx) {
-                eprintln!("MP4 video: {error}");
+                eprintln!("Video: {error}");
             }
         });
         Self {
@@ -142,7 +143,7 @@ impl Video {
         large: bool,
         tx: &mut Tx,
     ) -> bool {
-        let Some(player) = source.filter(|p| is_mp4(&p.path)) else {
+        let Some(player) = source.filter(|p| is_video(&p.path)) else {
             return slot.take().is_some();
         };
         let time = player.position() + player.range.as_ref().map_or(Duration::ZERO, |r| r.start);
@@ -277,8 +278,22 @@ mod tests {
 
     #[test]
     fn mp4_video_seek_and_aspect_ratio() {
+        check_video_seek("Cortina.mp4");
+    }
+
+    #[test]
+    fn avi_video_seek_and_aspect_ratio() {
+        check_video_seek("Cortina.AVI");
+    }
+
+    #[test]
+    fn mov_video_seek_and_aspect_ratio() {
+        check_video_seek("Cortina.MOV");
+    }
+
+    fn check_video_seek(name: &str) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Cortina.mp4");
+        let path = dir.path().join(name);
         let status = crate::restoration::media::ffmpeg()
             .unwrap()
             .args([

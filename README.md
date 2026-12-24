@@ -64,11 +64,11 @@ Les paroles restent sur cet appareil, séparément du catalogue. Les anciennes t
 
 Modèles : [Whisper small](https://huggingface.co/Systran/faster-whisper-small), [Marian français](https://huggingface.co/gaudi/opus-mt-es-fr-ctranslate2) et [Marian anglais](https://huggingface.co/gaudi/opus-mt-es-en-ctranslate2).
 
-## Vidéos MP4
+## Vidéos MP4, AVI et MOV
 
-Importez un `.mp4` comme un morceau de musique. En préécoute, la vidéo s’affiche à gauche de la forme d’onde, à la place du portrait de l’orchestre ou du logo. Le son reste au casque. En diffusion, la vidéo apparaît dans le lecteur et sur l’écran secondaire s’il est ouvert, y compris pendant une cortina. La préécoute reste indépendante de la diffusion. Sur l’écran secondaire, le titre et l’orchestre apparaissent en bas de l’image selon les réglages de cet écran. La touche **F** active le plein écran et **Échap** le quitte.
+Importez un `.mp4`, un `.avi` ou un `.mov` comme un morceau de musique. En préécoute, la vidéo s’affiche à gauche de la forme d’onde, à la place du portrait de l’orchestre ou du logo. Le son reste au casque. En diffusion, la vidéo apparaît dans le lecteur et sur l’écran secondaire s’il est ouvert, y compris pendant une cortina. La préécoute reste indépendante de la diffusion. Sur l’écran secondaire, le titre et l’orchestre apparaissent en bas de l’image selon les réglages de cet écran. La touche **F** active le plein écran et **Échap** le quitte.
 
-Le MP4 doit contenir une piste audio, de préférence en AAC. Certaines vidéos sont téléchargées sans le son : dans ce cas, récupérez une version qui réunit la vidéo et l’audio dans le même fichier. Au premier import MP4, si FFmpeg manque, Tanda Libre propose de le télécharger. **Plus tard** conserve la lecture audio et l’affichage habituel. Pour installer le composant par la suite, ouvrez **Paramètres → Modèles locaux → FFmpeg**. L’IA locale peut rester désactivée.
+La vidéo doit contenir une piste audio (de préférence en AAC pour les MP4). Certaines vidéos sont téléchargées sans le son : dans ce cas, récupérez une version qui réunit la vidéo et l’audio dans le même fichier. Au premier import vidéo, si FFmpeg manque, Tanda Libre propose de le télécharger. Si vous choisissez **Plus tard**, le son des MP4 reste disponible. Les AVI et les MOV nécessitent FFmpeg pour le son et l’image. Pour installer le composant par la suite, ouvrez **Paramètres → Modèles locaux → FFmpeg**. L’IA locale peut rester désactivée.
 
 Le téléchargement inclut FFmpeg et FFprobe ([version portable Jellyfin](https://github.com/jellyfin/jellyfin-ffmpeg/releases/tag/v8.1.3-2)). Vous pouvez fermer la fenêtre pendant l’installation. En cas d’interruption, choisissez **Réessayer** dans les paramètres. Les outils sont vérifiés puis installés dans le dossier de données de l’utilisateur, sans droits administrateur. Ils fonctionnent ensuite hors connexion et servent aussi au karaoké et à la restauration audio.
 

@@ -649,7 +649,7 @@ impl AudioUi {
             error.to_string()
         }).and(result);
         if let Ok(report) = &result {
-            if report.added_mp4 {
+            if report.added_video {
                 self.video_component.request();
             }
             diagnostics::info(
@@ -1787,7 +1787,7 @@ impl AudioUi {
         };
         let artwork_width = if artwork.is_none() {
             0.
-        } else if audio::is_mp4(&playing.path) {
+        } else if audio::is_video(&playing.path) {
             (PREVIEW_ARTWORK_SIZE * 16. / 9.).min((available - 72.).max(PREVIEW_ARTWORK_SIZE))
         } else {
             PREVIEW_ARTWORK_SIZE
@@ -3180,7 +3180,7 @@ fn scan_selected(app: &mut App, tx: &mut Tx, selected:[bool;2]) {
                 match library::scan_with_progress(&database, &root, lang, &mut progress) {
                     Ok(r) => {
                         report.added += r.added;
-                        report.added_mp4 |= r.added_mp4;
+                        report.added_video |= r.added_video;
                         report.existing += r.existing;
                         report.duplicates += r.duplicates;
                         report.skipped += r.skipped;

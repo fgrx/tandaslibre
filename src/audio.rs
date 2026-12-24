@@ -30,6 +30,7 @@ use std::{
 use std::time::Instant;
 use walkdir::WalkDir;
 
+mod video_audio;
 mod mp4;
 mod normalization;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -127,7 +128,7 @@ pub fn find_files(
 }
 
 pub(crate) const AUDIO_EXTENSIONS: &[&str] = &[
-    "mp3", "flac", "aac", "m4a", "mp4", "ogg", "oga", "wav", "wave", "aif", "aiff", "aifc",
+    "mp3", "flac", "aac", "m4a", "mp4", "avi", "mov", "ogg", "oga", "wav", "wave", "aif", "aiff", "aifc",
 ];
 
 pub(crate) fn is_audio(path: &Path) -> bool {
@@ -376,6 +377,9 @@ pub(crate) struct TrackAnalysis {
 pub(crate) fn track_duration(path: &Path) -> Option<Duration> {
     if !local_file_available(path) {
         return None;
+    }
+    if uses_ffmpeg_audio(path) {
+        return video_audio::duration(path).ok();
     }
     let decoder = open_decoder(path).ok()?;
     decoder_duration(path, &decoder).filter(|duration| !duration.is_zero())
@@ -1162,7 +1166,10 @@ impl PlaybackSource {
         lang: crate::i18n::Language,
     ) -> Result<Self, Box<dyn Error>> {
         let decoder = open_decoder(path).map_err(|error| {
-            if is_mp4(path) && path.is_file() {
+            if uses_ffmpeg_audio(path) && path.is_file() {
+                diagnostics::failure("audio.video", "FFmpeg audio decoder failed", error.as_ref());
+                video_audio::playback_error(path, lang).into()
+            } else if is_mp4(path) && path.is_file() {
                 diagnostics::failure("audio.mp4", "MP4 decoder failed", error.as_ref());
                 mp4::playback_error(path, lang).into()
             } else {
@@ -1204,11 +1211,32 @@ impl PlaybackSource {
     }
 }
 
-pub(crate) fn is_mp4(path: &Path) -> bool {
+pub(crate) fn is_video(path: &Path) -> bool {
+    is_mp4(path) || uses_ffmpeg_audio(path)
+}
+
+fn uses_ffmpeg_audio(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("avi") || ext.eq_ignore_ascii_case("mov")
+    })
+}
+
+pub(crate) fn video_demuxer(path: &Path) -> &'static str {
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("avi")) {
+        "avi"
+    } else {
+        "mov" // QuickTime and MP4 share the same FFmpeg demuxer.
+    }
+}
+
+fn is_mp4(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
 }
 
 fn open_decoder(path: &Path) -> Result<AudioDecoder, Box<dyn Error>> {
+    if uses_ffmpeg_audio(path) {
+        return video_audio::open(path, Duration::ZERO);
+    }
     if is_mp4(path) {
         return mp4::open(path);
     }
@@ -1229,9 +1257,11 @@ fn decoder_at(
     position: Duration,
     range: Option<&Range<Duration>>,
 ) -> Result<AudioDecoder, Box<dyn Error>> {
-    let decoder = open_decoder(path)?;
     let offset = range.map_or(position, |range| range.start + position);
-    seek_decoder(decoder, path, offset)
+    if uses_ffmpeg_audio(path) {
+        return video_audio::open(path, offset);
+    }
+    seek_decoder(open_decoder(path)?, path, offset)
 }
 
 fn seek_decoder(
@@ -1239,6 +1269,9 @@ fn seek_decoder(
     path: &Path,
     offset: Duration,
 ) -> Result<AudioDecoder, Box<dyn Error>> {
+    if !offset.is_zero() && uses_ffmpeg_audio(path) {
+        return video_audio::open(path, offset);
+    }
     if !offset.is_zero() && decoder.try_seek(offset).is_err() {
         // Some formats can be decoded sequentially but do not support seeking.
         decoder = open_decoder(path)?;
@@ -1689,16 +1722,32 @@ mod tests {
     #[test]
     #[ignore = "requires FFmpeg and a GPU for the headless render"]
     fn mp4_players_show_independent_frames_before_the_waveforms() {
+        check_video_players("Cortina.mp4", "aac");
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and a GPU for the headless render"]
+    fn avi_players_show_independent_frames_before_the_waveforms() {
+        check_video_players("Cortina.AVI", "pcm_s16le");
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and a GPU for the headless render"]
+    fn mov_players_show_independent_frames_before_the_waveforms() {
+        check_video_players("Cortina.mov", "aac");
+    }
+
+    fn check_video_players(file: &str, codec: &str) {
         use crate::{audio_ui::PreviewTrack, broadcast::Transport, catalog::Tab, ui};
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("players.sqlite");
         catalog::seed_user_tracks(&db, &[]).unwrap();
-        let path = dir.path().join("Cortina.mp4");
+        let path = dir.path().join(file);
         assert!(crate::restoration::media::ffmpeg().unwrap()
             .args(["-f", "lavfi", "-i", "color=red:s=640x360:d=1",
                 "-f", "lavfi", "-i", "color=blue:s=640x360:d=1",
-                "-f", "lavfi", "-i", "sine=duration=2",
-                "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0", "-c:v", "mpeg4", "-c:a", "aac"])
+                "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=2",
+                "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0", "-c:v", "mpeg4", "-c:a", codec])
             .arg(&path).status().unwrap().success());
         let mut stepper = rune::App::new(ui::spec())
             .init(move || ui::App::new(catalog::open(&db)))
