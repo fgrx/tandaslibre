@@ -378,7 +378,7 @@ mod tests {
                 name: "Cortinas",
                 description: None,
                 icon: None,
-                track: None,
+                tracks: &[],
                 is_cortina: true,
                 folder: None,
             })

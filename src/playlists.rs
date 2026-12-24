@@ -56,7 +56,7 @@ pub(crate) enum Edit<'a> {
         name: &'a str,
         description: Option<&'a str>,
         icon: Option<&'a str>,
-        track: Option<i64>,
+        tracks: &'a [i64],
         is_cortina: bool,
         folder: Option<i64>,
     },
@@ -730,7 +730,7 @@ impl Settings {
                 name,
                 description,
                 icon,
-                track,
+                tracks,
                 is_cortina,
                 folder,
             } => {
@@ -741,7 +741,11 @@ impl Settings {
                         params![folder, playlist],
                     )?;
                 }
-                if let Some(track) = track {
+                let mut seen = HashSet::new();
+                for &track in tracks {
+                    if !seen.insert(track) {
+                        continue;
+                    }
                     if add_track(&tx, playlist, track)? == 0 {
                         return Err(rusqlite::Error::QueryReturnedNoRows);
                     }

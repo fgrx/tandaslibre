@@ -512,7 +512,8 @@ pub(crate) fn settings_view(app: &App, settings: &Settings, kit: &Kit, window_wi
                         .variant(ButtonVariant::Outline)
                         .disabled(prefs.logo.is_none())
                         .on_press(|app| change(app, |p| p.logo = None))
-                        .build(kit),
+                        .build(kit)
+                        .no_press_on_return(),
                 ),
         )
         .child(

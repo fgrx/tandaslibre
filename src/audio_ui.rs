@@ -1520,6 +1520,7 @@ impl AudioUi {
                         .disabled(!can_reset)
                         .on_press(|app: &mut App| set_reset_confirmation(app, true))
                         .build(kit)
+                        .no_press_on_return()
                         .key("reset-application"),
                     ));
                 settings_window(app, kit, references, body.into(), error.as_deref(), window_size)
@@ -2766,6 +2767,7 @@ fn reset_confirmation(app: &App, error: Option<&str>, layers: &mut Vec<El>) {
             .disabled(!app.audio.can_reset(app))
             .on_press(reset_application)
             .build(kit)
+            .no_press_on_return()
             .key("confirm-reset"),
         );
     Dialog::new(

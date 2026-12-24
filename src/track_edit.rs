@@ -698,7 +698,8 @@ mod tests {
         assert_eq!(track_id(&rt), 2);
         click(&mut rt, next);
         assert_eq!(track_id(&rt), 1);
-        click(&mut rt, "music-track-save");
+        rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+        rt.frame(0.3);
         assert!(rt.state.music.track_form.is_none());
     }
 
@@ -732,7 +733,10 @@ mod tests {
         click(&mut rt, "music-track-voice-trigger");
         click(&mut rt, "option0");
         assert!(rt.find("music-track-singers-trigger").is_none());
-        click(&mut rt, "music-track-save");
+        click(&mut rt, "music-track-title");
+        rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+        rt.frame(0.3);
+        assert!(rt.state.music.track_form.is_none());
         let (library, _) = rt.state.catalog.as_ref().unwrap();
         assert!(library.find_track(1).unwrap().is_instrumental());
 
@@ -850,6 +854,7 @@ fn names_field(
                                     }
                                 })
                                 .build(kit)
+                                .no_press_on_return()
                                 .key(format!("{key}-remove-{index}")),
                         )
                 }));
@@ -1522,6 +1527,7 @@ fn footer(sequence: Option<&TrackSequence>, kit: &Kit, lang: Language) -> El {
                     TrackExit::SaveSettings(None).request(app);
                 })
                 .build(kit)
+                .default_button()
                 .key("music-track-save"),
         );
     let Some(sequence) = sequence else {
@@ -1646,6 +1652,7 @@ fn exit_confirmation(kit: &Kit, lang: Language, exit: TrackExit, layers: &mut Ve
                                  }
                              })
                             .build(kit)
+                            .no_press_on_return()
                             .key("restoration-confirm-close"),
                     ),
             ),

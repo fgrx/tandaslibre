@@ -665,6 +665,7 @@ pub(super) fn edit_actions(app: &App, state: &State, kit: &Kit) -> Option<El> {
                     .disabled(draft.text.trim().is_empty())
                     .on_press(move |app| save_edit(app, &recording))
                     .build(kit)
+                    .default_button()
                     .key("lyrics-save"),
             ),
     )
@@ -830,6 +831,7 @@ fn content(app: &App, state: &State, preview: bool, kit: &Kit) -> El {
                         }
                     })
                     .build(kit)
+                    .no_press_on_return()
                     .key("lyrics-clear"),
             );
         }

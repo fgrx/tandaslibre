@@ -417,6 +417,7 @@ pub(super) fn confirmation(
                                 .disabled(!app.audio.can_reset(app))
                                 .on_press_tx(move |app, tx| start(operation, app, tx))
                                 .build(kit)
+                                .no_press_on_return()
                                 .key(confirm_key),
                         ),
                 ),

@@ -2563,6 +2563,7 @@ fn organize_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El
                                         )
                                         .on_press(save)
                                         .build(kit)
+                                        .default_button()
                                         .key("track-import-confirm"),
                                 ),
                         ),
@@ -2620,6 +2621,7 @@ fn review_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El>)
                         app.open_select = None;
                     })
                     .build(kit)
+                    .no_press_on_return()
                     .key("track-import-remove"),
                 ),
         )
@@ -3084,6 +3086,7 @@ fn new_name_dialog(app: &App, draft: &NewName, layers: &mut Vec<El>) {
                                 .disabled(draft.input.text.trim().is_empty())
                                 .on_press(add_name)
                                 .build(kit)
+                                .default_button()
                                 .key("track-import-add-name"),
                         ),
                 ),

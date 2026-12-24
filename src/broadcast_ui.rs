@@ -348,6 +348,7 @@ fn sidebar(app: &App) -> El {
                     })
                     .build(&button_kit)
                     .w_full()
+                    .no_press_on_return()
                     .key("broadcast-clear-list"),
                 ),
         )
@@ -553,8 +554,8 @@ fn load_playlist_dialog(app: &App, picker: &PlaylistPicker, layers: &mut Vec<El>
                         .gap(8.0)
                         .justify_end()
                         .child(ui::action(lang.cancel()).on_press(close).build(kit))
-                        .child(
-                            ui::action(if replacing {
+                        .child({
+                            let load = ui::action(if replacing {
                                 lang.tr("Replace queue", "Remplacer la file", "Sustituir la cola")
                             } else {
                                 lang.tr("Load", "Charger", "Cargar")
@@ -567,8 +568,9 @@ fn load_playlist_dialog(app: &App, picker: &PlaylistPicker, layers: &mut Vec<El>
                             .disabled(selected.is_none())
                             .on_press_tx(load_playlist)
                             .build(kit)
-                            .key("broadcast-confirm-load-playlist"),
-                        ),
+                            .key("broadcast-confirm-load-playlist");
+                            if replacing { load.no_press_on_return() } else { load.default_button() }
+                        }),
                 ),
         )
         .build(kit, layers);
@@ -1676,6 +1678,7 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
                     app.audio.broadcast.pending_removal = Some(Removal::Track(id));
                 })
                 .build(kit)
+                .no_press_on_return()
                 .key("broadcast-remove-track")
         }));
     let content = if compact {
@@ -1798,6 +1801,7 @@ fn removal_dialog(app: &App, removal: Removal, layers: &mut Vec<El>) {
                             }
                         })
                         .build(kit)
+                        .no_press_on_return()
                         .key("broadcast-remove-confirm"),
                 ),
         )

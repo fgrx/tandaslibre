@@ -294,6 +294,7 @@ pub(super) fn view(app: &App, e: &Editor, l: Language, kit: &Kit) -> El {
                         e.page = e.page.min(e.lines.len().saturating_sub(1) / PAGE)
                     })
                     .build(kit)
+                    .no_press_on_return()
                     .help(l.tr("Remove line", "Retirer la phrase", "Quitar frase")),
             ),
         );
@@ -366,6 +367,7 @@ pub(super) fn view(app: &App, e: &Editor, l: Language, kit: &Kit) -> El {
                     .on_press(save),
                 kit,
             )
+            .default_button()
             .key("karaoke-save"),
         ),
     )

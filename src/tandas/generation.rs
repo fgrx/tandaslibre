@@ -847,6 +847,7 @@ pub(crate) fn dialog(app: &App, form: &GenerationForm, layers: &mut Vec<El>) {
                                 .disabled(count < MIN_TRACKS)
                                 .on_press(move |app| submit(app, tracks.clone()))
                                 .build(kit)
+                                .default_button()
                                 .key("tanda-generation-submit"),
                         ),
                 ),

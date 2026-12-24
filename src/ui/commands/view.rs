@@ -469,8 +469,13 @@ fn line(app: &App, p: &Popup, k: &Kit, i: usize, r: &Row, words: &[String], comp
         .center_y()
         .w_full()
         .child(line.grow(1.).shrink().min_w(0.));
+    if let Choice::Result(Item::Track(id, Tab::Database)) = choice {
+        if let Ok((db, _)) = &app.catalog {
+            outer = outer.child(likes::toggle(app, k, id, db.liked_tracks.contains(&id)));
+        }
+    }
     if p.item.is_none()
-        && matches!(choice, Choice::Result(_) | Choice::Command(_))
+        && matches!(choice, Choice::Result(Item::Tanda(_)) | Choice::Command(_))
         && choice != Choice::Command(Pause)
     {
         let help = if pinned {
@@ -507,7 +512,7 @@ fn details(app: &App, p: &Popup, k: &Kit, item: Item, width: f32) -> El {
         .gap(8.)
         .key("command-inspector")
         .scroll(ScrollSpec::default());
-    let Ok((db, _)) = &app.catalog else {
+    let Ok((db, settings)) = &app.catalog else {
         return panel;
     };
     if let Item::Track(id, tab) = item {
@@ -549,6 +554,41 @@ fn details(app: &App, p: &Popup, k: &Kit, item: Item, width: f32) -> El {
                 ] {
                     if !value.is_empty() {
                         panel = panel.child(copy(value, k).wrap());
+                    }
+                }
+                let local = if tab == Tab::Database {
+                    app.discovery_has_file(id)
+                } else {
+                    t.is_local
+                };
+                if local {
+                    panel = panel.child(music_ui::rating_stars(
+                        app,
+                        k,
+                        t.rating,
+                        move |app, rating| music_ui::rate_track(app, id, rating),
+                    ));
+                }
+                if tab == Tab::Database {
+                    let mut links = (!local)
+                        .then(|| settings.listening_links(t))
+                        .into_iter()
+                        .flatten()
+                        .peekable();
+                    if p.item.is_some() || links.peek().is_some() {
+                        let mut controls = row().w_full().center_y().gap(4.).flex_wrap();
+                        if p.item.is_some() {
+                            controls = controls.child(likes::toggle(
+                                app,
+                                k,
+                                id,
+                                db.liked_tracks.contains(&id),
+                            ));
+                        }
+                        panel =
+                            panel.child(controls.children(links.map(|(service, url)| {
+                                music_ui::listening_button(k, l, service, url)
+                            })));
                     }
                 }
                 if let Some((_, date)) = p.played.get(&id) {
@@ -742,7 +782,18 @@ fn basket(app: &App, p: &Popup, k: &Kit) -> El {
             l.tr("Create tanda", "Créer une tanda", "Crear tanda"),
         ),
         (Add, tab_label(Tab::Broadcast, l)),
-        (Playlist, "Playlist"),
+        (
+            Playlist,
+            l.tr(
+                "Add to playlist",
+                "Ajouter à une playlist",
+                "Añadir a una lista",
+            ),
+        ),
+        (
+            SelectionPlaylist,
+            l.tr("New playlist", "Nouvelle playlist", "Nueva lista"),
+        ),
         (Clear, l.tr("Clear", "Vider", "Vaciar")),
     ] {
         bar = bar.child(

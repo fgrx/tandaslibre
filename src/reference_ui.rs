@@ -285,6 +285,7 @@ fn list(app: &App, entries: Vec<Entry>) -> El {
                             .variant(ButtonVariant::Outline)
                             .on_press(move |app| prepare_delete(app, deletable.clone()))
                             .build(kit)
+                            .no_press_on_return()
                             .key(format!("reference-delete-{}", entry.id)),
                     );
             }
@@ -386,6 +387,7 @@ fn name_editor(app: &App, renaming: bool, input: &TextEdit) -> El {
                         .disabled(input.text.trim().is_empty())
                         .on_press(save)
                         .build(kit)
+                        .default_button()
                         .key("reference-save"),
                 ),
         )
@@ -487,6 +489,7 @@ fn delete_editor(
                     .disabled(disabled)
                     .on_press(save)
                     .build(kit)
+                    .no_press_on_return()
                     .key("reference-confirm-delete"),
             ),
     )

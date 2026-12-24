@@ -394,7 +394,7 @@ pub(crate) struct MusicUi {
     pub(crate) bulk_track_form: Option<track_edit::bulk::BulkForm>,
     playlists: Playlists,
     add_playlist_query: TextEdit,
-    palette_tracks: Option<Vec<i64>>,
+    dialog_tracks: Option<Vec<i64>>,
     add_playlist_expanded_folders: HashSet<i64>,
     import_skipped: HashMap<i64, usize>,
     import_dialog: Option<ImportDialog>,
@@ -437,6 +437,7 @@ pub(crate) struct MusicUi {
     results: Vec<MusicResult>,
     selected: HashSet<(i64, Option<i64>)>,
     selection_anchor: Option<(i64, Option<i64>)>,
+    selection_range: Option<SelectionRange>,
     selection_menu: bool,
     preview: Option<(PreviewTrack, PathBuf)>,
     preview_music_id: Option<i64>,
@@ -792,7 +793,7 @@ impl MusicUi {
     }
 
     pub fn close_dialog(&mut self) {
-        self.palette_tracks = None;
+        self.dialog_tracks = None;
         self.dialog = None;
         self.folder_create_menu = None;
         self.playlist_create_menu = false;
@@ -902,7 +903,12 @@ impl MusicUi {
         }
     }
 
+    pub(crate) fn new_playlist(&mut self) {
+        self.open_creation(MusicDialog::NewPlaylist { track: None, folder: None });
+    }
+
     fn open_creation(&mut self, dialog: MusicDialog) {
+        self.dialog_tracks = None;
         self.folder_create_menu = None;
         self.playlist_create_menu = false;
         self.name.clear();
@@ -912,7 +918,7 @@ impl MusicUi {
     }
 
     fn open_add_dialog(&mut self, dialog: MusicDialog) {
-        self.palette_tracks = None;
+        self.dialog_tracks = None;
         self.add_playlist_query.focused = true;
         self.add_playlist_expanded_folders
             .clone_from(&self.expanded_folders);
@@ -1008,7 +1014,7 @@ impl MusicUi {
 
     pub(crate) fn choose_palette_playlist(&mut self, tracks: Vec<i64>) {
         self.choose_playlist(None);
-        self.palette_tracks = Some(tracks);
+        self.dialog_tracks = Some(tracks);
     }
 
     pub(crate) fn search(&self, tab: Tab) -> &LibrarySearch {
@@ -1049,6 +1055,7 @@ impl MusicUi {
     }
 
     pub(crate) fn restore_tour_selection(&mut self, saved: TourSelection) {
+        self.selection_range = None;
         self.switch_library_tab(saved.tab);
         self.selected = saved.selected;
         self.selection_anchor = saved.anchor;
@@ -1056,6 +1063,7 @@ impl MusicUi {
     }
 
     pub(crate) fn clear_selection(&mut self) {
+        self.selection_range = None;
         self.selected.clear();
         self.selection_anchor = None;
         self.selection_menu = false;
@@ -1070,6 +1078,7 @@ impl MusicUi {
             .and_then(|anchor| self.results.iter().position(|result| result.key() == anchor));
 
         if let Some(anchor) = anchor {
+            self.selection_range = Some(SelectionRange { anchor, end: row, base: HashSet::new() });
             self.selected.clear();
             self.selected.extend(
                 self.results[anchor.min(row)..=anchor.max(row)].iter().map(|result| result.key()),
@@ -1084,9 +1093,52 @@ impl MusicUi {
                 self.selected.insert(key);
             }
             self.selection_anchor = Some(key);
+            self.selection_range = None;
         }
         self.selection_menu = false;
         self.revision += 1;
+    }
+
+    pub(crate) fn extend_selection(&mut self, down: bool, tx: &mut rune::Tx) -> bool {
+        if self.selection_range.is_none() {
+            let Some(key) = self.selection_anchor.filter(|key| self.selected.contains(key)) else {
+                return false;
+            };
+            let Some(anchor) = self.results.iter().position(|r| r.key() == key) else {
+                return false;
+            };
+            self.selection_range = Some(SelectionRange {
+                anchor,
+                end: anchor,
+                base: self.selected.clone(),
+            });
+        }
+        let range = self.selection_range.as_mut().unwrap();
+        let next = if down {
+            (range.end + 1).min(self.results.len() - 1)
+        } else {
+            range.end.saturating_sub(1)
+        };
+        if next.abs_diff(range.anchor) < range.end.abs_diff(range.anchor) {
+            let old = self.results[range.end].key();
+            if !range.base.contains(&old) {
+                self.selected.remove(&old);
+            }
+        }
+        self.selected.insert(self.results[next].key());
+        range.end = next;
+        self.revision += 1;
+
+        let height = self.track_viewport.rect.get()[3];
+        let offset = self.track_viewport.scroll.get().offset[1];
+        let top = next as f32 * ui::TRACK_ROW_HEIGHT;
+        let bottom = top + ui::TRACK_ROW_HEIGHT;
+        if top < offset {
+            tx.scroll_to_instant(TRACK_SCROLL, 0., top);
+        } else if bottom > offset + height {
+            tx.scroll_to_instant(TRACK_SCROLL, 0., bottom - height);
+        }
+        true
     }
 
     pub(crate) fn refresh_results(
@@ -1256,6 +1308,7 @@ impl MusicUi {
         self.last = Some(search.filters.values.clone());
         self.track_menu = None;
         self.selection_menu = false;
+        self.selection_range = None;
         if !self.selected.is_empty() || self.selection_anchor.is_some() {
             let visible: HashSet<_> = self.results.iter().map(|result| result.key()).collect();
             self.selected.retain(|key| visible.contains(key));
@@ -1274,6 +1327,12 @@ pub(crate) struct TourSelection {
     tab: Tab,
     selected: HashSet<(i64, Option<i64>)>,
     anchor: Option<(i64, Option<i64>)>,
+}
+
+struct SelectionRange {
+    anchor: usize,
+    end: usize,
+    base: HashSet<(i64, Option<i64>)>,
 }
 
 fn duplicate_tracks<'a>(tracks: impl Iterator<Item = &'a Track>) -> HashSet<i64> {
@@ -1436,7 +1495,7 @@ fn notify_playlist_edit(app: &mut App, edit: Edit<'_>, playlists: &Playlists, ch
             .map(|item| item.name.clone())
     };
     let (title, detail) = match edit {
-        Edit::CreatePlaylist { name, track: Some(_), .. } => (
+        Edit::CreatePlaylist { name, tracks: [_], .. } => (
             lang.tr(
                 "Track added to the new playlist",
                 "Morceau ajouté à la nouvelle playlist",
@@ -2136,6 +2195,16 @@ fn select_all_checkbox(app: &App, count: usize) -> El {
         .key("music-select-all")
 }
 
+pub(crate) fn create_playlist_with_tracks(app: &mut App, tracks: Vec<i64>, tab: Tab) {
+    if tracks.is_empty() {
+        return;
+    }
+    app.select_tab(tab);
+    app.music.selection_menu = false;
+    app.music.new_playlist();
+    app.music.dialog_tracks = Some(tracks);
+}
+
 fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
     let kit = &app.kit;
     let lang = app.language();
@@ -2221,14 +2290,16 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
             MenuItem::new(add_track_label(lang))
                 .key("music-selection-playlist")
                 .shortcut(app.commands.label(ui::commands::Action::Playlist))
-                .disabled(
-                    !app.music
-                        .playlists_for(app.active_tab == Tab::Cortinas)
-                        .any(|p| Some(p.id) != active),
-                )
                 .on_select(|app: &mut App| {
                     app.music.selection_menu = false;
                     app.music.open_add_dialog(MusicDialog::AddSelection);
+                }),
+        )
+        .item(
+            MenuItem::new(ui::commands::Action::SelectionPlaylist.name(lang))
+                .key("music-selection-new-playlist")
+                .on_select(|app: &mut App| {
+                    create_playlist_with_tracks(app, app.music.selected_ids(), app.active_tab);
                 }),
         )
         .item(
@@ -3611,12 +3682,7 @@ fn playlist_create_button(app: &App, layers: &mut Vec<El>, kit: &Kit) -> El {
                 MenuItem::new(lang.tr("Create a playlist", "Créer une playlist", "Crear una lista"))
                     .key("music-new-playlist")
                     .icon(&ADD_ICON)
-                    .on_select(|s: &mut App| {
-                        s.music.open_creation(MusicDialog::NewPlaylist {
-                            track: None,
-                            folder: None,
-                        });
-                    }),
+                    .on_select(|s: &mut App| s.music.new_playlist()),
             )
             .item(
                 MenuItem::new(import_label(lang))
@@ -4868,6 +4934,7 @@ fn confirmation_dialog(app: &App, layers: &mut Vec<El>) {
                                 .variant(ButtonVariant::Danger)
                                 .on_press(move |s: &mut App| confirm_deletion(s, &deletion))
                                 .build(kit)
+                                .no_press_on_return()
                                 .key("music-delete-confirm"),
                         ),
                 ),
@@ -4965,6 +5032,7 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
                             tx.scroll_into_view("repair-check");
                         })
                         .build(kit)
+                        .default_button()
                         .key("music-import-missing-management"),
                     ),
             )
@@ -5241,6 +5309,7 @@ fn import_dialog(app: &App, layers: &mut Vec<El>) {
                                 .disabled(selected.is_empty())
                                 .on_press(import_selected_playlists)
                                 .build(kit)
+                                .default_button()
                                 .key(format!("{key}-confirm")),
                         ),
                 )
@@ -5359,7 +5428,7 @@ fn add_playlist_options(app: &App, playlists: &[&Playlist], kind: MusicDialog, t
         .on_press(move |s: &mut App| {
             let tracks: Vec<_> = match kind {
                 MusicDialog::AddTrack(track) => vec![track],
-                _ => s.music.palette_tracks.clone().unwrap_or_else(|| s.music.selected_ids()),
+                _ => s.music.dialog_tracks.clone().unwrap_or_else(|| s.music.selected_ids()),
             };
             if !tracks.is_empty()
                 && save(
@@ -5370,7 +5439,7 @@ fn add_playlist_options(app: &App, playlists: &[&Playlist], kind: MusicDialog, t
                     },
                 )
             {
-                if matches!(kind, MusicDialog::AddSelection) && s.music.palette_tracks.is_none() {
+                if matches!(kind, MusicDialog::AddSelection) && s.music.dialog_tracks.is_none() {
                     s.music.clear_selection();
                 }
                 s.music.close_dialog();
@@ -5470,12 +5539,12 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
         let bulk = matches!(kind, MusicDialog::AddSelection);
         let tracks: Vec<_> = match kind {
             MusicDialog::AddTrack(track) => vec![track],
-            _ => app.music.palette_tracks.clone().unwrap_or_else(|| app.music.selected_ids()),
+            _ => app.music.dialog_tracks.clone().unwrap_or_else(|| app.music.selected_ids()),
         };
         let is_cortina = playlist_kind(app, tracks.first().copied());
         let search = playlist_search_label(lang);
         let words = catalog::search_words(&app.music.add_playlist_query.text);
-        let excluded = if bulk && app.music.palette_tracks.is_none() { app.music.active } else { None };
+        let excluded = if bulk && app.music.dialog_tracks.is_none() { app.music.active } else { None };
         let tree = PlaylistTree::new(&app.music, is_cortina, excluded);
         let root = tree.root(&words);
         let groups = if tree.playlists.is_empty() {
@@ -5533,7 +5602,16 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
                     .h(480.0)
                     .shrink()
                     .min_h(0.0)
-                    .child(col().padding(12.0).pb(0.0).child(search))
+                    .child(row().padding(12.0).pb(0.0).gap(8.0).center_y().flex_wrap()
+                        .child(search.grow(1.0).min_w(130.0).shrink())
+                        .child(ui::action(lang.tr("New playlist", "Nouvelle playlist", "Nueva lista"))
+                            .icon(&ADD_ICON)
+                            .on_press(move |app: &mut App| {
+                                let tab = if is_cortina { Tab::Cortinas } else { Tab::Music };
+                                create_playlist_with_tracks(app, tracks.clone(), tab);
+                            })
+                            .build(kit)
+                            .key("music-add-new-playlist")))
                     .child(kit.scroll_bar(viewport).grow(1.0).shrink().min_h(0.0)),
             )
             .build(kit, layers);
@@ -5548,6 +5626,7 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
             let icon = s.music.playlist_icon.clone();
             let icon = icon.as_deref();
             let folder_name = s.music.playlist_folder_name.text.trim().to_owned();
+            let initial_tracks;
             let edit = match kind {
                 MusicDialog::SaveBroadcast => {
                     let Ok((catalog, settings)) = &mut s.catalog else {
@@ -5585,14 +5664,21 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
                     folder,
                     name: &name,
                 },
-                MusicDialog::NewPlaylist { track, folder } => Edit::CreatePlaylist {
-                    name: &name,
-                    description,
-                    icon,
-                    track,
-                    is_cortina: playlist_kind(s, track),
-                    folder,
-                },
+                MusicDialog::NewPlaylist { track, folder } => {
+                    initial_tracks = s.music.dialog_tracks.clone().unwrap_or_else(|| track.into_iter().collect());
+                    Edit::CreatePlaylist {
+                        name: &name,
+                        description,
+                        icon,
+                        tracks: &initial_tracks,
+                        is_cortina: if s.music.dialog_tracks.is_some() {
+                            s.active_tab == Tab::Cortinas
+                        } else {
+                            playlist_kind(s, track)
+                        },
+                        folder,
+                    }
+                }
                 MusicDialog::EditPlaylist(playlist) => Edit::UpdatePlaylist {
                     playlist,
                     name: &name,
@@ -5661,6 +5747,7 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
                     .gap(12.0)
                     .child(
                         TextInput::new(&app.music.name)
+                            .autofocus()
                             .label(name)
                             .placeholder(name)
                             .width(None)
@@ -5716,6 +5803,7 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
                                         s.music.confirmation = Some(deletion.clone());
                                     })
                                     .build(kit)
+                                    .no_press_on_return()
                                     .key(key)
                             }))
                             .child(spacer())
@@ -5737,6 +5825,7 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
                                     )
                                     .on_press(submit)
                                     .build(kit)
+                                    .default_button()
                                     .key("music-edit-create"),
                             ),
                     ),
@@ -5747,7 +5836,7 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
 }
 
 fn playlist_kind(app: &App, track: Option<i64>) -> bool {
-    if app.active_tab.is_music_library() && app.music.palette_tracks.is_none() {
+    if app.active_tab.is_music_library() && app.music.dialog_tracks.is_none() {
         return app.active_tab == Tab::Cortinas;
     }
     app.catalog
@@ -7160,6 +7249,12 @@ mod tests {
 
         // The first selected track is also first in the tanda. Its removal must keep the tanda valid.
         select_and_run(&mut rt, "music-selection-delete");
+        rt.update(|_, tx| tx.focus("music-delete-confirm", true));
+        rt.frame(0.3);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(0.3);
+        assert!(rt.find("music-delete-confirm").is_some());
+        assert!(files[1].is_file());
         click(&mut rt, "music-delete-cancel");
         assert!(files[1].is_file());
         click(&mut rt, "music-selection-actions-trigger");

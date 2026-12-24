@@ -28,7 +28,7 @@ macro_rules! commands {
         impl Action {
             const ALL:&'static [Action]=&[$(Action::$name,)*];
             fn default_key(self)->&'static str { match self { $(Self::$name=>$key,)* } }
-            fn name(self,l:Language)->&'static str { match self { $(Self::$name=>l.tr($en,$fr,$es),)* } }
+            pub(crate) fn name(self,l:Language)->&'static str { match self { $(Self::$name=>l.tr($en,$fr,$es),)* } }
         }
     }
 }
@@ -58,6 +58,9 @@ commands! {
     Create,"mod+shift+t","Create a new tanda","Créer une nouvelle tanda","Crear una nueva tanda";
     Add,"mod+enter","Add to Broadcast","Ajouter à la diffusion","Añadir a la difusión";
     Playlist,"mod+shift+p","Add to playlist","Ajouter à une playlist","Añadir a una playlist";
+    SelectionPlaylist,"","Create playlist from selection","Créer une playlist avec la sélection","Crear una playlist con la selección";
+    NewTangoPlaylist,"","Create a tango playlist","Créer une playlist de tangos","Crear una playlist de tangos";
+    NewCortinaPlaylist,"","Create a cortina playlist","Créer une playlist de cortinas","Crear una playlist de cortinas";
     Duplicate,"mod+d","Duplicate tanda","Dupliquer la tanda","Duplicar la tanda";
     Reveal,"mod+shift+r","Show file","Afficher le fichier","Mostrar archivo";
     SelectAll,"mod+a","Select all","Tout sélectionner","Seleccionar todo";
@@ -441,6 +444,20 @@ pub(crate) fn capture(app: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
     if !app.commands.blocked.get() && app.commands.popup.is_some() {
         return popup_key(app, e, tx);
     }
+    if matches!(e.key, Key::Up | Key::Down)
+        && e.mods
+            == (Mods {
+                shift: true,
+                ..Default::default()
+            })
+        && app.active_tab.is_music_library()
+        && !app.commands.blocked.get()
+        && !tx.text_focused()
+        && app.open_select.is_none()
+        && app.track_import.is_none()
+    {
+        return app.music.extend_selection(e.key == Key::Down, tx);
+    }
     // Handle navigation before a focused field or native focus traversal
     // consumes the chord. Leave normal text editing to the focused control.
     if (e.mods.cmd || e.mods.ctrl) && !crate::audio_ui::folders::required(app) {
@@ -457,8 +474,8 @@ pub(super) fn global(app: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if let Some(
-        a @ (Palette | Settings | Find | Create | Tab1 | Tab2 | Tab3 | Tab4 | Tab5 | NextTab
-        | PrevTab),
+        a @ (Palette | Settings | Find | Create | NewTangoPlaylist | NewCortinaPlaylist | Tab1
+        | Tab2 | Tab3 | Tab4 | Tab5 | NextTab | PrevTab),
     ) = app.commands.lookup(e, tx)
     {
         if tx.text_focused() && !e.mods.cmd && !e.mods.ctrl {
@@ -548,6 +565,18 @@ fn run(app: &mut App, a: Action, item: Option<Item>, tx: &mut Tx) {
             crate::audio_ui::AudioUi::command(app, a)
         }
         SelectAll if tab.is_music_library() => app.music.select_all_tracks(),
+        SelectionPlaylist if tab.is_music_library() => {
+            music_ui::create_playlist_with_tracks(app, app.music.selected_ids(), tab);
+        }
+        NewTangoPlaylist | NewCortinaPlaylist => {
+            app.select_tab(if a == NewTangoPlaylist {
+                Tab::Music
+            } else {
+                Tab::Cortinas
+            });
+            app.music.new_playlist();
+            tx.focus_when_shown("music-edit-name", true);
+        }
         Clear => {
             app.commands.tanda = None;
             app.music.clear_selection();
@@ -720,6 +749,7 @@ struct Popup {
     discovery: HashMap<i64, usize>,
     duration_revision: u64,
     file_count: Option<usize>,
+    like_count: usize,
     scroll_id: usize,
     available: bool,
     query: TextEdit,
@@ -835,6 +865,9 @@ fn actions(app: &App, item: Option<Item>) -> Vec<Action> {
         }
         _ => {}
     }
+    if app.active_tab.is_music_library() && !app.music.selected_ids().is_empty() {
+        list.extend([Playlist, SelectionPlaylist]);
+    }
     let q = &app.audio.broadcast;
     if matches!(
         q.transport,
@@ -943,7 +976,17 @@ mod tests {
             p.selected(),
             Some(Choice::Result(Item::Track(3, Tab::Music)))
         );
-        rt.click("command-pin-0");
+        assert!(rt.find("command-pin-0").is_none());
+        let star = "command-inspector/rating-stars/star-4";
+        for expected in [Some(4), None] {
+            rt.click(star);
+            rt.frame(0.3);
+            let db = &rt.state.catalog.as_ref().unwrap().0;
+            assert_eq!(
+                db.music_tracks.iter().find(|t| t.id == 3).unwrap().rating,
+                expected
+            );
+        }
         assert!(rt.find("command-details").is_none());
         rt.frame(0.3);
         assert!(rt.find("command-inspector").is_some());
@@ -951,11 +994,13 @@ mod tests {
         key(&mut rt, Key::Escape, false);
         key(&mut rt, Key::Escape, false);
         let prefs = Preferences::load(Some(&rt.state.catalog.as_ref().unwrap().1));
-        assert_eq!(prefs.tracks, vec![3]);
         assert_eq!(prefs.recent.len(), 1);
         key(&mut rt, Key::Command('p'), true);
         let p = rt.state.commands.popup.as_ref().unwrap();
         assert!(p.rows.iter().any(|r| r.choice == Choice::Recall(0)));
+        rt.update(|app, _| {
+            app.catalog.as_mut().unwrap().0.liked_tracks.insert(3);
+        });
         rt.paste("t:favoris");
         rt.frame(0.3);
         assert_eq!(rt.state.commands.popup.as_ref().unwrap().rows.len(), 1);
@@ -1092,6 +1137,152 @@ mod tests {
         }
         assert!(rt.find("command-10").is_some());
         assert!(rt.find("command-search").is_some());
+    }
+
+    #[test]
+    fn palette_creates_both_playlist_kinds_by_keyboard() {
+        let (_dir, mut rt) = palette_runtime((1080., 800.));
+        for (kind, tab) in [("cortina", Tab::Cortinas), ("tango", Tab::Music)] {
+            rt.paste(&format!(">playlist {kind}"));
+            rt.frame(0.3);
+            key(&mut rt, Key::Enter, false);
+            assert_eq!(rt.state.active_tab, tab);
+            assert!(rt.find("music-edit-name").is_some());
+            rt.paste(kind);
+            rt.frame(0.3);
+            key(&mut rt, Key::Enter, false);
+            assert!(rt
+                .state
+                .music
+                .playlists()
+                .any(|p| p.name == kind && p.is_cortina == (tab == Tab::Cortinas)));
+            key(&mut rt, Key::Command('p'), true);
+        }
+    }
+
+    #[test]
+    fn shift_arrows_extend_and_contract_from_clicked_track() {
+        let (_dir, mut rt) = palette_runtime((1080., 800.));
+        key(&mut rt, Key::Escape, false);
+        let (x, y) = rt.find("music-select-track-1").unwrap();
+        rt.pointer_down(x + 110., y);
+        rt.pointer_up(x + 110., y);
+        rt.frame(0.3);
+        let anchor = rt.state.music.selected_ids();
+        assert_eq!(anchor.len(), 1);
+        for (arrow, count) in [
+            (Key::Down, 2),
+            (Key::Down, 3),
+            (Key::Up, 2),
+            (Key::Up, 1),
+            (Key::Up, 2),
+            (Key::Up, 2),
+        ] {
+            rt.key(KeyEvent {
+                key: arrow,
+                mods: Mods {
+                    shift: true,
+                    ..Default::default()
+                },
+            });
+            rt.frame(0.3);
+            let selected = rt.state.music.selected_ids();
+            assert_eq!(selected.len(), count);
+            assert!(selected.contains(&anchor[0]));
+        }
+    }
+
+    #[test]
+    fn palette_new_playlist_uses_cortinas_in_selection_order() {
+        let (_dir, mut rt) = palette_runtime((1000., 800.));
+        rt.update(|app, _| {
+            let (db, settings) = app.catalog.as_mut().unwrap();
+            settings
+                .db
+                .execute("UPDATE tracks SET is_cortina=1 WHERE id IN (1,3)", [])
+                .unwrap();
+            for track in &mut db.music_tracks {
+                if matches!(track.id, 1 | 3) {
+                    track.is_cortina = true;
+                }
+            }
+            app.commands.popup.as_mut().unwrap().basket = vec![3, 1];
+        });
+        rt.frame(0.3);
+        rt.click("command-batch-SelectionPlaylist");
+        rt.frame(0.3);
+        assert_eq!(rt.state.active_tab, Tab::Cortinas);
+        rt.paste("Cortinas test");
+        rt.frame(0.3);
+        key(&mut rt, Key::Enter, false);
+        let list = rt
+            .state
+            .music
+            .playlists()
+            .find(|p| p.name == "Cortinas test")
+            .unwrap();
+        assert!(list.is_cortina);
+        assert_eq!(
+            list.tracks.iter().map(|t| t.track).collect::<Vec<_>>(),
+            [3, 1]
+        );
+    }
+
+    #[test]
+    fn selection_playlist_from_library_and_picker() {
+        let (_dir, mut rt) = palette_runtime((1080., 800.));
+        key(&mut rt, Key::Escape, false);
+        for i in [0, 2, 3] {
+            rt.click(&format!("music-select-track-{i}"));
+            rt.frame(0.3);
+        }
+        let ids = rt.state.music.selected_ids();
+        assert_eq!(ids.len(), 3);
+        key(&mut rt, Key::Command('p'), true);
+        let rows = &rt.state.commands.popup.as_ref().unwrap().rows;
+        for action in [Create, Playlist, SelectionPlaylist] {
+            assert!(rows.iter().any(|r| r.choice == Choice::Command(action)));
+        }
+        key(&mut rt, Key::Escape, false);
+        rt.click("music-selection-actions-trigger");
+        rt.frame(0.3);
+        rt.click("music-selection-new-playlist");
+        rt.frame(0.3);
+        rt.paste("From library");
+        rt.frame(0.3);
+        key(&mut rt, Key::Enter, false);
+        let created = rt
+            .state
+            .music
+            .playlists()
+            .find(|p| p.name == "From library")
+            .unwrap();
+        assert_eq!(
+            created.tracks.iter().map(|t| t.track).collect::<Vec<_>>(),
+            ids
+        );
+
+        key(&mut rt, Key::Command('p'), true);
+        rt.update(|app, tx| {
+            app.commands.popup.as_mut().unwrap().basket = vec![3, 1];
+            batch(app, Playlist, tx);
+        });
+        rt.frame(0.3);
+        rt.click("music-add-new-playlist");
+        rt.frame(0.3);
+        rt.paste("From palette");
+        rt.frame(0.3);
+        key(&mut rt, Key::Enter, false);
+        let created = rt
+            .state
+            .music
+            .playlists()
+            .find(|p| p.name == "From palette")
+            .unwrap();
+        assert_eq!(
+            created.tracks.iter().map(|t| t.track).collect::<Vec<_>>(),
+            [3, 1]
+        );
     }
 
     #[test]
@@ -1254,7 +1445,10 @@ mod tests {
         std::fs::write(&path, catalog::SHIPPED_DATABASE).unwrap();
         let file = dir.path().join("Julio De Caro - Quejas de bandoneón.mp3");
         std::fs::write(&file, b"mp3").unwrap();
-        let (_, settings) = catalog::open(&path).unwrap();
+        let (_, mut settings) = catalog::open(&path).unwrap();
+        settings
+            .set_listening_service(catalog::ListeningService::Spotify, true)
+            .unwrap();
         settings
             .db
             .execute(
@@ -1289,7 +1483,37 @@ mod tests {
                     .position(|r| r.choice == Choice::Result(item))
                     .unwrap(),
             );
+            rt.frame(0.3);
+            rt.click("like--2016700");
+            rt.frame(0.3);
+            assert_eq!(rt.find("command-inspector/rating-stars").is_some(), present);
+            assert!(rt
+                .state
+                .catalog
+                .as_ref()
+                .unwrap()
+                .0
+                .liked_tracks
+                .contains(&-2016700));
             key(&mut rt, Key::Enter, false);
+            rt.click("command-inspector/like--2016700");
+            rt.frame(0.3);
+            assert!(!rt
+                .state
+                .catalog
+                .as_ref()
+                .unwrap()
+                .0
+                .liked_tracks
+                .contains(&-2016700));
+            for service in ["youtube", "spotify"] {
+                assert_eq!(
+                    rt.find(&format!("command-inspector/listen-{service}"))
+                        .is_some(),
+                    !present
+                );
+            }
+            assert!(rt.find("command-inspector/listen-deezer").is_none());
             for a in [Listen, Append, Add] {
                 assert_eq!(
                     rt.state
@@ -1438,9 +1662,9 @@ fn matches(words: &[String], search: &str) -> bool {
 }
 
 fn rows(app: &App, p: &Popup) -> Vec<Row> {
-    let Ok((db, _)) = &app.catalog else {
+    if app.catalog.is_err() {
         return vec![];
-    };
+    }
     let l = app.language();
     let query = p.query.text.trim();
     let (source, raw) = split(query);
@@ -1456,8 +1680,25 @@ fn rows(app: &App, p: &Popup) -> Vec<Row> {
     if p.item.is_some() || commands || (source.is_none() && !parsed.filtered()) {
         let mut list = actions(app, p.item);
         if p.item.is_none() {
+            if !p.basket.is_empty() {
+                list.retain(|a| !matches!(a, Playlist | SelectionPlaylist));
+                if batch_allowed(app, p, Playlist) {
+                    list.extend([Playlist, SelectionPlaylist]);
+                }
+            }
             let mut other = vec![
-                Settings, Find, Tab1, Tab2, Tab3, Tab4, Tab5, NextTab, PrevTab, Screen,
+                Settings,
+                Find,
+                Tab1,
+                Tab2,
+                Tab3,
+                Tab4,
+                Tab5,
+                NextTab,
+                PrevTab,
+                Screen,
+                NewTangoPlaylist,
+                NewCortinaPlaylist,
             ];
             if app.audio.preview_track().is_some() {
                 other.extend([
@@ -1484,6 +1725,14 @@ fn rows(app: &App, p: &Popup) -> Vec<Row> {
         }
         for a in list {
             let mut label = a.name(l).to_string();
+            if p.item.is_none() && matches!(a, Playlist | SelectionPlaylist) {
+                let count = if p.basket.is_empty() {
+                    app.music.selected_ids().len()
+                } else {
+                    p.basket.len()
+                };
+                label.push_str(&format!(" ({count})"));
+            }
             if a == Create
                 && app.active_tab == Tab::Music
                 && matches!(app.music.selected_ids().len(), 3 | 4)
@@ -1510,25 +1759,6 @@ fn rows(app: &App, p: &Popup) -> Vec<Row> {
             return rows;
         }
         if query.is_empty() {
-            for &id in &prefs.tracks {
-                if let Some(t) = p
-                    .track(db, id, Tab::Music)
-                    .or_else(|| p.track(db, id, Tab::Database))
-                {
-                    let tab = if !p.tracks.contains_key(&id) {
-                        Tab::Database
-                    } else if t.is_cortina {
-                        Tab::Cortinas
-                    } else {
-                        Tab::Music
-                    };
-                    rows.push(Row {
-                        label: t.title.clone(),
-                        detail: tab_label(tab, l).into(),
-                        choice: Choice::Result(Item::Track(id, tab)),
-                    });
-                }
-            }
             for &id in &prefs.tandas {
                 if let Some((_, name, _)) = p.tandas.iter().find(|t| t.0 == id) {
                     rows.push(Row {
@@ -1631,6 +1861,10 @@ pub(super) fn refresh(app: &mut App) -> bool {
     let available =
         matches!(p.item,Some(Item::Track(id,Tab::Database)) if app.discovery_has_file(id));
     let files = app.discovery_files.as_ref().map(|m| m.len());
+    let likes = app
+        .catalog
+        .as_ref()
+        .map_or(0, |(db, _)| db.liked_tracks.len());
     let duration_changed = p.duration_revision != app.audio.durations_revision
         && p.query.text.contains(':')
         && Query::parse(split(&p.query.text).1).duration();
@@ -1638,6 +1872,7 @@ pub(super) fn refresh(app: &mut App) -> bool {
         && p.transport == transport
         && p.available == available
         && p.file_count == files
+        && (p.item.is_some() || p.like_count == likes)
         && !duration_changed
     {
         return false;
@@ -1688,6 +1923,7 @@ pub(super) fn refresh(app: &mut App) -> bool {
     let availability_changed =
         p.available != available || files != p.file_count || duration_changed;
     p.file_count = files;
+    p.like_count = likes;
     p.duration_revision = app.audio.durations_revision;
     p.available = available;
     p.transport = transport;
@@ -1762,6 +1998,11 @@ fn activate(app: &mut App, choice: Choice, tx: &mut Tx) {
             remember(app, None, None);
         }
         Choice::Command(a) => {
+            if matches!(a, Playlist | SelectionPlaylist) && p.item.is_none() && !p.basket.is_empty()
+            {
+                batch(app, a, tx);
+                return;
+            }
             let item = p.item.or_else(|| {
                 p.index.and_then(|i| match p.rows[i].choice {
                     Choice::Result(item) => Some(item),
@@ -1873,7 +2114,7 @@ fn batch_allowed(app: &App, p: &Popup, a: Action) -> bool {
     !p.basket.is_empty()
         && match a {
             Create => matches!(regular, 3 | 4) && regular == p.basket.len(),
-            Playlist => regular == 0 || regular == p.basket.len(),
+            Playlist | SelectionPlaylist => regular == 0 || regular == p.basket.len(),
             Add => true,
             _ => false,
         }
@@ -1887,6 +2128,8 @@ fn batch(app: &mut App, a: Action, tx: &mut Tx) {
         let p = app.commands.popup.as_mut().unwrap();
         p.basket.clear();
         p.range = None;
+        p.last = None;
+        refresh(app);
         return;
     }
     if !batch_allowed(app, p, a) {
@@ -1908,6 +2151,18 @@ fn batch(app: &mut App, a: Action, tx: &mut Tx) {
         Playlist => {
             music_ui::load_playlists(app);
             app.music.choose_palette_playlist(p.basket);
+        }
+        SelectionPlaylist => {
+            let Ok((db, _)) = &app.catalog else { return };
+            let tab = if p
+                .track(db, p.basket[0], Tab::Music)
+                .is_some_and(|t| t.is_cortina)
+            {
+                Tab::Cortinas
+            } else {
+                Tab::Music
+            };
+            music_ui::create_playlist_with_tracks(app, p.basket, tab);
         }
         Create => tandas::open(app, p.basket),
         _ => {}
@@ -1983,7 +2238,7 @@ fn popup_key(app: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             return true;
         }
-        if let Some(a @ (Create | Playlist | Add | Clear)) = shortcut {
+        if let Some(a @ (Create | Playlist | SelectionPlaylist | Add | Clear)) = shortcut {
             if !p.basket.is_empty() && p.item.is_none() {
                 if !tx.key_repeat() {
                     batch(app, a, tx);

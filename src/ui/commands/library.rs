@@ -6,7 +6,6 @@ const KEY: &str = "command_palette_v1";
 #[serde(default)]
 pub(super) struct Preferences {
     pub recent: Vec<String>,
-    pub tracks: Vec<i64>,
     pub tandas: Vec<i64>,
     pub commands: Vec<Action>,
     pub usage: HashMap<Action, u32>,
@@ -28,7 +27,6 @@ impl Preferences {
     pub fn pinned(&self, choice: Choice) -> bool {
         match choice {
             Choice::Command(a) => self.commands.contains(&a),
-            Choice::Result(Item::Track(id, _)) => self.tracks.contains(&id),
             Choice::Result(Item::Tanda(id)) => self.tandas.contains(&id),
             _ => false,
         }
@@ -83,7 +81,6 @@ pub(super) fn pin(app: &mut App, choice: Choice) {
     let prefs = &mut app.commands.prefs;
     match choice {
         Choice::Command(a) => toggle(&mut prefs.commands, a),
-        Choice::Result(Item::Track(id, _)) => toggle(&mut prefs.tracks, id),
         Choice::Result(Item::Tanda(id)) => toggle(&mut prefs.tandas, id),
         _ => return,
     }
@@ -365,7 +362,7 @@ pub(super) fn results(app: &App, p: &Popup, q: &Query, tab: Tab, limit: usize) -
             if !q.words.is_empty() && !t.matches_search(&q.words) && !matches(&q.words, &t.search) {
                 continue;
             }
-            let fav = prefs.tracks.contains(&t.id) || db.liked_tracks.contains(&t.id);
+            let fav = db.liked_tracks.contains(&t.id);
             if !q.accepts(app, p, t, fav) {
                 continue;
             }

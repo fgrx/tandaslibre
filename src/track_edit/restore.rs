@@ -588,7 +588,8 @@ pub(super) fn fields(app: &App, form: &TrackForm, cx: &rune::Cx<App>) -> El {
                         ))
                         .variant(ButtonVariant::Danger)
                         .on_press(|app: &mut App| publish(app, None))
-                        .build(kit),
+                        .build(kit)
+                        .no_press_on_return(),
                     ),
             );
     }

@@ -316,7 +316,7 @@ impl Panel {
                     .child(row().gap(8.0).flex_wrap()
                         .child(ui::action(lang.tr("Confirm removal", "Confirmer la suppression", "Confirmar eliminación"))
                             .variant(ButtonVariant::Danger)
-                            .on_press(move |app| remove(app, model)).build(kit))
+                            .on_press(move |app| remove(app, model)).build(kit).no_press_on_return())
                         .child(ui::action(lang.cancel())
                             .on_press(|app: &mut App| app.audio.local_models.confirm = None).build(kit)));
             } else if installed.is_some() {
@@ -333,7 +333,7 @@ impl Panel {
                                 app.audio.local_models.confirm = Some(model);
                                 app.audio.local_models.error = None;
                             })
-                            .build(kit),
+                            .build(kit).no_press_on_return(),
                     ),
                 );
             }

@@ -486,6 +486,7 @@ pub(crate) fn dialog(app: &App, form: &BulkForm, compact: bool, layers: &mut Vec
                                 .disabled(!form.has_changes())
                                 .on_press(save)
                                 .build(kit)
+                                .default_button()
                                 .key("music-bulk-save"),
                         ),
                 ),

@@ -280,6 +280,7 @@ impl Backup {
                                     .disabled(!app.audio.can_reset(app))
                                     .on_press_tx(restore_database)
                                     .build(kit)
+                                    .no_press_on_return()
                                     .key("confirm-restore-database"),
                             ),
                     ),

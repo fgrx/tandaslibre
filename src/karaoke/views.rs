@@ -288,6 +288,7 @@ pub(crate) fn controls(app: &App, id: i64, preview: bool, kit: &Kit) -> El {
                 }),
             kit,
         )
+        .no_press_on_return()
         .key("karaoke-delete"),
     );
     let blocked = crate::secondary_display::karaoke_blocked(
@@ -559,7 +560,8 @@ pub(crate) fn dialog(app: &App, layers: &mut Vec<El>) {
                 "Eliminar audio y tiempos",
             ))
             .on_press(delete)
-            .build(kit),
+            .build(kit)
+            .no_press_on_return(),
         );
     } else if let Some(e) = &k.editor {
         title = l.tr(

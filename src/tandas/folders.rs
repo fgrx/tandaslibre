@@ -1038,6 +1038,7 @@ fn move_dialog(app: &App, form: &MoveTanda, layers: &mut Vec<El>) {
                     }
                 })
                 .build(kit)
+                .default_button()
                 .key("tanda-move-confirm"),
         );
     }
@@ -1097,6 +1098,7 @@ fn drop_dialog(app: &App, drop: DropTanda, layers: &mut Vec<El>) {
             .variant(ButtonVariant::Submit)
             .on_press(move |s| save(s, None))
             .build(kit)
+            .default_button()
             .key("tanda-drop-add"),
         );
     Dialog::new(
@@ -1207,6 +1209,7 @@ fn folder_dialog(app: &App, edit: &EditFolder, layers: &mut Vec<El>) {
                         .variant(ButtonVariant::Danger)
                         .on_press_tx(move |s, tx| delete_folder(s, id, tx))
                         .build(kit)
+                        .no_press_on_return()
                         .key("tanda-folder-delete-confirm"),
                 ),
         );
@@ -1283,6 +1286,7 @@ fn folder_dialog(app: &App, edit: &EditFolder, layers: &mut Vec<El>) {
                                 }
                             })
                             .build(kit)
+                            .no_press_on_return()
                             .key("tanda-folder-delete")
                     }))
                     .child(el().grow(1.0))
@@ -1293,6 +1297,7 @@ fn folder_dialog(app: &App, edit: &EditFolder, layers: &mut Vec<El>) {
                             .disabled(edit.name.text.trim().is_empty())
                             .on_press_tx(save_folder)
                             .build(kit)
+                            .default_button()
                             .key("tanda-folder-save"),
                     ),
             );
@@ -1366,6 +1371,7 @@ fn membership_dialog(app: &App, edit: &EditMemberships, layers: &mut Vec<El>) {
                 .disabled(edit.original == edit.selected)
                 .on_press(save_memberships)
                 .build(kit)
+                .default_button()
                 .key("tanda-membership-save"),
         );
     }

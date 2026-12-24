@@ -382,7 +382,7 @@ fn initial_dialog(app: &App, kit: &Kit, layers: &mut Vec<El>) {
             .variant(ButtonVariant::Ghost).on_press(defer).build(kit).key("setup-later"))
         .child(action(l.tr("Scan my library", "Analyser ma bibliothèque", "Analizar mi biblioteca"))
             .variant(ButtonVariant::Submit).disabled(draft.iter().any(Option::is_none))
-            .on_press_tx(start).build(kit).key("setup-scan"));
+            .on_press_tx(start).build(kit).default_button().key("setup-scan"));
     Dialog::new("library-setup", title).open(true).header(false).width(564.).fit().click_outside(false)
         .body_scrollable(true).child(body).footer(actions).on_close(defer).build(kit, layers);
 }

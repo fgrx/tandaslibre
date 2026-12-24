@@ -1560,6 +1560,7 @@ pub(crate) fn picker_dialog(app: &App, form: &TandaPicker, layers: &mut Vec<El>)
                                 .disabled(form.selected.is_none())
                                 .on_press(submit_picker)
                                 .build(kit)
+                                .default_button()
                                 .key("tanda-add-submit"),
                         ),
                 ),
@@ -1757,6 +1758,7 @@ pub(crate) fn dialog(app: &App, form: &TandaForm, compact: bool, layers: &mut Ve
                                 .variant(ButtonVariant::Danger)
                                 .on_press(request_delete)
                                 .build(kit)
+                                .no_press_on_return()
                                 .key("tanda-delete-request")
                         }))
                         .child(
@@ -1771,6 +1773,7 @@ pub(crate) fn dialog(app: &App, form: &TandaForm, compact: bool, layers: &mut Ve
                                 .disabled(!can_submit)
                                 .on_press(submit)
                                 .build(kit)
+                                .default_button()
                                 .key(button_key)
                         })),
                 ),
@@ -1933,9 +1936,13 @@ fn details_fields(app: &App, form: &TandaForm, kit: &rune_kit::Kit, popups: &mut
             {
                 editor.custom_title = true;
             }
-        })
-        .build(&field_kit)
-        .key("tanda-name");
+        });
+    let name_input = if form.original.is_none() && form.editor.is_none() {
+        name_input.autofocus()
+    } else {
+        name_input
+    };
+    let name_input = name_input.build(&field_kit).key("tanda-name");
     let name_field = col().gap(4.0).child(ui::copy(name, kit)).child(name_input);
     let rating_field = col()
         .key("tanda-rating")
@@ -2050,6 +2057,7 @@ pub(crate) fn remove_track_dialog(app: &App, removal: &CardTrackRemoval, layers:
                                 .variant(ButtonVariant::Danger)
                                 .on_press(remove_card_track)
                                 .build(kit)
+                                .no_press_on_return()
                                 .key("tanda-track-removal-confirm"),
                         ),
                 ),
@@ -2142,6 +2150,7 @@ pub(crate) fn confirm_similar(
                             .variant(ButtonVariant::Submit)
                             .on_press(confirm)
                             .build(kit)
+                            .default_button()
                             .key("tanda-similarity-confirm"),
                         ),
                 ),
@@ -2249,6 +2258,7 @@ fn delete_dialog(
                                 }
                             })
                             .build(kit)
+                            .no_press_on_return()
                             .key("tanda-remove-from-playlist")
                         }))
                         .child(
@@ -2256,6 +2266,7 @@ fn delete_dialog(
                                 .variant(ButtonVariant::Danger)
                                 .on_press(delete)
                                 .build(kit)
+                                .no_press_on_return()
                                 .key("tanda-delete-confirm"),
                         ),
                 ),
@@ -2462,6 +2473,7 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
                                 }
                             })
                             .build(kit)
+                            .no_press_on_return()
                             .key("remove"),
                     )
                     .children(target.map(|(_, after)| {
@@ -3741,6 +3753,7 @@ fn card<'a>(
                     });
                 })
                 .build(kit)
+                .no_press_on_return()
                 .key("delete"),
         )
         .child(
@@ -3954,6 +3967,7 @@ fn card_tracks(
                         .disabled(count <= 1)
                         .on_press(move |app| request_card_track_removal(app, id, index, track_id))
                         .build(kit)
+                        .no_press_on_return()
                         .key("remove")
                         .has_popup(HasPopup::Dialog),
                 )
@@ -4244,7 +4258,8 @@ mod tests {
             runtime.pointer_up(x, y);
             runtime.frame(0.3);
         };
-        click(&mut runtime, "tanda-create");
+        runtime.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        runtime.frame(0.3);
         assert_eq!(read(db, None).unwrap().len(), 1);
         assert!(runtime.elements().iter().any(|element| {
             element.text.as_deref() == Some("« Bal de minuit » a déjà 3 morceaux en commun.")
@@ -4401,7 +4416,7 @@ mod tests {
         click(&mut runtime, "tanda-name");
         type_key(&mut runtime, Key::End);
         type_key(&mut runtime, Key::Text(" (bis)".into()));
-        click(&mut runtime, "tanda-create");
+        type_key(&mut runtime, Key::Enter);
         let created = read(db, None).unwrap().remove(0);
         assert_eq!(created.title.as_deref(), Some("Tango · Rodolfo BIAGI · 1960 (bis)"));
         assert_eq!(created.tracks, [1]);
@@ -5737,6 +5752,12 @@ mod tests {
 
         click(&mut runtime, "tanda-41/edit");
         click(&mut runtime, "tanda-delete-request");
+        runtime.update(|_, tx| tx.focus("tanda-delete-confirm", true));
+        runtime.frame(0.3);
+        runtime.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        runtime.frame(0.3);
+        assert!(runtime.find("tanda-delete-confirm").is_some());
+        assert_eq!(read(db, Some(41)).unwrap()[0].tracks, [1, 3]);
         click(&mut runtime, "tanda-keep");
         assert_eq!(read(db, Some(41)).unwrap()[0].tracks, [1, 3]);
         click(&mut runtime, "tanda-draft-0/remove");
