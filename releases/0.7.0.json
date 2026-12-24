@@ -1,0 +1,20 @@
+{
+  "fr": [
+    "Nouvelle palette de commandes (⌘P / Ctrl+P) pour rechercher des morceaux, des tandas et accéder rapidement aux actions.",
+    "Recherche avancée combinant orchestre, année, chanteur, genre, BPM, durée, tags et historique de diffusion.",
+    "Raccourcis clavier personnalisables et sélection multiple au clavier.",
+    "Importation et lecture des vidéos AVI et MOV avec FFmpeg, en complément du MP4."
+  ],
+  "en": [
+    "New command palette (⌘P / Ctrl+P) to search for tracks and tandas and quickly access actions.",
+    "Advanced search combining orchestra, year, singer, genre, BPM, duration, tags and broadcast history.",
+    "Customizable keyboard shortcuts and multiple selection using the keyboard.",
+    "Import and play AVI and MOV videos with FFmpeg, alongside MP4."
+  ],
+  "es": [
+    "Nueva paleta de comandos (⌘P / Ctrl+P) para buscar temas y tandas y acceder rápidamente a las acciones.",
+    "Búsqueda avanzada que combina orquesta, año, cantante, género, BPM, duración, etiquetas e historial de emisión.",
+    "Atajos de teclado personalizables y selección múltiple con el teclado.",
+    "Importación y reproducción de vídeos AVI y MOV con FFmpeg, además de MP4."
+  ]
+}
