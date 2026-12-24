@@ -5,6 +5,9 @@ use crate::{
 };
 use rune::{Chord, KeyPlatform, Keybind};
 use serde::{Deserialize, Serialize};
+mod library;
+mod view;
+use library::*;
 
 pub(crate) const ICON: Icon = Icon::svg(
     "keyboard",
@@ -42,6 +45,7 @@ commands! {
     Find,"mod+f","Find in tab","Rechercher dans l’onglet","Buscar en la pestaña";
     Preview,"space","Play / pause preview","Lecture / pause de la préécoute","Reproducir / pausar preescucha";
     Listen,"alt+space","Preview in palette","Préécouter dans la palette","Preescuchar en la paleta";
+    Mark,"alt+enter","Select track in palette","Sélectionner dans la palette","Seleccionar en la paleta";
     Back,"alt+left","Back 10 seconds","Reculer de 10 secondes","Retroceder 10 segundos";
     Forward,"alt+right","Forward 10 seconds","Avancer de 10 secondes","Avanzar 10 segundos";
     Previous,"alt+up","Previous track","Morceau précédent","Tema anterior";
@@ -76,6 +80,7 @@ use Action::*;
 const STORE: &str = "keyboard_shortcuts_v1";
 #[derive(Default)]
 pub(crate) struct State {
+    prefs: Preferences,
     pub(super) blocked: Cell<bool>,
     bindings: HashMap<Action, Chord>,
     capture: Option<Action>,
@@ -110,7 +115,14 @@ impl State {
                 Chord::parse(key).ok().map(|c| (a, c))
             })
             .collect::<HashMap<_, _>>();
-        // A pre-existing custom Cmd+P takes priority over the new default.
+        // Existing custom shortcuts take priority over new defaults.
+        if !saved.contains_key(&Mark)
+            && bindings
+                .iter()
+                .any(|(&a, c)| a != Mark && c.same_keys(&bindings[&Mark], KeyPlatform::current()))
+        {
+            bindings.remove(&Mark);
+        }
         if !saved.contains_key(&Palette)
             && bindings.iter().any(|(&a, c)| {
                 a != Palette && c.same_keys(&bindings[&Palette], KeyPlatform::current())
@@ -126,6 +138,7 @@ impl State {
             }
         }
         Self {
+            prefs: Preferences::load(s),
             bindings,
             ..Self::default()
         }
@@ -295,7 +308,7 @@ fn record(app: &mut App, a: Action, e: &KeyEvent, tx: &Tx) {
         if !reserved
             .iter()
             .any(|s| c.same_keys(&Chord::parse(s).unwrap(), KeyPlatform::current()))
-            && (!matches!(a, Pause | Listen) || e.mods.cmd || e.mods.ctrl || e.mods.alt)
+            && (!matches!(a, Pause | Listen | Mark) || e.mods.cmd || e.mods.ctrl || e.mods.alt)
         {
             return assign(app, Some((a, Some(c))));
         }
@@ -650,7 +663,11 @@ fn run(app: &mut App, a: Action, item: Option<Item>, tx: &mut Tx) {
                     Info => app.commands.details = Some(id),
                     Playlist => {
                         music_ui::load_playlists(app);
-                        app.music.choose_playlist(Some(id));
+                        if item.is_some() {
+                            app.music.choose_palette_playlist(vec![id]);
+                        } else {
+                            app.music.choose_playlist(Some(id));
+                        }
                     }
                     Append => tandas::open_add_track(app, id),
                     Open => {
@@ -678,8 +695,9 @@ fn run(app: &mut App, a: Action, item: Option<Item>, tx: &mut Tx) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
+    Recall(usize),
+    Complete(&'static str),
     Command(Action),
-    Search(Tab),
     AddFrom(Tab),
     More(Tab),
     Result(Item),
@@ -691,6 +709,18 @@ struct Row {
 }
 #[derive(Default)]
 struct Popup {
+    hover: Option<usize>,
+    basket: Vec<i64>,
+    range: Option<(usize, Vec<i64>)>,
+    played: HashMap<i64, (i64, String)>,
+    clock: Option<(Instant, u64)>,
+    past_titles: HashSet<String>,
+    unavailable: HashSet<i64>,
+    tracks: HashMap<i64, usize>,
+    discovery: HashMap<i64, usize>,
+    duration_revision: u64,
+    file_count: Option<usize>,
+    scroll_id: usize,
     available: bool,
     query: TextEdit,
     last: Option<String>,
@@ -712,7 +742,36 @@ fn open(app: &mut App, tx: &mut Tx) {
     }
     let l = app.language();
     let mut popup = Popup::default();
+    if let Ok((db, s)) = &app.catalog {
+        popup.played = play_history(s);
+        popup.clock =
+            s.db.query_row("SELECT unixepoch('now','localtime')", [], |row| row.get(0))
+                .ok()
+                .map(|time| (Instant::now(), time));
+        popup.tracks = db
+            .music_tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id, i))
+            .collect();
+        popup.discovery = db
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id, i))
+            .collect();
+    }
     popup.tandas = app.music.tandas.iter().map(|t| t.command_item(l)).collect();
+    popup.past_titles = app
+        .audio
+        .broadcast
+        .history
+        .sets
+        .iter()
+        .flat_map(|(_, set)| set.tracks.iter())
+        .flat_map(|t| std::iter::once(t.title.as_str()).chain(t.unsplit_title.as_deref()))
+        .map(catalog::key)
+        .collect();
     popup.query.focused = true;
     app.commands.popup = Some(popup);
     refresh(app);
@@ -729,6 +788,25 @@ fn prefix(tab: Tab) -> &'static str {
     }
 }
 const SOURCES: [Tab; 4] = [Tab::Music, Tab::Cortinas, Tab::Tandas, Tab::Database];
+const CATEGORIES: [Option<Tab>; 6] = [
+    None,
+    Some(Tab::Music),
+    Some(Tab::Tandas),
+    Some(Tab::Cortinas),
+    Some(Tab::Database),
+    Some(Tab::Broadcast),
+];
+
+fn select_category(app: &mut App, category: Option<Tab>, tx: &mut Tx) {
+    let Some(p) = &mut app.commands.popup else {
+        return;
+    };
+    let code = category.map(prefix).unwrap_or("");
+    p.query = TextEdit::new(format!("{code}{}", split(&p.query.text).1));
+    p.adding = None;
+    refresh(app);
+    tx.focus("command-search", true);
+}
 
 fn actions(app: &App, item: Option<Item>) -> Vec<Action> {
     if let Some(item) = item {
@@ -766,6 +844,10 @@ fn actions(app: &App, item: Option<Item>) -> Vec<Action> {
         }
     ) {
         list.extend([After, Pause]);
+        if q.tanda_end().is_some() {
+            list.push(TandaEnd);
+        }
+        list.push(Current);
         if q.pause_after.is_some() {
             list.push(Cancel);
         }
@@ -778,6 +860,294 @@ fn actions(app: &App, item: Option<Item>) -> Vec<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn palette_runtime(size: (f32, f32)) -> (tempfile::TempDir, rune::Runtime<App>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("palette.sqlite");
+        catalog::seed_user_tracks(&path, &[1, 2, 3, 4, 5]).unwrap();
+        let (_, s) = catalog::open(&path).unwrap();
+        s.db.execute_batch(
+            "UPDATE tracks SET is_local=1,is_cortina=0 WHERE id BETWEEN 1 AND 5;
+        UPDATE tracks SET last_played_at=CURRENT_TIMESTAMP WHERE id=2;",
+        )
+        .unwrap();
+        let mut rt = rune::App::new(spec())
+            .on_key_capture(capture)
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime(size, rune::Env::default());
+        rt.frame(0.);
+        key(&mut rt, Key::Command('p'), true);
+        (dir, rt)
+    }
+
+    #[test]
+    fn palette_tanda_has_individual_and_full_preview_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tanda.sqlite");
+        catalog::seed_user_tracks(&path, &[1, 3]).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        settings.db.execute_batch(
+            "BEGIN;
+             UPDATE tracks SET is_local=1,is_cortina=0 WHERE id IN (1,3);
+             INSERT INTO tandas(id,title,primary_orchestra_id,musical_type_id) VALUES(88,'Test',2,1);
+             INSERT INTO tanda_tracks(tanda_id,position,track_id) VALUES(88,1,1),(88,2,3);
+             COMMIT;"
+        ).unwrap();
+        let mut rt = rune::App::new(spec())
+            .on_key_capture(capture)
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((900., 680.), rune::Env::default());
+        rt.frame(0.);
+        key(&mut rt, Key::Command('p'), true);
+        rt.paste("ta:Test");
+        rt.frame(0.3);
+        for key in [
+            "command-tanda-88-track-0/preview",
+            "command-tanda-88-track-1/preview",
+            "command-listen",
+        ] {
+            assert!(rt.find(key).is_some(), "{key}");
+        }
+        key(&mut rt, Key::Enter, false);
+        assert!(rt.find("command-tanda-88-track-1/preview").is_some());
+    }
+
+    #[test]
+    fn palette_filters_ranking_and_history() {
+        let (_dir, mut rt) = palette_runtime((1120., 800.));
+        rt.update(|app, _| {
+            let db = &mut app.catalog.as_mut().unwrap().0;
+            for t in &mut db.music_tracks {
+                t.title = match t.id {
+                    1 => "Alma mía",
+                    2 => "Alma",
+                    3 => "ALMA",
+                    _ => "Sin título",
+                }
+                .into();
+                t.year = Some(1937);
+                t.bpm = Some(62.);
+                t.track_type = "Vals".into();
+                t.singers = vec!["Echagüe".into()];
+                t.tags = vec!["Énergie".into()];
+                t.search = catalog::key(&t.title);
+            }
+            app.commands.popup.as_mut().unwrap().query = TextEdit::new(
+                "t:alma 1935-1939 genre:valse chanteur:echague bpm:60-65 tag:energie nonjoue:30j",
+            );
+            refresh(app);
+        });
+        rt.frame(0.3);
+        let p = rt.state.commands.popup.as_ref().unwrap();
+        assert_eq!(p.rows.len(), 2);
+        assert_eq!(
+            p.selected(),
+            Some(Choice::Result(Item::Track(3, Tab::Music)))
+        );
+        rt.click("command-pin-0");
+        assert!(rt.find("command-details").is_none());
+        rt.frame(0.3);
+        assert!(rt.find("command-inspector").is_some());
+        key(&mut rt, Key::Enter, false);
+        key(&mut rt, Key::Escape, false);
+        key(&mut rt, Key::Escape, false);
+        let prefs = Preferences::load(Some(&rt.state.catalog.as_ref().unwrap().1));
+        assert_eq!(prefs.tracks, vec![3]);
+        assert_eq!(prefs.recent.len(), 1);
+        key(&mut rt, Key::Command('p'), true);
+        let p = rt.state.commands.popup.as_ref().unwrap();
+        assert!(p.rows.iter().any(|r| r.choice == Choice::Recall(0)));
+        rt.paste("t:favoris");
+        rt.frame(0.3);
+        assert_eq!(rt.state.commands.popup.as_ref().unwrap().rows.len(), 1);
+    }
+
+    #[test]
+    fn palette_selection_across_queries_and_tanda() {
+        let (_dir, mut rt) = palette_runtime((640., 480.));
+        rt.paste("t:");
+        rt.frame(0.3);
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.3);
+        let ids = rt.state.commands.popup.as_ref().unwrap().basket.clone();
+        assert_eq!(ids.len(), 2);
+        rt.update(|app, _| {
+            let db = &app.catalog.as_ref().unwrap().0;
+            let track = db
+                .music_tracks
+                .iter()
+                .find(|t| !ids.contains(&t.id))
+                .unwrap();
+            app.commands.popup.as_mut().unwrap().query =
+                TextEdit::new(format!("t:{}", track.title));
+            refresh(app);
+        });
+        rt.frame(0.3);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.3);
+        let p = rt.state.commands.popup.as_ref().unwrap();
+        assert_eq!(p.basket.len(), 3);
+        assert_eq!(&p.basket[..2], ids);
+        for id in [
+            "command-search",
+            "command-0",
+            "command-batch-Create",
+            "command-batch-Clear",
+        ] {
+            assert!(rt.find(id).is_some(), "{id}");
+        }
+        rt.click("command-batch-Create");
+        assert!(rt.state.commands.popup.is_none());
+        assert!(rt.state.music.tanda_form.is_some());
+    }
+
+    #[test]
+    fn palette_arrows_cycle_and_backspace_respects_search_text() {
+        let (_dir, mut rt) = palette_runtime((900., 680.));
+        assert!(rt.find("command-inspector").is_none());
+        rt.paste("fixture");
+        rt.frame(0.3);
+        for expected in [
+            "t:fixture",
+            "ta:fixture",
+            "c:fixture",
+            "d:fixture",
+            ">fixture",
+            "fixture",
+        ] {
+            key(&mut rt, Key::Right, false);
+            assert_eq!(
+                rt.state.commands.popup.as_ref().unwrap().query.text,
+                expected
+            );
+        }
+        key(&mut rt, Key::Left, false);
+        key(&mut rt, Key::Left, false);
+        let previous = rt.state.commands.popup.as_ref().unwrap().selected();
+        assert!(rt.find("command-inspector").is_some());
+        key(&mut rt, Key::Enter, false);
+        assert!(rt.state.commands.popup.as_ref().unwrap().item.is_some());
+        assert!(rt.find("command-inspector").is_some());
+        key(&mut rt, Key::Backspace, false);
+        let p = rt.state.commands.popup.as_ref().unwrap();
+        assert!(p.item.is_none());
+        assert_eq!(p.selected(), previous);
+        assert_eq!(p.query.text, "d:fixture");
+        key(&mut rt, Key::Backspace, false);
+        assert_eq!(
+            rt.state.commands.popup.as_ref().unwrap().query.text,
+            "d:fixtur"
+        );
+        rt.click("clear-search");
+        key(&mut rt, Key::Right, false);
+        key(&mut rt, Key::Backspace, false);
+        assert_eq!(rt.state.commands.popup.as_ref().unwrap().query.text, "");
+        key(&mut rt, Key::Backspace, false);
+        assert!(rt.state.commands.popup.is_none());
+    }
+
+    #[test]
+    fn palette_categories_keep_text_and_scroll_to_keyboard_selection() {
+        let (_dir, mut rt) = palette_runtime((640., 480.));
+        rt.paste("t:bp");
+        rt.frame(0.3);
+        key(&mut rt, Key::Enter, false);
+        assert_eq!(
+            rt.state.commands.popup.as_ref().unwrap().query.text,
+            "t:bpm:"
+        );
+        rt.click("clear-search");
+        rt.paste("fixture");
+        rt.frame(0.3);
+        rt.click("command-filter-d:");
+        rt.frame(0.3);
+        assert_eq!(
+            rt.state.commands.popup.as_ref().unwrap().query.text,
+            "d:fixture"
+        );
+        rt.click("command-filter-");
+        rt.frame(0.3);
+        assert_eq!(
+            rt.state.commands.popup.as_ref().unwrap().query.text,
+            "fixture"
+        );
+        rt.update(|app, _| {
+            app.commands.popup.as_mut().unwrap().query = TextEdit::new(">");
+            refresh(app);
+        });
+        rt.frame(0.3);
+        for _ in 0..10 {
+            key(&mut rt, Key::Down, false);
+        }
+        assert!(rt.find("command-10").is_some());
+        assert!(rt.find("command-search").is_some());
+    }
+
+    #[test]
+    fn palette_playlist_uses_result_kind_from_another_tab() {
+        let (_dir, mut rt) = palette_runtime((960., 700.));
+        rt.update(|app, tx| {
+            app.catalog
+                .as_ref()
+                .unwrap()
+                .1
+                .db
+                .execute(
+                    "INSERT INTO playlists(id,name,is_cortina,sort_position) VALUES(88,'Test',0,1)",
+                    [],
+                )
+                .unwrap();
+            app.active_tab = Tab::Cortinas;
+            app.commands.popup.as_mut().unwrap().basket = vec![3, 1];
+            batch(app, Playlist, tx);
+        });
+        rt.frame(0.3);
+        rt.click("music-add-to-88");
+        let list = rt.state.music.playlists().find(|p| p.id == 88).unwrap();
+        assert_eq!(
+            list.tracks.iter().map(|t| t.track).collect::<Vec<_>>(),
+            [3, 1]
+        );
+        assert_eq!(rt.state.active_tab, Tab::Cortinas);
+    }
+
+    #[test]
+    fn palette_batch_queues_in_order_without_changing_library_selection() {
+        let (dir, mut rt) = palette_runtime((960., 700.));
+        rt.update(|app, tx| {
+            let db = &mut app.catalog.as_mut().unwrap().0;
+            for t in &mut db.music_tracks {
+                let path = dir.path().join(format!("{}.wav", t.id));
+                std::fs::write(&path, []).unwrap();
+                t.file_path = Some(path);
+            }
+            app.music.select_all_tracks();
+            let original = app.music.selected_ids();
+            app.commands.popup.as_mut().unwrap().basket = vec![3, 1, 2];
+            batch(app, Add, tx);
+            assert_eq!(app.music.selected_ids(), original);
+            assert_eq!(
+                app.audio
+                    .broadcast
+                    .entries
+                    .iter()
+                    .map(|e| e.track)
+                    .collect::<Vec<_>>(),
+                [3, 1, 2]
+            );
+        });
+    }
     fn key(rt: &mut rune::Runtime<App>, key: Key, cmd: bool) {
         rt.key(KeyEvent {
             key,
@@ -1072,28 +1442,52 @@ fn rows(app: &App, p: &Popup) -> Vec<Row> {
         return vec![];
     };
     let l = app.language();
-    let query = p.query.text.trim().to_lowercase();
-    let source = SOURCES.into_iter().find(|&t| query.starts_with(prefix(t)));
-    let commands = query.starts_with('>');
-    let words = catalog::search_words(source.map_or_else(
-        || query.trim_start_matches('>'),
-        |t| &query[prefix(t).len()..],
-    ));
+    let query = p.query.text.trim();
+    let (source, raw) = split(query);
+    let commands = source == Some(Tab::Broadcast);
+    let parsed = Query::parse(raw);
+    let words = if commands {
+        catalog::search_words(raw)
+    } else {
+        parsed.words.clone()
+    };
+    let prefs = &app.commands.prefs;
     let mut rows = Vec::new();
-    if source.is_none() || p.item.is_some() {
+    if p.item.is_some() || commands || (source.is_none() && !parsed.filtered()) {
         let mut list = actions(app, p.item);
-        if p.item.is_none() && (!query.is_empty() || commands) {
-            list.extend([
-                Settings, Find, Tab1, Tab2, Tab3, Tab4, Tab5, NextTab, PrevTab, Preview, Back,
-                Forward, Previous, Next, Start, Ending, Louder, Quieter,
-            ]);
-            if selection(app).is_some() {
-                list.push(Info);
+        if p.item.is_none() {
+            let mut other = vec![
+                Settings, Find, Tab1, Tab2, Tab3, Tab4, Tab5, NextTab, PrevTab, Screen,
+            ];
+            if app.audio.preview_track().is_some() {
+                other.extend([
+                    Preview, Back, Forward, Previous, Next, Start, Ending, Louder, Quieter,
+                ]);
             }
+            if selection(app).is_some() {
+                other.push(Info);
+            }
+            if !list.contains(&Create) {
+                other.push(Create);
+            }
+            other.sort_by_key(|a| {
+                (
+                    !prefs.commands.contains(a),
+                    std::cmp::Reverse(prefs.usage.get(a).copied().unwrap_or(0)),
+                )
+            });
+            if query.is_empty() {
+                other.retain(|a| prefs.commands.contains(a) || prefs.usage.contains_key(a));
+                other.truncate(prefs.commands.len() + 3);
+            }
+            list.extend(other);
         }
         for a in list {
             let mut label = a.name(l).to_string();
-            if a == Create {
+            if a == Create
+                && app.active_tab == Tab::Music
+                && matches!(app.music.selected_ids().len(), 3 | 4)
+            {
                 label = format!(
                     "{} · {} {}",
                     label,
@@ -1114,6 +1508,43 @@ fn rows(app: &App, p: &Popup) -> Vec<Row> {
                 rows.sort_by_key(|r| r.choice != Choice::Command(Add));
             }
             return rows;
+        }
+        if query.is_empty() {
+            for &id in &prefs.tracks {
+                if let Some(t) = p
+                    .track(db, id, Tab::Music)
+                    .or_else(|| p.track(db, id, Tab::Database))
+                {
+                    let tab = if !p.tracks.contains_key(&id) {
+                        Tab::Database
+                    } else if t.is_cortina {
+                        Tab::Cortinas
+                    } else {
+                        Tab::Music
+                    };
+                    rows.push(Row {
+                        label: t.title.clone(),
+                        detail: tab_label(tab, l).into(),
+                        choice: Choice::Result(Item::Track(id, tab)),
+                    });
+                }
+            }
+            for &id in &prefs.tandas {
+                if let Some((_, name, _)) = p.tandas.iter().find(|t| t.0 == id) {
+                    rows.push(Row {
+                        label: name.clone(),
+                        detail: tab_label(Tab::Tandas, l).into(),
+                        choice: Choice::Result(Item::Tanda(id)),
+                    });
+                }
+            }
+            for (i, q) in prefs.recent.iter().enumerate() {
+                rows.push(Row {
+                    label: q.clone(),
+                    detail: String::new(),
+                    choice: Choice::Recall(i),
+                });
+            }
         }
         for (tab, label) in [
             (
@@ -1144,90 +1575,46 @@ fn rows(app: &App, p: &Popup) -> Vec<Row> {
         if commands {
             return rows;
         }
-        for tab in SOURCES {
-            let label = format!(
-                "{} · {}",
-                l.tr("Search", "Rechercher", "Buscar"),
-                tab_label(tab, l)
-            );
-            if matches(&words, &catalog::key(&label)) {
-                rows.push(Row {
-                    label,
-                    detail: prefix(tab).into(),
-                    choice: Choice::Search(tab),
-                });
-            }
-        }
-        if words.is_empty() {
+        if query.is_empty() {
             return rows;
         }
     }
-    // Keep broad searches cheap while allowing the entire catalogue to be reached.
     let expanded = if p.last.as_ref().is_some_and(|last| last != &p.query.text) {
         0
     } else {
         p.expanded
     };
     let limit = if source.is_some() { 100 + expanded } else { 8 };
+    let mut groups = Vec::new();
     for tab in SOURCES {
         if source.is_some_and(|s| s != tab) {
             continue;
         }
-        let detail = tab_label(tab, l);
-        let start = rows.len();
-        if tab == Tab::Tandas {
-            for (id, name, _) in p
-                .tandas
-                .iter()
-                .filter(|(_, _, key)| matches(&words, key))
-                .take(limit + 1)
-            {
-                rows.push(Row {
-                    label: name.clone(),
-                    detail: detail.into(),
-                    choice: Choice::Result(Item::Tanda(*id)),
-                });
-            }
-        } else {
-            let tracks = if tab == Tab::Database {
-                &db.tracks
-            } else {
-                &db.music_tracks
-            };
-            for t in tracks
-                .iter()
-                .filter(|t| tab == Tab::Database || t.is_cortina == (tab == Tab::Cortinas))
-                .filter(|t| t.matches_search(&words) || matches(&words, &t.search))
-                .take(limit + 1)
-            {
-                let artist = t
-                    .artist
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&t.primary);
-                rows.push(Row {
-                    label: format!("{} · {} {}", t.title, artist, t.date),
-                    detail: detail.into(),
-                    choice: Choice::Result(Item::Track(t.id, tab)),
-                });
-            }
-        }
-        if rows.len() > start + limit {
-            rows.pop();
-            rows.push(Row {
-                label: l
-                    .tr(
-                        "Show more results",
-                        "Afficher plus de résultats",
-                        "Mostrar más resultados",
-                    )
-                    .into(),
-                detail: detail.into(),
-                choice: Choice::More(tab),
-            });
+        let group = results(app, p, &parsed, tab, limit);
+        if !group.is_empty() {
+            groups.push(group);
         }
     }
-    rows
+    let phrase = words.concat();
+    let priority = |g: &Vec<Row>| {
+        let label = catalog::key(&g[0].label);
+        if label == phrase {
+            0
+        } else if label.starts_with(&phrase) {
+            1
+        } else {
+            2
+        }
+    };
+    groups.sort_by_key(priority);
+    // Keep source headings together, but put an exact title ahead of a partial command.
+    if !phrase.is_empty() && groups.first().is_some_and(|g| priority(g) == 0) {
+        rows.splice(0..0, groups.remove(0));
+    }
+    rows.extend(groups.into_iter().flatten());
+    let mut suggestions = completions(raw, l);
+    suggestions.extend(rows);
+    suggestions
 }
 
 pub(super) fn refresh(app: &mut App) -> bool {
@@ -1243,30 +1630,81 @@ pub(super) fn refresh(app: &mut App) -> bool {
     ));
     let available =
         matches!(p.item,Some(Item::Track(id,Tab::Database)) if app.discovery_has_file(id));
+    let files = app.discovery_files.as_ref().map(|m| m.len());
+    let duration_changed = p.duration_revision != app.audio.durations_revision
+        && p.query.text.contains(':')
+        && Query::parse(split(&p.query.text).1).duration();
     if p.last.as_deref() == Some(&p.query.text)
         && p.transport == transport
         && p.available == available
+        && p.file_count == files
+        && !duration_changed
     {
         return false;
     }
     // Never redirect Enter to a new command when playback changes under the cursor.
-    let transport_changed = p.last.as_deref() == Some(&p.query.text);
+    let same_query = p.last.as_deref() == Some(&p.query.text);
     let previous = p.index.and_then(|i| p.rows.get(i)).map(|r| r.choice);
+    if p.transport.is_some_and(|t| {
+        t.0 != q.current() || t.1 != matches!(q.transport, Transport::Playing { .. })
+    }) {
+        if let Ok((_, s)) = &app.catalog {
+            app.commands.popup.as_mut().unwrap().played = play_history(s);
+        }
+    }
+    let p = app.commands.popup.as_ref().unwrap();
     let result = rows(app, p);
+    // Avoid filesystem probes on every frame of the preview waveform.
+    let mut unavailable = HashSet::new();
+    if let Ok((db, _)) = &app.catalog {
+        let items = result
+            .iter()
+            .filter_map(|row| match row.choice {
+                Choice::Result(item) => Some(item),
+                _ => None,
+            })
+            .chain(p.item);
+        for item in items {
+            if let Item::Track(id, tab @ (Tab::Music | Tab::Cortinas)) = item {
+                if p.track(db, id, tab)
+                    .is_none_or(|t| t.playback_path().is_none() || t.missing_file())
+                {
+                    unavailable.insert(id);
+                }
+            }
+        }
+    }
     let p = app.commands.popup.as_mut().unwrap();
-    if p.last.is_some() && !transport_changed {
+    p.unavailable = unavailable;
+    p.hover = None;
+    p.range = None;
+    if !same_query {
+        p.scroll_id = p.scroll_id.wrapping_add(1);
+    }
+    if p.last.is_some() && !same_query {
         p.expanded = 0;
     }
     p.rows = result;
-    let availability_changed = p.available != available;
+    let availability_changed =
+        p.available != available || files != p.file_count || duration_changed;
+    p.file_count = files;
+    p.duration_revision = app.audio.durations_revision;
     p.available = available;
     p.transport = transport;
     p.last = Some(p.query.text.clone());
-    p.index =
-        (!transport_changed && !p.rows.is_empty() && p.rows[0].choice != Choice::Command(Pause))
-            .then_some(0);
-    if availability_changed && transport_changed {
+    p.index = (!same_query && !p.rows.is_empty() && p.rows[0].choice != Choice::Command(Pause))
+        .then_some(0);
+    if same_query
+        && previous.is_some()
+        && (availability_changed || matches!(previous, Some(Choice::Result(_))))
+    {
         p.index = p.rows.iter().position(|r| Some(r.choice) == previous);
+    } else if duration_changed
+        && previous.is_none()
+        && !p.rows.is_empty()
+        && matches!(p.rows[0].choice, Choice::Result(_))
+    {
+        p.index = Some(0);
     }
     if p.item.is_none() {
         if let Some(choice) = p.previous.take() {
@@ -1281,6 +1719,18 @@ fn activate(app: &mut App, choice: Choice, tx: &mut Tx) {
         return;
     };
     match choice {
+        Choice::Recall(i) => {
+            let Some(query) = app.commands.prefs.recent.get(i) else {
+                return;
+            };
+            p.query = TextEdit::new(query);
+            p.adding = None;
+        }
+        Choice::Complete(field) => {
+            let (_, raw) = split(&p.query.text);
+            let at = p.query.text.len() - raw.split_whitespace().last().map_or(0, str::len);
+            p.query = TextEdit::new(format!("{}{field}", &p.query.text[..at]));
+        }
         Choice::More(tab) => {
             let filter = prefix(tab);
             let at = p.rows.iter().position(|r| r.choice == choice).unwrap_or(0);
@@ -1294,11 +1744,14 @@ fn activate(app: &mut App, choice: Choice, tx: &mut Tx) {
             refresh(app);
             let p = app.commands.popup.as_mut().unwrap();
             p.index = Some(if p.expanded == 0 { 8 } else { at }).filter(|&i| i < p.rows.len());
+            if let Some(i) = p.index {
+                tx.scroll_into_view(format!("command-{i}"));
+            }
             tx.focus("command-search", true);
             return;
         }
-        Choice::Search(tab) | Choice::AddFrom(tab) => {
-            p.adding = matches!(choice, Choice::AddFrom(_)).then_some(tab);
+        Choice::AddFrom(tab) => {
+            p.adding = Some(tab);
             p.query = TextEdit::new(prefix(tab));
             p.query.focused = true;
         }
@@ -1306,6 +1759,7 @@ fn activate(app: &mut App, choice: Choice, tx: &mut Tx) {
             p.previous = Some(choice);
             p.item = Some(item);
             p.last = None;
+            remember(app, None, None);
         }
         Choice::Command(a) => {
             let item = p.item.or_else(|| {
@@ -1317,11 +1771,30 @@ fn activate(app: &mut App, choice: Choice, tx: &mut Tx) {
             if item.is_some() && a != Info && !actions(app, item).contains(&a) {
                 return;
             }
-            if a != Listen {
+            remember(app, Some(a), item);
+            if !matches!(
+                a,
+                Preview
+                    | Listen
+                    | Back
+                    | Forward
+                    | Start
+                    | Ending
+                    | Previous
+                    | Next
+                    | Louder
+                    | Quieter
+            ) {
                 app.commands.popup = None;
                 tx.blur();
             }
-            run(app, a, item, tx);
+            if a == Preview {
+                if let Ok((_, s)) = &app.catalog {
+                    app.audio.toggle_preview(s);
+                }
+            } else {
+                run(app, a, item, tx);
+            }
             return;
         }
     }
@@ -1336,12 +1809,202 @@ fn activate(app: &mut App, choice: Choice, tx: &mut Tx) {
     }
 }
 
+fn local_id(app: &App, choice: Choice) -> Option<i64> {
+    match choice {
+        Choice::Result(Item::Track(id, Tab::Music | Tab::Cortinas)) => Some(id),
+        Choice::Result(Item::Track(id, Tab::Database)) => {
+            let files = app.discovery_files.as_ref()?.get(&id)?;
+            if let [id] = files.tracks.as_slice() {
+                Some(*id)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn select_track(app: &mut App, i: usize, range: bool, tx: &mut Tx) {
+    let Some(p) = app.commands.popup.as_ref() else {
+        return;
+    };
+    let mut ids = p.basket.clone();
+    let mut anchor = None;
+    if range {
+        let (start, base) = p
+            .range
+            .clone()
+            .unwrap_or_else(|| (p.index.unwrap_or(i), ids.clone()));
+        ids = base.clone();
+        anchor = Some((start, base));
+        for r in p.rows.iter().take(start.max(i) + 1).skip(start.min(i)) {
+            if let Some(id) = local_id(app, r.choice) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+    } else if let Some(id) = p.rows.get(i).and_then(|r| local_id(app, r.choice)) {
+        if let Some(n) = ids.iter().position(|v| *v == id) {
+            ids.remove(n);
+        } else {
+            ids.push(id);
+        }
+    }
+    let p = app.commands.popup.as_mut().unwrap();
+    p.range = anchor;
+    p.basket = ids;
+    p.index = Some(i);
+    tx.focus("command-search", true);
+    tx.scroll_into_view(format!("command-{i}"));
+}
+
+fn batch_allowed(app: &App, p: &Popup, a: Action) -> bool {
+    let Ok((db, _)) = &app.catalog else {
+        return false;
+    };
+    let mut regular = 0;
+    for &id in &p.basket {
+        let Some(t) = p.track(db, id, Tab::Music) else {
+            return false;
+        };
+        regular += usize::from(!t.is_cortina);
+    }
+    !p.basket.is_empty()
+        && match a {
+            Create => matches!(regular, 3 | 4) && regular == p.basket.len(),
+            Playlist => regular == 0 || regular == p.basket.len(),
+            Add => true,
+            _ => false,
+        }
+}
+
+fn batch(app: &mut App, a: Action, tx: &mut Tx) {
+    let Some(p) = app.commands.popup.as_ref() else {
+        return;
+    };
+    if a == Clear {
+        let p = app.commands.popup.as_mut().unwrap();
+        p.basket.clear();
+        p.range = None;
+        return;
+    }
+    if !batch_allowed(app, p, a) {
+        return;
+    }
+    remember(app, None, None);
+    let Some(p) = app.commands.popup.take() else {
+        return;
+    };
+    tx.blur();
+    match a {
+        Add => {
+            let tracks = p.basket.iter().map(|&id| (p.tracks[&id], id)).collect();
+            music_ui::enqueue_palette(app, tracks);
+            if app.error.is_some() {
+                app.commands.popup = Some(p);
+            }
+        }
+        Playlist => {
+            music_ui::load_playlists(app);
+            app.music.choose_palette_playlist(p.basket);
+        }
+        Create => tandas::open(app, p.basket),
+        _ => {}
+    }
+}
+
+fn preview_step(app: &mut App, forward: bool, tx: &mut Tx) {
+    let Some(p) = app.commands.popup.as_ref() else {
+        return;
+    };
+    if p.item.is_some() {
+        return;
+    }
+    let start = p.index.unwrap_or(0);
+    let len = p.rows.len();
+    let next = (1..=len)
+        .map(|n| {
+            if forward {
+                (start + n) % len
+            } else {
+                (start + len - n) % len
+            }
+        })
+        .find(|&i| {
+            matches!(p.rows[i].choice, Choice::Result(item)
+            if actions(app,Some(item)).contains(&Listen))
+        });
+    if let Some(i) = next {
+        app.commands.popup.as_mut().unwrap().index = Some(i);
+        tx.scroll_into_view(format!("command-{i}"));
+        activate(app, Choice::Command(Listen), tx);
+    }
+}
+
 fn popup_key(app: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
     refresh(app);
+    if e.mods == Mods::default() && matches!(&e.key, Key::Text(s) if s == " ") {
+        if tx.text_focused() {
+            return false;
+        }
+        if tx.key_repeat() || app.audio.preview_track().is_some() {
+            if !tx.key_repeat() {
+                app.audio.clear_preview();
+            }
+            return true;
+        }
+    }
     let shortcut = app.commands.lookup(e, tx);
     let Some(p) = app.commands.popup.as_mut() else {
         return false;
     };
+    if e.mods.shift
+        && !e.mods.cmd
+        && !e.mods.ctrl
+        && !e.mods.alt
+        && p.item.is_none()
+        && matches!(e.key, Key::Up | Key::Down)
+        && !p.rows.is_empty()
+    {
+        let at = p.index.unwrap_or(0);
+        let i = if e.key == Key::Up {
+            at.saturating_sub(1)
+        } else {
+            (at + 1).min(p.rows.len() - 1)
+        };
+        select_track(app, i, true, tx);
+        return true;
+    }
+    if e.mods.cmd || e.mods.ctrl || e.mods.alt {
+        if shortcut == Some(Mark) && p.item.is_none() {
+            if let Some(i) = p.index.filter(|_| !tx.key_repeat()) {
+                select_track(app, i, false, tx);
+            }
+            return true;
+        }
+        if let Some(a @ (Create | Playlist | Add | Clear)) = shortcut {
+            if !p.basket.is_empty() && p.item.is_none() {
+                if !tx.key_repeat() {
+                    batch(app, a, tx);
+                }
+                return true;
+            }
+        }
+        if let Some(a @ (Back | Forward | Start | Ending | Louder | Quieter | Next | Previous)) =
+            shortcut
+        {
+            if matches!(a, Next | Previous)
+                && p.item.is_none()
+                && !matches!(p.selected(), Some(Choice::Result(Item::Tanda(_))))
+            {
+                preview_step(app, a == Next, tx);
+            } else {
+                AudioUi::command(app, a);
+            }
+            return true;
+        }
+    }
     if let Some(a @ (Listen | Add | Info | Edit | Append | Playlist | Duplicate | Open | Reveal)) =
         shortcut.filter(|_| e.mods.cmd || e.mods.ctrl || e.mods.alt)
     {
@@ -1367,21 +2030,46 @@ fn popup_key(app: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let n = p.rows.len();
     match e.key {
-        Key::Escape => {
+        Key::Left | Key::Right if p.item.is_none() => {
+            let current = split(&p.query.text).0;
+            let at = CATEGORIES
+                .iter()
+                .position(|&tab| tab == current)
+                .unwrap_or(0);
+            let step = if e.key == Key::Right {
+                1
+            } else {
+                CATEGORIES.len() - 1
+            };
+            select_category(app, CATEGORIES[(at + step) % CATEGORIES.len()], tx);
+        }
+        Key::Backspace if p.item.is_none() && !split(&p.query.text).1.is_empty() => {
+            return false;
+        }
+        Key::Backspace if tx.key_repeat() => {}
+        Key::Backspace if p.item.is_none() && split(&p.query.text).0.is_some() => {
+            select_category(app, None, tx);
+        }
+        Key::Escape | Key::Backspace => {
             if p.item.take().is_some() {
                 p.last = None;
                 refresh(app);
                 tx.focus_when_shown("command-search", true);
+                if let Some(i) = app.commands.popup.as_ref().and_then(|p| p.index) {
+                    tx.scroll_into_view(format!("command-{i}"));
+                }
             } else {
                 app.commands.popup = None;
             }
         }
         Key::Up | Key::Down if n > 0 => {
+            p.range = None;
             p.index = Some(if e.key == Key::Up {
                 (p.index.unwrap_or(0) + n - 1) % n
             } else {
                 p.index.map_or(0, |i| (i + 1) % n)
             });
+            tx.scroll_into_view(format!("command-{}", p.index.unwrap()));
         }
         Key::Enter => {
             if !tx.key_repeat() {
@@ -1447,272 +2135,5 @@ pub(super) fn palette(app: &App, size: Option<[f32; 2]>, layers: &mut Vec<El>) {
     }
     let Some(p) = &app.commands.popup else { return };
     let l = app.language();
-    let mut surface = app.dialog_kit();
-    let base = surface.c.layer_01;
-    surface.c.layer_01 = base.alpha(0.94);
-    let k = &surface;
-    let [width, height] = size.unwrap_or([640., 480.]);
-    let count = (((height - 242.) / 40.) as usize).clamp(4, 10);
-    let start = p.index.unwrap_or(0).saturating_sub(count - 1);
-    let header = row()
-        .key("command-header")
-        .center_y()
-        .gap(12.)
-        .pb(6.)
-        .child(
-            text(Palette.name(l))
-                .font(TextStyle::new(21., 670.))
-                .color(k.c.text_base)
-                .grow(1.)
-                .min_w(0.)
-                .shrink()
-                .truncate(),
-        )
-        .child(
-            text(app.commands.localized(Palette, l))
-                .font(k.ty.body_medium)
-                .color(k.c.text_muted),
-        )
-        .child(
-            IconButton::new(k.glyph.close)
-                .label(l.close())
-                .help(l.close())
-                .variant(IconButtonVariant::Ghost)
-                .on_press(|app: &mut App| app.commands.popup = None)
-                .build(k)
-                .key("command-close"),
-        );
-    let mut body = col()
-        .backdrop_blur(5.0)
-        .radius(8.)
-        .padding(16.)
-        .gap(4.)
-        .child(header);
-    let lead = row()
-        .key("command-lead")
-        .center_y()
-        .gap(10.)
-        .pb(6.)
-        .children(app.logo.iter().map(|logo| {
-            el().key("command-logo")
-                .size(44., 44.)
-                .pixels_fit(logo.pixels(), SurfaceFit::Fill)
-                .a11y_hidden()
-        }));
-    if let Some(item) = p.item {
-        let label = match item {
-            Item::Track(id, _) => app
-                .catalog
-                .as_ref()
-                .ok()
-                .and_then(|(db, _)| db.find_track(id))
-                .map(|t| t.title.as_str()),
-            Item::Tanda(id) => p.tandas.iter().find(|t| t.0 == id).map(|t| t.1.as_str()),
-        };
-        body = body.child(
-            lead.child(
-                text(label.unwrap_or(""))
-                    .font(TextStyle::new(17., 620.))
-                    .color(k.c.text_base)
-                    .grow(1.)
-                    .shrink()
-                    .min_w(0.)
-                    .truncate_fade(),
-            )
-            .children(match item {
-                Item::Track(id, Tab::Database) => Some(
-                    text(availability(app, id))
-                        .font(k.ty.ui)
-                        .color(k.c.text_muted),
-                ),
-                _ => None,
-            }),
-        );
-    } else {
-        body = body.child(
-            lead.child(
-                search_bar(
-                    app,
-                    "command-search",
-                    &p.query,
-                    Palette.name(l),
-                    l.tr(
-                        "Track, tanda or command",
-                        "Morceau, tanda ou commande",
-                        "Tema, tanda o comando",
-                    ),
-                    |app| &mut app.commands.popup.as_mut().unwrap().query,
-                )
-                .grow(1.)
-                .min_w(0.)
-                .shrink(),
-            ),
-        );
-    }
-    if p.rows.is_empty() {
-        body = body
-            .child(copy(l.tr("No results", "Aucun résultat", "Sin resultados"), k).padding(10.));
-    }
-    for (i, r) in p.rows.iter().enumerate().skip(start).take(count) {
-        let active = p.index == Some(i);
-        let choice = r.choice;
-        let color = if choice == Choice::Command(Pause) {
-            k.c.danger.fg
-        } else {
-            k.c.text_base
-        };
-        let detail = match choice {
-            Choice::Result(Item::Track(id, Tab::Database))
-                if p.query
-                    .text
-                    .trim_start()
-                    .get(..2)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("d:")) =>
-            {
-                availability(app, id).into()
-            }
-            Choice::Result(Item::Track(id, Tab::Database)) => {
-                format!("{} · {}", r.detail, availability(app, id))
-            }
-            _ => r.detail.clone(),
-        };
-        let line = row()
-            .key(format!("command-{i}"))
-            .role("button")
-            .label(&r.label)
-            .h(36.)
-            .center_y()
-            .gap(10.)
-            .px(10.)
-            .radius(6.)
-            .cursor(Cursor::Pointer)
-            .child(
-                text(&r.label)
-                    .font(k.ty.body_medium)
-                    .color(color)
-                    .min_w(0.)
-                    .grow(1.)
-                    .shrink()
-                    .truncate_fade(),
-            )
-            .child(text(detail).font(k.ty.ui).color(k.c.text_muted))
-            .on_press(move |app: &mut App, tx: &mut Tx| {
-                if choice == Choice::Command(Pause) {
-                    if let Some(p) = &mut app.commands.popup {
-                        p.index = Some(i);
-                    }
-                } else {
-                    activate(app, choice, tx);
-                }
-            });
-        body = body.child(if active {
-            line.fill(base.mix(k.c.border_focus, 0.09))
-                .border(1., k.c.border_focus)
-        } else {
-            line
-        });
-    }
-    let hint = if p
-        .index
-        .is_some_and(|i| p.rows[i].choice == Choice::Command(Pause))
-    {
-        l.tr(
-            "Enter to pause Broadcast now",
-            "Entrée pour mettre la diffusion en pause maintenant",
-            "Intro para pausar la difusión ahora",
-        )
-    } else {
-        l.tr(
-            "↑ ↓ Navigate    ↵ Select    Esc Back",
-            "↑ ↓ Naviguer    ↵ Valider    Échap Retour",
-            "↑ ↓ Navegar    ↵ Elegir    Esc Volver",
-        )
-    };
-    if let Some(Choice::Result(item)) = p.index.map(|i| p.rows[i].choice) {
-        let allowed = actions(app, Some(item));
-        let hints = [Listen, Info, Add]
-            .into_iter()
-            .filter_map(|a| {
-                let key = app.commands.localized(a, l);
-                if key.is_empty() || (a != Info && !allowed.contains(&a)) {
-                    return None;
-                }
-                let name = if a == Listen {
-                    l.tr("Preview", "Préécouter", "Escuchar")
-                } else {
-                    a.name(l)
-                };
-                Some(format!("{key} {name}"))
-            })
-            .collect::<Vec<_>>()
-            .join("     ");
-        body = body.child(copy(hints, k).key("command-hints"));
-    }
-    body = body.child(app.divider(k, Divider::horizontal())).child(
-        row()
-            .key("command-navigation")
-            .w_full()
-            .center_y()
-            .gap(8.)
-            .child(
-                text(hint)
-                    .font(k.ty.ui)
-                    .color(k.c.text_muted)
-                    .grow(1.)
-                    .min_w(0.)
-                    .shrink()
-                    .truncate(),
-            )
-            .children((p.rows.len() > count).then(|| page_button(k, l, false, count)))
-            .child(
-                text(format!(
-                    "{} / {}",
-                    p.index.map_or(0, |i| i + 1),
-                    p.rows.len()
-                ))
-                .key("command-count")
-                .font(k.ty.ui)
-                .color(k.c.text_muted),
-            )
-            .children((p.rows.len() > count).then(|| page_button(k, l, true, count))),
-    );
-    Dialog::new("commands", Palette.name(l))
-        .open(true)
-        .header(false)
-        .fit()
-        .width((width - 44.).min(690.))
-        .close_label(l.close())
-        .child(body)
-        .on_close(|app: &mut App| app.commands.popup = None)
-        .build(k, layers);
-}
-
-fn page_button(k: &Kit, l: Language, forward: bool, count: usize) -> El {
-    let label = if forward {
-        l.tr("Next page", "Page suivante", "Página siguiente")
-    } else {
-        l.tr("Previous page", "Page précédente", "Página anterior")
-    };
-    Button::new(if forward { "↓" } else { "↑" })
-        .on_press_tx(move |app: &mut App, tx| {
-            if let Some(p) = &mut app.commands.popup {
-                let index = p.index.unwrap_or(0);
-                p.index = Some(if forward {
-                    (index + count).min(p.rows.len().saturating_sub(1))
-                } else {
-                    index.saturating_sub(count)
-                });
-                if p.item.is_none() {
-                    tx.focus("command-search", true);
-                }
-            }
-        })
-        .build(k)
-        .help(label)
-        .label(label)
-        .key(if forward {
-            "command-next"
-        } else {
-            "command-previous"
-        })
+    view::render(app, p, size, layers, l);
 }

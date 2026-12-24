@@ -394,6 +394,7 @@ pub(crate) struct MusicUi {
     pub(crate) bulk_track_form: Option<track_edit::bulk::BulkForm>,
     playlists: Playlists,
     add_playlist_query: TextEdit,
+    palette_tracks: Option<Vec<i64>>,
     add_playlist_expanded_folders: HashSet<i64>,
     import_skipped: HashMap<i64, usize>,
     import_dialog: Option<ImportDialog>,
@@ -791,6 +792,7 @@ impl MusicUi {
     }
 
     pub fn close_dialog(&mut self) {
+        self.palette_tracks = None;
         self.dialog = None;
         self.folder_create_menu = None;
         self.playlist_create_menu = false;
@@ -910,6 +912,7 @@ impl MusicUi {
     }
 
     fn open_add_dialog(&mut self, dialog: MusicDialog) {
+        self.palette_tracks = None;
         self.add_playlist_query.focused = true;
         self.add_playlist_expanded_folders
             .clone_from(&self.expanded_folders);
@@ -1001,6 +1004,11 @@ impl MusicUi {
 
     pub(crate) fn choose_playlist(&mut self, track: Option<i64>) {
         self.open_add_dialog(track.map_or(MusicDialog::AddSelection, MusicDialog::AddTrack));
+    }
+
+    pub(crate) fn choose_palette_playlist(&mut self, tracks: Vec<i64>) {
+        self.choose_playlist(None);
+        self.palette_tracks = Some(tracks);
     }
 
     pub(crate) fn search(&self, tab: Tab) -> &LibrarySearch {
@@ -2299,6 +2307,10 @@ pub(crate) fn add_selection_to_broadcast(app: &mut App) {
     enqueue_selection(app, tracks, QueueTarget::End);
 }
 
+pub(crate) fn enqueue_palette(app: &mut App, tracks: Vec<(usize, i64)>) {
+    enqueue_indexed(app, tracks.into_iter(), QueueTarget::End, false);
+}
+
 pub(crate) fn insert_cortina(app: &mut App, target: QueueTarget) {
     let tracks = app.music.selection().collect::<Vec<_>>();
     if app.active_tab == Tab::Cortinas && tracks.len() == 1 {
@@ -2307,13 +2319,23 @@ pub(crate) fn insert_cortina(app: &mut App, target: QueueTarget) {
 }
 
 fn enqueue_selection(app: &mut App, tracks: Vec<MusicResult>, target: QueueTarget) {
+    let clear = tracks.iter().any(|result| app.music.selected.contains(&result.key()));
+    enqueue_indexed(app, tracks.into_iter().map(|r| (r.index, r.track)), target, clear);
+}
+
+fn enqueue_indexed(
+    app: &mut App,
+    tracks: impl Iterator<Item = (usize, i64)>,
+    target: QueueTarget,
+    clear: bool,
+) {
     let lang = app.language();
     let Ok((catalog, settings)) = &app.catalog else {
         return;
     };
-    let files = tracks.iter()
-        .map(|result| {
-            let track = catalog.music_tracks.get(result.index).filter(|track| track.id == result.track)
+    let files = tracks
+        .map(|(index, id)| {
+            let track = catalog.music_tracks.get(index).filter(|track| track.id == id)
                 .ok_or_else(|| lang.tr("Track unavailable", "Morceau indisponible", "Tema no disponible").to_owned())?;
             track
                 .playback_path()
@@ -2334,7 +2356,7 @@ fn enqueue_selection(app: &mut App, tracks: Vec<MusicResult>, target: QueueTarge
         Ok((files.len(), duplicates))
     }) {
         Ok((count, duplicates)) => {
-            if tracks.iter().any(|result| app.music.selected.contains(&result.key())) {
+            if clear {
                 app.music.clear_selection();
             }
             app.audio.notify_broadcast_added(settings, count, &duplicates);
@@ -5337,7 +5359,7 @@ fn add_playlist_options(app: &App, playlists: &[&Playlist], kind: MusicDialog, t
         .on_press(move |s: &mut App| {
             let tracks: Vec<_> = match kind {
                 MusicDialog::AddTrack(track) => vec![track],
-                _ => s.music.selection().map(|result| result.track).collect(),
+                _ => s.music.palette_tracks.clone().unwrap_or_else(|| s.music.selected_ids()),
             };
             if !tracks.is_empty()
                 && save(
@@ -5348,7 +5370,7 @@ fn add_playlist_options(app: &App, playlists: &[&Playlist], kind: MusicDialog, t
                     },
                 )
             {
-                if matches!(kind, MusicDialog::AddSelection) {
+                if matches!(kind, MusicDialog::AddSelection) && s.music.palette_tracks.is_none() {
                     s.music.clear_selection();
                 }
                 s.music.close_dialog();
@@ -5448,12 +5470,12 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
         let bulk = matches!(kind, MusicDialog::AddSelection);
         let tracks: Vec<_> = match kind {
             MusicDialog::AddTrack(track) => vec![track],
-            _ => app.music.selection().map(|result| result.track).collect(),
+            _ => app.music.palette_tracks.clone().unwrap_or_else(|| app.music.selected_ids()),
         };
         let is_cortina = playlist_kind(app, tracks.first().copied());
         let search = playlist_search_label(lang);
         let words = catalog::search_words(&app.music.add_playlist_query.text);
-        let excluded = if bulk { app.music.active } else { None };
+        let excluded = if bulk && app.music.palette_tracks.is_none() { app.music.active } else { None };
         let tree = PlaylistTree::new(&app.music, is_cortina, excluded);
         let root = tree.root(&words);
         let groups = if tree.playlists.is_empty() {
@@ -5725,7 +5747,7 @@ fn dialog(app: &App, layers: &mut Vec<El>) {
 }
 
 fn playlist_kind(app: &App, track: Option<i64>) -> bool {
-    if app.active_tab.is_music_library() {
+    if app.active_tab.is_music_library() && app.music.palette_tracks.is_none() {
         return app.active_tab == Tab::Cortinas;
     }
     app.catalog

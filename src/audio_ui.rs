@@ -128,6 +128,13 @@ pub struct AudioUi {
     pub(crate) broadcast: Broadcast,
 }
 
+pub(crate) struct PalettePreview {
+    pub waveform: Option<El>,
+    pub time: String,
+    pub paused: bool,
+    pub fallback: bool,
+}
+
 fn volume_label(mode: PlaybackMode, lang: Language) -> &'static str {
     match mode {
         PlaybackMode::Preview => lang.tr(
@@ -1834,6 +1841,17 @@ impl AudioUi {
                         .child(player),
                 ),
         )
+    }
+
+    pub(crate) fn palette_preview(&self, kit: &Kit, lang: Language) -> Option<PalettePreview> {
+        let playing = self.preview.playing.as_ref()?;
+        let status = self.status.filter(|s| !s.failed)?;
+        Some(PalettePreview {
+            waveform: self.preview_waveform(kit, lang).map(|el| el.key("command-waveform").w_full()),
+            time: format!("{} / {}", timestamp(status.elapsed), duration_label(playing.duration)),
+            paused: status.paused || status.ended,
+            fallback: self.preview.using_preview_output_fallback,
+        })
     }
 
     fn preview_waveform(&self, kit: &Kit, lang: Language) -> Option<El> {

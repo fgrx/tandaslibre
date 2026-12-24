@@ -1809,6 +1809,7 @@ mod tests {
         let path = directory.path().join("preview.wav");
         library::tests::write_click_track(File::create(&path).unwrap());
         let mut runtime = rune::App::new(ui::spec())
+            .on_key_capture(ui::commands::capture)
             .init(move || ui::App::new(catalog::open(&db)))
             .headless_runtime((640.0, 480.0), Env::default());
         runtime.frame(0.0);
@@ -1889,6 +1890,35 @@ mod tests {
         assert!(runtime.presented("preview-player-artwork").is_some());
         let ([new_x, ..], _) = runtime.presented("preview-waveform").unwrap();
         assert!((wave_x - new_x).abs() <= 1.);
+        runtime.update(|app, tx| {
+            ui::commands::capture(app, &rune::KeyEvent {
+                key: rune::Key::Command('p'),
+                mods: rune::Mods { cmd: true, ..Default::default() },
+            }, tx);
+        });
+        runtime.frame(0.3);
+        for key in ["command-waveform", "command-audio-Ending", "command-transport", "command-search"] {
+            assert!(runtime.find(key).is_some(), "{key}");
+        }
+        let volume = |rt: &rune::Runtime<ui::App>, mode| rt.state.catalog.as_ref().unwrap().1.audio_volume(mode);
+        let broadcast = volume(&runtime, PlaybackMode::Broadcast);
+        let preview = volume(&runtime, PlaybackMode::Preview);
+        let space = rune::KeyEvent {
+            key: rune::Key::Text(" ".into()),
+            mods: Default::default(),
+        };
+        runtime.key(space.clone());
+        runtime.frame(0.3);
+        assert!(runtime.state.audio.preview_track().is_some());
+        runtime.click("command-audio-Quieter");
+        assert_eq!(volume(&runtime, PlaybackMode::Preview), preview.saturating_sub(5));
+        assert_eq!(volume(&runtime, PlaybackMode::Broadcast), broadcast);
+        runtime.update(|_, tx| tx.focus("command-transport", true));
+        runtime.frame(0.3);
+        runtime.key(space);
+        runtime.frame(0.3);
+        assert!(runtime.state.audio.preview_track().is_none());
+        assert!(runtime.find("command-search").is_some());
     }
 
     #[test]

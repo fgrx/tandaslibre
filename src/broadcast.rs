@@ -468,7 +468,7 @@ impl Broadcast {
         scheduled
     }
 
-    fn current_remaining(
+    pub(crate) fn current_remaining(
         &self,
         entry: &Entry,
         scheduled: Option<Duration>,

@@ -2901,6 +2901,16 @@ enum PreviewList {
     Draft(Option<i64>),
 }
 
+pub(crate) fn palette_track_preview(
+    app: &App,
+    kit: &rune_kit::Kit,
+    tanda: i64,
+    id: i64,
+    track: Option<&Track>,
+) -> El {
+    track_preview_button(app, kit, id, track, Some(PreviewList::Saved(tanda)), ControlSize::Small)
+}
+
 fn track_preview_button(
     app: &App,
     kit: &rune_kit::Kit,
