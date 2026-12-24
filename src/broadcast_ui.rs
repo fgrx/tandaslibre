@@ -788,6 +788,11 @@ fn player(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
             "Pause prévue à la fin du morceau",
             "Pausa programada al final del tema",
         ),
+        Transport::Playing { .. } if queue.pause_after.is_some() => lang.tr(
+            "Pausing at the end of this tanda",
+            "Pause prévue à la fin de la tanda",
+            "Pausa programada al final de la tanda",
+        ),
         Transport::Playing { .. } if queue.playback.is_normalizing() => {
             lang.tr("Analyzing volume", "Analyse du volume", "Analizando volumen")
         }
@@ -1093,9 +1098,11 @@ fn controls(app: &App, layers: &mut Vec<El>) -> El {
             .on_close(|app: &mut App| app.audio.broadcast.pause_menu_open = false)
             .item(MenuItem::new(lang.tr("Pause now", "Mettre en pause maintenant", "Pausar ahora"))
                 .key("broadcast-pause-now")
+                .shortcut(app.commands.label(ui::commands::Action::Pause))
                 .on_select_tx(|app: &mut App, tx| app.audio.broadcast.toggle_pause(Instant::now(), tx)))
             .item(MenuItem::new(after)
                 .key("broadcast-pause-after-track")
+                .shortcut(app.commands.label(if pending {ui::commands::Action::Cancel} else {ui::commands::Action::After}))
                 .on_select(move |app: &mut App| {
                     let queue = &mut app.audio.broadcast;
                     queue.pause_menu_open = false;

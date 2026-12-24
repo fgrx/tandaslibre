@@ -142,6 +142,26 @@ impl Job {
     }
 }
 
+pub(crate) fn toggle_current(app: &mut App) {
+    let queue = &app.audio.broadcast;
+    let Some(entry) = queue.entries.iter().find(|e| Some(e.id) == queue.current() && !e.cortina) else {return};
+    let (id, track) = (entry.id, entry.track);
+    let path = if entry.path.as_deref().is_some_and(is_backing) {
+        None
+    } else {
+        let Some(j) = job(app,track).filter(|j| app.karaoke.available(j) && !app.karaoke.untimed.contains(&j.original)) else {
+            app.notify(app.language().tr("Karaoke unavailable","Karaoké indisponible","Karaoke no disponible"));
+            return;
+        };
+        Some(j.output())
+    };
+    if let Ok((_,settings)) = &app.catalog {
+        if let Err(e) = app.audio.broadcast.set_karaoke(settings,id,track,path.as_deref()) {
+            app.audio.broadcast.error = Some(e.to_string());
+        }
+    }
+}
+
 fn job(app: &App, id: i64) -> Option<Job> {
     let t = app.catalog.as_ref().ok()?.0.find_track(id)?;
     let original = t.file_path.clone()?;

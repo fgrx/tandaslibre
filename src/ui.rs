@@ -28,6 +28,7 @@ use std::{
 };
 
 mod about;
+pub(crate) mod commands;
 pub(crate) mod drag_cards;
 mod likes;
 mod release_notes;
@@ -220,7 +221,7 @@ pub(crate) struct TrackFilters {
 }
 
 impl TrackFilters {
-    fn reset(&mut self, orchestra: Option<i64>) {
+    pub(crate) fn reset(&mut self, orchestra: Option<i64>) {
         self.values.orchestra = orchestra;
         self.values.track_type = None;
         self.values.tag = None;
@@ -326,6 +327,7 @@ impl TrackFilters {
 }
 
 pub struct App {
+    pub(crate) commands: commands::State,
     pub(crate) karaoke: crate::karaoke::Session,
     pub(crate) secondary_display: crate::secondary_display::Session,
     pub(crate) catalog: Result<(Catalog, Settings), String>,
@@ -675,6 +677,7 @@ impl App {
                 .filter(|(_, settings)| settings.upgraded && release_notes::has_current())
                 .map(|_| release_notes::Page::Current),
             karaoke: catalog.as_ref().map(|(_,s)|crate::karaoke::Session::load(s)).unwrap_or_default(),
+            commands: commands::State::load(catalog.as_ref().ok().map(|(_, s)| s)),
             catalog: catalog.map_err(|e| e.to_string()),
             audio,
             open_select: None,
@@ -954,10 +957,7 @@ impl App {
             return tour::key(self, event, tx);
         }
         if crate::audio_ui::folders::required(self) {return false;}
-        if event.is_command(',') && self.catalog.is_ok() {
-            if self.track_import.is_none() && !self.audio.organization_open() {
-                self.open_settings();
-            }
+        if commands::global(self, event, tx) {
             return true;
         }
         tx.focused().is_none() && self.page_shortcut(event, tx)
@@ -987,20 +987,11 @@ impl App {
         if self.history_shortcut(event, tx) {
             return true;
         }
-        if event.mods != Mods::default() || !matches!(&event.key, Key::Text(key) if key == " ") {
-            return false;
-        }
-        if let Ok((_, settings)) = &self.catalog {
-            if tx.key_repeat() {
-                if self.audio.preview_track().is_some() {
-                    return true;
-                }
-            } else if self.audio.toggle_preview(settings) {
-                return true;
-            }
+        if commands::page(self, event, tx) {
+            return true;
         }
         // Prevent Space from pressing a focused Broadcast transport button.
-        tx.focus_within(broadcast_ui::TRANSPORT_CONTROLS)
+        matches!(&event.key, Key::Text(key) if key == " ") && tx.focus_within(broadcast_ui::TRANSPORT_CONTROLS)
     }
 
     fn apply_history(&mut self, redo: bool) {
@@ -1110,17 +1101,18 @@ impl App {
     }
 
     fn poll_discovery_files(&mut self, tx: &mut Tx) -> bool {
-        if self.active_tab != Tab::Database {
+        if self.active_tab != Tab::Database && !self.commands.palette_open() && self.discovery_pending.is_none() {
             return false;
         }
         let Ok((db, settings)) = &self.catalog else { return false };
         // Keep the last index visible while checking for externally moved files.
         if self.discovery_pending.is_none()
-            && (self.discovery_files.is_none() || self.last_tab != Tab::Database)
+            && (self.discovery_files.is_none()
+                || (self.active_tab == Tab::Database && self.last_tab != Tab::Database))
         {
             if db.music_tracks.is_empty() {
                 self.discovery_files = Some(DiscoveryMap::new());
-                return false;
+                return true;
             }
             let path = settings.database_path().to_owned();
             let directory = settings.music_directory().map(ToOwned::to_owned);
@@ -1197,7 +1189,7 @@ impl App {
         let restoration_changed = crate::track_edit::restore::poll(self,tx);
         let eq_diagnostic_changed = crate::track_edit::eq_diagnostic::poll(self);
         let notices_changed = self.audio.operation_notices.poll(tx) | self.audio.addition.poll(tx);
-        let notices_changed = updates::poll(self, tx) || notices_changed;
+        let notices_changed = updates::poll(self, tx) | notices_changed;
         let track_details_changed = self.music.poll_track_details(now, tx);
         let Ok((db, settings)) = &mut self.catalog else {
             return notices_changed;
@@ -1264,7 +1256,7 @@ impl App {
         if self.secondary_display.is_open() || self.audio.secondary_display_settings_open() {
             crate::secondary_display::refresh(self);
         }
-        let files_changed = self.poll_discovery_files(tx);
+        let files_changed = self.poll_discovery_files(tx) | commands::refresh(self);
         if organized == Some(true) {
             self.music.clear_selection();
             music_ui::load_playlists(self);
@@ -1352,6 +1344,7 @@ impl App {
         };
         let years = catalog.years;
         self.audio.database_restored(settings);
+        self.commands = commands::State::load(Some(settings));
         if self.karaoke.idle() { self.karaoke=crate::karaoke::Session::load(settings); }
         self.secondary_display.database_restored();
         self.audio.invalidate_durations();
@@ -1400,6 +1393,7 @@ impl App {
                 music_ui::load_playlists(self);
             }
             if tab == Tab::Tandas {
+                self.commands.tanda = None;
                 crate::tandas::load(self);
             }
             if let (Tab::Broadcast, Ok((_, settings))) = (tab, &self.catalog) {
@@ -1835,6 +1829,10 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
         let root = rune_kit::root(base.fill(kit.c.page), vec![tour.view(app, cx, layers.is_empty())]);
         return if mode == crate::motion::Mode::Off { root.instant_changes() } else { root };
     }
+    app.commands.blocked.set(!layers.is_empty());
+    if layers.is_empty() {
+        commands::palette(app, cx.layout_size("app-page"), &mut layers);
+    }
     let toasts = app
         .audio
         .bpm_scan_toast(lang, app)
@@ -2055,11 +2053,7 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
             IconButton::new(&SETTINGS_ICON)
                 .control_size(ControlSize::Large)
                 .label(lang.settings())
-                .shortcut(if cfg!(target_os = "macos") {
-                    "⌘,"
-                } else {
-                    "Ctrl+,"
-                })
+                .shortcut(app.commands.label(commands::Action::Settings))
                 .on_press(App::open_settings)
                 .build(kit)
                 .key("settings"),
@@ -3201,6 +3195,7 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
             lang.tr("Add to Broadcast", "Ajouter à la diffusion", "Añadir a la difusión")
         };
         let button = IconButton::new(&BROADCAST_TAB_ICON)
+            .shortcut(app.commands.label(commands::Action::Add))
             .control_size(ControlSize::Large)
             .variant(if scheduled { IconButtonVariant::Ghost } else { IconButtonVariant::Submit })
             .label(label)
@@ -3326,6 +3321,7 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
                 .control_size(ControlSize::Large)
                 .label(label)
                 .help(help)
+                .shortcut(app.commands.label(commands::Action::Preview))
                 .disabled(!playable)
                 .on_press(play(PlaybackMode::Preview))
                 .build(kit)

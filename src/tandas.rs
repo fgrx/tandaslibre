@@ -68,6 +68,14 @@ pub(crate) struct Tanda {
 }
 
 impl Tanda {
+    pub(crate) fn command_item(&self, lang: Language) -> (i64, String, String) {
+        let label = self.title.as_deref().unwrap_or_else(|| untitled(lang));
+        let name = format!("{label} · {} · {}", self.orchestra.as_deref().unwrap_or(""), self.musical_type);
+        let search = catalog::search_words(&format!("{name} {}", self.tags.join(" "))).join(" ");
+        (self.id, name, search)
+    }
+
+    pub(crate) fn id(&self) -> i64 { self.id }
     fn is_instrumental<'a>(&self, track_by_id: &impl Fn(i64) -> Option<&'a Track>) -> bool {
         self.tags.iter().any(|tag| instrumental_label(tag))
             || self.title.as_deref().is_some_and(|title| {
@@ -92,6 +100,16 @@ impl Tanda {
                 .iter()
                 .all(|&id| track_by_id(id).is_some_and(Track::is_instrumental))
     }
+}
+
+pub(crate) fn show_result(app: &mut App, id: i64, tx: &mut rune::Tx) {
+    app.select_tab(Tab::Tandas);
+    let Some(tanda) = app.music.tandas.iter().find(|t| t.id == id) else { return };
+    let title = tanda.title.as_ref().or(tanda.orchestra.as_ref()).unwrap_or(&tanda.musical_type);
+    app.music.tanda_filters = TandaFilters { query: TextEdit::new(title), ..Default::default() };
+    app.music.tanda_folders.show_created(None);
+    app.commands.tanda = Some(id);
+    tx.scroll_center(format!("tanda-{id}"));
 }
 
 pub(crate) fn track_order(app: &App, tanda: Option<i64>) -> Option<&[i64]> {
@@ -414,6 +432,11 @@ enum CreateSource {
     Menu,
     Drop,
     Broadcast(BroadcastTanda),
+}
+
+pub(crate) fn new_empty(app: &mut App) {
+    app.music.tanda_create_menu = false;
+    open_create(app, Vec::new(), CreateSource::Menu);
 }
 
 pub(crate) fn open(app: &mut App, tracks: Vec<i64>) {
@@ -978,7 +1001,7 @@ fn request_delete(app: &mut App) {
     }
 }
 
-fn open_edit(app: &mut App, id: i64) {
+pub(crate) fn open_edit(app: &mut App, id: i64) {
     let Ok((_, settings)) = &app.catalog else {
         return;
     };
@@ -995,7 +1018,7 @@ fn open_edit(app: &mut App, id: i64) {
     }
 }
 
-fn duplicate(app: &mut App, id: i64) {
+pub(crate) fn duplicate(app: &mut App, id: i64) {
     let lang = app.language();
     let Ok((_, settings)) = &mut app.catalog else {
         return;
@@ -3212,10 +3235,8 @@ fn create_menu(app: &App, layers: &mut Vec<El>) -> El {
             .item(
                 MenuItem::new(create_label(lang))
                     .key("tandas-create-manual")
-                    .on_select(|app: &mut App| {
-                        app.music.tanda_create_menu = false;
-                        open_create(app, Vec::new(), CreateSource::Menu);
-                    }),
+                    .shortcut(app.commands.label(ui::commands::Action::Create))
+                    .on_select(new_empty),
             )
             .item(
                 MenuItem::new(generation::label(lang))
@@ -3582,7 +3603,8 @@ fn card<'a>(
     let receiving = app.music.tanda_drag.as_ref().is_some_and(|drag| {
         drag.tanda != id && drag.target.as_ref().is_some_and(|target| target.tanda == id)
     });
-    let border = if receiving {
+    let selected = app.commands.tanda == Some(id);
+    let border = if receiving || selected {
         kit.c.border_focus
     } else if color.is_some() {
         kit.c.text_accent
@@ -3673,6 +3695,7 @@ fn card<'a>(
         .child(
             IconButton::new(preview_glyph)
                 .label(preview_tanda_label)
+                .shortcut(app.commands.label(ui::commands::Action::Preview))
                 .help(preview_tanda_label)
                 .disabled(tanda.tracks.is_empty())
                 .on_press(move |app| preview_tanda(app, id))
@@ -3682,6 +3705,7 @@ fn card<'a>(
         .child(
             IconButton::new(&EDIT_ICON)
                 .label(edit_label(lang))
+                .shortcut(app.commands.label(ui::commands::Action::Info))
                 .help(edit_label(lang))
                 .on_press(move |app| open_edit(app, id))
                 .build(kit)
@@ -3690,6 +3714,7 @@ fn card<'a>(
         .child(
             IconButton::new(&DUPLICATE_ICON)
                 .label(duplicate_label)
+                .shortcut(app.commands.label(ui::commands::Action::Duplicate))
                 .help(duplicate_label)
                 .on_press(move |app| duplicate(app, id))
                 .build(kit)
@@ -3713,6 +3738,7 @@ fn card<'a>(
                 IconButton::new(&ui::BROADCAST_TAB_ICON)
                     .variant(IconButtonVariant::Submit)
                     .label(broadcast_tanda_label)
+                    .shortcut(app.commands.label(ui::commands::Action::Add))
                     .help(broadcast_tanda_label),
                 kit,
                 move |app| add_to_broadcast(app, id),
@@ -3731,7 +3757,7 @@ fn card<'a>(
         .padding(12.0)
         .gap(6.0)
         .radius(8.0)
-        .border(1.0, border)
+        .border(if selected { 3.0 } else { 1.0 }, border)
         .fill(color.unwrap_or(kit.c.layer_01))
         .child(
             row()
@@ -4077,7 +4103,7 @@ fn card_details(lang: Language, kit: &rune_kit::Kit, tanda: &Tanda) -> El {
     )
 }
 
-fn preview_tanda(app: &mut App, id: i64) {
+pub(crate) fn preview_tanda(app: &mut App, id: i64) {
     let (Some(tanda), Ok((catalog, settings))) = (
         app.music.tandas.iter().find(|tanda| tanda.id == id),
         &app.catalog,

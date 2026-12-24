@@ -708,6 +708,9 @@ pub(super) fn drag(app: &mut App, drag: &Drag, tx: &mut Tx) -> bool {
         return true;
     }
     if dropping && (!moved || !over_folders) {
+        if !moved {
+            app.commands.tanda = (app.commands.tanda != Some(source.tanda)).then_some(source.tanda);
+        }
         state.drag = None;
         return false;
     }

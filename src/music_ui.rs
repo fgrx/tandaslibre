@@ -547,6 +547,7 @@ struct TrackDetails {
 
 #[derive(Clone, Copy)]
 enum TrackManagement {
+    AppendToTanda,
     Add,
     CreatePlaylist,
     Edit,
@@ -974,6 +975,32 @@ impl MusicUi {
 
     fn selection(&self) -> impl Iterator<Item = MusicResult> + '_ {
         self.results.iter().copied().filter(|result| self.selected.contains(&result.key()))
+    }
+
+    pub(crate) fn selected_ids(&self) -> Vec<i64> {
+        self.selection().map(|r| r.track).collect()
+    }
+
+    pub(crate) fn selected_entry(&self) -> Option<(i64, i64)> {
+        Some((self.active?, self.selection().next()?.entry?.id))
+    }
+
+    pub(crate) fn show_result(&mut self, tab: Tab, title: &str) {
+        self.select(None);
+        self.clear_selection();
+        let search = self.search_mut(tab);
+        search.filters.reset(None);
+        search.query = TextEdit::new(title);
+        self.invalidate();
+    }
+
+    pub(crate) fn select_all_tracks(&mut self) {
+        self.clear_selection();
+        self.selected.extend(self.results.iter().map(|r| r.key()));
+    }
+
+    pub(crate) fn choose_playlist(&mut self, track: Option<i64>) {
+        self.open_add_dialog(track.map_or(MusicDialog::AddSelection, MusicDialog::AddTrack));
     }
 
     pub(crate) fn search(&self, tab: Tab) -> &LibrarySearch {
@@ -2179,11 +2206,13 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
                 "Añadir a la difusión",
             ))
             .key("music-selection-broadcast")
+            .shortcut(app.commands.label(ui::commands::Action::Add))
             .on_select(add_selection_to_broadcast),
         )
         .item(
             MenuItem::new(add_track_label(lang))
                 .key("music-selection-playlist")
+                .shortcut(app.commands.label(ui::commands::Action::Playlist))
                 .disabled(
                     !app.music
                         .playlists_for(app.active_tab == Tab::Cortinas)
@@ -2197,6 +2226,11 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
         .item(
             MenuItem::new(tandas::create_label(lang))
                 .key("music-selection-tanda")
+                .shortcut(if app.active_tab == Tab::Music && matches!(app.music.selected.len(), 3 | 4) {
+                    app.commands.label(ui::commands::Action::Create)
+                } else {
+                    String::new()
+                })
                 .on_select(|app: &mut App| {
                     app.music.selection_menu = false;
                     let tracks = app.music.selection().map(|result| result.track).collect();
@@ -2259,10 +2293,17 @@ fn edit_selection(app: &mut App) {
     track_edit::bulk::open(app, ids);
 }
 
-fn add_selection_to_broadcast(app: &mut App) {
+pub(crate) fn add_selection_to_broadcast(app: &mut App) {
     app.music.selection_menu = false;
     let tracks = app.music.selection().collect();
     enqueue_selection(app, tracks, QueueTarget::End);
+}
+
+pub(crate) fn insert_cortina(app: &mut App, target: QueueTarget) {
+    let tracks = app.music.selection().collect::<Vec<_>>();
+    if app.active_tab == Tab::Cortinas && tracks.len() == 1 {
+        enqueue_selection(app, tracks, target);
+    }
 }
 
 fn enqueue_selection(app: &mut App, tracks: Vec<MusicResult>, target: QueueTarget) {
@@ -4563,8 +4604,17 @@ fn manage_track(app: &mut App, target: TrackMenu, action: TrackManagement) {
     }
 }
 
+pub(crate) fn append_discovery_track(app: &mut App, versions: Vec<i64>) {
+    match versions.as_slice() {
+        [] => {}
+        [id] => tandas::open_add_track(app, *id),
+        _ => app.music.track_versions = Some((TrackManagement::AppendToTanda, versions)),
+    }
+}
+
 fn apply_track_action(app: &mut App, id: i64, action: TrackManagement) {
     match action {
+        TrackManagement::AppendToTanda => tandas::open_add_track(app, id),
         TrackManagement::Add => app.music.open_add_dialog(MusicDialog::AddTrack(id)),
         TrackManagement::CreatePlaylist => {
             app.music.open_creation(MusicDialog::NewPlaylist {

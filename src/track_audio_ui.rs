@@ -157,6 +157,7 @@ pub(crate) fn track_button_in_list(
     Some(
         IconButton::new(&TRACK_SETTINGS_ICON)
             .label(label)
+            .shortcut(app.commands.label(crate::ui::commands::Action::Info))
             .help(label)
             .control_size(size)
             .on_press(move |app| match list {

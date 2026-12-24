@@ -50,6 +50,7 @@ pub(crate) enum SettingsSection {
     General,
     Management,
     LocalModels,
+    Shortcuts,
     SecondaryDisplay,
     Appearance(appearance_ui::Panel),
     Reference(Kind),
@@ -61,6 +62,7 @@ impl SettingsSection {
             Self::General => GENERAL,
             Self::Management => MANAGEMENT,
             Self::LocalModels => "local-models",
+            Self::Shortcuts => "shortcuts",
             Self::SecondaryDisplay => "secondary-display",
             Self::Appearance(_) => appearance_ui::TAB,
             Self::Reference(kind) => kind.table(),
@@ -118,7 +120,8 @@ impl Panel {
             &MUSICAL_TYPE_ICON,
         );
         let secondary_display = ("secondary-display", crate::secondary_display::label(lang), &crate::secondary_display::ICON);
-        let sections = [general, management, models, appearance, secondary_display]
+        let shortcuts = ("shortcuts", ui::commands::title(lang), &ui::commands::ICON);
+        let sections = [general, management, models, appearance, shortcuts, secondary_display]
             .into_iter()
             .chain(Kind::ALL.map(|kind| {
                 let (label, icon) = reference_tab(kind, lang);
@@ -130,12 +133,14 @@ impl Panel {
                 ui::section_button(
                     kit, label, icon, active, false,
                     move |app| {
+                        app.commands.cancel_capture();
                         if let Some(panel) = app.audio.reference_panel_mut() {
                             if id != panel.section.id() {
                                 let section = match id {
                                     GENERAL => SettingsSection::General,
                                     MANAGEMENT => SettingsSection::Management,
                                     "local-models" => SettingsSection::LocalModels,
+                                    "shortcuts" => SettingsSection::Shortcuts,
                                     "secondary-display" => SettingsSection::SecondaryDisplay,
                                     appearance_ui::TAB => {
                                         SettingsSection::Appearance(appearance_ui::Panel::default())
@@ -171,6 +176,7 @@ impl Panel {
             SettingsSection::General => "audio-settings-scroll",
             SettingsSection::Management => "management-settings-scroll",
             SettingsSection::LocalModels => "local-models-settings-scroll",
+            SettingsSection::Shortcuts => "shortcuts-settings-scroll",
             SettingsSection::SecondaryDisplay => "secondary-display-settings-scroll",
             SettingsSection::Appearance(panel) => panel.scroll_key(),
             SettingsSection::Reference(Kind::Orchestra) => "reference-orchestras-scroll",

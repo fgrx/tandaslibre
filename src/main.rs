@@ -78,7 +78,7 @@ fn main() {
     if rune::set_app_icon(APP_LOGO).is_err() {
         diagnostics::error("app", "Could not load the app icon");
     }
-    let runtime = rune::App::new(ui::spec());
+    let runtime = rune::App::new(ui::spec()).on_key_capture(ui::commands::capture);
     #[cfg(target_os = "macos")]
     let runtime = app.install_app_menu(runtime);
     runtime

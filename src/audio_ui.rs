@@ -1288,6 +1288,11 @@ impl AudioUi {
                 settings_window(app, kit, references, body, None, window_size)
             }
             Some(AudioDialog::Settings { references, .. })
+                if matches!(references.section, SettingsSection::Shortcuts) =>
+            {
+                settings_window(app, kit, references, ui::commands::settings(app, kit), None, window_size)
+            }
+            Some(AudioDialog::Settings { references, .. })
                 if matches!(references.section, SettingsSection::SecondaryDisplay) =>
             {
                 let body = crate::secondary_display::settings_view(
@@ -1881,6 +1886,7 @@ impl AudioUi {
         };
         let transport = IconButton::new(transport_icon)
             .label(command)
+            .shortcut(app.commands.label(ui::commands::Action::Preview))
             .help(command)
             .control_size(size)
             .variant(IconButtonVariant::Neutral)
@@ -2144,6 +2150,43 @@ impl AudioUi {
                 ),
                 error.to_string(),
             );
+        }
+    }
+
+    pub(crate) fn command(app: &mut App, action: ui::commands::Action) {
+        use ui::commands::Action::*;
+        let Ok((catalog, settings)) = &mut app.catalog else { return };
+        let audio = &mut app.audio;
+        let lang = settings.language();
+        match action {
+            Previous => if let Some(i) = audio.previous_preview_index() {
+                audio.play_sequence_track(i, catalog, settings);
+            },
+            Next => if audio.preview_sequence.as_ref().is_some_and(|s| s.next < s.tracks.len()) {
+                audio.advance_preview(catalog, settings);
+            },
+            Louder | Quieter => {
+                let mode = PlaybackMode::Preview;
+                let volume = settings.audio_volume(mode);
+                let value = if action == Louder { (volume + 5).min(100) } else { volume.saturating_sub(5) };
+                match settings.set_audio_volume(mode, value, true) {
+                    Ok(()) => audio.preview.set_volume(f32::from(value) / 100.0),
+                    Err(e) => audio.report_audio_setting_error(lang, e),
+                }
+            }
+            _ => {
+                let Some(status) = audio.status else { return };
+                let duration = audio.preview.playing.as_ref().and_then(|p| p.duration);
+                let step = Duration::from_secs(10);
+                let target = match action {
+                    Back => status.elapsed.saturating_sub(step),
+                    Forward => (status.elapsed + step).min(duration.unwrap_or(Duration::MAX)),
+                    Start => Duration::ZERO,
+                    Ending => if let Some(end) = duration { end.saturating_sub(step * 3) } else { return },
+                    _ => return,
+                };
+                audio.seek_preview(target, lang);
+            }
         }
     }
 
@@ -2973,6 +3016,9 @@ fn settings_window(
     }
     let mut footer = row().px(16.0).py(10.0).gap(8.0);
     match references.section {
+        SettingsSection::Shortcuts if !app.commands.message.is_empty() => {
+            footer = footer.child(copy(&app.commands.message, kit).color(kit.c.danger.fg));
+        }
         SettingsSection::Management => {
             footer = footer.child(export_log_button(lang, kit));
         }
@@ -2987,6 +3033,7 @@ fn settings_window(
 }
 
 pub(crate) fn close_dialog(app: &mut App) {
+    app.commands.cancel_capture();
     if matches!(app.audio.scan, Some(LibraryScan::Review(_) | LibraryScan::Checking(_))) {
         app.audio.scan = None;
     }

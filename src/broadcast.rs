@@ -133,6 +133,8 @@ fn broadcast_insertion_before_the_current_tanda_is_already_played() {
     queue.transport = Transport::Preparing(first);
     assert!(queue.complete_current(&settings));
     queue.transport = Transport::Preparing(current);
+    assert_eq!(queue.tanda_end(), Some(remaining));
+    assert_eq!(queue.after_next_tanda(), Some(QueueTarget::End));
     queue.enqueue_tracks(
         &settings, &[(5, &path), (6, &path)], true, None, QueueTarget::Before(current),
     ).unwrap();
@@ -143,6 +145,7 @@ fn broadcast_insertion_before_the_current_tanda_is_already_played() {
     queue.enqueue_tracks(
         &settings, &[(7, &path)], true, None, QueueTarget::Before(future),
     ).unwrap();
+    assert_eq!(queue.after_next_tanda(), Some(QueueTarget::Before(future)));
     assert!(queue.complete_current(&settings));
     queue.transport = Transport::Preparing(remaining);
     assert_eq!(queue.next().unwrap().track, 7);
@@ -1031,6 +1034,24 @@ impl Broadcast {
             .find(|entry| entry.active && !entry.played && Some(entry.id) != current)
     }
 
+    pub(crate) fn after_next_tanda(&self) -> Option<QueueTarget> {
+        let next = graph_tandas(&self.entries).find(|group| {
+            group[0].active && !group.iter().any(|e| e.played || Some(e.id) == self.current())
+        })?;
+        // Keep all alternative tandas in the same slot together.
+        let slot = next[0].slot;
+        let last = next.last()?.id;
+        let mut rest = self.entries.iter().skip_while(|e| e.id != last).skip(1);
+        Some(rest.find(|e| slot.is_none() || e.slot != slot)
+            .map_or(QueueTarget::End, |e| QueueTarget::Before(e.id)))
+    }
+
+    pub(crate) fn tanda_end(&self) -> Option<i64> {
+        let id = self.current()?;
+        graph_tandas(&self.entries).find(|g| g.iter().any(|e| e.id == id))
+            .and_then(|g| g.last()).map(|e| e.id)
+    }
+
     pub fn previous(&self) -> Option<i64> {
         match self.transport {
             Transport::Playing { id, .. } | Transport::Preparing(id) => {
@@ -1510,7 +1531,9 @@ impl Broadcast {
         };
         self.playback.clear_playing();
         self.pause_menu_open = false;
-        self.pause_after = None;
+        if self.pause_after == Some(id) {
+            self.pause_after = None;
+        }
         self.transport = Transport::Idle;
         self.scrub_position = None;
         let result = settings.db.execute(
@@ -1556,8 +1579,14 @@ impl Broadcast {
 
     fn start_track(&mut self, settings: &Settings, id: i64, tx: &mut Tx) {
         self.pause_menu_open = false;
-        self.pause_after = None;
         self.refresh(settings);
+        // A scheduled tanda pause survives only while its target is still ahead
+        // in the same group, including across a gap between tracks.
+        if self.pause_after.is_some_and(|target| !graph_tandas(&self.entries).any(|g| {
+            g.iter().skip_while(|e| e.id != id).any(|e| e.id == target)
+        })) {
+            self.pause_after = None;
+        }
         self.selected.remove(&id);
         if self
             .drag
