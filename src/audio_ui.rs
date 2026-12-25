@@ -2002,13 +2002,12 @@ impl AudioUi {
                 |duration| format!("{elapsed} / {}", timestamp(duration)),
             )
         };
-        let mut body = col()
-            .w(0.0)
-            .grow(1.0)
-            .min_w(if in_dialog { 280.0 } else { 0.0 })
-            .px(if in_dialog { 0.0 } else { PLAYER_INSET })
-            .py(if in_dialog { 0.0 } else { 4.0 })
-            .gap(3.0);
+        let mut body = if in_dialog {
+            col().w_full()
+        } else {
+            col().w(0.0).grow(1.0).min_w(0.0).px(PLAYER_INSET).py(4.0)
+        }
+        .gap(3.0);
         let header = row()
             .center_y()
             .gap(8.0)

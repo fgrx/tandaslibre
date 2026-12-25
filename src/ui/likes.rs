@@ -63,7 +63,7 @@ pub(super) fn open_button(app: &App) -> El {
         .key("open-likes")
 }
 
-pub(super) fn toggle(app: &App, kit: &Kit, id: i64, liked: bool) -> El {
+pub(crate) fn toggle(app: &App, kit: &Kit, id: i64, liked: bool) -> El {
     let lang = app.language();
     let mut kit = kit.clone();
     let (icon, label) = if liked {

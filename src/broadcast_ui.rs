@@ -1019,14 +1019,11 @@ fn controls(app: &App, layers: &mut Vec<El>) -> El {
     let lang = app.language();
     let running = !matches!(queue.transport, Transport::Idle);
     let paused = queue.is_paused();
-    let can_skip = running && queue.next().is_some();
-    let skipping_with_fade =
-        !paused && matches!(queue.transport, Transport::Playing { fade: Some(_), .. });
     let skip_button = |icon, label, fade, key| {
         IconButton::new(icon)
             .label(label)
             .help(label)
-            .disabled(!can_skip || (fade && skipping_with_fade))
+            .disabled(!queue.can_skip(fade))
             .on_press_tx(move |app: &mut App, tx| {
                 if let Ok((_, settings)) = &app.catalog {
                     app.audio.broadcast.skip(settings, fade, Instant::now(), tx);

@@ -68,6 +68,11 @@ commands! {
     SelectAll,"mod+a","Select all","Tout sélectionner","Seleccionar todo";
     Clear,"mod+shift+a","Deselect all","Tout désélectionner","Deseleccionar todo";
     Pause,"","Pause now","Mettre en pause maintenant","Pausar ahora";
+    BroadcastPrevious,"","Broadcast: previous track","Diffusion : piste précédente","Difusión: tema anterior";
+    BroadcastStop,"","Stop broadcast","Arrêter la diffusion","Detener la difusión";
+    BroadcastStart,"","Start broadcast","Lancer la diffusion","Iniciar la difusión";
+    BroadcastNext,"","Broadcast: next track","Diffusion : piste suivante","Difusión: tema siguiente";
+    BroadcastFade,"","Broadcast: fade to next track","Diffusion : piste suivante avec fondu","Difusión: tema siguiente con fundido";
     After,"","Pause at end of track","Pause à la fin du morceau","Pausa al final del tema";
     Cancel,"","Cancel scheduled pause","Annuler la pause programmée","Cancelar pausa programada";
     Resume,"","Resume broadcast","Reprendre la diffusion","Reanudar la difusión";
@@ -89,6 +94,15 @@ commands! {
     Open,"","Open in tab","Ouvrir dans l’onglet","Abrir en la pestaña";
 }
 use Action::*;
+
+impl Action {
+    fn needs_confirmation(self) -> bool {
+        matches!(
+            self,
+            Pause | BroadcastPrevious | BroadcastStop | BroadcastStart | BroadcastNext | BroadcastFade
+        )
+    }
+}
 
 const STORE: &str = "keyboard_shortcuts_v1";
 #[derive(Default)]
@@ -327,7 +341,8 @@ fn record(app: &mut App, a: Action, e: &KeyEvent, tx: &Tx) {
         if !reserved
             .iter()
             .any(|s| c.same_keys(&Chord::parse(s).unwrap(), KeyPlatform::current()))
-            && (!matches!(a, Pause | Listen | Mark) || e.mods.cmd || e.mods.ctrl || e.mods.alt)
+            && (!(a.needs_confirmation() || matches!(a, Listen | Mark))
+                || e.mods.cmd || e.mods.ctrl || e.mods.alt)
         {
             return assign(app, Some((a, Some(c))));
         }
@@ -457,6 +472,18 @@ pub(crate) fn capture(app: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    // Text fields can consume the chord before it reaches the dialog.
+    if tx.focus_within("tanda-search") && tandas::navigate_previews(app, e, tx) {
+        return true;
+    }
+    if app.commands.blocked.get() && tx.text_focused() && (e.mods.cmd || e.mods.ctrl) {
+        if tx.focus_within("tanda-edit-panel") {
+            return focus_section(app, e, tx, "tanda-edit-tabs");
+        }
+        if tx.focus_within("music-track-edit-dialog") {
+            return focus_section(app, e, tx, "track-settings-tabs");
+        }
+    }
     if !app.commands.blocked.get() && app.commands.popup.is_some() {
         return popup_key(app, e, tx);
     }
@@ -490,6 +517,26 @@ pub(crate) fn capture(app: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
         return global(app, e, tx);
     }
     false
+}
+
+pub(crate) fn editor_sidebar(app: &App, e: &KeyEvent, tx: &mut Tx, tabs: &str, panel: &str) -> bool {
+    let target = if tx.focus_within(tabs) { panel } else { tabs };
+    focus_section(app, e, tx, target)
+}
+
+fn focus_section(app: &App, e: &KeyEvent, tx: &mut Tx, target: &str) -> bool {
+    if app.commands.lookup(e, tx) != Some(Sidebar)
+        || (tx.text_focused() && !e.mods.cmd && !e.mods.ctrl)
+    {
+        return false;
+    }
+    if !tx.key_repeat() {
+        if target == "tanda-edit-panel" && tandas::focus_first_preview(app, tx) {
+            return true;
+        }
+        tx.focus_next_in(target, true);
+    }
+    true
 }
 
 pub(super) fn global(app: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
@@ -633,7 +680,17 @@ fn run(app: &mut App, a: Action, item: Option<Item>, tx: &mut Tx) {
                 music_ui::insert_cortina(app, target);
             }
         }
-        Pause if playing => q.toggle_pause(Instant::now(), tx),
+        BroadcastStart if matches!(q.transport, Transport::Idle) && !q.entries.is_empty() => {
+            q.start(s, tx)
+        }
+        BroadcastStop if !matches!(q.transport, Transport::Idle) => q.stop(),
+        BroadcastPrevious => q.play_previous(s, tx),
+        BroadcastNext | BroadcastFade if q.can_skip(a == BroadcastFade) => {
+            q.skip(s, a == BroadcastFade, Instant::now(), tx)
+        }
+        Pause if playing || matches!(q.transport, Transport::Waiting(_)) => {
+            q.toggle_pause(Instant::now(), tx)
+        }
         Resume if q.is_paused() => q.toggle_pause(Instant::now(), tx),
         After if playing => q.pause_after = q.current(),
         TandaEnd if playing => {
@@ -786,6 +843,11 @@ enum Choice {
     More(Tab),
     Result(Item),
 }
+impl Choice {
+    fn needs_confirmation(self) -> bool {
+        matches!(self, Self::Command(a) if a.needs_confirmation())
+    }
+}
 struct Row {
     label: String,
     detail: String,
@@ -812,11 +874,20 @@ struct Popup {
     rows: Vec<Row>,
     index: Option<usize>,
     item: Option<Item>,
+    append: Option<AppendTarget>,
     adding: Option<Tab>,
     expanded: usize,
     previous: Option<Choice>,
-    transport: Option<(Option<i64>, bool, bool, Option<i64>)>,
+    transport: Option<(Option<i64>, bool, bool, Option<i64>, bool, bool)>,
     tandas: Vec<(i64, String, String)>,
+}
+
+struct AppendTarget {
+    track: i64,
+    query: TextEdit,
+    item: Option<Item>,
+    selected: Option<Choice>,
+    expanded: usize,
 }
 
 fn open(app: &mut App, tx: &mut Tx) {
@@ -931,6 +1002,7 @@ fn actions(app: &App, item: Option<Item>) -> Vec<Action> {
             }
             list.push(Add);
         }
+        Some(Item::Track(_, Tab::Music)) => list.extend([Add, Append]),
         Some(Item::Track(..)) => list.push(Add),
         None if app.active_tab == Tab::Music && matches!(app.music.selected_ids().len(), 3 | 4) => {
             list.push(Create)
@@ -961,6 +1033,24 @@ fn actions(app: &App, item: Option<Item>) -> Vec<Action> {
         }
     } else if q.is_paused() {
         list.push(Resume);
+    } else if matches!(q.transport, Transport::Waiting(_)) {
+        list.push(Pause);
+    }
+    if matches!(q.transport, Transport::Idle) {
+        if !q.entries.is_empty() {
+            list.push(BroadcastStart);
+        }
+    } else {
+        if q.previous().is_some() {
+            list.push(BroadcastPrevious);
+        }
+        list.push(BroadcastStop);
+        if q.can_skip(false) {
+            list.push(BroadcastNext);
+            if q.can_skip(true) {
+                list.push(BroadcastFade);
+            }
+        }
     }
     list
 }
@@ -985,6 +1075,54 @@ mod tests {
         rt.frame(0.);
         key(&mut rt, Key::Command('p'), true);
         (dir, rt)
+    }
+
+    #[test]
+    fn palette_append_search_back_and_confirm() {
+        let (_dir, mut rt) = palette_runtime((640., 480.));
+        key(&mut rt, Key::Escape, false);
+        rt.state.catalog.as_ref().unwrap().1.db.execute_batch(
+            "BEGIN;
+             INSERT INTO tandas(id,title,primary_orchestra_id,musical_type_id)
+             VALUES(88,'Destino',1,1),(89,'Completa',1,1);
+             INSERT INTO tanda_tracks(tanda_id,position,track_id)
+             VALUES(88,1,1),(89,1,1),(89,2,2),(89,3,3),(89,4,4),(89,5,5);
+             COMMIT;"
+        ).unwrap();
+        key(&mut rt, Key::Command('p'), true);
+        rt.paste("t:");
+        rt.frame(0.3);
+        let p = rt.state.commands.popup.as_ref().unwrap();
+        if p.selected() == Some(Choice::Result(Item::Track(1, Tab::Music))) {
+            key(&mut rt, Key::Down, false);
+        }
+        let Some(Choice::Result(Item::Track(track, Tab::Music))) =
+            rt.state.commands.popup.as_ref().unwrap().selected() else { panic!() };
+        rt.click("command-append");
+        rt.frame(0.3);
+        let p = rt.state.commands.popup.as_ref().unwrap();
+        assert_eq!(p.rows.len(), 1);
+        assert_eq!(p.selected(), Some(Choice::Result(Item::Tanda(88))));
+        rt.paste("absent");
+        rt.frame(0.3);
+        assert!(rt.state.commands.popup.as_ref().unwrap().rows.is_empty());
+        key(&mut rt, Key::Escape, false);
+        assert_eq!(rt.state.commands.popup.as_ref().unwrap().query.text, "t:");
+        key(&mut rt, Key::Enter, false);
+        let p = rt.state.commands.popup.as_ref().unwrap();
+        let i = p.rows.iter().position(|r| r.choice == Choice::Command(Append)).unwrap();
+        rt.click(&format!("command-{i}"));
+        rt.frame(0.3);
+        rt.paste("dest");
+        rt.frame(0.3);
+        assert_eq!(rt.state.commands.popup.as_ref().unwrap().query.text, "dest");
+        let p = rt.state.commands.popup.as_ref().unwrap();
+        assert_eq!(p.selected(), Some(Choice::Result(Item::Tanda(88))),
+            "rows: {:?}, track: {:?}", p.rows.iter().map(|r| &r.label).collect::<Vec<_>>(),
+            p.append.as_ref().map(|a| a.track));
+        key(&mut rt, Key::Enter, false);
+        assert!(rt.state.commands.popup.is_none());
+        assert_eq!(tandas::track_order(&rt.state, Some(88)), Some([1, track].as_slice()));
     }
 
     #[test]
@@ -1438,6 +1576,42 @@ mod tests {
     }
 
     #[test]
+    fn broadcast_commands_follow_the_player_and_require_confirmation() {
+        let (dir, mut rt) = palette_runtime((800., 600.));
+        let file = dir.path().join("track.flac");
+        std::fs::write(&file, []).unwrap();
+        rt.update(|app, tx| {
+            assert!(!actions(app, None).contains(&BroadcastStart));
+            let (_, settings) = app.catalog.as_ref().unwrap();
+            let q = &mut app.audio.broadcast;
+            q.add_tanda(settings, &[(1, &file), (2, &file), (3, &file)], None).unwrap();
+            let id = q.entries[1].id;
+            q.entries[0].played = true;
+            assert!(actions(app, None).contains(&BroadcastStart));
+            app.audio.broadcast.transport = Transport::Playing {
+                id,
+                fade: None,
+                paused_at: None,
+            };
+            let list = actions(app, None);
+            assert!(!list.contains(&BroadcastStart));
+            for action in [BroadcastPrevious, BroadcastStop, BroadcastNext, BroadcastFade] {
+                assert!(list.contains(&action));
+                assert!(!app.commands.bindings.contains_key(&action));
+                let query = format!(">{}", action.name(app.language()));
+                app.commands.popup.as_mut().unwrap().query = TextEdit::new(&query);
+                refresh(app);
+                let p = app.commands.popup.as_ref().unwrap();
+                assert_eq!(p.rows[0].choice, Choice::Command(action));
+                assert_eq!(p.index, None);
+            }
+            run(app, BroadcastStop, None, tx);
+            assert!(matches!(app.audio.broadcast.transport, Transport::Idle));
+            assert!(!actions(app, None).contains(&BroadcastNext));
+        });
+    }
+
+    #[test]
     fn immediate_pause_needs_explicit_selection() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pause.sqlite");
@@ -1681,6 +1855,92 @@ mod tests {
         key(&mut rt, Key::Command('f'), true);
         key(&mut rt, Key::Text(" ".into()), false);
         assert_eq!(rt.state.music.search(Tab::Music).query.text, " ");
+    }
+
+    #[test]
+    fn editor_sidebar_follows_the_top_dialog() {
+        let (_dir, mut rt) = palette_runtime((1080., 800.));
+        key(&mut rt, Key::Escape, false);
+        rt.set_full_keyboard_access(false);
+        rt.update(|app, _| {
+            app.catalog.as_ref().unwrap().1.db.execute_batch(
+                "BEGIN;
+                 INSERT INTO tandas(id,title,musical_type_id) SELECT 88,'Test',min(id) FROM musical_types;
+                 INSERT INTO tanda_tracks(tanda_id,position,track_id) VALUES(88,1,1),(88,2,2);
+                 COMMIT;"
+            ).unwrap();
+            tandas::open_edit(app, 88);
+        });
+        rt.frame(0.3);
+        key(&mut rt, Key::Down, false);
+        rt.update(|_, tx| assert!(tx.focus_within("tanda-draft-0") && tx.focus_within("preview"), "{:?}", tx.focused_path()));
+        key(&mut rt, Key::Command('b'), true);
+        rt.update(|_, tx| assert!(tx.focus_within("tanda-tab-tracks"), "{:?}", tx.focused_path()));
+        key(&mut rt, Key::Command('b'), true);
+        rt.update(|_, tx| assert!(tx.focus_within("tanda-draft-0") && tx.focus_within("preview"), "{:?}", tx.focused_path()));
+        key(&mut rt, Key::Down, false);
+        rt.update(|_, tx| assert!(tx.focus_within("tanda-draft-1"), "{:?}", tx.focused_path()));
+        key(&mut rt, Key::Up, false);
+        rt.update(|_, tx| assert!(tx.focus_within("tanda-draft-0")));
+        rt.click("tanda-search");
+        key(&mut rt, Key::Down, false);
+        rt.update(|_, tx| assert!(tx.focus_within("preview"), "{:?}", tx.focused_path()));
+        let mut first = String::new();
+        rt.update(|_, tx| first = tx.focused_path().unwrap().to_owned());
+        let row = first.strip_suffix("/preview").unwrap();
+        for (arrow, action) in [
+            (Key::Left, "track-audio-settings-button"),
+            (Key::Left, "tanda-result-details-3"),
+            (Key::Right, "track-audio-settings-button"),
+            (Key::Right, "preview"),
+            (Key::Right, "add"),
+            (Key::Right, "add"),
+            (Key::Left, "preview"),
+        ] {
+            key(&mut rt, arrow, false);
+            rt.update(|_, tx| {
+                assert_eq!(tx.focused_path().unwrap(), format!("{row}/{action}"));
+            });
+        }
+        key(&mut rt, Key::Down, false);
+        rt.update(|_, tx| assert_ne!(tx.focused_path().unwrap(), first));
+        key(&mut rt, Key::Up, false);
+        rt.update(|_, tx| assert_eq!(tx.focused_path().unwrap(), first));
+        for _ in 0..4 {
+            key(&mut rt, Key::Down, false);
+            rt.update(|_, tx| assert!(tx.focus_within("preview"), "{:?}", tx.focused_path()));
+        }
+        for _ in 0..4 {
+            key(&mut rt, Key::Up, false);
+        }
+        rt.update(|_, tx| assert_eq!(tx.focused_path().unwrap(), first));
+        rt.click("tanda-draft-1/tanda-draft-track-description");
+        rt.frame(0.3);
+        rt.update(|_, tx| assert!(tx.focus_within("tanda-draft-1") && tx.focus_within("preview"), "{:?}", tx.focused_path()));
+        rt.click("tanda-search");
+        key(&mut rt, Key::Command('b'), true);
+        rt.update(|_, tx| assert!(tx.focus_within("tanda-tab-tracks"), "{:?}", tx.focused_path()));
+        key(&mut rt, Key::Down, false);
+        assert!(rt.find("tanda-name").is_some());
+        key(&mut rt, Key::Up, false);
+        assert!(rt.find("tanda-search").is_some());
+        rt.click("tanda-draft-0/track-audio-settings-button");
+        rt.frame(0.3);
+        key(&mut rt, Key::Command('b'), true);
+        rt.update(|_, tx| assert!(tx.focus_within("track-tab-information"), "{:?}", tx.focused_path()));
+        rt.click("music-track-title");
+        key(&mut rt, Key::Command('b'), true);
+        rt.update(|_, tx| assert!(tx.focus_within("track-tab-information"), "{:?}", tx.focused_path()));
+        key(&mut rt, Key::Down, false);
+        key(&mut rt, Key::Down, false);
+        assert!(rt.find("track-audio-playback-start").is_some());
+        key(&mut rt, Key::Command('b'), true);
+        rt.update(|_, tx| assert!(tx.focus_within("music-track-playback-scroll"), "{:?}", tx.focused_path()));
+        key(&mut rt, Key::Command('b'), true);
+        rt.update(|_, tx| assert!(tx.focus_within("track-tab-playback")));
+        rt.click("music-track-cancel");
+        rt.frame(0.3);
+        assert!(rt.find("tanda-search").is_some());
     }
 
     #[test]
@@ -1954,6 +2214,14 @@ fn rows(app: &App, p: &Popup) -> Vec<Row> {
     }
     let l = app.language();
     let query = p.query.text.trim();
+    let expanded = if p.last.as_ref().is_some_and(|last| last != &p.query.text) {
+        0
+    } else {
+        p.expanded
+    };
+    if p.append.is_some() {
+        return results(app, p, &Query::parse(query), Tab::Tandas, 100 + expanded);
+    }
     let (source, raw) = split(query);
     let commands = source == Some(Tab::Broadcast);
     let parsed = Query::parse(raw);
@@ -2015,6 +2283,13 @@ fn rows(app: &App, p: &Popup) -> Vec<Row> {
         }
         for a in list {
             let mut label = a.name(l).to_string();
+            if a == BroadcastStart && app.audio.broadcast.next().is_none() {
+                label = l.tr(
+                    "Broadcast: play the list again",
+                    "Diffusion : rejouer la liste",
+                    "Difusión: volver a reproducir la lista",
+                ).into();
+            }
             if p.item.is_none() && matches!(a, Playlist | SelectionPlaylist) {
                 let count = if p.basket.is_empty() {
                     app.music.selected_ids().len()
@@ -2099,11 +2374,6 @@ fn rows(app: &App, p: &Popup) -> Vec<Row> {
             return rows;
         }
     }
-    let expanded = if p.last.as_ref().is_some_and(|last| last != &p.query.text) {
-        0
-    } else {
-        p.expanded
-    };
     let limit = if source.is_some() { 100 + expanded } else { 8 };
     let mut groups = Vec::new();
     for tab in SOURCES {
@@ -2147,6 +2417,8 @@ pub(super) fn refresh(app: &mut App) -> bool {
         matches!(q.transport, Transport::Playing { .. }),
         q.is_paused(),
         q.pause_after,
+        matches!(q.transport, Transport::Idle),
+        matches!(q.transport, Transport::Playing { fade: Some(_), .. }),
     ));
     let available =
         matches!(p.item,Some(Item::Track(id,Tab::Database)) if app.discovery_has_file(id));
@@ -2218,7 +2490,7 @@ pub(super) fn refresh(app: &mut App) -> bool {
     p.available = available;
     p.transport = transport;
     p.last = Some(p.query.text.clone());
-    p.index = (!same_query && !p.rows.is_empty() && p.rows[0].choice != Choice::Command(Pause))
+    p.index = (!same_query && !p.rows.is_empty() && !p.rows[0].choice.needs_confirmation())
         .then_some(0);
     if same_query
         && previous.is_some()
@@ -2260,7 +2532,7 @@ fn activate(app: &mut App, choice: Choice, tx: &mut Tx) {
         Choice::More(tab) => {
             let filter = prefix(tab);
             let at = p.rows.iter().position(|r| r.choice == choice).unwrap_or(0);
-            if p.query.text.trim_start().to_lowercase().starts_with(filter) {
+            if p.append.is_some() || p.query.text.trim_start().to_lowercase().starts_with(filter) {
                 p.expanded += 100;
             } else {
                 p.query = TextEdit::new(format!("{filter}{}", p.query.text));
@@ -2281,6 +2553,13 @@ fn activate(app: &mut App, choice: Choice, tx: &mut Tx) {
             p.query = TextEdit::new(prefix(tab));
             p.query.focused = true;
         }
+        Choice::Result(Item::Tanda(id)) if p.append.is_some() => {
+            let track = p.append.as_ref().unwrap().track;
+            app.commands.popup = None;
+            tx.blur();
+            tandas::append_track(app, id, track);
+            return;
+        }
         Choice::Result(item) => {
             p.previous = Some(choice);
             p.item = Some(item);
@@ -2288,6 +2567,12 @@ fn activate(app: &mut App, choice: Choice, tx: &mut Tx) {
             remember(app, None, None);
         }
         Choice::Command(a) => {
+            let keep_open = matches!(
+                a, Preview | Listen | Back | Forward | Start | Ending | Previous | Next | Louder | Quieter
+            );
+            if p.append.is_some() && !keep_open {
+                return;
+            }
             if matches!(a, Playlist | SelectionPlaylist) && p.item.is_none() && !p.basket.is_empty()
             {
                 batch(app, a, tx);
@@ -2303,19 +2588,25 @@ fn activate(app: &mut App, choice: Choice, tx: &mut Tx) {
                 return;
             }
             remember(app, Some(a), item);
-            if !matches!(
-                a,
-                Preview
-                    | Listen
-                    | Back
-                    | Forward
-                    | Start
-                    | Ending
-                    | Previous
-                    | Next
-                    | Louder
-                    | Quieter
-            ) {
+            if a == Append {
+                if let Some(source) = item.or_else(|| selection(app)) {
+                    if let Some(track) = local_id(app, Choice::Result(source)) {
+                        let p = app.commands.popup.as_mut().unwrap();
+                        p.append = Some(AppendTarget {
+                            track,
+                            query: std::mem::take(&mut p.query),
+                            item: p.item.replace(source),
+                            selected: p.selected(),
+                            expanded: std::mem::take(&mut p.expanded),
+                        });
+                        p.last = None;
+                        refresh(app);
+                        tx.focus_when_shown("command-search", true);
+                        return;
+                    }
+                }
+            }
+            if !keep_open {
                 app.commands.popup = None;
                 tx.blur();
             }
@@ -2588,6 +2879,7 @@ fn popup_key(app: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
             };
             select_category(app, CATEGORIES[(at + step) % CATEGORIES.len()], tx);
         }
+        Key::Backspace if p.append.is_some() && !p.query.text.is_empty() => return false,
         Key::Backspace if p.item.is_none() && !split(&p.query.text).1.is_empty() => {
             return false;
         }
@@ -2596,7 +2888,21 @@ fn popup_key(app: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
             select_category(app, None, tx);
         }
         Key::Escape | Key::Backspace => {
-            if p.item.take().is_some() {
+            if let Some(previous) = p.append.take() {
+                p.query = previous.query;
+                p.item = previous.item;
+                p.expanded = previous.expanded;
+                p.last = None;
+                if p.item.is_none() {
+                    tx.focus_when_shown("command-search", true);
+                }
+                refresh(app);
+                let p = app.commands.popup.as_mut().unwrap();
+                p.index = p.rows.iter().position(|row| Some(row.choice) == previous.selected);
+                if let Some(i) = p.index {
+                    tx.scroll_into_view(format!("command-{i}"));
+                }
+            } else if p.item.take().is_some() {
                 p.last = None;
                 refresh(app);
                 tx.focus_when_shown("command-search", true);

@@ -1378,6 +1378,12 @@ impl Broadcast {
         self.error = None;
     }
 
+    pub fn can_skip(&self, fade: bool) -> bool {
+        !matches!(self.transport, Transport::Idle)
+            && self.next().is_some()
+            && !(fade && matches!(self.transport, Transport::Playing { fade: Some(_), paused_at: None, .. }))
+    }
+
     pub fn skip(&mut self, settings: &Settings, fade: bool, now: Instant, tx: &mut Tx) {
         if self.next().is_none() {
             return;

@@ -286,6 +286,7 @@ pub(crate) struct Saved {
 pub(crate) struct Review {
     rows: Vec<Option<TrackRow>>,
     choices: [Vec<Choice>; 3],
+    orchestra_drafts: std::ops::Range<usize>,
     tags: Vec<(i64, String)>,
     default_type: Option<usize>,
     destination: Destination,
@@ -795,16 +796,7 @@ impl Review {
                 row.get(0)
             })?;
         let options = |field: Field, excluded: &str| {
-            library::named_ids(
-                db,
-                &format!(
-                    "SELECT id, name FROM {} WHERE trim(name) != ?1 COLLATE NOCASE
-                     ORDER BY name COLLATE NOCASE, id",
-                    field.table()
-                ),
-                [excluded],
-            )
-            .map(|values| {
+            crate::reference_data::choices(db, field.table(), Some(excluded)).map(|values| {
                 values
                     .into_iter()
                     .filter(|(_, name)| {
@@ -884,6 +876,7 @@ impl Review {
         Ok(Self {
             rows,
             choices,
+            orchestra_drafts: crate::reference_data::orchestra_draft_range(db, Some(4))?,
             tags: library::named_ids(
                 db,
                 "SELECT id, name FROM tags ORDER BY name COLLATE NOCASE, is_builtin DESC, id",
@@ -3122,8 +3115,24 @@ fn add_name(app: &mut App) {
         .iter()
         .position(|choice| choice.name.trim().eq_ignore_ascii_case(name))
         .unwrap_or_else(|| {
-            let index = options.len();
-            options.push(Choice {
+            let index = if draft.field == Field::Orchestra {
+                let range = &mut review.orchestra_drafts;
+                let key = name.to_ascii_lowercase();
+                let index = range.start + options[range.clone()]
+                    .partition_point(|choice| choice.name.to_ascii_lowercase() < key);
+                range.end += 1;
+                for row in review.rows.iter_mut().flatten() {
+                    if let Some(selected) = &mut row.credits[Field::Orchestra as usize] {
+                        if *selected >= index {
+                            *selected += 1;
+                        }
+                    }
+                }
+                index
+            } else {
+                options.len()
+            };
+            options.insert(index, Choice {
                 id: None,
                 name: name.into(),
             });
@@ -3622,6 +3631,25 @@ mod tests {
             Some(7)
         );
         assert!(rt.state.catalog.as_ref().unwrap().0.music_tracks.is_empty());
+
+        // Adding a ranked orchestra must preserve the other row's modern credit.
+        let review = review_mut(&mut rt.state);
+        let field = Field::Orchestra as usize;
+        let modern = review.choices[field]
+            .iter()
+            .position(|choice| choice.name == "Bandonegro")
+            .unwrap();
+        review.rows[1].as_mut().unwrap().credits[field] = Some(modern);
+        review.new_name = Some(NewName {
+            field: Field::Orchestra,
+            input: TextEdit::new("Nouvel orchestre"),
+            row: Some(0),
+        });
+        add_name(&mut rt.state);
+        let review = review_mut(&mut rt.state);
+        let credit = |i: usize| review.rows[i].as_ref().unwrap().credits[field].unwrap();
+        assert!(credit(0) < credit(1));
+        assert_eq!(review.choices[field][credit(1)].name, "Bandonegro");
 
         click(&mut rt, "track-import-select-all");
         review_mut(&mut rt.state).assign_voice(false);

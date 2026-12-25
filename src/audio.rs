@@ -1843,9 +1843,11 @@ mod tests {
             runtime.set_viewport((width, 640.0), 1.0);
             runtime.frame(0.3);
             runtime.frame(0.3);
-            let ([x, _, w, _], _) = runtime.presented("tanda-preview-seek").unwrap();
-            let ([close, _, cw, _], _) = runtime.presented("tanda-cancel").unwrap();
-            assert!(w >= 270.0 && x + w <= close && close + cw <= width);
+            let ([x, y, w, h], _) = runtime.presented("tanda-preview-seek").unwrap();
+            let ([close, cy, cw, _], _) = runtime.presented("tanda-cancel").unwrap();
+            let ([_, dy, _, _], _) = runtime.presented("tanda-delete-request").unwrap();
+            assert!(y + h <= cy.min(dy));
+            assert!(w >= 270.0 && (x + w - close - cw).abs() <= 1.0 && close + cw <= width);
         }
         let (x, y) = runtime.find("tanda-preview-seek").unwrap();
         runtime.pointer_down(x - 50.0, y);

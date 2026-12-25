@@ -3,6 +3,63 @@ use crate::library::{OTHER_TYPE, UNKNOWN_ORCHESTRA};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
 
+pub(crate) fn type_order(name: &str) -> (usize, String) {
+    let priority = ["Tango", "Vals", "Milonga"]
+        .iter()
+        .position(|ty| name.trim().eq_ignore_ascii_case(ty))
+        .unwrap_or(3);
+    (priority, name.to_lowercase())
+}
+
+pub(crate) const ORCHESTRA_ORDER: &str =
+    "is_modern, ranking NULLS LAST, name COLLATE NOCASE, id";
+
+// Editors can add several names before saving. Keep their future rank's
+// alphabetical insertion range in the list that excludes the placeholder.
+pub(crate) fn orchestra_draft_range(
+    db: &Connection,
+    rank: Option<i64>,
+) -> rusqlite::Result<std::ops::Range<usize>> {
+    db.query_row(
+        "SELECT count(*) FILTER (WHERE ranking < ?1 OR (?1 IS NULL AND ranking IS NOT NULL)),
+                count(*) FILTER (WHERE ranking IS ?1)
+         FROM orchestras WHERE NOT is_modern AND trim(name) != ?2 COLLATE NOCASE",
+        params![rank, UNKNOWN_ORCHESTRA],
+        |row| {
+            let start: usize = row.get(0)?;
+            Ok(start..start + row.get::<_, usize>(1)?)
+        },
+    )
+}
+
+fn name_order(table: &str) -> &'static str {
+    if table == "orchestras" {
+        ORCHESTRA_ORDER
+    } else {
+        "name COLLATE NOCASE, id"
+    }
+}
+
+pub(crate) fn choices(
+    db: &Connection,
+    table: &str,
+    excluded: Option<&str>,
+) -> rusqlite::Result<Vec<(i64, String)>> {
+    let mut names = crate::library::named_ids(
+        db,
+        &format!(
+            "SELECT id, name FROM {table} WHERE ?1 IS NULL OR trim(name) != ?1 COLLATE NOCASE
+             ORDER BY {}",
+            name_order(table)
+        ),
+        [excluded],
+    )?;
+    if table == "musical_types" {
+        names.sort_by_cached_key(|(_, name)| type_order(name));
+    }
+    Ok(names)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Orchestra,
@@ -59,9 +116,10 @@ impl Kind {
     }
 
     pub fn entries(self, db: &Connection) -> rusqlite::Result<Vec<Entry>> {
-        db.prepare(&format!(
-            "SELECT id, name, is_builtin FROM {} ORDER BY name COLLATE NOCASE, id",
-            self.table()
+        let mut entries = db.prepare(&format!(
+            "SELECT id, name, is_builtin FROM {} ORDER BY {}",
+            self.table(),
+            name_order(self.table())
         ))?
         .query_map([], |row| {
             Ok(Entry {
@@ -70,7 +128,11 @@ impl Kind {
                 is_builtin: row.get(2)?,
             })
         })?
-        .collect()
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+        if self == Self::MusicalType {
+            entries.sort_by_cached_key(|entry| type_order(&entry.name));
+        }
+        Ok(entries)
     }
 
     pub fn save_name(
@@ -562,6 +624,38 @@ pub(crate) fn install_lock_triggers(db: &Connection, table: &str) -> rusqlite::R
 mod tests {
     use super::*;
     use crate::catalog;
+
+    #[test]
+    fn picker_order_keeps_modern_orchestras_last_and_dance_types_first() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE orchestras(id INTEGER PRIMARY KEY, name TEXT, ranking INTEGER, is_modern INTEGER);
+             INSERT INTO orchestras(name, ranking, is_modern) VALUES
+                ('Alpha', NULL, 1), ('Bravo', NULL, 0), ('Zulu', 1, 0),
+                ('Delta', 2, 0), ('charlie', 2, 0), ('Echo', 1, 1), ('Unknown', NULL, 0);
+             CREATE TABLE musical_types(id INTEGER PRIMARY KEY, name TEXT);
+             INSERT INTO musical_types(name) VALUES
+                ('Neo'), ('Milonga'), ('Foxtrot'), ('Vals'), ('Tango');",
+        )
+        .unwrap();
+        let names = |table, excluded| {
+            choices(&db, table, excluded)
+                .unwrap()
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("orchestras", Some("Unknown")),
+            ["Zulu", "charlie", "Delta", "Bravo", "Echo", "Alpha"]
+        );
+        assert_eq!(orchestra_draft_range(&db, Some(2)).unwrap(), 1..3);
+        assert_eq!(orchestra_draft_range(&db, None).unwrap(), 3..4);
+        assert_eq!(
+            names("musical_types", None),
+            ["Tango", "Vals", "Milonga", "Foxtrot", "Neo"]
+        );
+    }
 
     #[test]
     fn migration_locks_the_shipped_entries_and_keeps_existing_additions_personal() {

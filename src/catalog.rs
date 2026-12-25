@@ -1682,15 +1682,16 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
 
 pub(crate) fn read(db: &Connection) -> rusqlite::Result<Catalog> {
     let mut orchestras = db
-        .prepare(
+        .prepare(&format!(
             "SELECT o.id,o.name,o.is_modern FROM orchestras o
              WHERE trim(o.name) != ?1 COLLATE NOCASE
                AND (o.is_modern OR o.ranking IS NOT NULL OR EXISTS (
                    SELECT 1 FROM track_orchestras link JOIN builtin_tracks t ON t.id = link.track_id
                    WHERE link.orchestra_id = o.id AND t.is_cortina = 0
                ))
-             ORDER BY ranking NULLS LAST,name COLLATE NOCASE,id",
-        )?
+             ORDER BY {}",
+            crate::reference_data::ORCHESTRA_ORDER
+        ))?
         .query_map([crate::library::UNKNOWN_ORCHESTRA], |r| {
             Ok(Orchestra {
                 id: r.get(0)?,

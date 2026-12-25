@@ -316,11 +316,18 @@ pub(super) fn results(app: &App, p: &Popup, q: &Query, tab: Tab, limit: usize) -
     let detail = tab_label(tab, app.language());
     let mut rows = Vec::new();
     if tab == Tab::Tandas {
+        let excluded = p.append.as_ref().map(|target| {
+            app.music.tandas.iter()
+                .filter(|t| t.tracks().contains(&target.track))
+                .map(|t| t.id())
+                .collect::<HashSet<_>>()
+        });
         let mut found = p
             .tandas
             .iter()
             .filter(|(id, _, s)| {
-                matches(&q.words, s)
+                !excluded.as_ref().is_some_and(|ids| ids.contains(id))
+                    && matches(&q.words, s)
                     && q.filters.iter().all(|f| match f {
                         Filter::Favourites => prefs.tandas.contains(id),
                         Filter::Tag(v) => s.contains(v),

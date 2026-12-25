@@ -63,7 +63,7 @@ fn name(p: &Popup, app: &App, item: Item) -> String {
 
 fn header(app: &App, p: &Popup, k: &Kit, compact: bool) -> El {
     let l = app.language();
-    let mut bar = row().center_y().gap(6.).w_full();
+    let mut bar = row().center_y().gap(6.).w_full().key("command-header");
     if let Some(item) = p.item {
         bar = bar
             .child(
@@ -120,9 +120,19 @@ fn header(app: &App, p: &Popup, k: &Kit, compact: bool) -> El {
             .key("command-close"),
     );
     let mut head = col().gap(6.).child(bar);
+    if p.append.is_some() {
+        head = head.child(search_bar(
+            app,
+            "command-search",
+            &p.query,
+            Append.name(l),
+            l.tr("Search for a tanda", "Rechercher une tanda", "Buscar una tanda"),
+            |app| &mut app.commands.popup.as_mut().unwrap().query,
+        ));
+    }
     if p.item.is_none() {
         let current = split(&p.query.text).0;
-        let mut tabs = row().gap(3.).center_y().flex_wrap();
+        let mut tabs = row().gap(3.).center_y().flex_wrap().key("command-categories");
         for tab in CATEGORIES {
             let label = match tab {
                 None => l.tr("All", "Tous", "Todos"),
@@ -360,7 +370,7 @@ fn line(app: &App, p: &Popup, k: &Kit, i: usize, r: &Row, words: &[String], comp
             _ => {}
         }
     }
-    let color = if choice == Choice::Command(Pause) {
+    let color = if choice.needs_confirmation() {
         k.c.danger.fg
     } else {
         k.c.text_base
@@ -454,7 +464,7 @@ fn line(app: &App, p: &Popup, k: &Kit, i: usize, r: &Row, words: &[String], comp
             if let Some(p) = &mut app.commands.popup {
                 p.index = Some(i);
             }
-            if choice != Choice::Command(Pause) {
+            if !choice.needs_confirmation() {
                 activate(app, choice, tx);
             }
         });
@@ -476,7 +486,7 @@ fn line(app: &App, p: &Popup, k: &Kit, i: usize, r: &Row, words: &[String], comp
     }
     if p.item.is_none()
         && matches!(choice, Choice::Command(_))
-        && choice != Choice::Command(Pause)
+        && !choice.needs_confirmation()
     {
         let help = if pinned {
             l.tr("Unpin", "Désépingler", "Desfijar")
@@ -523,6 +533,7 @@ fn details(app: &App, p: &Popup, k: &Kit, item: Item, width: f32) -> El {
             );
         }
     }
+    let allowed = actions(app, Some(item));
     match item {
         Item::Track(id, tab) => {
             panel = panel.child(
@@ -531,6 +542,14 @@ fn details(app: &App, p: &Popup, k: &Kit, item: Item, width: f32) -> El {
                     .color(k.c.text_base)
                     .wrap(),
             );
+            if p.append.is_none() && allowed.contains(&Append) {
+                panel = panel.child(
+                    small(Append.name(l))
+                        .on_press_tx(|app, tx| activate(app, Choice::Command(Append), tx))
+                        .build(k)
+                        .key("command-append"),
+                );
+            }
             if let Some(t) = p.track(db, id, tab) {
                 let duration = app
                     .audio
@@ -636,7 +655,7 @@ fn details(app: &App, p: &Popup, k: &Kit, item: Item, width: f32) -> El {
             }
         }
     }
-    if actions(app, Some(item)).contains(&Listen) {
+    if allowed.contains(&Listen) {
         panel = panel.child(
             small(if matches!(item, Item::Tanda(_)) {
                 l.tr(
@@ -886,11 +905,17 @@ pub(super) fn render(
     if p.rows.is_empty() {
         list = list.child(
             copy(
-                l.tr(
+                if p.append.is_some() && p.query.text.trim().is_empty() {
+                    l.tr(
+                        "No tandas available. Tandas already containing this track are hidden.",
+                        "Aucune tanda disponible. Les tandas contenant déjà ce morceau sont masquées.",
+                        "No hay tandas disponibles. Se ocultan las que ya contienen este tema.",
+                    )
+                } else { l.tr(
                     "No results. Try fewer filters.",
                     "Aucun résultat. Essaie avec moins de filtres.",
                     "Sin resultados. Prueba con menos filtros.",
-                ),
+                ) },
                 k,
             )
             .padding(10.),
@@ -954,13 +979,17 @@ pub(super) fn render(
             .child(player);
     }
     let mut footer = row().gap(6.).center_y().w_full().flex_wrap();
-    if p.selected() == Some(Choice::Command(Pause)) {
+    if p.selected().is_some_and(Choice::needs_confirmation) {
         footer = footer.child(
-            text(l.tr(
-                "Enter to pause Broadcast now",
-                "Entrée pour mettre la diffusion en pause maintenant",
-                "Intro para pausar la difusión ahora",
-            ))
+            text(if p.selected() == Some(Choice::Command(Pause)) {
+                l.tr(
+                    "Enter to pause Broadcast now",
+                    "Entrée pour mettre la diffusion en pause maintenant",
+                    "Intro para pausar la difusión ahora",
+                )
+            } else {
+                l.tr("Enter to confirm", "Entrée pour confirmer", "Intro para confirmar")
+            })
             .font(k.ty.ui_medium)
             .color(k.c.danger.fg)
             .wrap(),
@@ -968,7 +997,9 @@ pub(super) fn render(
     } else {
         if p.index.is_some() {
             footer = footer.child(keycap("↵", k)).child(caption(
-                if matches!(p.selected(), Some(Choice::Result(_))) {
+                if p.append.is_some() && matches!(p.selected(), Some(Choice::Result(_))) {
+                    Append.name(l)
+                } else if matches!(p.selected(), Some(Choice::Result(_))) {
                     l.tr("Actions", "Actions", "Acciones")
                 } else {
                     l.tr("Select", "Valider", "Elegir")
@@ -976,7 +1007,9 @@ pub(super) fn render(
                 k,
             ));
         }
-        if let Some(Choice::Result(item)) = p.selected() {
+        if p.append.is_some() {
+            footer = footer.child(keycap("Esc", k)).child(caption(l.tr("Back", "Retour", "Volver"), k));
+        } else if let Some(Choice::Result(item)) = p.selected() {
             let allowed = actions(app, Some(item));
             for a in [Listen, Info, Add] {
                 let key = app.commands.localized(a, l);
@@ -1010,7 +1043,7 @@ pub(super) fn render(
                     .child(caption(l.tr("Categories", "Catégories", "Categorías"), k));
             }
         }
-        if !compact {
+        if !compact && p.append.is_none() {
             footer = footer
                 .child(keycap(if p.item.is_some() { "⌫" } else { "Esc" }, k))
                 .child(caption(

@@ -31,6 +31,7 @@ mod about;
 pub(crate) mod commands;
 pub(crate) mod drag_cards;
 mod likes;
+pub(crate) use likes::toggle as like_button;
 mod release_notes;
 mod review;
 mod search_select;
@@ -2729,7 +2730,7 @@ fn discovery_filters(app: &App, layers: &mut Vec<El>) -> El {
         app,
         "type",
         (type_label, all_types),
-        choices.types.iter().cloned(),
+        type_names(choices.types.iter().cloned(), &values.track_type),
         &values.track_type,
         |s, value| s.filters.values.track_type = value,
     )
@@ -2830,6 +2831,18 @@ pub(crate) fn tag_labels(lang: Language) -> (&'static str, &'static str) {
         lang.tr("Tag", "Tag", "Etiqueta"),
         lang.tr("All tags", "Tous les tags", "Todas las etiquetas"),
     )
+}
+
+pub(crate) fn type_names(
+    names: impl IntoIterator<Item = String>,
+    current: &Option<String>,
+) -> Vec<String> {
+    let mut names: Vec<_> = names.into_iter().collect();
+    if let Some(name) = current.as_ref().filter(|name| !names.contains(name)) {
+        names.push(name.clone());
+    }
+    names.sort_by_cached_key(|name| crate::reference_data::type_order(name));
+    names
 }
 
 pub(crate) fn name_select(

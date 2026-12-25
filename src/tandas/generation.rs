@@ -41,6 +41,7 @@ pub(crate) struct GenerationForm {
     query: TextEdit,
     track_id: Option<i64>,
     musical_type: Option<String>,
+    orchestras: Vec<(i64, String)>,
     orchestra: Option<i64>,
     voice: Option<Voice<String>>,
     year: TextEdit,
@@ -106,11 +107,20 @@ pub(super) fn label(lang: Language) -> &'static str {
 pub(super) fn open(app: &mut App) {
     app.music.tanda_create_menu = false;
     app.open_select = None;
+    let Ok((_, settings)) = &app.catalog else { return };
+    let orchestras = match crate::reference_data::choices(&settings.db, "orchestras", None) {
+        Ok(names) => names,
+        Err(error) => {
+            app.error = Some((error_label(app.language()), error.to_string()));
+            return;
+        }
+    };
     app.music.tanda_generation = Some(GenerationForm {
         mode: GenerationMode::Criteria,
         query: TextEdit::default(),
         track_id: None,
         musical_type: None,
+        orchestras,
         orchestra: None,
         voice: None,
         year: TextEdit::default(),
@@ -383,15 +393,18 @@ fn criteria_fields(
     let kit = &app.dialog_kit();
     let field_kit = app.field_kit(kit, Role::Form);
     let choose = lang.tr("Choose", "Choisir", "Elegir");
-    let types: Vec<_> = library_tracks(catalog)
+    let types = library_tracks(catalog)
         .map(|track| track.track_type.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+        .collect::<BTreeSet<_>>();
+    let types = ui::type_names(types, &form.musical_type);
     let has_types = !types.is_empty();
-    let orchestras: BTreeSet<_> = library_tracks(catalog)
+    let available: BTreeSet<_> = library_tracks(catalog)
         .filter(|track| form.musical_type.as_deref() == Some(track.track_type.as_str()))
-        .map(|track| (track.primary.as_str(), track.primary_orchestra_id))
+        .map(|track| track.primary_orchestra_id)
+        .collect();
+    let orchestras: Vec<_> = form.orchestras.iter()
+        .filter(|(id, _)| available.contains(id))
+        .map(|(id, name)| (name.as_str(), *id))
         .collect();
     let mut profiles = BTreeSet::from([Voice::Instrumental]);
     profiles.extend(

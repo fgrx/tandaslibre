@@ -100,6 +100,7 @@ fn settings_panel(
         ui::SECTION_WIDTH
     };
     let list = ui::section_list("track-settings-tabs", settings_label(lang), width)
+        .tab_always(true)
         .children([
             (SettingsTab::Information, "track-tab-information"),
             (SettingsTab::Database, "track-tab-database"),
@@ -260,11 +261,10 @@ impl Names {
 }
 
 fn read_names(db: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
-    db.prepare(&format!(
-        "SELECT name FROM {table} ORDER BY name COLLATE NOCASE, id"
-    ))?
-    .query_map([], |row| row.get(0))?
-    .collect()
+    Ok(crate::reference_data::choices(db, table, None)?
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect())
 }
 
 pub(crate) struct TrackForm {
@@ -283,6 +283,7 @@ pub(crate) struct TrackForm {
     comments: TextEdit,
     orchestra: Option<usize>,
     orchestras: Vec<(Option<i64>, String)>,
+    orchestra_drafts: std::ops::Range<usize>,
     orchestra_draft: Option<TextEdit>,
     singers: Names,
     instrumental_override: Option<bool>,
@@ -353,7 +354,7 @@ impl TrackSequence {
 struct TrackInformation {
     text: [String; 6],
     track_type: String,
-    orchestra: Option<usize>,
+    orchestra: Option<String>,
     singers: Vec<String>,
     instrumental_override: Option<bool>,
     tags: Vec<String>,
@@ -401,6 +402,7 @@ impl TrackForm {
                     comments: TextEdit::new(&row.get::<_, Option<String>>(9)?.unwrap_or_default()),
                     orchestra: None,
                     orchestras: Vec::new(),
+                    orchestra_drafts: 0..0,
                     orchestra_draft: None,
                      singers: Names::default(),
                     instrumental_override: row.get(15)?,
@@ -423,15 +425,11 @@ impl TrackForm {
                 Ok((form, row.get::<_, Option<i64>>(3)?))
             },
         )?;
-        form.orchestras = db
-            .prepare(
-                "SELECT id, name FROM orchestras WHERE trim(name) != ?1 COLLATE NOCASE
-                 ORDER BY name COLLATE NOCASE, id",
-            )?
-            .query_map([UNKNOWN_ORCHESTRA], |row| {
-                Ok((Some(row.get(0)?), row.get(1)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        form.orchestra_drafts = crate::reference_data::orchestra_draft_range(db, None)?;
+        form.orchestras = crate::reference_data::choices(db, "orchestras", Some(UNKNOWN_ORCHESTRA))?
+            .into_iter()
+            .map(|(id, name)| (Some(id), name))
+            .collect();
         if !form.is_cortina && orchestra_id.is_some() {
             form.orchestra = form
                 .orchestras
@@ -451,7 +449,7 @@ impl TrackForm {
             text: [&self.title, &self.artist, &self.date, &self.genre, &self.comments, &self.bpm]
                 .map(|edit| edit.text.clone()),
             track_type: self.track_type.clone(),
-            orchestra: self.orchestra,
+            orchestra: self.orchestra.map(|index| self.orchestras[index].1.clone()),
             singers: self.singers.selected.clone(),
             instrumental_override: self.instrumental_override,
             tags: self.tags.selected.clone(),
@@ -486,6 +484,7 @@ impl TrackForm {
             self.track_type.clone_from(existing);
         } else {
             self.types.push(name.to_owned());
+            self.types.sort_by_cached_key(|name| crate::reference_data::type_order(name));
             self.track_type = name.to_owned();
         }
     }
@@ -504,8 +503,12 @@ impl TrackForm {
         {
             Some(index)
         } else {
-            let index = self.orchestras.len();
-            self.orchestras.push((None, name.to_owned()));
+            let key = name.to_ascii_lowercase();
+            let index = self.orchestra_drafts.start
+                + self.orchestras[self.orchestra_drafts.clone()]
+                    .partition_point(|(_, existing)| existing.to_ascii_lowercase() < key);
+            self.orchestras.insert(index, (None, name.to_owned()));
+            self.orchestra_drafts.end += 1;
             Some(index)
         };
     }
@@ -1469,8 +1472,12 @@ pub(crate) fn dialog(
         .child(fields);
     let restored = app.catalog.as_ref().ok().and_then(|(db,_)|db.find_track(form.id)).is_some_and(|t|t.version.restored());
     let heading = if restored {format!("{} · {}",settings_label(lang),crate::restoration::badge(lang))} else {settings_label(lang).into()};
+    let panel = form.tab.scroll_key();
     Dialog::new("music-track-edit", heading)
         .open(true)
+        .on_key(move |app, event, tx| {
+            ui::commands::editor_sidebar(app, event, tx, "track-settings-tabs", panel)
+        })
         .width(DIALOG_WIDTH + NAV_WIDTH)
         .fit()
         .close_label(lang.close())

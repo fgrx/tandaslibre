@@ -22,6 +22,21 @@ pub(super) const ICON: Icon = Icon::svg(
     </svg>"#,
 );
 
+const LOCAL_BATCH: usize = 6;
+const DISCOVERY_BATCH: usize = 8;
+
+#[derive(Clone, Copy)]
+pub(super) struct Limits {
+    local: usize,
+    discovery: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { local: LOCAL_BATCH, discovery: DISCOVERY_BATCH }
+    }
+}
+
 struct Profile<'a> {
     tracks: Vec<&'a Track>,
     fallback_type: Option<&'a str>,
@@ -189,7 +204,7 @@ fn contains_recording(
         .is_some_and(|dates| dates.iter().any(|&date| matches_date(date, &track.date)))
 }
 
-fn suggestions<'a>(catalog: &'a Catalog, form: &TandaForm) -> (Vec<&'a Track>, Vec<&'a Track>) {
+fn suggestions<'a>(catalog: &'a Catalog, form: &TandaForm, limits: Limits) -> (Vec<&'a Track>, Vec<&'a Track>) {
     let tracks = form
         .tracks
         .iter()
@@ -220,7 +235,7 @@ fn suggestions<'a>(catalog: &'a Catalog, form: &TandaForm) -> (Vec<&'a Track>, V
         .ranked(&catalog.music_tracks)
         .into_iter()
         .filter(|track| !already_in_tanda(track) && available(track))
-        .take(6)
+        .take(limits.local + 1)
         .collect();
     let discovery = profile
         .ranked(&catalog.tracks)
@@ -230,7 +245,7 @@ fn suggestions<'a>(catalog: &'a Catalog, form: &TandaForm) -> (Vec<&'a Track>, V
                 && !already_in_tanda(track)
                 && !contains_recording(&library, track, dates_match)
         })
-        .take(8)
+        .take(limits.discovery + 1)
         .collect();
     (local, discovery)
 }
@@ -248,7 +263,17 @@ pub(super) fn view(app: &App, form: &TandaForm) -> El {
             kit,
         );
     };
-    let (local, discovery) = suggestions(catalog, form);
+    let limits = form.editor.as_ref().map(|edit| edit.inspiration_limits).unwrap_or_default();
+    // Keep one extra match per list to decide whether to offer another batch.
+    let (mut local, mut discovery) = suggestions(catalog, form, limits);
+    let more_local = local.len() > limits.local;
+    let more_discovery = discovery.len() > limits.discovery;
+    local.truncate(limits.local);
+    discovery.truncate(limits.discovery);
+    let more = lang.tr("Show more results", "Afficher plus de résultats", "Mostrar más resultados");
+    if let Some(edit) = &form.editor {
+        *edit.preview_rows.borrow_mut() = local.iter().map(|t| super::PreviewRow::Local(t.id)).collect();
+    }
     let local_section = section(
         kit,
         lang.tr(
@@ -267,15 +292,15 @@ pub(super) fn view(app: &App, form: &TandaForm) -> El {
             let kit = scheduled_kit.as_ref().unwrap_or(kit);
             let id = track.id;
             let add = lang.tr("Add to tanda", "Ajouter à la tanda", "Añadir a la tanda");
-            row()
-                .key(format!("tanda-inspiration-local-{id}"))
+            super::PreviewRow::actions()
+                .key(super::PreviewRow::Local(id).key())
                 .w_full()
                 .min_h(48.0)
                 .center_y()
                 .gap(6.0)
                 .radius(4.0)
                 .fill(background.unwrap_or(rune::Color::TRANSPARENT))
-                .child(track_text(app, kit, Some(track), false))
+                .child(super::PreviewRow::Local(id).selectable(track_text(app, kit, Some(track), false)))
                 .child(track_preview_button(
                     app,
                     kit,
@@ -283,7 +308,7 @@ pub(super) fn view(app: &App, form: &TandaForm) -> El {
                     Some(track),
                     None,
                     ControlSize::Regular,
-                ))
+                ).focus_on_press())
                 .child(
                     IconButton::new(&ADD_ICON)
                         .label(format!("{add} : {}", track_title(Some(track), lang)))
@@ -303,7 +328,16 @@ pub(super) fn view(app: &App, form: &TandaForm) -> El {
                         .key("add"),
                 )
         }),
-    );
+    ).children(more_local.then(|| {
+        ui::action(more)
+            .on_press(|app: &mut App| {
+                if let Some(edit) = app.music.tanda_form.as_mut().and_then(|form| form.editor.as_mut()) {
+                    edit.inspiration_limits.local += LOCAL_BATCH;
+                }
+            })
+            .build(kit)
+            .key("tanda-inspiration-more-local")
+    }));
     let discovery_section = section(
         kit,
         lang.tr(
@@ -336,10 +370,17 @@ pub(super) fn view(app: &App, form: &TandaForm) -> El {
                 .gap(6.0)
                 .radius(4.0)
                 .fill(background.unwrap_or(rune::Color::TRANSPARENT))
+                .child(ui::like_button(
+                    app,
+                    kit,
+                    track.id,
+                    catalog.liked_tracks.contains(&track.id),
+                ))
                 .child(
                     col()
                         .grow(1.0)
                         .min_w(0.0)
+                        .shrink()
                         .child(
                             text(title)
                                 .font(kit.ty.body_medium)
@@ -361,7 +402,16 @@ pub(super) fn view(app: &App, form: &TandaForm) -> El {
                         .map(|(service, url)| music_ui::listening_button(kit, lang, service, url)),
                 )
         }),
-    );
+    ).children(more_discovery.then(|| {
+        ui::action(more)
+            .on_press(|app: &mut App| {
+                if let Some(edit) = app.music.tanda_form.as_mut().and_then(|form| form.editor.as_mut()) {
+                    edit.inspiration_limits.discovery += DISCOVERY_BATCH;
+                }
+            })
+            .build(kit)
+            .key("tanda-inspiration-more-discovery")
+    }));
     col()
         .key("tanda-inspiration-scroll")
         .w_full()
@@ -461,6 +511,13 @@ mod tests {
         };
         click(&mut runtime, "t-tandas");
         click(&mut runtime, "tanda-10/edit");
+        for row in ["tanda-draft-0", "tanda-result-4"] {
+            runtime.update(|_, tx| tx.focus_in(row, "preview", true));
+            runtime.frame(0.3);
+            runtime.key(rune::KeyEvent { key: rune::Key::Text(" ".into()), mods: Default::default() });
+            runtime.frame(0.3);
+            click(&mut runtime, "audio-notice-dialog/header/close");
+        }
         let information = runtime.find("tanda-tab-information").unwrap();
         let inspiration = runtime.find("tanda-tab-inspiration").unwrap();
         assert_eq!(information.0, inspiration.0);
@@ -480,7 +537,25 @@ mod tests {
         assert!(runtime.find("tanda-inspiration-discovery-8").is_none());
         assert!(runtime.find("tanda-inspiration-local-9").is_some());
 
-        click(&mut runtime, "tanda-inspiration-local-4/preview");
+        for liked in [true, false] {
+            click(&mut runtime, "tanda-inspiration-discovery-6/like-6");
+            runtime.update(|app, _| {
+                assert_eq!(app.catalog.as_ref().unwrap().0.liked_tracks.contains(&6), liked);
+            });
+        }
+
+        runtime.update(|_, tx| tx.focus_in("tanda-inspiration-local-4", "preview", true));
+        runtime.frame(0.3);
+        for (key, id) in [(rune::Key::Down, 2), (rune::Key::Up, 4)] {
+            runtime.key(rune::KeyEvent { key, mods: Default::default() });
+            runtime.frame(0.3);
+            runtime.update(|_, tx| assert!(
+                tx.focus_within(&format!("tanda-inspiration-local-{id}")) && tx.focus_within("preview"),
+                "{:?}", tx.focused_path()
+            ));
+        }
+        runtime.key(rune::KeyEvent { key: rune::Key::Text(" ".into()), mods: Default::default() });
+        runtime.frame(0.3);
         // The empty fixture reaches audio decoding without using an output device.
         click(&mut runtime, "audio-notice-dialog/header/close");
         click(&mut runtime, "tanda-inspiration-local-4/add");
@@ -490,6 +565,64 @@ mod tests {
         assert_eq!(tandas::read(db, Some(10)).unwrap()[0].tracks, [1, 4]);
         click(&mut runtime, "tanda-cancel");
         assert_eq!(tandas::read(db, Some(10)).unwrap()[0].tracks, [1, 4]);
+    }
+
+    #[test]
+    fn inspiration_expands_each_list_independently() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tandas.sqlite");
+        let audio_path = directory.path().join("preview.mp3");
+        std::fs::write(&audio_path, []).unwrap();
+        catalog::seed_user_tracks(&path, &(1..=14).collect::<Vec<_>>()).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        settings.db.execute_batch(
+            "BEGIN;
+             INSERT INTO musical_types (id, name) VALUES (999, 'Tango inspiration');
+             UPDATE tracks SET musical_type_id = 999, is_cortina = 0, is_local = 1,
+                 title = 'Local ' || id, date = '1940' WHERE id BETWEEN 1 AND 14;
+             INSERT INTO builtin_tracks (id, title, date, primary_orchestra_id, musical_type_id, genre)
+                 SELECT id + 21, 'Discovery ' || id, '1940', primary_orchestra_id, 999, 'Tango'
+                 FROM all_tracks WHERE id BETWEEN 1 AND 16;
+             INSERT INTO track_orchestras SELECT id, primary_orchestra_id FROM builtin_tracks
+                 WHERE id BETWEEN 22 AND 37;
+             INSERT INTO tandas (id, title, musical_type_id) VALUES (10, 'Soirée', 999);
+             INSERT INTO tanda_tracks (tanda_id, position, track_id) VALUES (10, 1, 1);
+             COMMIT;",
+        ).unwrap();
+        settings.db.execute("UPDATE tracks SET file_path = ?1 WHERE id BETWEEN 1 AND 14",
+            params![audio_path.to_str().unwrap()]).unwrap();
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((1200.0, 3200.0), Env::default());
+        runtime.frame(0.0);
+        let click = |runtime: &mut rune::Runtime<App>, key| {
+            let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            runtime.pointer_move(x, y);
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.3);
+        };
+        click(&mut runtime, "t-tandas");
+        click(&mut runtime, "tanda-10/edit");
+        click(&mut runtime, "tanda-tab-inspiration");
+        let counts = |runtime: &rune::Runtime<App>| {
+            let local = (2..=14).filter(|id| runtime.find(&format!("tanda-inspiration-local-{id}")).is_some()).count();
+            let discovery = (22..=37).filter(|id| runtime.find(&format!("tanda-inspiration-discovery-{id}")).is_some()).count();
+            (local, discovery)
+        };
+        assert_eq!(counts(&runtime), (6, 8));
+        click(&mut runtime, "tanda-inspiration-more-local");
+        assert_eq!(counts(&runtime), (12, 8));
+        runtime.update(|_, tx| tx.scroll_to_bottom_instant("tanda-inspiration-scroll"));
+        runtime.frame(0.3);
+        click(&mut runtime, "tanda-inspiration-more-discovery");
+        assert_eq!(counts(&runtime), (12, 16));
+        assert!(runtime.find("tanda-inspiration-more-discovery").is_none());
+        runtime.update(|_, tx| tx.scroll_to_instant("tanda-inspiration-scroll", 0.0, 400.0));
+        runtime.frame(0.3);
+        click(&mut runtime, "tanda-inspiration-more-local");
+        assert_eq!(counts(&runtime), (13, 16));
+        assert!(runtime.find("tanda-inspiration-more-local").is_none());
     }
 
     #[test]
@@ -541,7 +674,7 @@ mod tests {
             .unwrap();
         let (catalog, settings) = catalog::open(&path).unwrap();
         let form = TandaForm::new(&settings.db, vec![1], None).unwrap();
-        let (local, discovery) = suggestions(&catalog, &form);
+        let (local, discovery) = suggestions(&catalog, &form, Limits::default());
         assert_eq!(
             local.iter().map(|track| track.id).collect::<Vec<_>>(),
             [2, 3, 4]
