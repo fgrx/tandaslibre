@@ -27,10 +27,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod graph;
+pub(crate) mod graph;
 mod monitor;
 
-const LIST: &str = "broadcast-list";
+pub(crate) const LIST: &str = "broadcast-list";
 const PLAYER: &str = "broadcast-player";
 const PLAYER_ROW: &str = "broadcast-player-row";
 pub(crate) const TRANSPORT_CONTROLS: &str = "broadcast-transport-controls";
@@ -1709,8 +1709,10 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
                 .fill(background)
                 .motion(kit.motion.control)
                 .border(
-                    if played_border.is_some() { 1.0 } else { 0.0 },
-                    played_border.unwrap_or(background),
+                    if app.commands.queue_track == Some(id) { 2.0 }
+                    else if played_border.is_some() { 1.0 } else { 0.0 },
+                    if app.commands.queue_track == Some(id) { kit.c.border_focus }
+                    else { played_border.unwrap_or(background) },
                 )
                 .opacity(if moving { 0.82 } else { 1.0 })
                 .children(current.then(|| {
@@ -1815,6 +1817,15 @@ pub(crate) fn edit_queue(app: &mut App, edit: Edit<'_>) {
     };
     if !app.audio.broadcast.edit(settings, edit) {
         return;
+    }
+    if matches!(edit, Edit::Remove(_)) {
+        let entries = &app.audio.broadcast.entries;
+        if !entries.iter().any(|e| Some(e.id) == app.commands.queue_card) {
+            app.commands.queue_card = None;
+            app.commands.queue_track = None;
+        } else if !entries.iter().any(|e| Some(e.id) == app.commands.queue_track) {
+            app.commands.queue_track = None;
+        }
     }
     let title = match edit {
         Edit::Remove(Removal::All) => {

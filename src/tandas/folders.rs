@@ -18,7 +18,7 @@ use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 use crate::broadcast::QueueTarget;
 
-const SIDEBAR: &str = "tanda-sidebar";
+pub(crate) const SIDEBAR: &str = "tanda-sidebar";
 const SCROLL: &str = "tanda-folder-scroll";
 const PARENT_SELECT: &str = "tanda-folder-parent";
 const EDIT_WIDTH: f32 = 420.0;
@@ -466,7 +466,7 @@ pub(super) fn sidebar(app: &App) -> El {
     let state = &app.music.tanda_folders;
     let parent = state.selected_folder();
     let label = new_label(lang, parent);
-    let entries = col().growth(crate::motion::growth()).w_full().gap(3.0).pr(5.0).children(
+    let entries = col().key(ui::SIDEBAR_ROWS).growth(crate::motion::growth()).w_full().gap(3.0).pr(5.0).children(
         state
             .library
             .tree(|id| state.expanded.contains(&id))
@@ -511,7 +511,8 @@ pub(super) fn sidebar(app: &App) -> El {
                             });
                         })
                         .build(kit)
-                        .key("tanda-folder-new"),
+                        .key("tanda-folder-new")
+                        .tab_always(true),
                 ),
         )
         .children(
@@ -523,6 +524,8 @@ pub(super) fn sidebar(app: &App) -> El {
                 music_ui::sidebar_button(scope.label(lang), glyph, state.scope == scope, false)
                     .on_press_tx(move |s, tx| select_scope(s, scope, tx))
                     .build(kit)
+                    .press_on_return()
+                    .tab_always(true)
                     .key(key)
                     .w_full()
                     .h(ROW_HEIGHT)
@@ -547,6 +550,7 @@ fn folder_row(app: &App, kit: &Kit, folder: &Folder, depth: usize) -> El {
     )
     .on_press_tx(move |s, tx| select_scope(s, Scope::Folder(id), tx))
     .build(kit)
+    .press_on_return()
     .key(format!("tanda-folder-{id}"))
     .grow(1.0)
     .min_w(0.0)
@@ -575,6 +579,7 @@ fn folder_row(app: &App, kit: &Kit, folder: &Folder, depth: usize) -> El {
                 }
             })
             .build(kit)
+            .press_on_return()
             .key(format!("tanda-folder-expand-{id}"))
             .rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0. })
             .rotate_motion(crate::motion::ease(0.18))
@@ -582,7 +587,7 @@ fn folder_row(app: &App, kit: &Kit, folder: &Folder, depth: usize) -> El {
             .w(20.0)
             .h(ROW_HEIGHT)
     });
-    row()
+    ui::sidebar_row()
         .key(format!("folder-row-{id}"))
         .transition(rune::Transition::opacity())
         .transition_motion(crate::motion::ease(0.18), crate::motion::ease(0.12))
@@ -824,45 +829,36 @@ fn folder_menu(app: &App, tanda: i64, layers: &mut Vec<El>) {
                 "Mover o añadir a una carpeta",
             ))
             .key("tanda-choose-destination")
-            .on_select(move |s: &mut App| {
-                let state = &mut s.music.tanda_folders;
-                let from = state.selected_folder().or_else(|| {
-                    let folders = state.library.memberships.get(&tanda)?;
-                    folders
-                        .keys()
-                        .copied()
-                        .next()
-                        .filter(|_| folders.len() == 1)
-                });
-                state.actions = None;
-                state.moving = Some(MoveTanda {
-                    tanda,
-                    from,
-                    destination: None,
-                });
-            }),
+            .on_select(move |s| move_card(s, tanda)),
         )
         .item(
             MenuItem::new(lang.tr("Manage folders", "Gérer les dossiers", "Gestionar carpetas"))
                 .key("tanda-manage-folders")
-                .on_select(move |s: &mut App| {
-                    let state = &mut s.music.tanda_folders;
-                    let original = state
-                        .library
-                        .memberships
-                        .get(&tanda)
-                        .into_iter()
-                        .flat_map(|folders| folders.keys().copied())
-                        .collect::<HashSet<_>>();
-                    state.actions = None;
-                    state.memberships = Some(EditMemberships {
-                        tanda,
-                        selected: original.clone(),
-                        original,
-                    });
-                }),
+                .on_select(move |s| manage_card(s, tanda)),
         )
         .build(&app.menu_kit(), layers);
+}
+
+pub(crate) fn move_card(app: &mut App, tanda: i64) {
+    let state = &mut app.music.tanda_folders;
+    let from = state.selected_folder().or_else(|| {
+        let folders = state.library.memberships.get(&tanda)?;
+        folders.keys().copied().next().filter(|_| folders.len() == 1)
+    });
+    state.actions = None;
+    state.moving = Some(MoveTanda { tanda, from, destination: None });
+}
+
+pub(crate) fn manage_card(app: &mut App, tanda: i64) {
+    let state = &mut app.music.tanda_folders;
+    let original = state.library.memberships.get(&tanda).into_iter()
+        .flat_map(|folders| folders.keys().copied()).collect::<HashSet<_>>();
+    state.actions = None;
+    state.memberships = Some(EditMemberships {
+        tanda,
+        selected: original.clone(),
+        original,
+    });
 }
 
 fn folder_select(

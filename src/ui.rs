@@ -62,6 +62,7 @@ fn data_source_label(lang: Language) -> &'static str {
 }
 const GALLERY: &str = "gallery-scroll";
 const RESULTS: &str = "results-scroll";
+const TAB_STRIP: &str = "main-tabs";
 pub(crate) const TAB_CONTENT_INSET: f32 = 16.0;
 pub(crate) const TRACK_ROW_HEIGHT: f32 = 72.0;
 pub(crate) const TRACK_ROW_PADDING: f32 = 10.0;
@@ -1397,6 +1398,8 @@ impl App {
                 crate::tandas::load(self);
             }
             if let (Tab::Broadcast, Ok((_, settings))) = (tab, &self.catalog) {
+                self.commands.queue_card = None;
+                self.commands.queue_track = None;
                 self.audio.broadcast.refresh(settings);
             }
         }
@@ -1443,6 +1446,9 @@ impl App {
         let criteria_changed =
             scope_changed || query_changed || self.last.as_ref() != Some(&self.filters.values);
         let results_dirty = std::mem::take(&mut self.results_dirty);
+        if criteria_changed || results_dirty {
+            self.commands.discovery_track = None;
+        }
         if scope_changed
             || query_changed
             || results_dirty
@@ -1510,6 +1516,17 @@ pub(crate) const COMPACT_SECTION_WIDTH: f32 = 52.0;
 
 pub(crate) fn compact_sections(cx: &Cx<App>) -> bool {
     cx.layout_size("app-page").is_some_and(|[width, _]| width < 560.0)
+}
+
+pub(crate) const SIDEBAR_ROWS: &str = "sidebar-rows";
+
+pub(crate) fn sidebar_row() -> El {
+    row()
+        .focus_group()
+        // Scoped arrow traversal uses Tab stops even with macOS Keyboard Navigation off.
+        .tab_always(true)
+        .focus_group_axis(rune::FocusGroupAxis::Horizontal)
+        .focus_group_wrap(false)
 }
 
 pub(crate) fn section_list(key: &'static str, label: &str, width: f32) -> El {
@@ -1914,7 +1931,6 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
             lang.tr("Full screen", "Plein écran", "Pantalla completa"),
         )
     };
-    const TAB_STRIP: &str = "main-tabs";
     let compact = cx.layout_size("app-page").is_some_and(|[w, _]| w < 840.0);
     let tab_font = TextStyle::new(if compact { 13.0 } else { 16.0 }, 600.0);
     let mut tab_kit = kit.clone();
@@ -3346,6 +3362,11 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         .h(TRACK_ROW_HEIGHT)
         .child(content)
         .child(app.divider(kit, Divider::horizontal()))
+        .children((!music && app.commands.discovery_track == Some(id)).then(|| {
+            el().key("discovery-selection")
+                .absolute(0., 0.).w_full().h_full().radius(4.)
+                .border(2., kit.c.border_focus).inert().a11y_hidden()
+        }))
         .children((previewing && playlist_entry.is_some()).then(|| {
             el().key("track-preview-frame")
                 .matched("preview-highlight")

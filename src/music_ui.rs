@@ -56,7 +56,7 @@ pub(crate) const INFO_ICON: Icon = Icon::svg(
     "tangodb-track-info",
     r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></svg>"#,
 );
-const PLAYLIST_SIDEBAR: &str = "music-playlist-sidebar";
+pub(crate) const PLAYLIST_SIDEBAR: &str = "music-playlist-sidebar";
 const PLAYLIST_SCROLL: &str = "music-playlists-scroll";
 const PLAYLIST_FOLDER_SELECT: &str = "music-edit-folder";
 const PLAYLIST_EDIT_WIDTH: f32 = 480.0;
@@ -1099,6 +1099,26 @@ impl MusicUi {
         self.revision += 1;
     }
 
+    pub(crate) fn navigate_tracks(&mut self, down: bool, tx: &mut Tx) -> bool {
+        if self.results.is_empty() {
+            return false;
+        }
+        let current = self.selection_range.as_ref().map(|range| range.end).or_else(|| {
+            let key = self.selection_anchor.filter(|key| self.selected.contains(key))?;
+            self.results.iter().position(|row| row.key() == key)
+        });
+        let last = self.results.len() - 1;
+        let next = match (current, down) {
+            (Some(i), true) => (i + 1).min(last),
+            (Some(i), false) => i.saturating_sub(1).min(last),
+            (None, true) => 0,
+            (None, false) => last,
+        };
+        self.select_track(next, Mods::default(), false);
+        self.reveal_track(next, tx);
+        true
+    }
+
     pub(crate) fn extend_selection(&mut self, down: bool, tx: &mut rune::Tx) -> bool {
         if self.selection_range.is_none() {
             let Some(key) = self.selection_anchor.filter(|key| self.selected.contains(key)) else {
@@ -1128,7 +1148,11 @@ impl MusicUi {
         self.selected.insert(self.results[next].key());
         range.end = next;
         self.revision += 1;
+        self.reveal_track(next, tx);
+        true
+    }
 
+    fn reveal_track(&self, next: usize, tx: &mut Tx) {
         let height = self.track_viewport.rect.get()[3];
         let offset = self.track_viewport.scroll.get().offset[1];
         let top = next as f32 * ui::TRACK_ROW_HEIGHT;
@@ -1138,7 +1162,6 @@ impl MusicUi {
         } else if bottom > offset + height {
             tx.scroll_to_instant(TRACK_SCROLL, 0., bottom - height);
         }
-        true
     }
 
     pub(crate) fn refresh_results(
@@ -3091,14 +3114,16 @@ fn sidebar(app: &App, layers: &mut Vec<El>) -> El {
             ))
             .on_press(|s: &mut App| s.music.select(None))
             .build(kit)
+            .press_on_return()
             .key("music-all-tracks")
+            .tab_always(true)
             .w_full()
             .justify_start(),
     );
     let tree = PlaylistTree::new(music, cortinas, None);
     let root = tree.root(&words);
     let groups = tree.groups(app, &words, PlaylistTreeMode::Sidebar);
-    let mut entries = col().w_full().gap(3.0).pr(5.0);
+    let mut entries = col().key(ui::SIDEBAR_ROWS).w_full().gap(3.0).pr(5.0);
     if tree.playlists.is_empty() && words.is_empty() {
         entries = entries.child(
             col()
@@ -3149,7 +3174,8 @@ fn sidebar(app: &App, layers: &mut Vec<El>) -> El {
                 .help(folder_label)
                 .on_press(move |s: &mut App| s.music.open_creation(folder))
                 .build(kit)
-                .key("music-new-folder"),
+                .key("music-new-folder")
+                .tab_always(true),
         );
     let viewport = music.viewport.bind(
         col()
@@ -3314,7 +3340,8 @@ impl<'a> PlaylistTree<'a> {
             .shrink()
             .justify_start()
             .h(PLAYLIST_ROW_HEIGHT);
-        let header = row().w_full().h(PLAYLIST_ROW_HEIGHT).center_y().gap(2.0);
+        let header = if sidebar { ui::sidebar_row() } else { row() };
+        let header = header.w_full().h(PLAYLIST_ROW_HEIGHT).center_y().gap(2.0);
         let (key, header) = if sidebar {
             (
                 format!("music-folder-{id}"),
@@ -3322,7 +3349,7 @@ impl<'a> PlaylistTree<'a> {
                     .child(group_drop_zone(
                         app,
                         Some(id),
-                        button.key(format!("music-drop-folder-{id}")),
+                        button.press_on_return().key(format!("music-drop-folder-{id}")),
                     ))
                     .child(folder_create_button(app, id).h(PLAYLIST_ROW_HEIGHT))
                     .child(edit_folder_button(app, id).h(PLAYLIST_ROW_HEIGHT)),
@@ -3422,7 +3449,7 @@ fn playlist_group(app: &App, items: &[&Playlist], folder: Option<i64>) -> El {
             .filter(|to| to.folder == folder)
             .and_then(|to| to.beside)
             .filter(|(anchor, _)| *anchor == id);
-        row()
+        ui::sidebar_row()
             .key(format!("music-playlist-{group}-{id}"))
             .w_full()
             .h(PLAYLIST_ROW_HEIGHT)
@@ -3436,6 +3463,7 @@ fn playlist_group(app: &App, items: &[&Playlist], folder: Option<i64>) -> El {
                     .help(description)
                     .on_press(move |s: &mut App| s.music.select(Some(id)))
                     .build(kit)
+                    .press_on_return()
                     .key("select-playlist")
                     .grow(1.0)
                     .min_w(0.0)
@@ -3706,6 +3734,7 @@ fn playlist_create_button(app: &App, layers: &mut Vec<El>, kit: &Kit) -> El {
         })
         .build(kit)
         .key("music-playlist-create-trigger")
+        .tab_always(true)
         .px(4.0)
         .w_full()
         .has_popup(HasPopup::Menu)
@@ -3815,6 +3844,7 @@ pub(crate) fn rating_stars(
                 .help(&action)
                 .on_press(move |s: &mut App| set(s, (!clears).then_some(star)))
                 .build(kit)
+                .press_on_return()
                 .size(19.0, 24.0)
                 .key(format!("star-{star}"))
         }))

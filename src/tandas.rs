@@ -37,7 +37,7 @@ pub(crate) use generation::{dialog as generation_dialog, GenerationForm};
 
 const EDIT_TRACKS: &str = "tanda-edit-tracks";
 const SEARCH_RESULTS: &str = "tanda-search-results";
-const TANDAS_SCROLL: &str = "tandas-scroll";
+pub(crate) const TANDAS_SCROLL: &str = "tandas-scroll";
 const TRACK_HEIGHT: f32 = 52.0;
 const SEARCH_HEIGHT: f32 = 52.0;
 const CARD_ROW_ESTIMATE: f32 = 240.0;
@@ -3509,6 +3509,7 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
             .child(sort_control(app, layers, in_folder, sort)),
     );
     if empty_scope {
+        app.commands.tanda_grid.borrow_mut().0.clear();
         let message = if in_folder {
             lang.tr("This folder is empty.", "Ce dossier est vide.", "Esta carpeta está vacía.")
         } else if app.music.tandas.is_empty() {
@@ -3525,6 +3526,7 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         .collect();
     sort.sort(&mut matches, &app.music.tandas, folders);
     if matches.is_empty() {
+        app.commands.tanda_grid.borrow_mut().0.clear();
         return content.child(ui::copy(
             lang.tr(
                 "No tandas match the search and filters.",
@@ -3540,6 +3542,10 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         .max(1.0);
     let gap = 12.0;
     let columns = ((available + gap) / (340.0 + gap)).floor().max(1.0) as usize;
+    *app.commands.tanda_grid.borrow_mut() = (
+        matches.iter().map(|&i| app.music.tandas[i].id()).collect(),
+        columns,
+    );
     let width = ((available + gap) / columns as f32 - gap).floor();
     let matches = Rc::new(matches);
     let keys = matches.clone();
@@ -3682,12 +3688,7 @@ fn card<'a>(
             .help(action)
             .expanded(expanded)
             .on_drag(drag_card)
-            .on_press(move |app: &mut App| {
-                let expanded = &mut app.music.expanded_tanda_details;
-                if !expanded.remove(&id) {
-                    expanded.insert(id);
-                }
-            })
+            .on_press(move |app: &mut App| toggle_details(app, id))
             .child(icon(glyph, 14.0).color(kit.c.text_muted).a11y_hidden())
             .child(title_text.shrink().a11y_hidden())
     } else {
@@ -3746,12 +3747,7 @@ fn card<'a>(
             IconButton::new(&TRASH_ICON)
                 .label(delete_label(lang))
                 .help(delete_label(lang))
-                .on_press(move |app: &mut App| {
-                    app.music.tanda_deletion = Some(CardDeletion {
-                        tanda: id,
-                        folder: app.music.tanda_folders.selected_folder(),
-                    });
-                })
+                .on_press(move |app| request_card_delete(app, id))
                 .build(kit)
                 .no_press_on_return()
                 .key("delete"),
@@ -3920,7 +3916,13 @@ fn card_tracks(
                 .center_y()
                 .gap(4.0)
                 .pl(4.0)
-                .focus_ring_for(card_track_focus_key(id, index), 2.0, 0.0, kit.c.border_focus)
+                .focus_within_ring(2.0, 0.0, kit.c.border_focus)
+                // A separate keyboard stop keeps arrow browsing independent of
+                // the reorder handle and leaves the title available for dragging.
+                .child(el().key(format!("tanda-browse-{id}-{index}"))
+                    .absolute(0., 0.).w(1.).h_full()
+                    .focusable(true).tab_index(-1).no_focus_ring()
+                    .label(track_title(track, lang)))
                 .child(number)
                 .child(title);
             let rect = Live::new([0.0; 4]);
@@ -4144,6 +4146,25 @@ pub(crate) fn preview_tanda(app: &mut App, id: i64) {
             as_cortina: false,
         }),
     );
+}
+
+pub(crate) fn has_details(app: &App, id: i64) -> bool {
+    app.music.tandas.iter().any(|t| t.id == id && (t.created_at.is_some() || t.comment.is_some()))
+}
+
+pub(crate) fn toggle_details(app: &mut App, id: i64) {
+    if !has_details(app, id) { return; }
+    let expanded = &mut app.music.expanded_tanda_details;
+    if !expanded.remove(&id) {
+        expanded.insert(id);
+    }
+}
+
+pub(crate) fn request_card_delete(app: &mut App, id: i64) {
+    app.music.tanda_deletion = Some(CardDeletion {
+        tanda: id,
+        folder: app.music.tanda_folders.selected_folder(),
+    });
 }
 
 fn add_to_broadcast(app: &mut App, id: i64) {

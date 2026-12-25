@@ -756,15 +756,7 @@ fn card(
                         .variant(IconButtonVariant::Ghost)
                         .label(label)
                         .help(label)
-                        .on_press(move |app: &mut App| {
-                            let lang = app.language();
-                            let draft = graph_tandas(&app.audio.broadcast.entries)
-                                .find(|group| group[0].id == first)
-                                .map(|group| draft(group, lang));
-                            if let Some(draft) = draft {
-                                tandas::open_broadcast(app, draft);
-                            }
-                        })
+                        .on_press(move |app| save_tanda(app, first))
                         .build(kit)
                         .key("broadcast-save-tanda")
                 }))
@@ -924,6 +916,7 @@ fn card(
     let moving = queue.drag.as_ref().is_some_and(|drag| {
         drag.whole_tanda && drag.preview_at.is_some() && drag.ids.contains(&first)
     });
+    let selected = app.commands.queue_card == Some(first) && app.commands.queue_track.is_none();
     let card = crate::motion::lift(col(), moving)
         .key(if tanda {
             format!("broadcast-tanda-{first}")
@@ -952,8 +945,10 @@ fn card(
                 .gap(4.0)
                 .radius(8.0)
                 .border(
-                    if branched && active { 4.0 } else { 1.0 },
-                    if branched && active {
+                    if selected { 3.0 } else if branched && active { 4.0 } else { 1.0 },
+                    if selected {
+                        kit.c.border_focus
+                    } else if branched && active {
                         path
                     } else if active {
                         border
@@ -978,6 +973,16 @@ fn card(
         draggable(card)
     } else {
         card
+    }
+}
+
+pub(crate) fn save_tanda(app: &mut App, first: i64) {
+    let lang = app.language();
+    let draft = graph_tandas(&app.audio.broadcast.entries)
+        .find(|group| group[0].id == first)
+        .map(|group| draft(group, lang));
+    if let Some(draft) = draft {
+        tandas::open_broadcast(app, draft);
     }
 }
 
