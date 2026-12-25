@@ -996,7 +996,8 @@ mod tests {
         settings.db.execute_batch(
             "BEGIN;
              UPDATE tracks SET is_local=1,is_cortina=0 WHERE id IN (1,3);
-             INSERT INTO tandas(id,title,primary_orchestra_id,musical_type_id) VALUES(88,'Test',2,1);
+             INSERT INTO tandas(id,title,primary_orchestra_id,musical_type_id,description,created_at)
+             VALUES(88,'Test',2,1,'Commentaire','2026-12-25');
              INSERT INTO tanda_tracks(tanda_id,position,track_id) VALUES(88,1,1),(88,2,3);
              COMMIT;"
         ).unwrap();
@@ -1008,7 +1009,9 @@ mod tests {
         key(&mut rt, Key::Command('p'), true);
         rt.paste("ta:Test");
         rt.frame(0.3);
+        assert!(rt.find("command-pin-0").is_none());
         for key in [
+            "command-tanda-info",
             "command-tanda-88-track-0/preview",
             "command-tanda-88-track-1/preview",
             "command-listen",
@@ -1017,6 +1020,15 @@ mod tests {
         }
         key(&mut rt, Key::Enter, false);
         assert!(rt.find("command-tanda-88-track-1/preview").is_some());
+        for expected in [Some(4), None] {
+            rt.click("command-inspector/rating-stars/star-4");
+            rt.frame(0.3);
+            let (_, settings) = rt.state.catalog.as_ref().unwrap();
+            let rating: Option<u8> = settings.db.query_row(
+                "SELECT rating FROM tandas WHERE id = 88", [], |row| row.get(0)
+            ).unwrap();
+            assert_eq!(rating, expected);
+        }
     }
 
     #[test]

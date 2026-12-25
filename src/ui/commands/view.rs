@@ -475,7 +475,7 @@ fn line(app: &App, p: &Popup, k: &Kit, i: usize, r: &Row, words: &[String], comp
         }
     }
     if p.item.is_none()
-        && matches!(choice, Choice::Result(Item::Tanda(_)) | Choice::Command(_))
+        && matches!(choice, Choice::Command(_))
         && choice != Choice::Command(Pause)
     {
         let help = if pinned {
@@ -523,14 +523,14 @@ fn details(app: &App, p: &Popup, k: &Kit, item: Item, width: f32) -> El {
             );
         }
     }
-    panel = panel.child(
-        text(name(p, app, item))
-            .font(TextStyle::new(17., 620.))
-            .color(k.c.text_base)
-            .wrap(),
-    );
     match item {
         Item::Track(id, tab) => {
+            panel = panel.child(
+                text(name(p, app, item))
+                    .font(TextStyle::new(17., 620.))
+                    .color(k.c.text_base)
+                    .wrap(),
+            );
             if let Some(t) = p.track(db, id, tab) {
                 let duration = app
                     .audio
@@ -602,8 +602,9 @@ fn details(app: &App, p: &Popup, k: &Kit, item: Item, width: f32) -> El {
             }
         }
         Item::Tanda(tanda) => {
-            if let Some(tracks) = tandas::track_order(app, Some(tanda)) {
-                for (i, &id) in tracks.iter().enumerate() {
+            if let Some(entry) = app.music.tandas.iter().find(|t| t.id() == tanda) {
+                panel = entry.palette_details(app, db, k, panel);
+                for (i, &id) in entry.tracks().iter().enumerate() {
                     let track = p
                         .track(db, id, Tab::Music)
                         .or_else(|| p.track(db, id, Tab::Database));

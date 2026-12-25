@@ -76,6 +76,30 @@ impl Tanda {
     }
 
     pub(crate) fn id(&self) -> i64 { self.id }
+    pub(crate) fn tracks(&self) -> &[i64] { &self.tracks }
+
+    pub(crate) fn palette_details(&self, app: &App, db: &Catalog, kit: &rune_kit::Kit, panel: El) -> El {
+        let lang = app.language();
+        let id = self.id;
+        let title = self.title.as_deref().unwrap_or_else(|| untitled(lang));
+        let duration = app.audio.tanda_duration(self.tracks.iter().map(|&id| db.find_track(id)));
+        let meta = self.orchestra.iter().chain([&self.musical_type])
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .chain(duration.map(|d| crate::audio_ui::duration_label(Some(d))))
+            .collect::<Vec<_>>().join(" · ");
+        panel
+            .child(text(title).font(TextStyle::new(17., 620.)).color(kit.c.text_base).wrap())
+            .children((!meta.is_empty()).then(|| ui::copy(meta, kit)))
+            .child(music_ui::rating_stars(app, kit, self.rating, move |app, rating| {
+                rate_tanda(app, id, rating);
+            }))
+            .children((!self.tags.is_empty()).then(|| ui::copy(self.tags.join(" · "), kit)))
+            .children((self.created_at.is_some() || self.comment.is_some()).then(|| {
+                card_details(lang, kit, self).key("command-tanda-info")
+            }))
+    }
+
     fn is_instrumental<'a>(&self, track_by_id: &impl Fn(i64) -> Option<&'a Track>) -> bool {
         self.tags.iter().any(|tag| instrumental_label(tag))
             || self.title.as_deref().is_some_and(|title| {
