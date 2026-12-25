@@ -1823,7 +1823,8 @@ impl AudioUi {
             .as_ref()
             .map_or(0.0, |_| waveform_width + waveform_margin);
         let body_width = width - artwork_width - waveform_space;
-        let player = self.preview_controls(app, (body_width - 2.0 * PLAYER_INSET).max(1.0), layers)?;
+        let seek_width = (body_width - 2.0 * PLAYER_INSET).max(1.0);
+        let player = self.preview_controls(app, Some((seek_width, layers)))?;
         Some(
             player_background(col(), kit)
                 .w_full()
@@ -1889,7 +1890,7 @@ impl AudioUi {
         Some(waveform.key("preview-waveform"))
     }
 
-    pub(crate) fn preview_transport(&self, app: &App, size: ControlSize) -> Option<El> {
+    fn preview_transport(&self, app: &App, size: ControlSize) -> Option<El> {
         self.preview.playing.as_ref()?;
         let status = self.status?;
         let lang = app.language();
@@ -1973,10 +1974,15 @@ impl AudioUi {
         )
     }
 
-    fn preview_controls(&self, app: &App, seek_width: f32, layers: &mut Vec<El>) -> Option<El> {
+    pub(crate) fn tanda_preview(&self, app: &App) -> Option<El> {
+        self.preview_controls(app, None)
+    }
+
+    fn preview_controls(&self, app: &App, main: Option<(f32, &mut Vec<El>)>) -> Option<El> {
         let playing = self.preview.playing.as_ref()?;
         let status = self.status?;
-        let kit = &app.panel_kit(Role::Surface);
+        let in_dialog = main.is_none();
+        let kit = &if in_dialog { app.dialog_kit() } else { app.panel_kit(Role::Surface) };
         let lang = app.language();
         let label = lang.tr("Preview", "Écoute", "Escucha");
         let broadcast_label = lang.tr(
@@ -1999,31 +2005,33 @@ impl AudioUi {
         let mut body = col()
             .w(0.0)
             .grow(1.0)
-            .min_w(0.0)
-            .px(PLAYER_INSET)
-            .py(4.0)
+            .min_w(if in_dialog { 280.0 } else { 0.0 })
+            .px(if in_dialog { 0.0 } else { PLAYER_INSET })
+            .py(if in_dialog { 0.0 } else { 4.0 })
             .gap(3.0);
-        body = body.child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    icon(&HEADPHONES_ICON, 18.0)
-                        .color(kit.c.text_muted)
-                        .role("image")
-                        .label(label)
-                        .help(label),
-                )
-                .child(
-                    crate::motion::fade(text(&playing.title).key(format!("preview-title-{}", self.preview_track?.id)), 0.2)
-                        .font(kit.ty.body_medium)
-                        .color(kit.c.text_base)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(text(&clock).font(kit.ty.ui).color(kit.c.text_muted))
+        let header = row()
+            .center_y()
+            .gap(8.0)
+            .child(
+                icon(&HEADPHONES_ICON, 18.0)
+                    .color(kit.c.text_muted)
+                    .role("image")
+                    .label(label)
+                    .help(label),
+            )
+            .child(
+                crate::motion::fade(text(&playing.title).key(format!("preview-title-{}", self.preview_track?.id)), 0.2)
+                    .font(kit.ty.body_medium)
+                    .color(kit.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(text(&clock).font(kit.ty.ui).color(kit.c.text_muted));
+        let seek_width = main.as_ref().map(|(width, _)| *width);
+        body = body.child(if let Some((_, layers)) = main {
+            header
                 .child(preview_volume_button(app, layers))
                 .children(self.preview_track.and_then(|track| {
                     crate::track_audio_ui::track_button(
@@ -2059,8 +2067,11 @@ impl AudioUi {
                         })
                         .build(kit)
                         .key("close-player"),
-                ),
-        );
+                )
+        } else {
+            header.children(self.preview_transport(app, ControlSize::Regular)
+                .map(|control| control.key("tanda-preview-transport")))
+        });
         if status.failed {
             body = body.child(
                 text(lang.tr(
@@ -2075,9 +2086,12 @@ impl AudioUi {
             );
         } else if let Some(duration) = duration {
             let progress = (position.as_secs_f64() / duration.as_secs_f64()) as f32;
+            let slider = match seek_width {
+                Some(width) => Slider::new("seek-0", progress).width(width),
+                None => Slider::new("tanda-preview-seek", progress).fill(),
+            };
             body = body.child(
-                Slider::new("seek-0", progress)
-                .width(seek_width)
+                slider
                 .control_size(ControlSize::Mini)
                 .label(lang.tr(
                     "Playback position",
@@ -2110,7 +2124,7 @@ impl AudioUi {
                 .wrap(),
             );
         }
-        Some(body.key("player-0"))
+        Some(body.key(if in_dialog { "tanda-preview-player" } else { "player-0" }))
     }
 
     pub(crate) fn set_voice_level(&self, path: &Path, level: u8) {

@@ -1798,6 +1798,64 @@ mod tests {
     }
 
     #[test]
+    fn tanda_inspiration_can_scrub_a_paused_preview() {
+        use crate::{audio_ui::PreviewTrack, tandas, ui};
+
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("tanda.sqlite");
+        catalog::seed_user_tracks(&db, &[1]).unwrap();
+        let catalog = catalog::open(&db);
+        catalog.as_ref().unwrap().1.db.execute_batch(
+            "UPDATE tracks SET is_local = 1, file_path = 'preview.wav' WHERE id = 1;
+             BEGIN;
+             INSERT INTO tandas (id, title, musical_type_id)
+             SELECT 41, 'Example', min(id) FROM musical_types;
+             INSERT INTO tanda_tracks (tanda_id, position, track_id) VALUES (41, 1, 1);
+             COMMIT;",
+        ).unwrap();
+        let mut app = ui::App::new(catalog);
+        tandas::open_edit(&mut app, 41);
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || app)
+            .headless_runtime((1080.0, 740.0), rune::Env::default());
+        runtime.frame(0.0);
+        runtime.frame(0.3);
+        runtime.click("tanda-tab-inspiration");
+        runtime.frame(0.3);
+        assert!(runtime.find("tanda-preview-seek").is_none());
+        let (player, _source) = Player::new();
+        player.append(rodio::source::SineWave::new(440.0));
+        player.pause();
+        runtime.state.audio.set_preview_for_test(
+            PreviewTrack { id: 1, playlist_entry: None, as_cortina: false },
+            Playing {
+                title: "Test preview".into(),
+                path: directory.path().join("preview.wav"),
+                player,
+                duration: Some(Duration::from_secs(120)),
+                speed: NORMAL_SPEED,
+                initial_position: Duration::ZERO,
+                start: Duration::ZERO,
+                range: None,
+            },
+        );
+        for width in [1080.0, 640.0] {
+            runtime.set_viewport((width, 640.0), 1.0);
+            runtime.frame(0.3);
+            runtime.frame(0.3);
+            let ([x, _, w, _], _) = runtime.presented("tanda-preview-seek").unwrap();
+            let ([close, _, cw, _], _) = runtime.presented("tanda-cancel").unwrap();
+            assert!(w >= 270.0 && x + w <= close && close + cw <= width);
+        }
+        let (x, y) = runtime.find("tanda-preview-seek").unwrap();
+        runtime.pointer_down(x - 50.0, y);
+        runtime.pointer_move(x, y);
+        runtime.frame(0.3);
+        assert!(runtime.elements().iter().any(|el| el.text.as_deref() == Some("1:00 / 2:00")));
+        runtime.pointer_up(x, y);
+    }
+
+    #[test]
     fn preview_loads_a_compact_waveform_beside_the_artwork_even_while_paused() {
         use crate::{audio_ui::PreviewTrack, library, ui};
         use rune::Env;

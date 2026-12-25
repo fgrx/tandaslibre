@@ -1771,12 +1771,7 @@ pub(crate) fn dialog(app: &App, form: &TandaForm, compact: bool, layers: &mut Ve
                         .justify_end()
                         .center_y()
                         .gap(8.0)
-                        .children(
-                            has_editor
-                                .then(|| app.audio.preview_transport(app, ControlSize::Regular))
-                                .flatten()
-                                .map(|control| control.key("tanda-preview-transport")),
-                        )
+                        .children(has_editor.then(|| app.audio.tanda_preview(app)).flatten())
                         .children(editing.then(|| {
                             ui::action(delete_label(lang))
                                 .variant(ButtonVariant::Danger)
