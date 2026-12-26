@@ -1,7 +1,7 @@
 use super::{
     add_to_draft, track_preview_button,
     track_matching::{same_era, TrackFit, TrackProfile},
-    track_text, track_title, TandaForm,
+    track_text, track_title, PreviewRow, TandaForm,
 };
 use crate::{
     appearance::IconButton,
@@ -266,13 +266,45 @@ pub(super) fn view(app: &App, form: &TandaForm) -> El {
     let limits = form.editor.as_ref().map(|edit| edit.inspiration_limits).unwrap_or_default();
     // Keep one extra match per list to decide whether to offer another batch.
     let (mut local, mut discovery) = suggestions(catalog, form, limits);
-    let more_local = local.len() > limits.local;
-    let more_discovery = discovery.len() > limits.discovery;
+    let more_local = local.get(limits.local).map(|t| PreviewRow::Local(t.id));
+    let more_discovery = discovery.get(limits.discovery).map(|t| PreviewRow::Discovery(t.id));
     local.truncate(limits.local);
     discovery.truncate(limits.discovery);
     let more = lang.tr("Show more results", "Afficher plus de résultats", "Mostrar más resultados");
+    let more_button = |button: PreviewRow, first: PreviewRow| {
+        let expand = move |app: &mut App, tx: &mut rune::Tx| {
+            let Some(edit) = app.music.tanda_form.as_mut().and_then(|form| form.editor.as_mut()) else {
+                return;
+            };
+            match button {
+                PreviewRow::MoreLocal => edit.inspiration_limits.local += LOCAL_BATCH,
+                PreviewRow::MoreDiscovery => edit.inspiration_limits.discovery += DISCOVERY_BATCH,
+                _ => return,
+            }
+            if tx.focus_within(&button.key()) {
+                first.focus(edit, tx);
+            }
+        };
+        ui::action(more)
+            .on_press_tx(expand)
+            .build(kit)
+            .key(button.key())
+            .on_key(move |app: &mut App, event, tx| {
+                if event.mods != rune::Mods::default() || event.key != rune::Key::Enter {
+                    return false;
+                }
+                if !tx.key_repeat() {
+                    expand(app, tx);
+                }
+                true
+            })
+    };
     if let Some(edit) = &form.editor {
-        *edit.preview_rows.borrow_mut() = local.iter().map(|t| super::PreviewRow::Local(t.id)).collect();
+        *edit.preview_rows.borrow_mut() = local.iter().map(|t| PreviewRow::Local(t.id))
+            .chain(more_local.map(|_| PreviewRow::MoreLocal))
+            .chain(discovery.iter().map(|t| PreviewRow::Discovery(t.id)))
+            .chain(more_discovery.map(|_| PreviewRow::MoreDiscovery))
+            .collect();
     }
     let local_section = section(
         kit,
@@ -328,16 +360,7 @@ pub(super) fn view(app: &App, form: &TandaForm) -> El {
                         .key("add"),
                 )
         }),
-    ).children(more_local.then(|| {
-        ui::action(more)
-            .on_press(|app: &mut App| {
-                if let Some(edit) = app.music.tanda_form.as_mut().and_then(|form| form.editor.as_mut()) {
-                    edit.inspiration_limits.local += LOCAL_BATCH;
-                }
-            })
-            .build(kit)
-            .key("tanda-inspiration-more-local")
-    }));
+    ).children(more_local.map(|first| more_button(PreviewRow::MoreLocal, first)));
     let discovery_section = section(
         kit,
         lang.tr(
@@ -361,7 +384,11 @@ pub(super) fn view(app: &App, form: &TandaForm) -> El {
             let singers = track.singer_credit(lang);
             let details = format!("{} · {} · {singers} · {year}", track.track_type, track.primary);
             row()
-                .key(format!("tanda-inspiration-discovery-{}", track.id))
+                .key(PreviewRow::Discovery(track.id).key())
+                .focus_group()
+                .focus_group_axis(rune::FocusGroupAxis::Horizontal)
+                .focus_group_wrap(false)
+                .focus_group_active(format!("like-{}", track.id))
                 .role("group")
                 .label(title)
                 .w_full()
@@ -402,16 +429,7 @@ pub(super) fn view(app: &App, form: &TandaForm) -> El {
                         .map(|(service, url)| music_ui::listening_button(kit, lang, service, url)),
                 )
         }),
-    ).children(more_discovery.then(|| {
-        ui::action(more)
-            .on_press(|app: &mut App| {
-                if let Some(edit) = app.music.tanda_form.as_mut().and_then(|form| form.editor.as_mut()) {
-                    edit.inspiration_limits.discovery += DISCOVERY_BATCH;
-                }
-            })
-            .build(kit)
-            .key("tanda-inspiration-more-discovery")
-    }));
+    ).children(more_discovery.map(|first| more_button(PreviewRow::MoreDiscovery, first)));
     col()
         .key("tanda-inspiration-scroll")
         .w_full()
@@ -611,11 +629,43 @@ mod tests {
             (local, discovery)
         };
         assert_eq!(counts(&runtime), (6, 8));
-        click(&mut runtime, "tanda-inspiration-more-local");
-        assert_eq!(counts(&runtime), (12, 8));
-        runtime.update(|_, tx| tx.scroll_to_bottom_instant("tanda-inspiration-scroll"));
+        runtime.set_full_keyboard_access(false);
+        runtime.update(|app, tx| assert!(tandas::focus_first_preview(app, tx)));
         runtime.frame(0.3);
-        click(&mut runtime, "tanda-inspiration-more-discovery");
+        let press = |runtime: &mut rune::Runtime<App>, key| {
+            runtime.key(rune::KeyEvent { key, mods: Default::default() });
+            runtime.frame(0.3);
+        };
+        let focused = |runtime: &mut rune::Runtime<App>, part: &str| {
+            runtime.update(|_, tx| assert!(
+                tx.focused_path().is_some_and(|path| path.contains(part)),
+                "expected {part}, got {:?}", tx.focused_path()
+            ));
+        };
+        use rune::Key::{Down, Enter, Up};
+        for _ in 0..6 {
+            press(&mut runtime, Down);
+        }
+        focused(&mut runtime, "tanda-inspiration-more-local");
+        press(&mut runtime, Down);
+        focused(&mut runtime, "tanda-inspiration-discovery-");
+        press(&mut runtime, Up);
+        focused(&mut runtime, "tanda-inspiration-more-local");
+        press(&mut runtime, Enter);
+        assert_eq!(counts(&runtime), (12, 8));
+        focused(&mut runtime, "tanda-inspiration-local-");
+        for _ in 0..6 {
+            press(&mut runtime, Down);
+        }
+        focused(&mut runtime, "tanda-inspiration-more-local");
+        for _ in 0..8 {
+            press(&mut runtime, Down);
+            focused(&mut runtime, "tanda-inspiration-discovery-");
+        }
+        press(&mut runtime, Down);
+        focused(&mut runtime, "tanda-inspiration-more-discovery");
+        press(&mut runtime, rune::Key::Text(" ".into()));
+        focused(&mut runtime, "tanda-inspiration-discovery-");
         assert_eq!(counts(&runtime), (12, 16));
         assert!(runtime.find("tanda-inspiration-more-discovery").is_none());
         runtime.update(|_, tx| tx.scroll_to_instant("tanda-inspiration-scroll", 0.0, 400.0));
@@ -623,6 +673,14 @@ mod tests {
         click(&mut runtime, "tanda-inspiration-more-local");
         assert_eq!(counts(&runtime), (13, 16));
         assert!(runtime.find("tanda-inspiration-more-local").is_none());
+        runtime.update(|app, tx| assert!(tandas::focus_first_preview(app, tx)));
+        runtime.frame(0.3);
+        for _ in 0..13 {
+            press(&mut runtime, Down);
+        }
+        focused(&mut runtime, "tanda-inspiration-discovery-");
+        press(&mut runtime, Up);
+        focused(&mut runtime, "tanda-inspiration-local-");
     }
 
     #[test]

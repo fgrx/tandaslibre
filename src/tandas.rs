@@ -2435,6 +2435,9 @@ enum PreviewRow {
     Draft(usize),
     Result(i64),
     Local(i64),
+    MoreLocal,
+    Discovery(i64),
+    MoreDiscovery,
 }
 
 impl PreviewRow {
@@ -2457,6 +2460,9 @@ impl PreviewRow {
             Self::Draft(i) => format!("tanda-draft-{i}"),
             Self::Result(id) => format!("tanda-result-{id}"),
             Self::Local(id) => format!("tanda-inspiration-local-{id}"),
+            Self::MoreLocal => "tanda-inspiration-more-local".into(),
+            Self::Discovery(id) => format!("tanda-inspiration-discovery-{id}"),
+            Self::MoreDiscovery => "tanda-inspiration-more-discovery".into(),
         }
     }
 
@@ -2466,6 +2472,12 @@ impl PreviewRow {
                 Some(Self::Draft(i.parse().ok()?))
             } else if let Some(id) = part.strip_prefix("tanda-result-") {
                 Some(Self::Result(id.parse().ok()?))
+            } else if part == "tanda-inspiration-more-local" {
+                Some(Self::MoreLocal)
+            } else if part == "tanda-inspiration-more-discovery" {
+                Some(Self::MoreDiscovery)
+            } else if let Some(id) = part.strip_prefix("tanda-inspiration-discovery-") {
+                Some(Self::Discovery(id.parse().ok()?))
             } else {
                 Some(Self::Local(part.strip_prefix("tanda-inspiration-local-")?.parse().ok()?))
             }
@@ -2476,11 +2488,16 @@ impl PreviewRow {
         let scope = match self {
             Self::Draft(_) => EDIT_TRACKS.to_owned(),
             Self::Result(_) => format!("{SEARCH_RESULTS}-{}", edit.search_filter_revision),
-            Self::Local(_) => "tanda-inspiration-scroll".to_owned(),
+            Self::Local(_) | Self::Discovery(_) | Self::MoreLocal | Self::MoreDiscovery =>
+                "tanda-inspiration-scroll".to_owned(),
         };
         let row = self.key();
         tx.scroll_center_unless_visible_in_instant(scope, &row);
-        tx.focus_when_shown_in(row, "preview", true);
+        match self {
+            Self::MoreLocal | Self::MoreDiscovery => tx.focus_when_shown(row, true),
+            Self::Discovery(id) => tx.focus_when_shown_in(row, format!("like-{id}"), true),
+            _ => tx.focus_when_shown_in(row, "preview", true),
+        }
     }
 }
 
