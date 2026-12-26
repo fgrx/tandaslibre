@@ -625,7 +625,22 @@ impl Broadcast {
             ));
         }
         let completed = self.waveform.as_mut().is_some_and(|waveform| waveform.poll(tx));
+        if completed {
+            self.update_decoded_duration();
+        }
         started || completed
+    }
+
+    fn update_decoded_duration(&mut self) {
+        let Some(playing) = self.playback.playing.as_mut() else { return };
+        if playing.range.is_none() {
+            if let Some(result) = self.waveform.as_ref()
+                .filter(|waveform| waveform.path == playing.path)
+                .and_then(|waveform| waveform.result.as_ref())
+            {
+                playing.duration = Some(result.duration);
+            }
+        }
     }
 
     fn prepare_next_loudness(&mut self, settings: &Settings) {
@@ -1685,6 +1700,7 @@ impl Broadcast {
                     }
                     self.elapsed = playing.initial_position.as_secs();
                 }
+                self.update_decoded_duration();
                 self.scrub_position = None;
                 let history = settings.db.execute(
                     "UPDATE tracks SET play_count = play_count + 1, last_played_at = CURRENT_TIMESTAMP

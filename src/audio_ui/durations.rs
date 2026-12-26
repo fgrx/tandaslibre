@@ -275,8 +275,7 @@ impl Durations {
                         .then(|| audio::analyze_track(&path, trim, None, &worker_cancelled))
                         .flatten();
                         let timing = FileTiming {
-                            duration: duration
-                                .or_else(|| analysis.as_ref().map(|analysis| analysis.duration)),
+                            duration: analysis.as_ref().map(|analysis| analysis.duration).or(duration),
                             trim_checked: trim,
                             trimmed: analysis
                                 .as_ref()

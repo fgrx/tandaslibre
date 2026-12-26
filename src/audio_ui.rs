@@ -281,6 +281,59 @@ struct PlayerStatus {
     ended: bool,
     paused: bool,
     elapsed: Duration,
+    offset: Duration,
+    duration: Option<Duration>,
+}
+
+impl PlayerStatus {
+    // Keep karaoke, video and the decoder on the original file clock.
+    fn source_position(self, elapsed: Duration) -> Duration {
+        self.offset + elapsed
+    }
+
+    fn apply_analysis(&mut self, analysis: &audio::TrackAnalysis) {
+        let range = analysis.range.clone().unwrap_or(Duration::ZERO..analysis.duration);
+        self.offset = range.start;
+        let duration = range.end - range.start;
+        self.duration = Some(duration);
+        self.elapsed = if self.ended {
+            duration
+        } else {
+            self.elapsed.saturating_sub(range.start).min(duration)
+        };
+    }
+}
+
+#[test]
+fn preview_clock_and_seeks_follow_the_audible_range() {
+    let seconds = Duration::from_secs;
+    let mut status = PlayerStatus {
+        failed: false,
+        ended: false,
+        paused: false,
+        elapsed: seconds(32),
+        offset: Duration::ZERO,
+        duration: Some(seconds(646)),
+    };
+    let mut analysis = audio::TrackAnalysis {
+        duration: seconds(646),
+        range: Some(seconds(5)..seconds(155)),
+        envelope: Arc::from([]),
+    };
+    status.apply_analysis(&analysis);
+    assert_eq!(timestamp(status.elapsed), "0:27");
+    assert_eq!(timestamp(status.duration.unwrap()), "2:30");
+    assert_eq!(status.source_position(seconds(75)), seconds(80));
+    status.ended = true;
+    status.apply_analysis(&analysis);
+    assert_eq!(status.elapsed, seconds(150));
+
+    // A bad file header can overstate the duration even without silent samples.
+    analysis.range = None;
+    analysis.duration = seconds(151);
+    status.apply_analysis(&analysis);
+    assert_eq!(status.duration, Some(seconds(151)));
+    assert_eq!(status.source_position(seconds(75)), seconds(75));
 }
 
 impl AudioUi {
@@ -511,8 +564,8 @@ impl AudioUi {
             .broadcast
             .poll_waveform(settings, tx, self.waker.as_ref());
         let history_changed = self.broadcast.history.poll(settings.language());
+        let preview_waveform_changed = self.poll_preview_waveform(tx, settings.language());
         let status = self.preview_status(tx);
-        let preview_waveform_changed = self.poll_preview_waveform(tx);
         let status_changed = status != self.status;
         if status.is_some_and(|status| status.failed)
             && !self.status.is_some_and(|status| status.failed)
@@ -537,16 +590,13 @@ impl AudioUi {
             || history_changed
     }
 
-    fn poll_preview_waveform(&mut self, tx: &mut Tx) -> bool {
+    fn poll_preview_waveform(&mut self, tx: &mut Tx, lang: Language) -> bool {
+        let active = self.preview_track.is_some() && !self.preview.output_failed();
         let Some(playing) = self
             .preview
             .playing
-            .as_ref()
-            .filter(|playing| {
-                self.preview_track.is_some()
-                    && playing.duration.is_some_and(|duration| !duration.is_zero())
-                    && !self.preview.output_failed()
-            })
+            .as_mut()
+            .filter(|_| active)
         else {
             return self.preview_waveform.take().is_some();
         };
@@ -558,7 +608,7 @@ impl AudioUi {
         if started {
             self.preview_waveform = Some(audio::Waveform::start(
                 &playing.path,
-                false,
+                playing.initial_position.is_zero() && range.is_none(),
                 range.cloned(),
                 self.waker.clone(),
             ));
@@ -567,6 +617,20 @@ impl AudioUi {
             .preview_waveform
             .as_mut()
             .is_some_and(|waveform| waveform.poll(tx));
+        if let Some(analysis) = self.preview_waveform.as_ref().and_then(|w| w.result.as_ref()) {
+            if completed && playing.range.is_none() {
+                playing.duration = Some(analysis.duration);
+            }
+            if let Some(range) = analysis.range.as_ref().filter(|_| !playing.player.empty()) {
+                let position = playing.position();
+                if position >= range.end {
+                    playing.player.stop();
+                    tx.wake_after(Duration::from_millis(20));
+                } else if completed && position < range.start {
+                    self.seek_preview(range.start, lang);
+                }
+            }
+        }
         started || completed
     }
 
@@ -596,12 +660,21 @@ impl AudioUi {
         if !failed && (!ended || ready_to_advance) {
             tx.wake_after(Duration::from_millis(if paused { 600 } else { 200 }));
         }
-        Some(PlayerStatus {
+        let mut status = PlayerStatus {
             failed,
             ended,
             paused,
             elapsed,
-        })
+            offset: Duration::ZERO,
+            duration: playing.duration,
+        };
+        if let Some(analysis) = self.preview_waveform.as_ref()
+            .filter(|_| playing.range.is_none())
+            .and_then(|w| w.result.as_ref())
+        {
+            status.apply_analysis(analysis);
+        }
+        Some(status)
     }
 
     // Progress only redraws the settings; completion also invalidates the library views.
@@ -1201,6 +1274,7 @@ impl AudioUi {
             }
             self.preview_track = Some(track);
             self.preview_source = Some(source);
+            self.preview_waveform = None;
             self.scrub_position = None;
             true
         }
@@ -1846,11 +1920,11 @@ impl AudioUi {
     }
 
     pub(crate) fn palette_preview(&self, kit: &Kit, lang: Language) -> Option<PalettePreview> {
-        let playing = self.preview.playing.as_ref()?;
+        self.preview.playing.as_ref()?;
         let status = self.status.filter(|s| !s.failed)?;
         Some(PalettePreview {
             waveform: self.preview_waveform(kit, lang).map(|el| el.key("command-waveform").w_full()),
-            time: format!("{} / {}", timestamp(status.elapsed), duration_label(playing.duration)),
+            time: format!("{} / {}", timestamp(status.elapsed), duration_label(status.duration)),
             paused: status.paused || status.ended,
             fallback: self.preview.using_preview_output_fallback,
         })
@@ -1859,7 +1933,7 @@ impl AudioUi {
     fn preview_waveform(&self, kit: &Kit, lang: Language) -> Option<El> {
         let playing = self.preview.playing.as_ref()?;
         let status = self.status.filter(|status| !status.failed)?;
-        let duration = playing.duration.filter(|duration| !duration.is_zero())?;
+        let duration = status.duration.filter(|duration| !duration.is_zero())?;
         let position = self.scrub_position.unwrap_or(status.elapsed);
         let progress = (position.as_secs_f64() / duration.as_secs_f64()) as f32;
         let analysis = self
@@ -1881,7 +1955,7 @@ impl AudioUi {
                 if let Some(point) = tx.press_point().filter(|point| point.w > 0.0) {
                     let fraction = f64::from((point.x / point.w).clamp(0.0, 1.0));
                     let lang = app.language();
-                    app.audio.seek_preview(duration.mul_f64(fraction), lang);
+                    app.audio.seek_preview(status.source_position(duration.mul_f64(fraction)), lang);
                 }
             })
         } else {
@@ -1990,7 +2064,7 @@ impl AudioUi {
             "Ajouter à la diffusion",
             "Añadir a la difusión",
         );
-        let duration = playing.duration.filter(|d| !d.is_zero());
+        let duration = status.duration.filter(|d| !d.is_zero());
         let position = self.scrub_position.unwrap_or(status.elapsed);
         let elapsed = timestamp(position);
         let clock = if self.preview.is_normalizing() {
@@ -2103,7 +2177,7 @@ impl AudioUi {
                     let target = duration.mul_f64(fraction.into());
                     if done {
                         let lang = s.language();
-                        s.audio.seek_preview(target, lang);
+                        s.audio.seek_preview(status.source_position(target), lang);
                     } else {
                         s.audio.scrub_position = Some(target);
                     }
@@ -2208,7 +2282,7 @@ impl AudioUi {
             }
             _ => {
                 let Some(status) = audio.status else { return };
-                let duration = audio.preview.playing.as_ref().and_then(|p| p.duration);
+                let duration = status.duration;
                 let step = Duration::from_secs(10);
                 let target = match action {
                     Back => status.elapsed.saturating_sub(step),
@@ -2217,7 +2291,7 @@ impl AudioUi {
                     Ending => if let Some(end) = duration { end.saturating_sub(step * 3) } else { return },
                     _ => return,
                 };
-                audio.seek_preview(target, lang);
+                audio.seek_preview(status.source_position(target), lang);
             }
         }
     }
