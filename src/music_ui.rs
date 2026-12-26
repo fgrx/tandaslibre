@@ -897,13 +897,9 @@ impl MusicUi {
     }
 
     pub fn rating_changed(&mut self) {
+        // Reapply the current filters without treating them as a new search.
         self.invalidate_track_scope();
         self.revision += 1;
-        if self.last.as_ref().is_some_and(|filters| {
-            filters.stars.is_some() || !filters.query.is_empty()
-        }) {
-            self.last = None;
-        }
     }
 
     pub(crate) fn new_playlist(&mut self) {
@@ -6831,7 +6827,7 @@ mod tests {
         catalog::connect(&path)
             .unwrap()
             .execute_batch(
-                "UPDATE tracks SET is_local = 1, is_cortina = (id = 2)
+                "UPDATE tracks SET is_local = 1, is_cortina = (id = 2), title = 'Nuit'
                  WHERE id IN (1, 2);
                  INSERT INTO playlists (id, name, is_cortina)
                  VALUES (21, 'Tangos', 0), (22, 'Cortinas', 1);
@@ -6855,10 +6851,24 @@ mod tests {
         for (tab, playlist, position) in [("t-music", 21, 720.0), ("t-cortinas", 22, 1440.0)] {
             click(&mut rt, tab);
             click(&mut rt, &format!("music-playlist-root-{playlist}/select-playlist"));
+            if playlist == 21 {
+                rt.update(|app, _| app.music.search_mut(Tab::Music).query.text = "nuit".into());
+                rt.frame(0.3);
+            }
             assert_eq!(offset(&rt), 0.0);
             rt.update(|_, tx| tx.scroll_to_instant(TRACK_SCROLL, 0.0, position));
             rt.frame(0.0);
             assert_eq!(offset(&rt), position);
+            if playlist == 21 {
+                let entry = rt.state.music.results[11].entry.unwrap();
+                let star = format!("music-playlist-track-{}/rating-stars/star-4", entry.id);
+                for rating in [Some(4), None] {
+                    click(&mut rt, &star);
+                    assert_eq!(offset(&rt), position);
+                    let index = rt.state.music.results[11].index;
+                    assert_eq!(rt.state.catalog.as_ref().unwrap().0.music_tracks[index].rating, rating);
+                }
+            }
             rt.update(|app, _| app.tracks_updated());
             rt.frame(0.3);
             assert_eq!(offset(&rt), position);
