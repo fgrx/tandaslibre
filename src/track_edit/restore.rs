@@ -266,6 +266,17 @@ fn start(app: &mut App, task: Task) {
         }
     });
 }
+fn section_title(kit: &Kit, label: &str) -> El {
+    text(label)
+        .font(rune::TextStyle {
+            size: kit.ty.body_medium.size * 1.2,
+            line_height: 0.,
+            ..kit.ty.body_medium
+        })
+        .color(kit.c.text_base)
+        .wrap()
+}
+
 pub(super) fn version_field(app: &App, form: &TrackForm) -> Option<El> {
     let kit = &app.dialog_kit();
     let lang = app.language();
@@ -279,12 +290,14 @@ pub(super) fn version_field(app: &App, form: &TrackForm) -> Option<El> {
     let mut field = col()
         .gap(6.)
         .key("track-restored-version")
-        .child(
+        .child(if form.tab == SettingsTab::Restoration {
+            section_title(kit, label)
+        } else {
             text(label)
                 .font(kit.ty.body_medium)
                 .color(kit.c.text_base)
-                .wrap(),
-        )
+                .wrap()
+        })
         .child(
             SegmentedControl::new(&player::saved_labels(lang), Some(usize::from(state.prefer)))
                 .label(label)
@@ -331,10 +344,19 @@ pub(super) fn fields(app: &App, form: &TrackForm, cx: &rune::Cx<App>) -> El {
     let state = &form.restoration;
     let mut fields = col().padding(FIELDS_PADDING).gap(12.);
     if state.render.is_none() {
-        fields = fields
-            .children(version_field(app, form))
-            .children(player::saved_view(app, form, cx));
+        for section in [version_field(app, form), player::saved_view(app, form, cx)]
+            .into_iter()
+            .flatten()
+        {
+            fields = fields
+                .child(section)
+                .child(app.divider(kit, Divider::horizontal()));
+        }
     }
+    fields = fields.child(section_title(
+        kit,
+        lang.tr("Audio repair", "Réparation audio", "Reparación de audio"),
+    ));
     let Some(source) = form.file_path.as_deref().filter(|p| p.is_file()) else {
         return fields
             .child(ui::copy(

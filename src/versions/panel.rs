@@ -10,7 +10,7 @@ use crate::{
     ui::{self, App},
 };
 use rune::{col, row, text, El, ScrollSpec, TextEdit};
-use rune_kit::{ButtonVariant, Checkbox, ControlSize, Dialog, Kit, ScrollBar, TextInput};
+use rune_kit::{ButtonVariant, Checkbox, ControlSize, Dialog, Kit, ScrollBar};
 use rusqlite::{params, Connection};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -775,46 +775,16 @@ fn file_row(a: &App, k: &Kit, e: &Editor, i: usize, f: &File) -> El {
                 Action::Split,
             ));
     }
-    if f.owner == e.id && e.files.iter().any(|v| v.owner == e.id && v.path != f.path) {
+    if i != 0 && f.owner == e.id && e.files.iter().any(|v| v.owner == e.id && v.path != f.path) {
         let busy = a.audio.broadcast.current().is_some()
             || !a.audio.can_reset(a)
             || a.music.versions.worker.is_some();
-        let mut actions = row().center_y().gap(8.).flex_wrap();
-        if i == 0 {
-            let id = e.id;
-            let favorite = f.path.clone();
-            actions = actions.child(
-                ui::action(l.tr(
-                    "Delete other versions",
-                    "Supprimer les autres versions",
-                    "Eliminar las demás versiones",
-                ))
-                .icon(&music_ui::TRASH_ICON)
-                .variant(ButtonVariant::Danger)
-                .control_size(ControlSize::Small)
-                .disabled(busy || !e.files.iter().skip(1).any(|v| v.owner == id && !v.restored))
-                .on_press(move |a: &mut App| {
-                    a.audio.stop_candidate_preview();
-                    prepare(a, Scope::Others(id, favorite.clone()));
-                })
-                .build(k)
-                .key("delete-other-versions"),
-            );
-        }
-        actions = actions.child(
-            ui::action(if i == 0 {
-                l.tr(
-                    "Delete favorite",
-                    "Supprimer la favorite",
-                    "Eliminar la favorita",
-                )
-            } else {
-                l.tr(
-                    "Delete this version",
-                    "Supprimer cette version",
-                    "Eliminar esta versión",
-                )
-            })
+        let actions = row().child(
+            ui::action(l.tr(
+                "Delete this version",
+                "Supprimer cette version",
+                "Eliminar esta versión",
+            ))
             .icon(&music_ui::TRASH_ICON)
             .variant(ButtonVariant::Danger)
             .control_size(ControlSize::Small)
@@ -923,40 +893,6 @@ fn file_row(a: &App, k: &Kit, e: &Editor, i: usize, f: &File) -> El {
         )
         .children(audio_ui::candidate_preview_error(a, path))
         .child(timeline(a, k, i, f))
-        .child(
-            row()
-                .gap(8.)
-                .child(
-                    TextInput::new(&f.name)
-                        .placeholder(l.tr(
-                            "Version name",
-                            "Nom de la version",
-                            "Nombre de la versión",
-                        ))
-                        .width(None)
-                        .on_edit(move |a: &mut App| {
-                            &mut a.music.versions.editor.as_mut().unwrap().files[i].name
-                        })
-                        .build(k)
-                        .key("name")
-                        .grow(1.),
-                )
-                .child(
-                    TextInput::new(&f.note)
-                        .placeholder(l.tr(
-                            "Sound notes",
-                            "Commentaire audio",
-                            "Comentario de audio",
-                        ))
-                        .width(None)
-                        .on_edit(move |a: &mut App| {
-                            &mut a.music.versions.editor.as_mut().unwrap().files[i].note
-                        })
-                        .build(k)
-                        .key("note")
-                        .grow(1.),
-                ),
-        )
         .child(controls)
         .children((i == 0 && e.files.iter().any(|other| other.owner == e.id
             && other.path != f.path && other.duplicate_of.is_none())).then(|| {
@@ -1201,9 +1137,13 @@ pub fn fields(a: &App) -> El {
         .key("audio-files")
         .child(
             text(&e.title)
-                .font(k.ty.body_medium)
+                .font(rune::TextStyle {
+                    size: k.ty.body_medium.size * 1.5,
+                    line_height: 0.,
+                    ..k.ty.body_medium
+                })
                 .color(k.c.text_base)
-                .truncate(),
+                .wrap_anywhere(),
         )
         .children(
             e.files

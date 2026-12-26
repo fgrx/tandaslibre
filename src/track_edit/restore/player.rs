@@ -264,12 +264,7 @@ pub(super) fn saved_view(app: &App, form: &TrackForm, cx: &rune::Cx<App>) -> Opt
             .key(PLAYER)
             .w_full()
             .gap(6.)
-            .child(
-                text(label)
-                    .font(kit.ty.body_medium)
-                    .color(kit.c.text_base)
-                    .wrap(),
-            )
+            .child(super::section_title(kit, label))
             .child(
                 row()
                     .flex_wrap()

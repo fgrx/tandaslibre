@@ -313,15 +313,6 @@ fn versions_tab_requires_an_alternate_or_a_pending_match() {
 
 #[test]
 fn track_settings_open_versions_and_refresh_after_favorite_change() {
-    check_deletion_preview("delete-version-0");
-}
-
-#[test]
-fn favorite_offers_to_delete_other_versions_with_confirmation() {
-    check_deletion_preview("delete-other-versions");
-}
-
-fn check_deletion_preview(action: &str) {
     let (dir, s) = setup();
     let id = add(&s.db, &dir.path().join("a.wav"), "1927-03-09");
     let second = dir.path().join("b.wav");
@@ -344,7 +335,13 @@ fn check_deletion_preview(action: &str) {
     }
     assert!(rt.find("audio-files").is_some());
     assert!(rt.find("music-track-save").is_some());
-    assert!(rt.find("delete-version-0").is_some());
+    assert!(rt.find("delete-version-0").is_none());
+    assert!(rt.find("delete-other-versions").is_none());
+    for i in 0..=1 {
+        for field in ["name", "note"] {
+            assert!(rt.find(&format!("audio-file-{i}/{field}")).is_none());
+        }
+    }
     assert!(rt.find("audio-file-0/favorite-heading").is_some());
     assert!(rt.find("audio-file-1/favorite-heading").is_none());
     assert!(rt.find("delete-version-1").is_some());
@@ -356,7 +353,7 @@ fn check_deletion_preview(action: &str) {
             .as_ref(),
         Some(&second)
     );
-    let (x, y) = rt.find(action).unwrap();
+    let (x, y) = rt.find("delete-version-1").unwrap();
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
