@@ -2291,10 +2291,12 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
         .item(
             MenuItem::new(track_edit::bulk::label(lang))
                 .key("music-selection-edit")
+                .icon(&EDIT_ICON)
                 .on_select(edit_selection),
         )
         .item(MenuItem::new(lang.tr("Create karaoke versions","Créer les versions karaoké","Crear versiones de karaoke"))
             .key("music-selection-karaoke")
+            .icon(&MICROPHONE_ICON)
             .on_select(|app: &mut App| {
                 app.music.selection_menu=false;
                 let ids=app.music.selection().map(|r|r.track).collect();
@@ -2307,12 +2309,14 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
                 "Añadir a la difusión",
             ))
             .key("music-selection-broadcast")
+            .icon(&ui::BROADCAST_TAB_ICON)
             .shortcut(app.commands.label(ui::commands::Action::Add))
             .on_select(add_selection_to_broadcast),
         )
         .item(
             MenuItem::new(add_track_label(lang))
                 .key("music-selection-playlist")
+                .icon(&PLAYLIST_ICON)
                 .shortcut(app.commands.label(ui::commands::Action::Playlist))
                 .on_select(|app: &mut App| {
                     app.music.selection_menu = false;
@@ -2322,6 +2326,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
         .item(
             MenuItem::new(ui::commands::Action::SelectionPlaylist.name(lang))
                 .key("music-selection-new-playlist")
+                .icon(&ADD_ICON)
                 .on_select(|app: &mut App| {
                     create_playlist_with_tracks(app, app.music.selected_ids(), app.active_tab);
                 }),
@@ -2329,6 +2334,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
         .item(
             MenuItem::new(tandas::create_label(lang))
                 .key("music-selection-tanda")
+                .icon(&ui::TANDAS_TAB_ICON)
                 .shortcut(if app.active_tab == Tab::Music && matches!(app.music.selected.len(), 3 | 4) {
                     app.commands.label(ui::commands::Action::Create)
                 } else {
@@ -2351,6 +2357,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
                 lang.tr("Mark as tango", "Marquer comme tango", "Marcar como tango")
             })
             .key("music-selection-cortina")
+            .icon(&CORTINA_MARKER_ICON)
             .on_select(move |app: &mut App| set_selection_cortina_status(app, mark_as_cortina)),
         )
         .item(
@@ -2360,6 +2367,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
                 "Quitar de la lista",
             ))
             .key("music-selection-remove")
+            .icon(&REMOVE_FROM_LIST_ICON)
             .disabled(active.is_none())
             .on_select(remove_selection_from_playlist),
         )
@@ -2370,6 +2378,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
                 "Eliminar los temas y sus archivos",
             ))
             .key("music-selection-delete")
+            .icon(&TRASH_ICON)
             .danger(true)
             .disabled(!known_paths)
             .on_select(confirm_selection_deletion),
@@ -2378,6 +2387,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
         .item(
             MenuItem::new(clear_label)
                 .key("music-selection-clear")
+                .icon(kit.glyph.clear)
                 .on_select(|app: &mut App| app.music.clear_selection()),
         )
         .build(&app.menu_kit(), layers);
