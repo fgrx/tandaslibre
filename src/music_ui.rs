@@ -562,7 +562,7 @@ enum TrackManagement {
 enum Deletion {
     Playlist(i64),
     Folder(i64),
-    Tracks(Vec<(i64, PathBuf)>),
+    Tracks(Vec<(i64, PathBuf)>, Vec<String>),
 }
 
 #[derive(Clone, Copy)]
@@ -2551,7 +2551,7 @@ fn confirm_selection_deletion(app: &mut App) {
         })
         .collect();
     if let Some(files) = files.filter(|files| !files.is_empty()) {
-        app.music.confirmation = Some(Deletion::Tracks(files));
+        prepare_track_deletion(app, files);
     }
 }
 
@@ -4778,7 +4778,8 @@ fn apply_track_action(app: &mut App, id: i64, action: TrackManagement) {
             if matches!(action, TrackManagement::Reveal) {
                 app.audio.reveal_track(settings, db, track);
             } else if let Some(path) = track.file_path.as_ref().filter(|path| path.is_absolute()) {
-                app.music.confirmation = Some(Deletion::Tracks(vec![(id, path.clone())]));
+                let files = vec![(id, path.clone())];
+                prepare_track_deletion(app, files);
             }
         }
     }
@@ -4841,7 +4842,7 @@ fn confirm_deletion(app: &mut App, deletion: &Deletion) {
                 app.music.close_dialog();
             }
         }
-        Deletion::Tracks(tracks) => {
+        Deletion::Tracks(tracks, _) => {
             let lang = app.language();
             let heading = if tracks.len() == 1 {
                 lang.tr(
@@ -4894,6 +4895,7 @@ fn confirm_deletion(app: &mut App, deletion: &Deletion) {
                     app.music.invalidate();
                     app.music.clear_selection();
                     app.music.close_dialog();
+                    tandas::load(app);
                     app.discovery_files_changed();
                     if let Some(message) = warning {
                         app.error = Some((
@@ -4919,6 +4921,67 @@ fn confirm_deletion(app: &mut App, deletion: &Deletion) {
             }
         }
     }
+}
+
+fn prepare_track_deletion(app: &mut App, files: Vec<(i64, PathBuf)>) {
+    let ids = files.iter().map(|(id, _)| *id).collect();
+    if let Some(lines) = track_memberships(app, &ids, true) {
+        app.music.confirmation = Some(Deletion::Tracks(files, lines));
+    }
+}
+
+pub(crate) fn track_memberships(app: &mut App, ids: &HashSet<i64>, deleting: bool) -> Option<Vec<String>> {
+    // Both dialogs can open before the user has visited the Tandas or Music tab.
+    tandas::load(app);
+    if app.error.is_some() {
+        return None;
+    }
+    let (_, settings) = app.catalog.as_mut().ok()?;
+    let playlists = match settings.playlists() {
+        Ok(playlists) => playlists,
+        Err(error) => {
+            playlist_error(app, error);
+            return None;
+        }
+    };
+    let lang = app.language();
+    let mut lines = Vec::new();
+    for tanda in &app.music.tandas {
+        if tanda.tracks().iter().any(|id| ids.contains(id)) {
+            let name = tanda.membership_label(lang);
+            let suffix = if deleting && tanda.tracks().iter().all(|id| ids.contains(id)) {
+                lang.tr(" (will be deleted)", " (sera supprimée)", " (se eliminará)")
+            } else {
+                ""
+            };
+            let label = lang.tr("Tanda:", "Tanda :", "Tanda:");
+            lines.push(format!("{label} {name}{suffix}"));
+        }
+    }
+    for playlist in &playlists.items {
+        if playlist.tracks.iter().any(|entry| ids.contains(&entry.track)) {
+            let label = lang.tr("Playlist:", "Playlist :", "Lista:");
+            lines.push(format!("{label} {}", playlist.name));
+        }
+    }
+    Some(lines)
+}
+
+pub(crate) fn membership_summary(lines: &[String], kit: &Kit) -> Option<El> {
+    (!lines.is_empty()).then(|| {
+        col()
+            .w_full()
+            .padding(12.0)
+            .gap(10.0)
+            .radius(6.0)
+            .fill(kit.c.layer_01)
+            .children(lines.iter().map(|line| {
+                ui::copy(line, kit)
+                    .font(TextStyle::new(17.0, 680.0).lh(23.0))
+                    .color(kit.c.text_base)
+                    .wrap_anywhere()
+            }))
+    })
 }
 
 fn confirmation_dialog(app: &App, layers: &mut Vec<El>) {
@@ -4948,16 +5011,24 @@ fn confirmation_dialog(app: &App, layers: &mut Vec<El>) {
             app.music.playlists.folders.iter().find(|folder| folder.id == *id)
                 .map(|folder| folder.name.clone()).unwrap_or_default(),
         ),
-        Deletion::Tracks(tracks) if tracks.len() == 1 => (
+        Deletion::Tracks(tracks, lines) if tracks.len() == 1 => (
             lang.tr("Delete track and file?", "Supprimer le morceau et son fichier ?", "¿Eliminar el tema y su archivo?"),
-            lang.tr(
-                "The file will be moved to the Trash and the track will be removed from all playlists and tandas. Any tanda left empty will be deleted.",
-                "Le fichier sera mis à la corbeille et le morceau sera retiré de toutes les playlists et tandas. Les tandas ainsi vidées seront supprimées.",
-                "El archivo se moverá a la papelera y el tema se quitará de todas las listas y tandas. Las tandas que queden vacías se eliminarán.",
-            ),
+            if lines.is_empty() {
+                lang.tr(
+                    "The file will be moved to the Trash. This track is in no tandas or playlists.",
+                    "Le fichier sera mis à la corbeille. Ce morceau ne figure dans aucune tanda ni playlist.",
+                    "El archivo se moverá a la papelera. El tema no figura en ninguna tanda ni lista.",
+                )
+            } else {
+                lang.tr(
+                    "The file will be moved to the Trash. The track will be removed from:",
+                    "Le fichier sera mis à la corbeille. Le morceau sera retiré de :",
+                    "El archivo se moverá a la papelera. El tema se quitará de:",
+                )
+            },
             tracks[0].1.display().to_string(),
         ),
-        Deletion::Tracks(tracks) => (
+        Deletion::Tracks(tracks, _) => (
             lang.tr("Delete tracks and files?", "Supprimer les morceaux et leurs fichiers ?", "¿Eliminar los temas y sus archivos?"),
             lang.tr(
                 "The files will be moved to the Trash and the tracks will be removed from all playlists and tandas. Any tanda left empty will be deleted.",
@@ -4966,6 +5037,15 @@ fn confirmation_dialog(app: &App, layers: &mut Vec<El>) {
             ),
             format!("{} {}", tracks.len(), ui::recording_unit(lang, tracks.len())),
         ),
+    };
+    let details = if let Deletion::Tracks(_, lines) = &deletion {
+        let list = col().key("music-delete-details").gap(12.0)
+            .max_h(260.0).scroll(ScrollSpec::default())
+            .children(membership_summary(lines, kit))
+            .child(ui::copy(target, kit).wrap_anywhere());
+        kit.scroll_bar(list)
+    } else {
+        ui::copy(target, kit)
     };
     Dialog::new("music-confirm-delete", title)
         .open(true)
@@ -4977,7 +5057,7 @@ fn confirmation_dialog(app: &App, layers: &mut Vec<El>) {
             col()
                 .padding(12.0)
                 .gap(12.0)
-                .child(ui::copy(target, kit))
+                .child(details)
                 .child(
                     row()
                         .justify_end()
@@ -7284,6 +7364,12 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(tanda_tracks(), [2, 1, 2]);
+        let both = HashSet::from([1, 2]);
+        let removed = track_memberships(&mut rt.state, &both, true).unwrap();
+        let kept = track_memberships(&mut rt.state, &both, false).unwrap();
+        assert_eq!(removed.len(), 3);
+        assert!(removed[0].starts_with(&kept[0]) && removed[0] != kept[0]);
+        assert_eq!(removed[1..], kept[1..]);
         click(&mut rt, "t-tandas");
         assert!(rt.find(&format!("tanda-{created}/tanda-tags")).is_some());
         assert!(rt
@@ -7308,6 +7394,11 @@ mod tests {
 
         // The first selected track is also first in the tanda. Its removal must keep the tanda valid.
         select_and_run(&mut rt, "music-selection-delete");
+        let elements = rt.elements();
+        let labels = elements.iter().filter_map(|item| item.text.as_deref()).collect::<Vec<_>>();
+        for name in ["My tanda", "Source", "Destination"] {
+            assert_eq!(labels.iter().filter(|s| s.contains(':') && s.contains(name)).count(), 1);
+        }
         rt.update(|_, tx| tx.focus("music-delete-confirm", true));
         rt.frame(0.3);
         rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
@@ -7322,6 +7413,7 @@ mod tests {
         assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
         assert!(!files[1].exists());
         assert_eq!(tanda_tracks(), [1]);
+        assert_eq!(rt.state.music.tandas.iter().find(|t| t.id() == created).unwrap().tracks(), &[1]);
         assert_eq!(
             db.query_row(
                 "SELECT position FROM tanda_tracks WHERE tanda_id = ?1",

@@ -69,6 +69,16 @@ pub(crate) struct Tanda {
 }
 
 impl Tanda {
+    pub(crate) fn membership_label(&self, lang: Language) -> String {
+        let title = self.title.as_deref().filter(|s| !s.trim().is_empty())
+            .map(str::to_owned).unwrap_or_else(|| format!("{} #{}", untitled(lang), self.id));
+        std::iter::once(title.as_str())
+            .chain(self.orchestra.as_deref())
+            .chain([self.musical_type.as_str()])
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>().join(" · ")
+    }
+
     pub(crate) fn command_item(&self, lang: Language) -> (i64, String, String) {
         let label = self.title.as_deref().unwrap_or_else(|| untitled(lang));
         let name = format!("{label} · {} · {}", self.orchestra.as_deref().unwrap_or(""), self.musical_type);
