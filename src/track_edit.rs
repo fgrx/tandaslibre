@@ -305,6 +305,7 @@ pub(crate) struct TrackForm {
     tab: SettingsTab,
     lyrics: lyrics::State,
     database_selection: Option<i64>,
+    database_dialog: bool,
     restoration: restore::State,
     eq_diagnostic: eq_diagnostic::State,
     pub(crate) playback: PlaybackForm,
@@ -428,6 +429,7 @@ impl TrackForm {
                     tab: SettingsTab::default(),
                     lyrics: lyrics::State::default(),
                     database_selection: None,
+                    database_dialog: false,
                     restoration: restore::State::read(row)?,
                     eq_diagnostic: eq_diagnostic::State::default(),
                      playback,
@@ -1569,6 +1571,9 @@ pub(crate) fn dialog(
         )
         .build(kit, layers);
     layers.extend(select_layers);
+    if form.database_dialog {
+        database::dialog(app, form, layers);
+    }
     if let Some(exit) = form.pending_exit {
         exit_confirmation(kit, lang, exit, layers);
     }
@@ -1890,6 +1895,7 @@ fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) 
         .w_full()
         .padding(FIELDS_PADDING)
         .gap(12.0)
+        .children((!form.is_cortina).then(|| row().child(database::search_button(lang, kit))))
         .child(field(
             "music-track-title",
             lang.tr("Title", "Titre", "Título"),
