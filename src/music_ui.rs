@@ -2233,6 +2233,11 @@ pub(crate) fn create_playlist_with_tracks(app: &mut App, tracks: Vec<i64>, tab: 
     app.music.dialog_tracks = Some(tracks);
 }
 
+fn create_tanda_from_selection(app: &mut App) {
+    app.music.selection_menu = false;
+    tandas::open(app, app.music.selected_ids());
+}
+
 fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
     let kit = &app.kit;
     let lang = app.language();
@@ -2246,33 +2251,53 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
     let count_label = selected_label(lang, selected);
     let open = app.music.selection_menu;
     let key = "music-selection-actions";
+    let show_create = app.active_tab == Tab::Music && selected > 1;
     let toolbar = row()
+        .w(if show_create { 460.0 } else { 310.0 })
+        .shrink()
+        .grow(1.0)
+        .min_w(310.0)
+        .flex_wrap()
         .center_y()
         .gap(8.0)
         .child(
             text(count_label.clone())
                 .font(kit.ty.ui)
                 .color(kit.c.text_base)
+                .w(0.0)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .truncate()
                 .help(count_label),
         )
-        .child(
-            Button::new(label)
-                .on_press(move |app: &mut App| app.music.selection_menu = !open)
+        .children(show_create.then(|| {
+            Button::new(tandas::create_label(lang))
+                .icon(&ADD_ICON)
+                .variant(ButtonVariant::Submit)
+                .on_press(create_tanda_from_selection)
                 .build(kit)
-                .key(format!("{key}-trigger"))
-                .has_popup(HasPopup::Menu)
-                .expanded(open),
-        )
+                .key("music-selection-create-tanda")
+        }))
         .child(
-            Button::new(clear_label)
-                .variant(ButtonVariant::Outline)
-                .on_press(|app: &mut App| app.music.clear_selection())
-                .build(kit)
-                .key("music-selection-clear-button"),
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    Button::new(label)
+                        .on_press(move |app: &mut App| app.music.selection_menu = !open)
+                        .build(kit)
+                        .key(format!("{key}-trigger"))
+                        .has_popup(HasPopup::Menu)
+                        .expanded(open),
+                )
+                .child(
+                    Button::new(clear_label)
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|app: &mut App| app.music.clear_selection())
+                        .build(kit)
+                        .key("music-selection-clear-button"),
+                ),
         );
     if !open {
         return toolbar;
@@ -2355,11 +2380,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
                 } else {
                     String::new()
                 })
-                .on_select(|app: &mut App| {
-                    app.music.selection_menu = false;
-                    let tracks = app.music.selection().map(|result| result.track).collect();
-                    tandas::open(app, tracks);
-                }),
+                .on_select(create_tanda_from_selection),
         )
         .item(
             MenuItem::new(if mark_as_cortina {
@@ -2660,7 +2681,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                             .children(if app.music.selected.is_empty() {
                                 playlist.is_none().then(|| library_toggles(app))
                             } else {
-                                Some(selection_toolbar(app, layers).w(0.0).grow(1.0).min_w(310.0))
+                                Some(selection_toolbar(app, layers))
                             }),
                     )
                     .children(description.map(|description| {
@@ -7191,6 +7212,7 @@ mod tests {
             rt.frame(0.3);
         };
         let reclassify = |rt: &mut Runtime<App>| {
+            rt.frame(0.3);
             click(rt, "music-selection-actions-trigger");
             click(rt, "music-selection-cortina");
         };
@@ -7199,6 +7221,13 @@ mod tests {
             rt.set_viewport((640.0, 480.0), 1.0);
             rt.frame(0.3);
             let (actions_x, actions_y) = rt.find("music-selection-actions-trigger").unwrap();
+            let create = rt.find("music-selection-create-tanda");
+            if rt.state.active_tab == Tab::Music {
+                let (x, y) = create.unwrap();
+                assert!(y < actions_y || x < actions_x);
+            } else {
+                assert!(create.is_none());
+            }
             let (clear_x, clear_y) = rt.find("music-selection-clear-button").unwrap();
             let ([left, _, width, _], _) = rt.presented("music-selection-clear-button").unwrap();
             assert!(
@@ -7226,6 +7255,7 @@ mod tests {
             .map(|result| result.track)
             .collect();
         click(&mut rt, "music-select-track-0");
+        assert!(rt.find("music-selection-create-tanda").is_none());
         click(&mut rt, "music-select-track-1");
         clear_selection(&mut rt);
         click(&mut rt, "music-select-track-0");
@@ -7398,7 +7428,8 @@ mod tests {
             [2, 1]
         );
 
-        select_and_run(&mut rt, "music-selection-tanda");
+        click(&mut rt, "music-select-all");
+        click(&mut rt, "music-selection-create-tanda");
         let type_text = |rt: &mut Runtime<App>, value: &str| {
             for character in value.chars() {
                 rt.key(KeyEvent {
