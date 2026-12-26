@@ -1,0 +1,20 @@
+{
+  "fr": [
+    "Gestion des versions audio : détection des doublons, comparaison avec formes d’onde interactives, notation de la qualité sonore et choix d’une version favorite.",
+    "Nettoyage en lot des versions non favorites et affichage des tandas et playlists concernées avant suppression.",
+    "Import par glisser-déposer à la position souhaitée dans une tanda ou une playlist.",
+    "Palette de commandes enrichie, navigation au clavier étendue et nouvelle barre de préécoute dans l’éditeur de tanda."
+  ],
+  "en": [
+    "Audio version management: duplicate detection, interactive waveform comparison, sound quality ratings and favorite version selection.",
+    "Bulk removal of non-favorite versions and preview of affected tandas and playlists before deletion.",
+    "Drag and drop files into a specific position in a tanda or playlist.",
+    "Enhanced command palette, extended keyboard navigation and a new preview bar in the tanda editor."
+  ],
+  "es": [
+    "Gestión de versiones de audio: detección de duplicados, comparación mediante formas de onda interactivas, valoración de la calidad sonora y elección de una versión favorita.",
+    "Eliminación en lote de versiones no favoritas y visualización de las tandas y listas de reproducción afectadas antes de eliminar temas.",
+    "Importación mediante arrastrar y soltar en la posición deseada de una tanda o lista de reproducción.",
+    "Paleta de comandos mejorada, navegación por teclado ampliada y nueva barra de preescucha en el editor de tandas."
+  ]
+}
