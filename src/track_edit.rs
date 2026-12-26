@@ -75,7 +75,7 @@ impl SettingsTab {
             Self::Lyrics => lang.tr("Lyrics and karaoke", "Paroles et karaoké", "Letra y karaoke"),
             Self::Database => lang.tr("Database", "Base de données", "Base de datos"),
             Self::Playback => lang.tr("Playback", "Lecture", "Reproducción"),
-            Self::Versions => lang.tr("Audio versions", "Versions audio", "Versiones de audio"),
+            Self::Versions => lang.tr("Audio versions", "Versions des morceaux", "Versiones de audio"),
             Self::Restoration => lang.tr("Sound enhancement","Amélioration du son","Mejora del sonido"),
         }
     }
@@ -1936,30 +1936,6 @@ fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) 
         )
         .child(app.divider(kit, Divider::horizontal()))
         .child(
-            col()
-                .gap(4.0)
-                .child(text(file_label).font(kit.ty.ui_medium).color(kit.c.text_base))
-                .child(
-                    row()
-                        .items_center()
-                        .gap(12.0)
-                        .child(file_details)
-                        .child(
-                            Button::new(lang.tr(
-                                "Change file",
-                                "Changer de fichier",
-                                "Cambiar archivo",
-                            ))
-                            .icon(&crate::audio_ui::FOLDER_ICON)
-                            .variant(ButtonVariant::Outline)
-                            .on_press_tx(pick_audio_file)
-                            .build(kit)
-                            .key("music-track-edit-change-file"),
-                        ),
-                ),
-        )
-        .child(app.divider(kit, Divider::horizontal()))
-        .child(
             row()
                 .gap(10.0)
                 .child(field(
@@ -2111,6 +2087,30 @@ fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) 
                         .on_edit(|s: &mut App| &mut s.music.track_form.as_mut().unwrap().comments)
                         .build(&field_kit)
                         .key("music-track-comments"),
+                ),
+        )
+        .child(app.divider(kit, Divider::horizontal()))
+        .child(
+            col()
+                .gap(4.0)
+                .child(text(file_label).font(kit.ty.ui_medium).color(kit.c.text_base))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(12.0)
+                        .child(file_details)
+                        .child(
+                            Button::new(lang.tr(
+                                "Change file",
+                                "Changer de fichier",
+                                "Cambiar archivo",
+                            ))
+                            .icon(&crate::audio_ui::FOLDER_ICON)
+                            .variant(ButtonVariant::Outline)
+                            .on_press_tx(pick_audio_file)
+                            .build(kit)
+                            .key("music-track-edit-change-file"),
+                        ),
                 ),
         )
 }

@@ -180,7 +180,7 @@ fn poll_worker(a: &mut App) -> bool {
 struct Info {
     count: usize,
     quality: Option<u8>,
-    flags: [bool; 4],
+    flags: [bool; FILTER_COUNT],
 }
 #[derive(Default)]
 pub struct State {
@@ -190,7 +190,7 @@ pub struct State {
     missing: HashSet<i64>,
     pub width: std::cell::Cell<f32>,
     index: HashMap<i64, Info>,
-    totals: [usize; 4],
+    totals: [usize; FILTER_COUNT],
     pub filter: Option<usize>,
     show_count: bool,
     editor: Option<Editor>,
@@ -207,8 +207,8 @@ struct Editor {
     id: i64,
     title: String,
     files: Vec<File>,
-    compared: bool,
-    original_compared: bool,
+    bulk_cleanup: bool,
+    original_bulk_cleanup: bool,
 }
 struct File {
     owner: i64,
@@ -223,16 +223,18 @@ struct File {
     scrub: Option<Duration>,
 }
 
-const MISSING_FILES: usize = 3;
+pub const MULTIPLE: usize = 0;
+pub const TO_VERIFY: usize = 1;
+const MISSING_FILES: usize = 2;
+const FILTER_COUNT: usize = 3;
 
-fn labels(l: Language) -> [&'static str; 4] {
+fn labels(l: Language) -> [&'static str; FILTER_COUNT] {
     [
         l.tr(
             "Multiple versions",
             "Versions multiples",
             "Varias versiones",
         ),
-        l.tr("To compare", "À comparer", "Por comparar"),
         l.tr("To verify", "À vérifier", "Por verificar"),
         l.tr(
             "Missing files",
@@ -245,7 +247,7 @@ pub fn quality(l: Language) -> &'static str {
     l.tr("Sound quality", "Qualité sonore", "Calidad de sonido")
 }
 fn title(l: Language) -> &'static str {
-    l.tr("Audio versions", "Versions audio", "Versiones de audio")
+    l.tr("Audio versions", "Versions des morceaux", "Versiones de audio")
 }
 
 impl State {
@@ -256,18 +258,18 @@ impl State {
     pub fn pending(&self, id: i64) -> bool {
         self.index
             .get(&id)
-            .is_some_and(|i| i.flags[1] || i.flags[2])
+            .is_some_and(|i| i.flags[TO_VERIFY])
     }
     pub fn refresh(&mut self, db: &Connection, tracks: &[Track]) -> rusqlite::Result<()> {
         self.index.clear();
-        self.totals = [0; 4];
+        self.totals = [0; FILTER_COUNT];
         if !db.table_exists(None, "audio_versions")? {
             return Ok(());
         }
         self.show_count = enabled(db, "version_count")?;
         let mut stmt = db.prepare(
             "SELECT t.id,1+(SELECT count(*) FROM audio_versions v WHERE v.track_id=t.id),
-            n.quality,t.id IN (SELECT track_id FROM versions_to_compare),
+            n.quality,
             t.id IN (SELECT track_id FROM version_candidates)
             FROM tracks t
             LEFT JOIN version_notes n ON n.path=t.file_path WHERE NOT t.is_cortina",
@@ -279,7 +281,7 @@ impl State {
                 Info {
                     count,
                     quality: r.get(2)?,
-                    flags: [count > 1, r.get(3)?, r.get(4)?, false],
+                    flags: [count > 1, r.get(3)?, false],
                 },
             ))
         })? {
@@ -383,12 +385,12 @@ pub fn columns(app: &App, k: &Kit, t: &Track) -> Option<El> {
         return None;
     }
     let l = app.language();
-    let count = if i.flags[2] {
+    let count = if i.flags[TO_VERIFY] {
         format!("{} ?", i.count)
     } else {
         i.count.to_string()
     };
-    (i.flags[2] || (s.show_count && i.count > 1)).then(|| {
+    (i.flags[TO_VERIFY] || (s.show_count && i.count > 1)).then(|| {
         ui::action(&count)
             .control_size(ControlSize::Small)
             .help(title(l))
@@ -463,7 +465,7 @@ fn info(path: &Path, l: Language) -> String {
 }
 
 fn load(db: &Connection, id: i64, l: Language) -> rusqlite::Result<Editor> {
-    let (title,compared)=db.query_row("SELECT coalesce(t.title,''),coalesce(s.compared,0) FROM tracks t LEFT JOIN version_state s ON s.track_id=t.id WHERE t.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let (title,bulk_cleanup)=db.query_row("SELECT coalesce(t.title,''),coalesce(s.compared,0) FROM tracks t LEFT JOIN version_state s ON s.track_id=t.id WHERE t.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
     let mut files = vec![];
     let mut stmt=db.prepare("SELECT v.track_id,v.file_path,coalesce(n.label,''),coalesce(n.note,''),n.quality,v.restored_file_path IS NOT NULL FROM version_files v
         JOIN tracks t ON v.track_id=t.id LEFT JOIN version_notes n ON n.path=v.file_path
@@ -523,8 +525,8 @@ fn load(db: &Connection, id: i64, l: Language) -> rusqlite::Result<Editor> {
         id,
         title,
         files,
-        compared,
-        original_compared: compared,
+        bulk_cleanup,
+        original_bulk_cleanup: bulk_cleanup,
     })
 }
 pub fn begin(a: &mut App, id: i64) {
@@ -553,11 +555,11 @@ impl State {
                 ON CONFLICT(path) DO UPDATE SET label=excluded.label,note=excluded.note,quality=excluded.quality",
                 params![file.path,file.name.text.trim(),file.note.text.trim(),file.quality])?;
         }
-        if e.compared != e.original_compared {
+        if e.bulk_cleanup != e.original_bulk_cleanup {
             db.execute(
                 "INSERT INTO version_state(track_id,compared) VALUES(?1,?2)
                 ON CONFLICT(track_id) DO UPDATE SET compared=excluded.compared",
-                params![e.id, e.compared],
+                params![e.id, e.bulk_cleanup],
             )?;
         }
         Ok(())
@@ -627,13 +629,14 @@ const SPLIT_ICON: rune::Icon = rune::Icon::svg(
 
 fn timeline(a: &App, k: &Kit, i: usize, f: &File) -> El {
     use audio_ui::waveform;
+    const HEIGHT: f32 = 40.;
     let l = a.language();
     let wave = f.wave.as_ref();
     let Some(analysis) = wave
         .and_then(|w| w.result.as_ref())
         .filter(|r| !r.duration.is_zero())
     else {
-        return waveform::pending(k, l, wave.is_none_or(|w| w.loading()));
+        return waveform::pending(k, l, wave.is_none_or(|w| w.loading())).h(HEIGHT);
     };
     let duration = analysis.duration;
     let position = f
@@ -647,7 +650,7 @@ fn timeline(a: &App, k: &Kit, i: usize, f: &File) -> El {
         l,
         analysis.envelope.clone(),
         position.as_secs_f32() / duration.as_secs_f32(),
-        waveform::PLAYER_HEIGHT,
+        HEIGHT,
         0.,
         waveform::peak_scale(&analysis.envelope),
     )
@@ -681,14 +684,17 @@ fn timeline(a: &App, k: &Kit, i: usize, f: &File) -> El {
                 .candidate_preview(Path::new(&path), settings, Some(target));
         }
     });
+    // Reserve enough digits even when playback crosses 10 minutes or an hour.
+    let clock_len = audio_ui::duration_label(Some(duration)).len();
+    let clock = audio_ui::duration_label(Some(position));
     row()
         .w_full()
         .center_y()
         .gap(8.)
         .child(col().grow(1.).min_w(0.).child(canvas))
         .child(
-            text(audio_ui::duration_label(Some(position)))
-                .font(k.ty.ui)
+            text(format!("{clock:>clock_len$}"))
+                .font(k.ty.ui.mono())
                 .color(k.c.text_base)
                 .key(format!("version-clock-{i}")),
         )
@@ -896,19 +902,19 @@ fn file_row(a: &App, k: &Kit, e: &Editor, i: usize, f: &File) -> El {
         .child(controls)
         .children((i == 0 && e.files.iter().any(|other| other.owner == e.id
             && other.path != f.path && other.duplicate_of.is_none())).then(|| {
-            let label = l.tr("Remove from “To compare”", "Retirer de « À comparer »", "Quitar de « Por comparar »");
+            let label = l.tr("Include in bulk cleanup", "Inclure dans le nettoyage en lot", "Incluir en la limpieza en lote");
             row().gap(8.).w_full()
-                .child(Checkbox::new(e.compared).on_toggle(|a: &mut App| {
+                .child(Checkbox::new(e.bulk_cleanup).on_toggle(|a: &mut App| {
                     if let Some(editor) = &mut a.music.versions.editor {
-                        editor.compared = !editor.compared;
+                        editor.bulk_cleanup = !editor.bulk_cleanup;
                     }
-                }).build(k).key("remove-from-comparison").label(label))
+                }).build(k).key("include-in-bulk-cleanup").label(label))
                 .child(col().gap(2.).grow(1.).min_w(0.)
                     .child(text(label).font(k.ty.body_medium).color(k.c.text_base))
                     .child(ui::copy(l.tr(
-                        "All files are kept. Other versions can then be moved to Trash during bulk cleanup, with your confirmation.",
-                        "Aucun fichier supprimé. Les autres versions seront proposées au nettoyage en lot, avec confirmation.",
-                        "Se conservan todos los archivos. La limpieza en lote podrá mover las demás versiones a la papelera con tu confirmación."
+                        "Only non-favorite versions can be moved to Trash, after confirmation.",
+                        "Seules les versions non favorites pourront être mises à la corbeille, après confirmation.",
+                        "Solo las versiones no favoritas podrán enviarse a la papelera, previa confirmación."
                     ),k).wrap()))
         }))
 }
@@ -1186,29 +1192,26 @@ pub fn settings(a: &App, k: &Kit, can_run: bool) -> El {
     let Ok((_, s)) = &a.catalog else {
         return section;
     };
-    if let Ok((tracks, files, pending)) = s.db.query_row(
-        "SELECT count(DISTINCT v.track_id),count(*),
-        (SELECT count(*) FROM versions_to_compare)
+    if let Ok((tracks, files)) = s.db.query_row(
+        "SELECT count(DISTINCT v.track_id),count(*)
         FROM audio_versions v",
         [],
         |r| {
             Ok((
                 r.get::<_, usize>(0)?,
                 r.get::<_, usize>(1)?,
-                r.get::<_, usize>(2)?,
             ))
         },
     ) {
         section = section.child(ui::copy(
             format!(
-                "{} : {tracks} · {} : {files} · {} : {pending}",
-                labels(l)[0],
+                "{} : {tracks} · {} : {files}",
+                labels(l)[MULTIPLE],
                 l.tr(
                     "Extra files",
                     "Fichiers supplémentaires",
                     "Archivos adicionales"
-                ),
-                labels(l)[1]
+                )
             ),
             k,
         ));
@@ -1267,7 +1270,7 @@ pub fn settings(a: &App, k: &Kit, can_run: bool) -> El {
                     .on_press(|a: &mut App| {
                         if change(a, |db| super::group(db, &HashMap::new(), true).map(|_| ())) {
                             audio_ui::close_dialog(a);
-                            select(a, 2);
+                            select(a, TO_VERIFY);
                             let files = a
                                 .catalog
                                 .as_ref()
@@ -1297,7 +1300,7 @@ pub fn settings(a: &App, k: &Kit, can_run: bool) -> El {
                     ),
                     |a| {
                         audio_ui::close_dialog(a);
-                        select(a, 0)
+                        select(a, MULTIPLE)
                     },
                 ))
                 .child(
@@ -1307,7 +1310,7 @@ pub fn settings(a: &App, k: &Kit, can_run: bool) -> El {
                         "Eliminar versiones no favoritas",
                     ))
                     .disabled(!can_run)
-                    .on_press(|a: &mut App| prepare(a, Scope::Compared))
+                    .on_press(|a: &mut App| prepare(a, Scope::Bulk))
                     .build(k)
                     .key("clean-versions"),
                 ),
@@ -1322,7 +1325,7 @@ fn prepare(a: &mut App, scope: Scope) {
 fn confirm(a: &App, k: &Kit, c: &Confirmation, layers: &mut Vec<El>) {
     let l = a.language();
     let count = c.items.len();
-    let in_editor = !matches!(c.scope, Scope::Compared);
+    let in_editor = !matches!(c.scope, Scope::Bulk);
     let others = matches!(c.scope, Scope::Others(..));
     let size = c.items.iter().map(|i| i.bytes).sum::<u64>() as f64 / 1e6;
     let tracks = c.tracks;
@@ -1421,9 +1424,9 @@ fn confirm(a: &App, k: &Kit, c: &Confirmation, layers: &mut Vec<El>) {
         (heading, message, list)
     } else {
         (label,l.tr(
-            "Only completed comparisons are included. Favorites are kept.",
-            "Seules les comparaisons terminées sont incluses. Les tandas et playlists conserveront les versions favorites.",
-            "Solo comparaciones terminadas. Se conservan las favoritas.",
+            "Only tracks selected for bulk cleanup are included. Favorites are kept.",
+            "Seuls les morceaux sélectionnés pour le nettoyage en lot sont inclus. Les tandas et playlists conserveront les versions favorites.",
+            "Solo se incluyen las pistas seleccionadas para la limpieza en lote. Se conservan las favoritas.",
         ),list.children(c.items.iter().map(|i| ui::copy(&i.path, k).wrap_anywhere())))
     };
     let list = list
@@ -1450,7 +1453,7 @@ fn confirm(a: &App, k: &Kit, c: &Confirmation, layers: &mut Vec<El>) {
             .child(ui::action(label).icon(&music_ui::TRASH_ICON).variant(ButtonVariant::Danger).disabled(!c.checked||a.audio.broadcast.current().is_some()||!a.audio.can_reset(a)).on_press(|a:&mut App|{
                 let c=a.music.versions.confirm.take().unwrap();
                 if !c.checked||a.audio.broadcast.current().is_some(){return}
-                if !matches!(c.scope, Scope::Compared) && (a.music.versions.editor.as_ref().map(|e|e.id)!=Some(c.items[0].id) || !crate::track_edit::save_versions(a)) {return}
+                if !matches!(c.scope, Scope::Bulk) && (a.music.versions.editor.as_ref().map(|e|e.id)!=Some(c.items[0].id) || !crate::track_edit::save_versions(a)) {return}
                 if let Ok((_,s))=&a.catalog{
                     let database=s.database_path().to_owned();
                     let wake=a.audio.waker.clone();

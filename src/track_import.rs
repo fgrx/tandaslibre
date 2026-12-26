@@ -2338,7 +2338,11 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
                 .child(
                     row().padding(12.0).gap(8.).flex_wrap().justify_end()
                     .children((versions+matches>0).then(||ui::action(lang.tr("Review versions","Examiner les versions","Revisar versiones"))
-                        .on_press(move|a:&mut App|{dismiss(a);crate::versions::panel::select(a,if versions>0{1}else{2})})
+                        .on_press(move|a:&mut App|{
+                            use crate::versions::panel;
+                            dismiss(a);
+                            panel::select(a, if versions > 0 { panel::MULTIPLE } else { panel::TO_VERIFY });
+                        })
                         .build(kit).key("review-imported-versions")))
                     .child(
                         ui::action(label)

@@ -20,7 +20,7 @@ pub struct Item {
 }
 
 pub enum Scope {
-    Compared,
+    Bulk,
     One(i64, String),
     Others(i64, String),
 }
@@ -29,7 +29,7 @@ pub enum Scope {
 // must first be managed in the restoration editor.
 pub fn plan(db: &Connection, scope: &Scope) -> Result<Vec<Item>> {
     let (track, remove, keep_favorite) = match scope {
-        Scope::Compared => (None, None, None),
+        Scope::Bulk => (None, None, None),
         Scope::One(id, path) => (Some(*id), Some(path.as_str()), None),
         Scope::Others(id, favorite) => (Some(*id), None, Some(favorite.as_str())),
     };

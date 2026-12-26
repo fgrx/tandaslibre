@@ -127,17 +127,17 @@ fn import_and_switch_preserve_identity_playback_and_review() {
             .gain_db,
         3
     );
-    assert!(cleanup::plan(&tx, &cleanup::Scope::Compared)
+    assert!(cleanup::plan(&tx, &cleanup::Scope::Bulk)
         .unwrap()
         .is_empty());
     tx.execute("UPDATE version_state SET compared=1 WHERE track_id=?", [id])
         .unwrap();
     assert_eq!(
-        cleanup::plan(&tx, &cleanup::Scope::Compared).unwrap().len(),
+        cleanup::plan(&tx, &cleanup::Scope::Bulk).unwrap().len(),
         1
     );
     fs::remove_file(&a).unwrap();
-    assert!(cleanup::plan(&tx, &cleanup::Scope::Compared)
+    assert!(cleanup::plan(&tx, &cleanup::Scope::Bulk)
         .unwrap()
         .is_empty());
     assert!(!catalog::read_tracks(&tx, true)
@@ -391,7 +391,7 @@ fn dragging_a_version_waveform_only_moves_its_own_clock() {
         .init(move || App::new(catalog::open(&path)))
         .headless_runtime((1100., 760.), rune::Env::default());
     rt.frame(0.);
-    rt.update(move |a, _| panel::select(a, 1));
+    rt.update(move |a, _| panel::select(a, panel::MULTIPLE));
     rt.frame(0.3);
     let (x, y) = rt.find("audio-versions").unwrap();
     rt.pointer_down(x, y);
@@ -415,16 +415,17 @@ fn dragging_a_version_waveform_only_moves_its_own_clock() {
     };
     let before = clock(&rt, "version-clock-0");
     let ([x, y, w, h], _) = rt.presented("version-waveform-0").unwrap();
-    assert!(w > 200. && h >= 24.);
+    assert!(w > 200. && h >= 40.);
     rt.pointer_down(x + w * 0.1, y + h * 0.5);
     rt.pointer_move(x + w * 0.95, y + h * 0.5);
     rt.frame(0.1);
     assert_ne!(before, clock(&rt, "version-clock-0"));
+    assert_eq!(rt.presented("version-waveform-0").unwrap().0, [x, y, w, h]);
     assert_eq!(before, clock(&rt, "version-clock-1"));
 }
 
 #[test]
-fn comparison_opens_from_library() {
+fn multiple_versions_open_from_library_and_allow_bulk_cleanup_selection() {
     let (dir, s) = setup();
     let id = add(&s.db, &dir.path().join("a.wav"), "1927-03-09");
     let b = add(&s.db, &dir.path().join("b.wav"), "1927-03-09");
@@ -441,7 +442,7 @@ fn comparison_opens_from_library() {
         .init(move || App::new(catalog::open(&path)))
         .headless_runtime((1100., 760.), rune::Env::default());
     rt.frame(0.);
-    rt.update(move |a, _| panel::select(a, 1));
+    rt.update(move |a, _| panel::select(a, panel::MULTIPLE));
     rt.frame(0.3);
     let (x, y) = rt.find("audio-versions").expect("version count");
     let checkbox = rt.find("music-select-track-0").unwrap();
@@ -475,7 +476,7 @@ fn comparison_opens_from_library() {
         "track-tab-information",
         "sound-quality/star-3",
         "track-tab-versions",
-        "remove-from-comparison",
+        "include-in-bulk-cleanup",
     ] {
         if key == "sound-quality/star-3" {
             let (left, y) = rt.find("track-ratings/overall/rating-stars/star-5").unwrap();
@@ -518,21 +519,16 @@ fn comparison_opens_from_library() {
             |r| r.get::<_, bool>(0)
         )
         .unwrap());
+    assert!(rt.find("audio-versions").is_some());
     rt.update(move |a, _| crate::track_edit::open_versions(a, id));
     rt.frame(0.3);
-    for key in ["remove-from-comparison", "music-track-save"] {
+    for key in ["include-in-bulk-cleanup", "music-track-save"] {
         let (x, y) = rt.find(key).unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.3);
     }
-    assert!(s
-        .db
-        .prepare("SELECT 1 FROM versions_to_compare WHERE track_id=?")
-        .unwrap()
-        .exists([id])
-        .unwrap());
-    assert!(cleanup::plan(&s.db, &cleanup::Scope::Compared)
+    assert!(cleanup::plan(&s.db, &cleanup::Scope::Bulk)
         .unwrap()
         .is_empty());
 }
@@ -592,15 +588,15 @@ fn cleanup_rechecks_selection_and_restores_links_if_trash_fails() {
     tx.execute("UPDATE version_state SET compared=1 WHERE track_id=?", [id])
         .unwrap();
     tx.commit().unwrap();
-    let compared = cleanup::Scope::Compared;
-    let items = cleanup::plan(db, &compared).unwrap();
+    let bulk = cleanup::Scope::Bulk;
+    let items = cleanup::plan(db, &bulk).unwrap();
     assert_eq!(items.len(), 1);
     db.execute("UPDATE version_state SET compared=0 WHERE track_id=?", [id])
         .unwrap();
-    assert!(cleanup::run_with(db, &items, &compared, |_| panic!("stale selection")).is_err());
+    assert!(cleanup::run_with(db, &items, &bulk, |_| panic!("stale selection")).is_err());
     db.execute("UPDATE version_state SET compared=1 WHERE track_id=?", [id])
         .unwrap();
-    assert!(cleanup::run_with(db, &items, &compared, |_| Err("no permission".into())).is_err());
+    assert!(cleanup::run_with(db, &items, &bulk, |_| Err("no permission".into())).is_err());
     assert_eq!(backups(db, id).unwrap()[0].0, b);
     let one = cleanup::Scope::One(id, a.to_str().unwrap().to_owned());
     let replacement = cleanup::plan(db, &one).unwrap();
@@ -617,7 +613,7 @@ fn cleanup_rechecks_selection_and_restores_links_if_trash_fails() {
 }
 
 #[test]
-fn identical_copies_skip_comparison_and_individual_deletion_preserves_links() {
+fn identical_copies_skip_bulk_cleanup_and_individual_deletion_preserves_links() {
     let (dir, mut s) = setup();
     let db = &mut s.db;
     let a = dir.path().join("musical.wav");
@@ -647,7 +643,7 @@ fn identical_copies_skip_comparison_and_individual_deletion_preserves_links() {
         .refresh(db, &catalog::read_tracks(db, true).unwrap())
         .unwrap();
     assert!(!state.pending(id));
-    assert!(cleanup::plan(db, &cleanup::Scope::Compared)
+    assert!(cleanup::plan(db, &cleanup::Scope::Bulk)
         .unwrap()
         .is_empty());
     for (remove, keep) in [(&a, &b), (&b, &a)] {
@@ -688,7 +684,7 @@ fn identical_copies_skip_comparison_and_individual_deletion_preserves_links() {
 }
 
 #[test]
-fn import_is_optional_and_a_new_file_reopens_the_comparison() {
+fn import_is_optional_and_a_new_file_resets_bulk_cleanup_selection() {
     let (dir, s) = setup();
     let db = &s.db;
     let a = dir.path().join("a.wav");

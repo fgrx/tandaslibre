@@ -27,17 +27,7 @@ WHEN EXISTS (SELECT 1 FROM tracks t WHERE t.id=NEW.track_id AND t.file_path=NEW.
 BEGIN
     DELETE FROM audio_versions WHERE file_path=NEW.file_path;
 END;
--- An identical copy needs no listening decision. It does not count as a
--- completed comparison for cleanup. Unknown fingerprints stay pending.
-CREATE VIEW IF NOT EXISTS versions_to_compare AS
-    SELECT DISTINCT v.track_id
-    FROM audio_versions v JOIN tracks t ON t.id=v.track_id
-    LEFT JOIN version_state s ON s.track_id=v.track_id
-    LEFT JOIN audio_fingerprints a ON a.path=t.file_path
-    LEFT JOIN audio_fingerprints b ON b.path=v.file_path
-    WHERE NOT coalesce(s.compared,0) AND (a.hash IS NULL OR b.hash IS NULL
-        OR a.size<>b.size OR a.hash<>b.hash
-        OR t.restored_file_path IS NOT NULL OR v.restored_file_path IS NOT NULL);
+DROP VIEW IF EXISTS versions_to_compare;
 CREATE INDEX IF NOT EXISTS versions_main_path ON tracks(file_path) WHERE file_path IS NOT NULL;
 CREATE INDEX IF NOT EXISTS versions_restored_path ON audio_versions(restored_file_path) WHERE restored_file_path IS NOT NULL;
 CREATE VIEW IF NOT EXISTS version_files AS
@@ -51,6 +41,7 @@ CREATE TABLE IF NOT EXISTS version_notes(
 ) STRICT;
 CREATE TABLE IF NOT EXISTS version_state(
     track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    -- Legacy column name for explicit inclusion in bulk cleanup.
     compared INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE TABLE IF NOT EXISTS version_matches(
