@@ -40,6 +40,7 @@ mod traktor;
 mod ui;
 mod update;
 mod video;
+mod versions;
 
 const APP_NAME: &str = "Tanda Libre";
 const APP_LOGO: &[u8] = include_bytes!("../assets/tands-libre.png");

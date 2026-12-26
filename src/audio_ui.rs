@@ -554,6 +554,13 @@ impl AudioUi {
         let backup_changed = self.backup.poll(settings.language());
         let current = self.broadcast.current();
         let broadcast_changed = self.broadcast.poll(settings, Instant::now(), tx);
+        if let Some(path) = self.broadcast.backup_notice.take() {
+            self.operation_notices.push_notice(
+                crate::versions::backup_label(settings.language()).into(),
+                Some(path),
+                ui::NoticeKind::Warning,
+            );
+        }
         if (advanced || current != self.broadcast.current()
             || preview_before != self.preview_track.map(|track| track.id))
             && settings.animations != crate::motion::Mode::Off
@@ -743,6 +750,9 @@ impl AudioUi {
         if let Err(message) = &result {
             self.operation_notices.push_notice(lang.tr("Scan incomplete","Analyse incomplète","Análisis incompleto").into(),Some(message.clone()),ui::NoticeKind::Warning);
         } else if let Ok(report) = &result {
+            if report.versions+report.review>0 {
+                self.operation_notices.push_notice(crate::versions::summary(lang,report.versions,report.review),None,ui::NoticeKind::Success);
+            }
             if report.added > 0 || (report.existing > 0 && self.management_open()
                 && catalog.music_tracks.iter().any(|t| t.bpm.is_none() && t.file_path.is_some())) {
                 self.bpm_scan = bpm::Scan::Offered;
@@ -1046,18 +1056,24 @@ impl AudioUi {
         self.start_preview(track, source, title, path, settings);
     }
 
-    fn toggle_candidate_preview(&mut self, path: &Path, settings: &Settings) {
+    pub(crate) fn candidate_position(&self, path: &Path) -> Option<Duration> {
+        let playing = self.preview.playing.as_ref()?;
+        (self.preview_track.is_none()
+            && !self.preview.output_failed()
+            && playing.path == path
+            && !playing.player.empty())
+            .then(|| playing.position())
+    }
+
+    pub(crate) fn candidate_preview(&mut self, path: &Path, settings: &Settings, target: Option<Duration>) {
         self.candidate_preview_error = None;
-        if !self.preview.output_failed() && self.preview_track.is_none() {
-            if self
-                .preview
-                .playing
-                .as_ref()
-                .is_some_and(|playing| playing.path == path && !playing.player.empty())
-            {
+        if self.candidate_position(path).is_some() {
+            if let Some(target) = target {
+                self.seek_preview(target, settings.language());
+            } else {
                 self.preview.set_paused(!self.preview.is_paused());
-                return;
             }
+            return;
         }
 
         let title = path
@@ -1070,7 +1086,10 @@ impl AudioUi {
             settings,
             PlaybackMode::Preview,
             None,
-            Default::default(),
+            crate::catalog::TrackPlayback {
+                start_ms: target.unwrap_or_default().as_millis() as u32,
+                ..Default::default()
+            },
             audio::VolumeNormalization::for_playback(settings.normalize_playback()),
         ) {
             Ok(()) => {
@@ -1233,7 +1252,7 @@ impl AudioUi {
                 return false;
             }
         };
-        let result = settings
+        let mut result = settings
             .track_playback(track.id)
             .map_err(Into::into)
             .and_then(|mut playback| {
@@ -1250,7 +1269,7 @@ impl AudioUi {
                 }
                 self.preview.play(
                     title.clone(),
-                    path,
+                    path.clone(),
                     settings,
                     PlaybackMode::Preview,
                     None,
@@ -1258,6 +1277,26 @@ impl AudioUi {
                     audio::VolumeNormalization::for_playback(settings.normalize_playback()),
                 )
             });
+        if result.is_err() {
+            for (file, mut playback) in crate::versions::fallback(&settings.db, track.id, Some(&path)) {
+                if let Ok(Some(gains)) = self.preview_equalizer_override(settings, source) {
+                    playback.audio.gains = gains;
+                }
+                if self.preview.play(
+                    title.clone(), file.clone(), settings, PlaybackMode::Preview,
+                    None, playback,
+                    audio::VolumeNormalization::for_playback(settings.normalize_playback()),
+                ).is_ok() {
+                    self.operation_notices.push_notice(
+                        crate::versions::backup_label(lang).into(),
+                        Some(file.display().to_string()),
+                        ui::NoticeKind::Warning,
+                    );
+                    result = Ok(());
+                    break;
+                }
+            }
+        }
         if let Err(error) = result {
             self.notice(
                 lang.tr(
@@ -1540,6 +1579,9 @@ impl AudioUi {
                                 icon(kit.glyph.check, 18.).color(kit.c.text_accent).a11y_hidden(), false,
                             ))
                             .child(copy(summary, kit).min_w(0.).grow(1.)));
+                        if report.versions+report.review>0{
+                            body=body.child(copy(crate::versions::summary(lang,report.versions,report.review),kit));
+                        }
                         if *missing > 0 {
                             body=body.child(copy(format!("{} : {missing}",lang.tr("Missing files","Fichiers introuvables","Archivos no encontrados")),kit));
                         }
@@ -1564,6 +1606,8 @@ impl AudioUi {
                     .child(self.metadata_scan.view(lang, kit, self.can_organize(app)))
                     .child(app.divider(kit, Divider::horizontal()))
                     .child(self.repair.view(app, settings, can_reset))
+                    .child(app.divider(kit, Divider::horizontal()))
+                    .child(crate::versions::panel::settings(app,kit,can_reset))
                     .child(app.divider(kit, Divider::horizontal()))
                     .child(self.organize.section(
                         lang,
@@ -2598,14 +2642,7 @@ impl AudioUi {
 pub(crate) fn candidate_preview_button(app: &App, path: &Path, index: usize) -> El {
     let lang = app.language();
     let audio = &app.audio;
-    let playing = audio.preview_track.is_none()
-        && !audio.preview.output_failed()
-        && !audio.preview.is_paused()
-        && audio
-            .preview
-            .playing
-            .as_ref()
-            .is_some_and(|playing| playing.path == path && !playing.player.empty());
+    let playing = !audio.preview.is_paused() && audio.candidate_position(path).is_some();
     let (icon, label) = if playing {
         (&PAUSE_ICON, lang.tr("Pause", "Pause", "Pausar"))
     } else {
@@ -2619,7 +2656,7 @@ pub(crate) fn candidate_preview_button(app: &App, path: &Path, index: usize) -> 
         .variant(IconButtonVariant::Neutral)
         .on_press(move |app: &mut App| {
             if let Ok((_, settings)) = &app.catalog {
-                app.audio.toggle_candidate_preview(&path, settings);
+                app.audio.candidate_preview(&path, settings, None);
             }
         })
         .build(&app.kit)
@@ -3337,6 +3374,8 @@ fn scan_selected(app: &mut App, tx: &mut Tx, selected:[bool;2]) {
                         report.added_video |= r.added_video;
                         report.existing += r.existing;
                         report.duplicates += r.duplicates;
+                        report.versions += r.versions;
+                        report.review += r.review;
                         report.skipped += r.skipped;
                         report.marked_local += r.marked_local;
                         report.missing += r.missing;

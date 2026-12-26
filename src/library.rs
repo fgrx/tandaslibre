@@ -39,6 +39,8 @@ pub(crate) fn mark_imported_cortina(db: &Connection, id: i64) -> rusqlite::Resul
 
 #[derive(Default)]
 pub struct ScanReport {
+    pub versions: usize,
+    pub review: usize,
     pub added_video: bool,
     pub missing: usize,
     pub added: usize,
@@ -52,7 +54,7 @@ pub struct ScanReport {
 // deleted tracks and unrelated files discovered during earlier operations.
 fn linked_fingerprints(db: &Connection) -> rusqlite::Result<HashMap<String, Option<Fingerprint>>> {
     let restored = if catalog::has_track_column(db, "restored_file_path")? {
-        "UNION SELECT restored_file_path FROM tracks"
+        "UNION SELECT restored_file_path FROM tracks UNION SELECT file_path FROM audio_versions UNION SELECT restored_file_path FROM audio_versions"
     } else {
         ""
     };
@@ -222,6 +224,7 @@ fn scan_with_tags(
     catalog::migrate_track_voice(&tx)?;
     let credits = FileCredits::load(&tx)?;
     let mut writer = TrackWriter::default();
+    let mut imported=HashMap::new();
     let existing_files: HashMap<_, _> = named_ids(
         &tx,
         "SELECT min(id), file_path FROM tracks WHERE file_path IS NOT NULL
@@ -250,6 +253,8 @@ fn scan_with_tags(
         if let Some(&id) = existing_files.get(&path) {
             if dedicated { roots::classify(&tx, id)?; }
             report.existing += 1;
+        }else if linked.contains_key(&path){
+            report.existing+=1;
         }
     }
     for (file, tags, fingerprint, context) in files {
@@ -291,7 +296,8 @@ fn scan_with_tags(
             let title = if dedicated {
                 path.file_stem().and_then(|s| s.to_str()).unwrap_or(&identified.title)
             } else { &identified.title };
-            writer.insert(&tx, &file, title, classification, None)?;
+            let id=writer.insert(&tx, &file, title, classification, None)?;
+            if !dedicated { imported.insert(id,path.to_owned()); }
             report.added_video |= crate::audio::is_video(path);
             report.added += 1;
         }
@@ -305,6 +311,9 @@ fn scan_with_tags(
                 .execute([recording.id])?;
         }
     }
+    let groups=crate::versions::group(&tx,&imported,false)?;
+    report.versions=groups.redirects.len();
+    report.review=groups.review;
     tx.commit()?;
     Ok(report)
 }
@@ -614,8 +623,9 @@ pub(crate) fn matching_music_versions<'a>(
     settings: &Settings,
     db: &'a Catalog,
 ) -> rusqlite::Result<impl Iterator<Item = (i64, i64, &'a Path)>> {
+    let with_backup:HashSet<_>=db.music_tracks.iter().filter(|t|!t.alternate_files.is_empty()&&!t.missing_file()).map(|t|t.id).collect();
     Ok(matching_files(&settings.db, settings.music_directory(), &db.music_tracks)?
-        .filter(|(_, _, path)| audio::local_file_available(path)))
+        .filter(move|(_,id,path)| audio::local_file_available(path)||with_backup.contains(id)))
 }
 
 pub(crate) fn matching_files<'a>(

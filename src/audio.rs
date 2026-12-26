@@ -1233,7 +1233,7 @@ fn is_mp4(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
 }
 
-fn open_decoder(path: &Path) -> Result<AudioDecoder, Box<dyn Error>> {
+pub(crate) fn open_decoder(path: &Path) -> Result<AudioDecoder, Box<dyn Error>> {
     if uses_ffmpeg_audio(path) {
         return video_audio::open(path, Duration::ZERO);
     }

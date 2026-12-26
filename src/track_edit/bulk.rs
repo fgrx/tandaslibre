@@ -435,7 +435,7 @@ pub(crate) fn dialog(app: &App, form: &BulkForm, compact: bool, layers: &mut Vec
             "Seuls les champs cochés seront modifiés. Laissez un champ facultatif vide pour l’effacer.",
             "Solo se modificarán los campos marcados. Deja vacío un campo opcional para borrarlo.",
         ),
-        SettingsTab::Playback | SettingsTab::Restoration => lang.tr(
+        SettingsTab::Playback | SettingsTab::Restoration | SettingsTab::Versions => lang.tr(
             "Checked settings apply to all selected tracks.",
             "Les réglages cochés s’appliquent à toutes les pistes sélectionnées.",
             "Los ajustes marcados se aplican a todos los temas seleccionados.",

@@ -30,7 +30,8 @@ pub(super) fn stamp(path: &Path) -> Option<Stamp> {
 pub(super) fn cache(db: &Connection) -> rusqlite::Result<HashMap<String, Stamp>> {
     db.prepare(
         "SELECT c.path,c.size,c.modified FROM scan_cache c
-        JOIN tracks t ON t.file_path=c.path AND t.is_local=1
+        JOIN version_files v ON v.file_path=c.path
+        JOIN tracks t ON t.id=v.track_id AND t.is_local=1
         JOIN audio_fingerprints f ON f.path=c.path AND f.size=c.size",
     )?
     .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?

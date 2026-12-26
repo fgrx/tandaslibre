@@ -658,6 +658,10 @@ fn update_database(db: &Connection, files: &[&Move]) -> Result<()> {
         )?;
         if let Some(keeper) = item.duplicate_of {
             let duplicate = item.track.id;
+            if db.table_exists(None,"audio_versions")? {
+                db.execute("UPDATE audio_versions SET track_id=?1 WHERE track_id=?2",[keeper,duplicate])?;
+                db.execute("UPDATE version_state SET compared=0 WHERE track_id=? AND EXISTS(SELECT 1 FROM audio_versions WHERE track_id=version_state.track_id)",[keeper])?;
+            }
             db.execute(
                 "UPDATE playlist_tracks SET track_id = ?1 WHERE track_id = ?2",
                 [keeper, duplicate],

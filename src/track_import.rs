@@ -38,6 +38,8 @@ pub(crate) enum State {
     Review(Review),
     Saving(mpsc::Receiver<(Review, Result<Saved, String>)>),
     Complete {
+        versions:usize,
+        matches:usize,
         added: usize,
         skipped: usize,
         tab: Tab,
@@ -290,6 +292,8 @@ struct ExistingTrack {
 }
 
 pub(crate) struct Saved {
+    versions: usize,
+    matches: usize,
     added_video: bool,
     catalog: Catalog,
     added: usize,
@@ -862,6 +866,11 @@ fn existing_paths(db: &Connection) -> rusqlite::Result<HashMap<PathBuf, Existing
             .entry(path.canonicalize().unwrap_or(path))
             .or_insert(track);
     }
+    let mut extra=db.prepare("SELECT file_path,track_id FROM audio_versions UNION ALL SELECT restored_file_path,track_id FROM audio_versions WHERE restored_file_path IS NOT NULL")?;
+    for pair in extra.query_map([],|r|Ok((PathBuf::from(r.get::<_,String>(0)?),ExistingTrack{user_id:Some(r.get(1)?),is_cortina:false})))?{
+        let (path,track)=pair?;
+        paths.entry(path).or_insert(track);
+    }
     Ok(paths)
 }
 
@@ -1367,6 +1376,8 @@ impl Review {
         if let Some(index) = &audio_index { index.save(&tx)?; }
         let existing = existing_paths(&tx)?;
         let mut writer = TrackWriter::default();
+        let mut imported=HashMap::new();
+        let mut known=crate::versions::fingerprints(&tx)?;
         let mut added = Vec::new();
         let mut added_video = false;
         let mut tanda_tracks = Vec::new();
@@ -1413,6 +1424,14 @@ impl Review {
             if skip {
                 skipped += 1;
                 continue;
+            }
+            if !is_cortina && already.is_none() {
+                if let Some(id)=fingerprints[&row.path].filter(|k|k.size>0).and_then(|k|known.get(&k).copied()){
+                    if target.is_some() && !added.contains(&id){added.push(id);}
+                    if in_tanda && !tanda_tracks.contains(&id){tanda_tracks.push(id);}
+                    skipped+=1;
+                    continue
+                }
             }
             let digest = digests.get(&row.path);
             if let Some(id) = digest.and_then(|k| audio_index.as_ref()?.ids.get(k)).copied() {
@@ -1492,6 +1511,10 @@ impl Review {
             let path = path.to_str().expect("validated import path");
             crate::library_repair::save_fingerprint(&tx, path, fingerprints[&row.path])?;
             if let Some(id) = already.and_then(|track| track.user_id) {
+                if tx.query_row("SELECT EXISTS(SELECT 1 FROM audio_versions WHERE track_id=?1 AND ?2 IN(file_path,restored_file_path))",rusqlite::params![id,path],|r|r.get::<_,bool>(0))? {
+                    if !is_cortina {added.push(id);}
+                    continue;
+                }
                 if is_cortina {
                     library::mark_imported_cortina(&tx, id)?;
                 }
@@ -1530,6 +1553,10 @@ impl Review {
                 },
                 crate::track_edit::parse_bpm(&row.bpm, lang)?,
             )?;
+            if !is_cortina {
+                imported.insert(id,row.path.clone());
+                if let Some(k)=fingerprints[&row.path]{known.insert(k,id);}
+            }
             if let (Some(index),Some(key)) = (&mut audio_index,digest) {
                 index.ids.insert(*key,id);
             }
@@ -1547,6 +1574,16 @@ impl Review {
                 tanda_tracks.push(id);
             }
             added.push(id);
+        }
+        let groups=crate::versions::group(&tx,&imported,false)?;
+        for ids in [&mut added,&mut tanda_tracks] {
+            if !groups.redirects.is_empty(){
+                let mut seen=std::collections::HashSet::new();
+                ids.retain_mut(|id|{
+                    if let Some(owner)=groups.redirects.get(id){*id=*owner;}
+                    seen.insert(*id)
+                });
+            }
         }
         let playlist = target
             .filter(|_| !added.is_empty())
@@ -1593,6 +1630,8 @@ impl Review {
             }
         }
         Ok(Saved {
+            versions:groups.redirects.len(),
+            matches:groups.review,
             added_video,
             catalog,
             added: added.len(),
@@ -1858,6 +1897,7 @@ fn save(app: &mut App) {
 fn finish_save(app: &mut App, mut review: Review, result: Result<Saved, String>) {
     match result {
         Ok(Saved {
+            versions,matches,
             added_video,
             catalog: updated,
             added,
@@ -1874,6 +1914,7 @@ fn finish_save(app: &mut App, mut review: Review, result: Result<Saved, String>)
                 *catalog = updated;
             }
             app.tracks_imported();
+            if versions+matches>0 {app.notify(crate::versions::summary(app.language(),versions,matches));}
             if added_video {
                 app.audio.video_component.request();
             }
@@ -1885,6 +1926,7 @@ fn finish_save(app: &mut App, mut review: Review, result: Result<Saved, String>)
             }
             app.open_select = None;
             app.track_import = Some(State::Complete {
+                versions,matches,
                 added,
                 skipped,
                 tab: if review.destination.is_cortina() {
@@ -2248,6 +2290,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
             )
             .build(kit, layers),
         &State::Complete {
+            versions,matches,
             added,
             skipped,
             tab,
@@ -2276,7 +2319,9 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
                         "Duplicados omitidos"
                     ),
                 ))
-                .child(col().gap(4.0).children(tanda.then(|| {
+                .child(col().gap(4.0)
+                .children((versions+matches>0).then(||ui::copy(crate::versions::summary(lang,versions,matches),kit).px(12.)))
+                .children(tanda.then(|| {
                     ui::copy(if updated_tanda.is_some() {
                         lang.tr("Tanda updated", "Tanda mise à jour", "Tanda actualizada")
                     } else {
@@ -2291,7 +2336,11 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
                     )), kit).wrap().px(12.0)
                 })))
                 .child(
-                    row().padding(12.0).justify_end().child(
+                    row().padding(12.0).gap(8.).flex_wrap().justify_end()
+                    .children((versions+matches>0).then(||ui::action(lang.tr("Review versions","Examiner les versions","Revisar versiones"))
+                        .on_press(move|a:&mut App|{dismiss(a);crate::versions::panel::select(a,if versions>0{1}else{2})})
+                        .build(kit).key("review-imported-versions")))
+                    .child(
                         ui::action(label)
                             .variant(ButtonVariant::Submit)
                             .on_press_tx(move |app, tx| {

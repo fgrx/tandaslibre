@@ -118,7 +118,7 @@ pub(crate) const TRASH_ICON: Icon = Icon::svg(
     "tangodb-trash",
     r#"<svg viewBox="0 0 24 24"><path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
 );
-const STAR_FILLED: Icon = Icon::svg(
+pub(crate) const STAR_FILLED: Icon = Icon::svg(
     "tangodb-star-filled",
     r#"<svg viewBox="-2 -2 28 28"><path d="m12 2 3 6.3 7 .9-5.2 4.8 1.4 7-6.2-3.4-6.2 3.4 1.4-7L2 9.2l7-.9Z" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>"#,
 );
@@ -387,6 +387,7 @@ fn playlist_icon(id: Option<&str>) -> &'static PlaylistIcon {
 
 #[derive(Default)]
 pub(crate) struct MusicUi {
+    pub(crate) versions:crate::versions::panel::State,
     searches: [LibrarySearch; 2],
     library_tab: Tab,
     pub revision: u64,
@@ -852,7 +853,7 @@ impl MusicUi {
         let Some((preview, path)) = &self.preview else {
             return false;
         };
-        let same_track = track
+        let same_track = track.id==preview.id || track
             .file_path
             .as_deref()
             .map_or(track.id == preview.id, |file| file == path.as_path())
@@ -896,6 +897,7 @@ impl MusicUi {
     }
 
     pub fn rating_changed(&mut self) {
+        self.invalidate_track_scope();
         self.revision += 1;
         if self.last.as_ref().is_some_and(|filters| {
             filters.stars.is_some() || !filters.query.is_empty()
@@ -952,8 +954,8 @@ impl MusicUi {
         self.playlists.items.iter().filter(move |p| p.is_cortina == cortinas)
     }
 
-    fn select(&mut self, playlist: Option<i64>) {
-        if self.active != playlist || self.quick_filters != 0 {
+    pub(crate) fn select(&mut self, playlist: Option<i64>) {
+        if self.versions.filter.take().is_some() || self.active != playlist || self.quick_filters != 0 {
             self.active = playlist;
             self.quick_filters = 0;
             self.clear_selection();
@@ -971,6 +973,7 @@ impl MusicUi {
         };
         let scope = self.search(tab).scope;
         self.library_tab = tab;
+        self.versions.filter=None;
         self.active = scope.playlist;
         self.quick_filters = scope.quick_filters;
         self.clear_selection();
@@ -1176,6 +1179,7 @@ impl MusicUi {
         let scope_changed = self.scope.is_none();
         if scope_changed {
             let cortinas_only = tab == Tab::Cortinas;
+            if !cortinas_only{self.versions.refresh(db,tracks)?;}
             let has_karaoke = |track: &Track| {
                 track.file_path.as_deref().is_some_and(|path| karaoke.has_version(path))
             };
@@ -1215,7 +1219,7 @@ impl MusicUi {
                 let mut scope = Vec::new();
                 let mut available = 0;
                 for (index, track) in tracks.iter().enumerate() {
-                    if track.is_cortina != cortinas_only {
+                    if track.is_cortina != cortinas_only || (!cortinas_only && !self.versions.matches(track)) {
                         continue;
                     }
                     let mut matches = 0;
@@ -1286,6 +1290,7 @@ impl MusicUi {
             .flatten()
             .copied()
             .filter(|result| search.filters.matches(&tracks[result.index], &words))
+            .filter(|result|search.filters.values.quality.is_none_or(|v|self.versions.stars(result.track).unwrap_or(0)==v))
             .collect();
         // An inactive filter is useful only when some, but not all, results match.
         let mut any = 0;
@@ -1363,6 +1368,9 @@ fn duplicate_tracks<'a>(tracks: impl Iterator<Item = &'a Track>) -> HashSet<i64>
     let mut first_by_credit = HashMap::new();
     let mut duplicates = HashSet::new();
     for track in tracks {
+        if !track.is_cortina && !track.alternate_files.is_empty() {
+            duplicates.insert(track.id);
+        }
         let title = catalog::key(&track.title);
         if title.is_empty() {
             continue;
@@ -2283,7 +2291,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
         .all(|result| has_absolute_file(&tracks[result.index]));
     let active = app.music.active;
     let mark_as_cortina = app.active_tab != Tab::Cortinas;
-    Menu::new(key)
+    let menu = Menu::new(key)
         .label(label)
         .open(true)
         .placement(Placement::BottomEnd)
@@ -2293,7 +2301,18 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
                 .key("music-selection-edit")
                 .icon(&EDIT_ICON)
                 .on_select(edit_selection),
-        )
+        );
+    let menu = if selected > 1 && app.active_tab == Tab::Music {
+        menu.item(MenuItem::new(crate::versions::panel::group_label(lang))
+            .key("music-selection-group")
+            .icon(&track_edit::VERSIONS_ICON)
+            .disabled(!crate::versions::panel::can_group(app))
+            .on_select(|app: &mut App| {
+                app.music.selection_menu = false;
+                crate::versions::panel::request_group(app);
+            }))
+    } else { menu };
+    menu
         .item(MenuItem::new(lang.tr("Create karaoke versions","Créer les versions karaoké","Crear versiones de karaoke"))
             .key("music-selection-karaoke")
             .icon(&MICROPHONE_ICON)
@@ -2444,7 +2463,7 @@ fn enqueue_indexed(
                 .ok_or_else(|| lang.tr("Track unavailable", "Morceau indisponible", "Tema no disponible").to_owned())?;
             track
                 .playback_path()
-                .filter(|path| path.is_absolute() && path.is_file())
+                .filter(|_|!track.missing_file())
                 .map(|path| (track.id, path))
                 .ok_or_else(|| {
                     let message = lang.tr(
@@ -2565,7 +2584,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
     let show_without_tanda = active & WITHOUT_TANDA != 0;
     let show_duplicates = active & DUPLICATES != 0;
     let show_karaokes = active & KARAOKES != 0;
-    let title = playlist.map_or(all_tracks(app), |p| p.name.as_str());
+    let title = playlist.map_or_else(||app.music.versions.heading(lang).unwrap_or_else(||all_tracks(app)), |p| p.name.as_str());
     let description = playlist.and_then(|p| p.description.as_deref());
     let count = app.music.results.len();
     let has_tracks = app.music.scope.as_ref().is_some_and(|scope| !scope.is_empty());
@@ -3124,7 +3143,7 @@ fn sidebar(app: &App, layers: &mut Vec<El>) -> El {
     } else {
         all_tracks(app)
     };
-    let active = music.active.is_none();
+    let active = music.active.is_none() && music.versions.filter.is_none();
     let mut root_button = sidebar_button(root_label, &LIBRARY_ICON, active, false);
     if active && music.drag.is_none() {
         let check = kit.glyph.check;
@@ -3185,6 +3204,9 @@ fn sidebar(app: &App, layers: &mut Vec<El>) -> El {
         ));
     }
     entries = entries.children(groups).child(playlist_group(app, &root, None));
+    if !cortinas && words.is_empty() && music.drag.is_none(){
+        entries=entries.child(crate::versions::panel::sidebar(app,kit).key("version-collections"));
+    }
     let folder = MusicDialog::NewFolder(None);
     let folder_label = playlist_dialog_label(lang, folder);
     let toolbar = row()
@@ -3846,12 +3868,24 @@ pub(crate) fn rating_stars(
     rating: Option<u8>,
     set: impl Fn(&mut App, Option<u8>) + Copy + 'static,
 ) -> El {
+    labeled_stars(app, kit, app.language().tr("Rating", "Note", "Puntuación"), rating, set)
+}
+
+pub(crate) fn labeled_stars(
+    app: &App,
+    kit: &rune_kit::Kit,
+    label: &'static str,
+    rating: Option<u8>,
+    set: impl Fn(&mut App, Option<u8>) + Copy + 'static,
+) -> El {
     let lang = app.language();
-    let label = lang.tr("Rating", "Note", "Puntuación");
     row()
         .key("rating-stars")
         .role("group")
-        .label(rating_label(lang, rating))
+        .label(rating.map_or_else(
+            || format!("{label} : {}", rating_label(lang, None)),
+            |value| format!("{label} : {value}/5"),
+        ))
         .center_y()
         .children((1..=5).map(|star| {
             let filled = star <= rating.unwrap_or(0);
@@ -4630,7 +4664,9 @@ fn track_menu(app: &App, layers: &mut Vec<El>) {
         _ => recording.is_some_and(Track::can_find_file),
     };
     menu.item(
-        MenuItem::new(if can_delete {
+        MenuItem::new(if can_delete && library_track.is_some_and(|t| !t.alternate_files.is_empty()) {
+            lang.tr("Choose a version to delete", "Choisir la version à supprimer", "Elegir la versión que se eliminará")
+        } else if can_delete {
             lang.tr(
                 "Delete track and file",
                 "Supprimer le morceau et son fichier",
@@ -4924,6 +4960,14 @@ fn confirm_deletion(app: &mut App, deletion: &Deletion) {
 }
 
 fn prepare_track_deletion(app: &mut App, files: Vec<(i64, PathBuf)>) {
+    if let [(id, _)] = files.as_slice() {
+        if app.catalog.as_ref().ok().and_then(|(c, _)| c.find_track(*id))
+            .is_some_and(|t| !t.alternate_files.is_empty() && crate::versions::eligible(t))
+        {
+            track_edit::open_versions(app, *id);
+            return;
+        }
+    }
     let ids = files.iter().map(|(id, _)| *id).collect();
     if let Some(lines) = track_memberships(app, &ids, true) {
         app.music.confirmation = Some(Deletion::Tracks(files, lines));
@@ -6164,6 +6208,34 @@ mod tests {
         rt.resolve_file_dialog(Some(replacement.clone())).unwrap();
         rt.frame(0.3);
         assert_eq!(Path::new(&saved_path()), replacement);
+    }
+
+    #[test]
+    fn duplicate_filter_finds_a_grouped_recording_once_after_comparison() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("grouped.sqlite");
+        catalog::seed_user_tracks(&path, &[1, 2]).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        settings.db.execute_batch(
+            "UPDATE tracks SET is_local=1, is_cortina=0, title='Botija linda', file_path='v2.mp3' WHERE id=1;
+             UPDATE tracks SET is_local=1, is_cortina=0, title='Another song' WHERE id=2;
+             INSERT INTO audio_versions(track_id,file_path,prefer_restored,original_restored)
+             VALUES(1,'v1.mp3',0,0);
+             INSERT INTO version_state(track_id,compared) VALUES(1,1);"
+        ).unwrap();
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((1100., 760.), Env::default());
+        rt.frame(0.);
+        let (x, y) = rt.find("music-duplicate-filter").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.3);
+        rt.state.music.search_mut(Tab::Music).query.text = "Botija Linda".into();
+        rt.frame(0.3);
+        let results = &rt.state.music.results;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].track, 1);
     }
 
     #[test]

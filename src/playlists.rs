@@ -542,6 +542,8 @@ pub(crate) fn music_files(db: &Connection) -> rusqlite::Result<HashMap<String, M
     let mut select = db.prepare(
         "SELECT id, file_path, is_local FROM tracks WHERE file_path IS NOT NULL
          UNION ALL SELECT id, restored_file_path, is_local FROM tracks WHERE restored_file_path IS NOT NULL
+         UNION ALL SELECT track_id,file_path,1 FROM audio_versions
+         UNION ALL SELECT track_id,restored_file_path,1 FROM audio_versions WHERE restored_file_path IS NOT NULL
          ORDER BY is_local DESC, id",
     )?;
     for row in select.query_map([], |row| {
@@ -948,7 +950,7 @@ impl Settings {
         }
         if !files.is_empty() {
             let mut query = tx.prepare(
-                "SELECT id, file_path FROM tracks WHERE file_path IS NOT NULL",
+                "SELECT track_id, file_path FROM version_files UNION ALL SELECT track_id, restored_file_path FROM version_files WHERE restored_file_path IS NOT NULL",
             )?;
             for other in query.query_map([], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
@@ -1045,6 +1047,8 @@ impl Settings {
         let mut cortina_ids = HashMap::new();
         let mut imported = Vec::with_capacity(imports.len());
         let mut writer = TrackWriter::default();
+        let mut new_files=HashMap::new();
+        let mut known=crate::versions::fingerprints(&tx)?;
         let credits = FileCredits::load(&tx)?;
         let unavailable = ImportAudio::default();
         {
@@ -1057,6 +1061,14 @@ impl Settings {
                     let key = file_key(&entry.file);
                     let in_cortinas = self.cortina_directory.as_ref().is_some_and(|p| Path::new(&key).starts_with(p));
                     let info=audio.get(&key).unwrap_or(&unavailable);
+                    let fingerprint=fingerprints.get(entry.file.as_str()).copied().flatten()
+                        .filter(|f|f.size>0 && !cortinas_only && !in_cortinas && !entry.mixxx.as_ref().is_some_and(|m|m.is_cortina));
+                    if !tracks_by_file.contains_key(&key){
+                        if let Some(id)=fingerprint.and_then(|k|known.get(&k)){
+                            link.execute(params![playlist,id,position as i64+1])?;
+                            continue
+                        }
+                    }
                     if let Some(id) = info.duplicate.or_else(||cortina_ids.get(&info.cortina_digest?).copied()) {
                         if tx.query_row("SELECT EXISTS(SELECT 1 FROM tracks WHERE id=?1 AND is_local AND is_cortina)",
                             [id],|row|row.get::<_,bool>(0))? {
@@ -1092,6 +1104,8 @@ impl Settings {
                                 cortinas_only || in_cortinas,
                                 info,
                             )?;
+                            if !cortinas_only && !in_cortinas {new_files.insert(id,Path::new(&entry.file).to_owned());}
+                            if let Some(k)=fingerprint{known.insert(k,id);}
                             tracks_by_file.insert(key, MusicFile { id, is_local: true });
                             id
                         }
@@ -1113,6 +1127,7 @@ impl Settings {
                 imported.push((playlist, import.skipped));
             }
         }
+        crate::versions::group(&tx,&new_files,false)?;
         let playlists = Playlists::read(&tx)?;
         let tracks = catalog::read_tracks(&tx, true)?;
         tx.commit()?;

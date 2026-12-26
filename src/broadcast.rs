@@ -346,6 +346,7 @@ impl History {
 }
 
 pub(crate) struct Broadcast {
+    pub backup_notice: Option<String>,
     pub entries: Vec<Entry>,
     scheduled: HashSet<i64>,
     scheduled_paths: HashSet<PathBuf>,
@@ -386,6 +387,7 @@ pub(crate) struct PlaylistPicker {
 impl Default for Broadcast {
     fn default() -> Self {
         Self {
+            backup_notice: None,
             entries: Vec::new(),
             scheduled: HashSet::new(),
             scheduled_paths: HashSet::new(),
@@ -1660,7 +1662,7 @@ impl Broadcast {
         let mode = PlaybackMode::Broadcast;
         let normalization = self.normalization(settings, entry);
         self.error = None;
-        let result = match path {
+        let mut result = match path {
             Some(path) => entry
                 .playback(settings)
                 .map_err(Into::into)
@@ -1684,6 +1686,25 @@ impl Broadcast {
                 ).into())
             }
         };
+        if result.is_err() {
+            for (file, mut playback) in crate::versions::fallback(&settings.db, track, entry.path.as_deref()) {
+                if let Some(gains) = entry.equalizer {
+                    playback.audio.gains = gains;
+                }
+                if self.playback.play(
+                    label.clone(), file.clone(), settings, mode, None, playback,
+                    VolumeNormalization::for_playback(settings.normalize_playback()),
+                ).is_ok() {
+                    self.backup_notice = Some(file.display().to_string());
+                    if let Some(active) = self.entries.iter_mut().find(|e| e.id == id) {
+                        active.path = Some(file);
+                    }
+                    self.waveform = None;
+                    result = Ok(());
+                    break;
+                }
+            }
+        }
         match result {
             Ok(()) => {
                 self.transport = Transport::Playing {

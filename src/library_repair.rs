@@ -95,16 +95,17 @@ const REFERENCES: &str =
 
 pub(crate) fn backfill(database: &Path) -> rusqlite::Result<()> {
     let db = catalog::connect(database)?;
+    let references=references(&db)?;
     let paths = db
         .prepare(&format!(
-            "SELECT DISTINCT path FROM ({REFERENCES})
+            "SELECT DISTINCT path FROM ({references})
              WHERE path NOT IN (SELECT path FROM audio_fingerprints)"
         ))?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     let mut insert = db.prepare(&format!(
         "INSERT OR IGNORE INTO audio_fingerprints
-         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM ({REFERENCES}) WHERE path = ?1)"
+         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM ({references}) WHERE path = ?1)"
     ))?;
     for path in paths {
         if matches!(presence(Path::new(&path)), Presence::File) {
@@ -162,12 +163,19 @@ fn presence(path: &Path) -> Presence {
     }
 }
 
+fn references(db:&Connection)->rusqlite::Result<String>{
+    Ok(if db.table_exists(None,"audio_versions")?{
+        format!("{REFERENCES} UNION SELECT file_path,track_id FROM audio_versions")
+    }else{REFERENCES.to_owned()})
+}
+
 pub(crate) fn check(database: &Path) -> rusqlite::Result<Vec<Issue>> {
     let db = catalog::connect(database)?;
+    let references=references(&db)?;
     let mut statement = db.prepare(&format!(
         "SELECT r.path, coalesce(t.title, ''), coalesce(t.artist, ''),
                 coalesce(o.name, ''), f.size, f.hash
-         FROM ({REFERENCES}) r JOIN all_tracks t ON t.id = r.track
+         FROM ({references}) r JOIN all_tracks t ON t.id = r.track
          LEFT JOIN orchestras o ON o.id = t.primary_orchestra_id
          LEFT JOIN audio_fingerprints f ON f.path = r.path"
     ))?;
@@ -546,6 +554,12 @@ pub(crate) fn apply(
         )?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<_, _>>()?;
+    if tx.table_exists(None,"audio_versions")?{
+        let mut stmt=tx.prepare("SELECT file_path FROM audio_versions JOIN repairs ON old_path=file_path")?;
+        for path in stmt.query_map([],|r|r.get::<_,String>(0))?{report.repaired.insert(path?);}
+        tx.execute_batch("UPDATE OR IGNORE version_notes SET path=r.new_path FROM repairs r WHERE path=r.old_path;
+            UPDATE audio_versions SET file_path=r.new_path FROM repairs r WHERE file_path=r.old_path;")?;
+    }
     report.skipped += ready.len() - report.repaired.len();
     tx.execute_batch(
         "UPDATE tracks SET file_path = r.new_path FROM repairs r WHERE file_path = r.old_path;

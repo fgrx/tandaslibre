@@ -4399,8 +4399,8 @@ pub(crate) fn enqueue_tanda(app: &mut App, id: i64, target: QueueTarget) {
         for (index, track_id) in tanda.tracks.into_iter().enumerate() {
             let track = catalog.find_track(track_id);
             match track
+                .filter(|t|!t.missing_file())
                 .and_then(Track::playback_path)
-                .filter(|path| path.is_absolute() && path.is_file())
             {
                 Some(path) => files.push((track_id, path)),
                 None => missing.push(format!("{}. {}", index + 1, track_title(track, lang))),

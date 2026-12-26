@@ -53,6 +53,7 @@ enum SettingsTab {
     Lyrics,
     Database,
     Playback,
+    Versions,
     Restoration,
 }
 
@@ -63,6 +64,7 @@ impl SettingsTab {
             Self::Lyrics => "music-track-lyrics-scroll",
             Self::Database => "music-track-database-scroll",
             Self::Playback => "music-track-playback-scroll",
+            Self::Versions => "music-track-versions-scroll",
             Self::Restoration => restore::SCROLL_KEY,
         }
     }
@@ -73,6 +75,7 @@ impl SettingsTab {
             Self::Lyrics => lang.tr("Lyrics and karaoke", "Paroles et karaoké", "Letra y karaoke"),
             Self::Database => lang.tr("Database", "Base de données", "Base de datos"),
             Self::Playback => lang.tr("Playback", "Lecture", "Reproducción"),
+            Self::Versions => lang.tr("Audio versions", "Versions audio", "Versiones de audio"),
             Self::Restoration => lang.tr("Sound enhancement","Amélioration du son","Mejora del sonido"),
         }
     }
@@ -105,6 +108,7 @@ fn settings_panel(
             (SettingsTab::Information, "track-tab-information"),
             (SettingsTab::Database, "track-tab-database"),
             (SettingsTab::Playback, "track-tab-playback"),
+            (SettingsTab::Versions, "track-tab-versions"),
             (SettingsTab::Restoration, "track-tab-restoration"),
             (SettingsTab::Lyrics, "track-tab-lyrics"),
         ]
@@ -112,6 +116,7 @@ fn settings_panel(
         .filter(|(tab, _)| {
             match tab {
                 SettingsTab::Lyrics => single && app.music.track_form.as_ref().is_some_and(TrackForm::has_lyrics_tab),
+                SettingsTab::Versions => single && app.music.track_form.as_ref().is_some_and(|f| f.has_versions),
                 SettingsTab::Information | SettingsTab::Playback => true,
                 _ => single,
             }
@@ -123,6 +128,7 @@ fn settings_panel(
                 SettingsTab::Lyrics => &lyrics::ICON,
                 SettingsTab::Database => &database::ICON,
                 SettingsTab::Playback => &track_audio_ui::EQUALIZER_ICON,
+                SettingsTab::Versions => &VERSIONS_ICON,
                 SettingsTab::Restoration => &RESTORATION_ICON,
             };
             let label = tab.label(lang);
@@ -269,6 +275,7 @@ fn read_names(db: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
 
 pub(crate) struct TrackForm {
     id: i64,
+    has_versions: bool,
     sequence: Option<TrackSequence>,
     file_path: Option<PathBuf>,
     replacement: Option<PathBuf>,
@@ -291,6 +298,7 @@ pub(crate) struct TrackForm {
     bpm: TextEdit,
     original_bpm: Option<f64>,
     rating: Option<u8>,
+    pub(crate) sound_quality: Option<u8>,
     color: Option<TrackColor>,
     original_color: Option<TrackColor>,
     original: Option<TrackInformation>,
@@ -360,6 +368,7 @@ struct TrackInformation {
     tags: Vec<String>,
     is_cortina: bool,
     rating: Option<u8>,
+    sound_quality: Option<u8>,
     color: Option<TrackColor>,
 }
 
@@ -370,8 +379,9 @@ impl TrackForm {
         let (mut form, orchestra_id) = db.query_row(
             "SELECT t.title, t.date, ty.name, o.id, t.bpm, t.rating, t.artist, t.is_cortina,
                     t.genre, t.comments, t.file_path, t.display_color,t.restored_file_path,t.prefer_restored,t.original_restored,
-                    t.instrumental_override
+                    t.instrumental_override, n.quality
              FROM tracks t JOIN musical_types ty ON ty.id = t.musical_type_id
+             LEFT JOIN version_notes n ON n.path = t.file_path
              LEFT JOIN orchestras o ON o.id = t.primary_orchestra_id
                 AND trim(o.name) != ?2 COLLATE NOCASE
              WHERE t.id = ?1 AND t.is_local = 1",
@@ -386,6 +396,7 @@ impl TrackForm {
                 );
                  let form = Self {
                      id,
+                     has_versions: false,
                      sequence: None,
                     file_path: row.get::<_, Option<String>>(10)?
                         .filter(|path| !path.trim().is_empty())
@@ -410,6 +421,7 @@ impl TrackForm {
                     bpm: TextEdit::new(&bpm.map(ui::format_bpm).unwrap_or_default()),
                     original_bpm: bpm,
                     rating: row.get(5)?,
+                    sound_quality: row.get(16)?,
                     color,
                     original_color: color,
                     original: None,
@@ -455,6 +467,7 @@ impl TrackForm {
             tags: self.tags.selected.clone(),
             is_cortina: self.is_cortina,
             rating: self.rating,
+            sound_quality: self.sound_quality,
             color: self.color,
         }
     }
@@ -1035,6 +1048,7 @@ pub(crate) fn settings_label(lang: Language) -> &'static str {
 }
 
 pub(crate) fn close(app: &mut App) {
+    crate::versions::panel::close(app);
     app.open_select = None;
     if let (Some(form), Ok((_, settings))) = (app.music.track_form.take(), &app.catalog) {
         app.audio.set_preview_track_draft(settings, form.id, None, None);
@@ -1100,19 +1114,48 @@ pub(crate) fn open_from_list(app: &mut App, id: i64, list: TrackList) {
     open_form(app, id, sequence, SettingsTab::Information);
 }
 
+pub(crate) const VERSIONS_ICON: Icon = Icon::svg("track-audio-versions",
+    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10" cy="12" r="8"/><circle cx="10" cy="12" r="2"/><path d="M17 4a9 9 0 0 1 0 16"/></svg>"#);
+
+pub(crate) fn open_versions(app: &mut App, id: i64) {
+    open_form(app, id, None, SettingsTab::Versions);
+}
+
+pub(crate) fn save_versions(app: &mut App) -> bool {
+    let lang = app.language();
+    let Some(form) = &mut app.music.track_form else { return false };
+    if form.restoration.has_unsaved_versions() || form.replacement.is_some() {
+        form.error = Some(lang.tr("Save the file changes first.", "Enregistrez d’abord les changements de fichier.", "Guarda primero los cambios de archivo.").into());
+        return false;
+    }
+    save(app, None);
+    app.music.track_form.is_none()
+}
+
 fn open_form(app: &mut App, id: i64, sequence: Option<TrackSequence>, tab: SettingsTab) {
-    let Ok((_, settings)) = &app.catalog else {
+    let Ok((catalog, settings)) = &app.catalog else {
         return;
     };
     match TrackForm::read(settings, id) {
         Ok(mut form) => {
+            form.has_versions = catalog.find_track(id).is_some_and(|track| {
+                crate::versions::eligible(track) && (!track.alternate_files.is_empty()
+                    || settings.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM version_candidates WHERE track_id=?1)",
+                        [id], |r| r.get::<_, bool>(0),
+                    ).unwrap_or(false))
+            });
             close(app);
             form.sequence = sequence;
-            form.tab = if tab == SettingsTab::Lyrics && !form.has_lyrics_tab() {
+            form.tab = if (tab == SettingsTab::Lyrics && !form.has_lyrics_tab())
+                || (tab == SettingsTab::Versions && !form.has_versions) {
                 SettingsTab::Information
             } else {
                 tab
             };
+            if form.tab == SettingsTab::Versions {
+                crate::versions::panel::begin(app, id);
+            }
             app.music.track_form = Some(form);
         }
         Err(error) => app.error = Some((settings_label(app.language()), error.to_string())),
@@ -1315,6 +1358,15 @@ fn save(app: &mut App, next: Option<usize>) -> Option<SettingsTab> {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let file_changed = replacement.is_some();
+        app.music.versions.write(&tx, form.id)?;
+        if form.original.as_ref().is_some_and(|o| o.sound_quality != form.sound_quality) {
+            tx.execute(
+                "INSERT INTO version_notes(path, quality)
+                 SELECT file_path, ?2 FROM tracks WHERE id = ?1 AND trim(file_path) <> ''
+                 ON CONFLICT(path) DO UPDATE SET quality = excluded.quality",
+                params![form.id, form.sound_quality],
+            )?;
+        }
         if !file_changed && form.restoration.prefer != form.restoration.saved_prefer {
             tx.execute("UPDATE tracks SET prefer_restored=?1 WHERE id=?2", params![form.restoration.prefer,form.id])?;
         }
@@ -1443,6 +1495,7 @@ pub(crate) fn dialog(
     let compact = ui::compact_sections(cx);
     let mut select_layers = Vec::new();
     let fields = match form.tab {
+        SettingsTab::Versions => crate::versions::panel::fields(app),
         SettingsTab::Restoration => restore::fields(app, form, cx),
         SettingsTab::Information => information_fields(app, form, &mut select_layers),
         SettingsTab::Lyrics => lyrics::fields(app, form),
@@ -1488,6 +1541,13 @@ pub(crate) fn dialog(
             app, kit, form.tab, true, compact,
             viewport.scroll_bar_styled(ScrollBarStyle::from_kit(kit).always_visible()),
             |app, tab| {
+                if let Some(form) = &app.music.track_form {
+                    if tab == SettingsTab::Versions {
+                        crate::versions::panel::begin(app, form.id);
+                    } else if form.tab == SettingsTab::Versions {
+                        app.audio.stop_candidate_preview();
+                    }
+                }
                 if let Some(form) = &mut app.music.track_form {
                     if form.tab != tab {
                         form.database_selection = None;
@@ -1665,6 +1725,35 @@ fn exit_confirmation(kit: &Kit, lang: Language, exit: TrackExit, layers: &mut Ve
             ),
     )
     .build(kit, layers);
+}
+
+fn track_ratings(app: &App, form: &TrackForm) -> El {
+    let kit = &app.dialog_kit();
+    let lang = app.language();
+    let overall = lang.tr("Overall rating", "Appréciation globale", "Valoración global");
+    let sound = crate::versions::panel::quality(lang);
+    let field = |label: &'static str, stars: El| {
+        col()
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(4.0)
+            .child(text(label).font(kit.ty.ui_medium).color(kit.c.text_base))
+            .child(stars)
+    };
+    let stars = crate::music_ui::labeled_stars(app, kit, overall, form.rating, |s, value| {
+        s.music.track_form.as_mut().unwrap().rating = value;
+    });
+    row()
+        .key("track-ratings")
+        .gap(10.0)
+        .child(field(overall, stars).key("overall"))
+        .children(form.file_path.is_some().then(|| {
+            let stars = crate::music_ui::labeled_stars(app, kit, sound, form.sound_quality, |s, value| {
+                s.music.track_form.as_mut().unwrap().sound_quality = value;
+            });
+            field(sound, stars.key("sound-quality"))
+        }))
 }
 
 fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) -> El {
@@ -1966,25 +2055,6 @@ fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) 
                 .child(field("music-track-bpm", "BPM", "", &form.bpm, |s| {
                     &mut s.music.track_form.as_mut().unwrap().bpm
                 }))
-                .child(
-                    col()
-                        .gap(4.0)
-                        .child(
-                            text(lang.tr("Rating", "Note", "Puntuación"))
-                                .font(kit.ty.ui_medium)
-                                .color(kit.c.text_base),
-                        )
-                        .child(crate::music_ui::rating_stars(
-                            app,
-                            kit,
-                            form.rating,
-                            |s, rating| {
-                                if let Some(form) = &mut s.music.track_form {
-                                    form.rating = rating;
-                                }
-                            },
-                        )),
-                )
                 .child(voice_field(
                     app,
                     "music-track-voice",
@@ -1998,6 +2068,7 @@ fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) 
                     select_layers,
                 )),
         )
+        .child(track_ratings(app, form))
         .children((form.instrumental_override != Some(true)).then(|| {
             names_field(
                 app,

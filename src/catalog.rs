@@ -32,6 +32,7 @@ pub struct Track {
     pub is_local: bool,
     pub is_cortina: bool,
     pub file_path: Option<PathBuf>,
+    pub(crate) alternate_files: Vec<PathBuf>,
     pub(crate) version: crate::restoration::Version,
     pub rating: Option<u8>,
     pub(crate) color: Option<TrackColor>,
@@ -89,7 +90,7 @@ impl Default for TrackAudio {
 }
 
 impl TrackAudio {
-    fn read(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Self> {
+    pub(crate) fn read(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Self> {
         Ok(Self {
             gains: [row.get(offset)?, row.get(offset + 1)?, row.get(offset + 2)?],
             speed: row.get(offset + 3)?,
@@ -144,6 +145,7 @@ impl Track {
     pub(crate) fn missing_file(&self) -> bool {
         self.playback_path()
             .is_some_and(|path| !crate::audio::local_file_available(path))
+            && !self.alternate_files.iter().any(|p| crate::audio::local_file_available(p))
     }
 }
 
@@ -391,7 +393,8 @@ impl Settings {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
-            "DELETE FROM liked_tracks;
+            "DELETE FROM version_notes;
+             DELETE FROM liked_tracks;
              DELETE FROM playlist_folders;
              DELETE FROM playlists WHERE NOT is_system;
              DELETE FROM playlist_tracks WHERE playlist_id IN (
@@ -1193,6 +1196,13 @@ pub(crate) fn open(path: &Path) -> Result<(Catalog, Settings), Box<dyn Error>> {
     if db.is_readonly("main")? {
         return Err(format!("{} is read-only; settings cannot be saved.", path.display()).into());
     }
+    if !db.table_exists(None,"audio_versions")? && has_track_column(&db,"file_path")?
+        && db.query_row("SELECT EXISTS(SELECT 1 FROM tracks WHERE file_path IS NOT NULL)", [], |r|r.get::<_,bool>(0))? {
+        let backup = tempfile::Builder::new().prefix("TandaLibre-before-versions-")
+            .suffix(".sqlite").tempfile_in(path.parent().unwrap())?;
+        db.backup(rusqlite::MAIN_DB, backup.path(), None::<fn(_)>)?;
+        backup.keep()?;
+    }
     migrate(&mut db)?;
     let catalog = read(&db)?;
     let read_setting = |key: &str| {
@@ -1677,6 +1687,10 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
             track_id INTEGER PRIMARY KEY REFERENCES builtin_tracks(id) ON DELETE CASCADE
         )",
     )?;
+    if transaction.table_exists(None,"builtin_tracks")? {
+        transaction.execute_batch(include_str!("versions.sql"))?;
+        crate::versions::fold_shared_paths(&transaction)?;
+    }
     transaction.commit()
 }
 
@@ -1725,6 +1739,14 @@ pub(crate) fn read(db: &Connection) -> rusqlite::Result<Catalog> {
 }
 
 pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Result<Vec<Track>> {
+    let mut alternates:HashMap<i64,Vec<PathBuf>>=HashMap::new();
+    if user_tracks && db.table_exists(None,"audio_versions")?{
+        let mut stmt=db.prepare("SELECT v.track_id,v.file_path FROM audio_versions v JOIN tracks t ON t.id=v.track_id WHERE NOT t.is_cortina")?;
+        for r in stmt.query_map([],|r|Ok((r.get(0)?,r.get::<_,String>(1)?)))?{
+            let (id,file)=r?;
+            alternates.entry(id).or_default().push(file.into());
+        }
+    }
     let table = if user_tracks { "tracks" } else { "builtin_tracks" };
     let mut singers: HashMap<i64, Vec<String>> = HashMap::new();
     let mut q = db.prepare(&format!(
@@ -1820,6 +1842,7 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
             start_ms: row.get(25)?,
             end_ms: row.get(26)?,
             version: crate::restoration::Version::from_row(row,21)?,
+            alternate_files:alternates.remove(&id).unwrap_or_default(),
             is_local: row.get(5)?,
             is_cortina: row.get(8)?,
             file_path: row

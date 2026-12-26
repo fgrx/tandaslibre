@@ -172,6 +172,7 @@ pub(crate) struct Filters {
     years: (i32, i32),
     bpm_range: [Option<f64>; 2],
     pub stars: Option<u8>,
+    pub quality: Option<u8>,
 }
 
 impl Filters {
@@ -1187,6 +1188,7 @@ impl App {
         music_ui::poll_drag(self, now, tx);
         let libraries_changed = crate::audio_ui::folders::poll(self, tx);
         let import_changed = track_import::poll(self);
+        let versions_changed = crate::versions::panel::poll(self, tx);
         let playlist_import_changed = music_ui::poll_import(self);
         let restoration_changed = crate::track_edit::restore::poll(self,tx);
         let eq_diagnostic_changed = crate::track_edit::eq_diagnostic::poll(self);
@@ -1299,6 +1301,7 @@ impl App {
             || repair_finished.is_some()
             || organized.is_some()
             || import_changed
+            || versions_changed
             || playlist_import_changed
             || track_details_changed
             || notices_changed
@@ -1737,6 +1740,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                         repertoire(app, db)
                     })
             } else if app.active_tab.is_music_library() {
+                app.music.versions.width.set(cx.layout_size("app-page").map_or(0., |size| size[0]));
                 music_ui::view(app, &mut layers)
             } else if app.active_tab == Tab::Broadcast {
                 broadcast_ui::view(app, cx, &mut layers)
@@ -1828,6 +1832,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
     if configuring && app.tour.is_none() && app.error.is_none() {
         crate::audio_ui::folders::dialog(app, &mut layers);
     }
+    crate::versions::panel::dialog(app,&mut layers);
     if let Some((heading, message)) = &app.error {
         Dialog::new("app-error", *heading)
             .open(true)
@@ -2647,6 +2652,11 @@ pub(crate) fn music_track_filters(app: &App, layers: &mut Vec<El>) -> El {
                 .width(144.0)
                 .build(kit, layers),
             ))
+            .children((app.active_tab==Tab::Music).then(||labeled(
+                crate::versions::panel::quality(lang),
+                rating_select(app,"music-quality-filter",SelectAppearance::Field,values.quality,None,
+                    move|s,stars|edit(s).values.quality=stars).width(144.).build(kit,layers)
+            )))
             .child(labeled(
                 lang.tr("Recording year", "Année d’enregistrement", "Año de grabación"),
                 row()
@@ -3266,6 +3276,11 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
                 .and_then(|row| music_ui::track_number(app, kit, row)),
         )
         .children(music_row.map(|row| music_ui::selection_checkbox(app, kit, row, title)))
+        .children(if music && local {
+            crate::versions::panel::columns(app, kit, t)
+        } else {
+            None
+        })
         .children((!music).then(|| likes::toggle(app, kit, id, db.liked_tracks.contains(&id))))
         .child(
             col()
@@ -4933,6 +4948,7 @@ mod tests {
             is_cortina: false,
             file_path: None,
             version: Default::default(),
+            alternate_files:Vec::new(),
             rating: None,
             color: None,
             title: "Sueño & café".into(),
