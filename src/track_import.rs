@@ -43,6 +43,7 @@ pub(crate) enum State {
         tab: Tab,
         playlist: Option<i64>,
         tanda: bool,
+        updated_tanda: Option<i64>,
         originals_kept: usize,
     },
     Notice(String),
@@ -53,12 +54,27 @@ pub(crate) enum CopyFolderSource {
     Review(Review),
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum DropTarget {
+    Tanda(i64, String),
+    Playlist(i64, bool),
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct FileDrop {
+    target: DropTarget,
+    // Tanda track ID or playlist entry rowid, followed by the side of the row.
+    insertion: Option<(i64, bool)>,
+}
+
 pub(crate) struct Request {
+    target: Option<FileDrop>,
     paths: Vec<PathBuf>,
     from_cortinas: bool,
 }
 
 pub(crate) struct Files {
+    target: Option<FileDrop>,
     directory: PathBuf,
     paths: Vec<(PathBuf, TrackTags)>,
     unreadable: usize,
@@ -297,6 +313,8 @@ pub(crate) struct Review {
     playlist_name: TextEdit,
     organizing: bool,
     tanda_name: TextEdit,
+    existing_tanda: Option<(i64, String)>,
+    insertion: Option<(i64, bool)>,
     new_name: Option<NewName>,
     unreadable: usize,
     error: Option<String>,
@@ -370,6 +388,7 @@ fn source_picked(app: &mut App, result: rune::FileDialogFilesResult, _: &mut Tx)
         Ok(Some(paths)) if !paths.is_empty() => start(
             app,
             Request {
+                target: None,
                 paths,
                 from_cortinas,
             },
@@ -377,6 +396,61 @@ fn source_picked(app: &mut App, result: rune::FileDialogFilesResult, _: &mut Tx)
         Ok(_) => app.track_import = Some(State::ChooseSource(from_cortinas)),
         Err(error) => app.track_import = Some(State::Notice(error.to_string())),
     }
+}
+
+fn preview_drop(app: &mut App, next: Option<FileDrop>) {
+    if app.music.file_drop != next {
+        app.music.file_drop = next;
+        app.music.revision += 1;
+    }
+}
+
+pub(crate) fn drop_row(app: &App, row: El, target: DropTarget, anchor: i64) -> El {
+    let after = app.music.file_drop.as_ref()
+        .filter(|hover| hover.target == target)
+        .and_then(|hover| hover.insertion)
+        .filter(|&(id, _)| id == anchor)
+        .map(|(_, after)| after);
+    let hover_target = target.clone();
+    row.on_drop_move(move |app: &mut App, point, _| {
+        preview_drop(app, Some(FileDrop {
+            target: hover_target.clone(),
+            insertion: Some((anchor, point.y >= point.h / 2.0)),
+        }));
+    })
+    .on_drop_hover(|app: &mut App, over, _| {
+        if !over {
+            preview_drop(app, None);
+        }
+    })
+    .on_drop_files(move |app: &mut App, paths, tx| {
+        let insertion = tx.drop_point().map(|p| (anchor, p.y >= p.h / 2.0));
+        preview_drop(app, None);
+        drop_at(app, paths, target.clone(), insertion);
+    })
+    .accepts_files(accepts)
+    .children(after.map(|after| {
+        rune::el().key("import-insertion")
+            .pin(Some(0.0), (!after).then_some(0.0), Some(0.0), after.then_some(0.0))
+            .h(2.0)
+            .fill(app.kit.c.text_accent)
+            .a11y_hidden()
+    }))
+}
+
+pub(crate) fn drop_into(app: &mut App, paths: &[PathBuf], target: DropTarget) {
+    drop_at(app, paths, target, None);
+}
+
+fn drop_at(app: &mut App, paths: &[PathBuf], target: DropTarget, insertion: Option<(i64, bool)>) {
+    if crate::audio_ui::folders::required(app) || app.track_import.is_some() {
+        return;
+    }
+    start(app, Request {
+        paths: paths.to_vec(),
+        from_cortinas: matches!(target, DropTarget::Playlist(_, true)),
+        target: Some(FileDrop { target, insertion }),
+    });
 }
 
 pub(crate) fn drop_files(app: &mut App, paths: &[PathBuf], _: &mut Tx) {
@@ -390,6 +464,7 @@ pub(crate) fn drop_files(app: &mut App, paths: &[PathBuf], _: &mut Tx) {
     start(
         app,
         Request {
+            target: None,
             paths: paths.to_vec(),
             from_cortinas,
         },
@@ -416,6 +491,7 @@ fn start(app: &mut App, request: Request) {
         .name("track-import-discovery".into())
         .spawn(move || {
             let result = discover(&directory, &request.paths, request.from_cortinas)
+                .map(|files| Files { target: request.target, ..files })
                 .map_err(|error| format!("{}: {error}", directory.display()));
             let _ = sender.send(result);
             if let Some(wake) = wake {
@@ -440,6 +516,7 @@ pub(crate) fn settings_closed(app: &mut App) {
         return;
     };
     let request = Request {
+        target: request.target.take(),
         paths: std::mem::take(&mut request.paths),
         from_cortinas: request.from_cortinas,
     };
@@ -459,6 +536,7 @@ fn discover(directory: &Path, dropped: &[PathBuf], from_cortinas: bool) -> std::
         return Err(std::io::ErrorKind::NotADirectory.into());
     }
     let mut files = Files {
+        target: None,
         directory,
         paths: Vec::new(),
         unreadable: 0,
@@ -856,7 +934,7 @@ impl Review {
                 rating: None,
                 rename: false,
                 extra_tags: HashSet::new(),
-                in_tanda: false,
+                in_tanda: matches!(files.target, Some(FileDrop { target: DropTarget::Tanda(..), .. })),
                 tagged_bpm: tags.bpm,
                 file_bpm: FileBpm::default(),
                 bpm: TextEdit::new(tags.bpm.map(|value| value.to_string()).unwrap_or_default()),
@@ -873,8 +951,16 @@ impl Review {
             };
             rows.push(Some(row));
         }
+        let insertion = files.target.as_ref().and_then(|drop| drop.insertion);
+        let (playlist_id, existing_tanda) = match files.target.map(|drop| drop.target) {
+            Some(DropTarget::Playlist(id, _)) => (Some(id), None),
+            Some(DropTarget::Tanda(id, name)) => (None, Some((id, name))),
+            None => (None, None),
+        };
         Ok(Self {
             rows,
+            existing_tanda,
+            insertion,
             choices,
             orchestra_drafts: crate::reference_data::orchestra_draft_range(db, Some(4))?,
             tags: library::named_ids(
@@ -883,10 +969,11 @@ impl Review {
                 [],
             )?,
             default_type,
-            destination: if files.from_cortinas {
-                Destination::CortinasOnly
-            } else {
-                Destination::TangoOnly
+            destination: match (files.from_cortinas, playlist_id.is_some()) {
+                (true, true) => Destination::ExistingCortinas,
+                (false, true) => Destination::ExistingTango,
+                (true, false) => Destination::CortinasOnly,
+                (false, false) => Destination::TangoOnly,
             },
             directory: files.directory,
             copy_to,
@@ -894,7 +981,7 @@ impl Review {
                 playlists::import_choices(db, false)?,
                 playlists::import_choices(db, true)?,
             ],
-            playlist_id: None,
+            playlist_id,
             playlist_name: TextEdit::new(playlist_name),
             organizing: false,
             tanda_name: TextEdit::default(),
@@ -1463,17 +1550,23 @@ impl Review {
         }
         let playlist = target
             .filter(|_| !added.is_empty())
-            .map(|target| playlists::add_imported_tracks(&tx, target, is_cortina, &added))
+            .map(|target| playlists::add_imported_tracks(
+                &tx, target, is_cortina, &added,
+                self.insertion.filter(|_| self.existing_tanda.is_none()),
+            ))
             .transpose()?;
         let catalog = catalog::read(&tx)?;
-        let tanda = !tanda_tracks.is_empty();
-        if tanda {
+        let mut tanda = false;
+        if let Some((id, _)) = self.existing_tanda {
+            tanda = crate::tandas::insert_imported(&tx, id, &tanda_tracks, self.insertion)?;
+        } else if !tanda_tracks.is_empty() {
             crate::tandas::create_imported(
                 &tx,
                 &catalog,
                 &tanda_tracks,
                 self.tanda_name.text.trim(),
             )?;
+            tanda = true;
         }
         tx.commit()?;
         for copy in &mut copies {
@@ -1801,6 +1894,7 @@ fn finish_save(app: &mut App, mut review: Review, result: Result<Saved, String>)
                 },
                 playlist,
                 tanda,
+                updated_tanda: review.existing_tanda.map(|(id, _)| id).filter(|_| tanda),
                 originals_kept,
             });
             if added > 0 {
@@ -2071,8 +2165,8 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
                     col()
                         .padding(12.0)
                         .gap(10.0)
-                        .child(ui::copy(section, kit))
-                        .child(picker)
+                        .children(files.target.is_none().then(|| ui::copy(section, kit)))
+                        .children(files.target.is_none().then_some(picker))
                         .child(ui::copy(if files.from_cortinas {
                             lang.tr(
                                 "Cortinas keep the type Other. The analysis suggests a musical style, a tempo and whether there is singing.",
@@ -2159,10 +2253,13 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
             tab,
             playlist,
             tanda,
+            updated_tanda,
             originals_kept,
         } => {
             let label = if playlist.is_some() {
                 lang.tr("Open playlist", "Ouvrir la playlist", "Abrir la lista")
+            } else if updated_tanda.is_some() {
+                lang.tr("View tanda", "Voir la tanda", "Ver la tanda")
             } else if tab == Tab::Cortinas {
                 lang.tr("View in Cortinas", "Voir dans Cortinas", "Ver en Cortinas")
             } else {
@@ -2180,7 +2277,11 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
                     ),
                 ))
                 .child(col().gap(4.0).children(tanda.then(|| {
-                    ui::copy(lang.tr("Tanda created", "Tanda créée", "Tanda creada"), kit).px(12.0)
+                    ui::copy(if updated_tanda.is_some() {
+                        lang.tr("Tanda updated", "Tanda mise à jour", "Tanda actualizada")
+                    } else {
+                        lang.tr("Tanda created", "Tanda créée", "Tanda creada")
+                    }, kit).px(12.0)
                 }))
                 .children((originals_kept > 0).then(|| {
                     ui::copy(format!("{}: {originals_kept}", lang.tr(
@@ -2193,9 +2294,14 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
                     row().padding(12.0).justify_end().child(
                         ui::action(label)
                             .variant(ButtonVariant::Submit)
-                            .on_press(move |app| {
+                            .on_press_tx(move |app, tx| {
                                 dismiss(app);
-                                music_ui::show_recent_imports(app, tab, playlist);
+                                if let Some(id) = updated_tanda.filter(|_| playlist.is_none()) {
+                                    app.commands.tanda = Some(id);
+                                    tx.scroll_center(format!("tanda-{id}"));
+                                } else {
+                                    music_ui::show_recent_imports(app, tab, playlist);
+                                }
                             })
                             .build(kit)
                             .key("track-import-show-destination"),
@@ -2373,6 +2479,9 @@ fn destination_controls(app: &App, review: &Review, layers: &mut Vec<El>) -> El 
                 return;
             }
             review.destination = destination;
+            if review.existing_tanda.is_none() {
+                review.insertion = None;
+            }
             review.playlist_id = None;
             for track in review.rows.iter_mut().flatten() {
                 if !track.can_import(destination) {
@@ -2429,7 +2538,11 @@ fn destination_controls(app: &App, review: &Review, layers: &mut Vec<El>) -> El 
                 placeholder,
                 |app, index| {
                     let review = review_mut(app);
-                    review.playlist_id = Some(review.playlist_choices()[index].0);
+                    let id = review.playlist_choices()[index].0;
+                    if review.playlist_id != Some(id) && review.existing_tanda.is_none() {
+                        review.insertion = None;
+                    }
+                    review.playlist_id = Some(id);
                     review.error = None;
                 },
             )
@@ -2469,8 +2582,10 @@ fn organize_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El
             let name = lang.tr("Tanda name", "Nom de la tanda", "Nombre de la tanda");
             col().w_full().gap(8.0)
                 .child(app.divider(kit, Divider::horizontal()))
-                .child(text(lang.tr("Create a tanda", "Créer une tanda", "Crear una tanda"))
-                    .font(kit.ty.ui_medium).color(kit.c.text_base))
+                .child(text(match &review.existing_tanda {
+                    Some((_, title)) => format!("{} : {title}", lang.tr("Add to tanda", "Ajouter à la tanda", "Añadir a la tanda")),
+                    None => lang.tr("Create a tanda", "Créer une tanda", "Crear una tanda").to_owned(),
+                }).wrap().font(kit.ty.ui_medium).color(kit.c.text_base))
                 .child(ui::copy(lang.tr(
                     "Select the tracks for the tanda. This selection does not limit the import or the playlist.",
                     "Coche les morceaux à mettre dans la tanda. Cette sélection ne limite pas l’import ni la playlist.",
@@ -2488,7 +2603,7 @@ fn organize_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El
                         })
                         .build(kit).key(format!("track-import-tanda-{index}")))
                 }))
-                .children(tanda.then(|| {
+                .children((tanda && review.existing_tanda.is_none()).then(|| {
                     TextInput::new(&review.tanda_name).label(name)
                         .placeholder(lang.tr("Automatic name", "Nom automatique", "Nombre automático"))
                         .width(None).on_edit(|app: &mut App| &mut review_mut(app).tanda_name)
@@ -3754,6 +3869,7 @@ mod tests {
                 .collect(),
             unreadable: 0,
             from_cortinas: false,
+            target: None,
         };
         let mut review = Review::load(&settings.db, files, None).unwrap();
         let requests: Vec<_> = review.analysis_requests().collect();
@@ -3937,6 +4053,115 @@ mod tests {
             .singers
             .iter()
             .any(|singer| singer == "Hugo Duval"));
+    }
+
+    #[test]
+    fn file_drops_preselect_and_update_the_target_card_or_playlist() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let database = root.join("catalog.sqlite");
+        fs::write(&database, catalog::SHIPPED_DATABASE).unwrap();
+        let (_, mut settings) = catalog::open(&database).unwrap();
+        settings.set_local_ai(false).unwrap();
+        settings.set_music_directory(root.clone()).unwrap();
+        let seed = root.join("First.mp3");
+        fs::write(&seed, "first").unwrap();
+        let files = discover(&root, &[seed], false).unwrap();
+        let mut review = Review::load(&settings.db, files, None).unwrap();
+        review.destination = Destination::NewTango;
+        review.playlist_name = TextEdit::new("Tangos");
+        review.tanda_name = TextEdit::new("Test");
+        review.rows[0].as_mut().unwrap().in_tanda = true;
+        let saved = review.save(&mut settings.db, Language::French).unwrap();
+        let tango = saved.playlist.unwrap();
+        let tanda: i64 = settings.db.query_row(
+            "SELECT id FROM tandas WHERE title = 'Test'", [], |row| row.get(0),
+        ).unwrap();
+        let cortina: i64 = settings.db.query_row(
+            "INSERT INTO playlists (name, is_cortina) VALUES ('Cortinas', 1) RETURNING id",
+            [], |row| row.get(0),
+        ).unwrap();
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || App::new(Ok((saved.catalog, settings))))
+            .headless_runtime((1280.0, 900.0), Env::default());
+        rt.frame(0.3);
+        for (tab, key, playlist, file) in [
+            ("t-tandas", format!("tanda-{tanda}/tanda-details"), None, "Second.mp3"),
+            ("t-tandas", format!("tanda-{tanda}/tanda-details"), None, "Second.mp3"),
+            ("t-music", format!("music-playlist-root-{tango}/select-playlist"), Some(tango), "Second.mp3"),
+            ("t-cortinas", format!("music-playlist-root-{cortina}/select-playlist"), Some(cortina), "Break.mp3"),
+        ] {
+            if tab != "t-tandas" || rt.state.active_tab != Tab::Tandas {
+                click(&mut rt, tab);
+            }
+            wait_for(&mut rt, &key);
+            let path = root.join(file);
+            fs::write(&path, file).unwrap();
+            let point = rt.find(&key).unwrap();
+            rt.drop_files(vec![path], Some(point));
+            classify_without_models(&mut rt);
+            let review = review_mut(&mut rt.state);
+            assert_eq!(review.playlist_id, playlist);
+            assert_eq!(review.destination.is_cortina(), playlist == Some(cortina));
+            assert_eq!(review.rows[0].as_ref().unwrap().in_tanda, playlist.is_none());
+            organize(&mut rt);
+            click(&mut rt, "track-import-confirm");
+            wait_for(&mut rt, "track-import-show-destination");
+            if matches!(rt.state.track_import, Some(State::Complete { updated_tanda: Some(_), .. })) {
+                click(&mut rt, "track-import-show-destination");
+                assert_eq!(rt.state.active_tab, Tab::Tandas);
+                assert_eq!(rt.state.commands.tanda, Some(tanda));
+            } else {
+                click(&mut rt, "track-import-dialog/header/close");
+            }
+        }
+        for (tab, playlist, offset, file) in [
+            ("t-tandas", None, 7.0, "Middle.mp3"),
+            ("t-music", Some(tango), -7.0, "Middle.mp3"),
+            ("t-cortinas", Some(cortina), -7.0, "Intro.mp3"),
+        ] {
+            click(&mut rt, tab);
+            let key = if let Some(id) = playlist {
+                click(&mut rt, &format!("music-playlist-root-{id}/select-playlist"));
+                let lists = rt.state.catalog.as_mut().unwrap().1.playlists().unwrap().items;
+                let list = lists.iter().find(|p| p.id == id).unwrap();
+                format!("music-playlist-track-{}/track-description", list.tracks.last().unwrap().id)
+            } else {
+                format!("tanda-{tanda}/tanda-track-0")
+            };
+            wait_for(&mut rt, &key);
+            let (x, y) = rt.find(&key).unwrap();
+            let path = root.join(file);
+            fs::write(&path, file).unwrap();
+            rt.drag_files(vec![path.clone()], Some((x, y - offset)));
+            wait_for(&mut rt, "import-insertion");
+            rt.drag_files_to(Some((x, y + offset)));
+            rt.frame(0.3);
+            let (_, line) = rt.find("import-insertion").unwrap();
+            assert_eq!(line > y, offset > 0.0);
+            rt.drop_files(vec![path], Some((x, y + offset)));
+            classify_without_models(&mut rt);
+            let review = review_mut(&mut rt.state);
+            assert_eq!(review.playlist_id, playlist);
+            assert_eq!(review.insertion.unwrap().1, offset > 0.0);
+            organize(&mut rt);
+            click(&mut rt, "track-import-confirm");
+            wait_for(&mut rt, "track-import-show-destination");
+            click(&mut rt, "track-import-dialog/header/close");
+        }
+        let settings = &mut rt.state.catalog.as_mut().unwrap().1;
+        let lists = settings.playlists().unwrap().items;
+        let tangos = &lists.iter().find(|p| p.id == tango).unwrap().tracks;
+        assert_eq!(tangos.len(), 3);
+        let cortinas = &lists.iter().find(|p| p.id == cortina).unwrap().tracks;
+        assert_eq!(cortinas.len(), 2);
+        let title = |id| settings.db.query_row("SELECT title FROM tracks WHERE id = ?1", [id], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(title(cortinas[0].track), "Intro");
+        assert_eq!(title(tangos[1].track), "Middle");
+        let tracks = settings.db.prepare("SELECT track_id FROM tanda_tracks WHERE tanda_id = ?1 ORDER BY position")
+            .unwrap().query_map([tanda], |row| row.get::<_, i64>(0)).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(tracks, [tangos[0].track, tangos[1].track, tangos[2].track]);
     }
 
     #[test]
@@ -4222,6 +4447,7 @@ mod tests {
             )],
             unreadable: 0,
             from_cortinas: false,
+            target: None,
         };
         let mut review = Review::load(&settings.db, files, None).unwrap();
         let (_, request) = review.analysis_requests().next().unwrap();
@@ -4295,6 +4521,7 @@ mod tests {
             ],
             unreadable: 0,
             from_cortinas: false,
+            target: None,
         };
         let mut review = Review::load(&settings.db, files, None).unwrap();
         let requests: Vec<_> = review.analysis_requests().collect();

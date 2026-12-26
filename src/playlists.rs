@@ -490,6 +490,7 @@ pub(crate) fn add_imported_tracks(
     target: ImportTarget<'_>,
     is_cortina: bool,
     tracks: &[i64],
+    insertion: Option<(i64, bool)>,
 ) -> rusqlite::Result<i64> {
     let playlist = match target {
         ImportTarget::Existing(id) => db.query_row(
@@ -499,8 +500,21 @@ pub(crate) fn add_imported_tracks(
         )?,
         ImportTarget::New(name) => create_playlist(db, name, None, None, is_cortina)?,
     };
+    let mut inserted = HashSet::new();
     for &track in tracks {
-        add_track(db, playlist, track)?;
+        if add_track(db, playlist, track)? > 0 && insertion.is_some() {
+            inserted.insert(db.last_insert_rowid());
+        }
+    }
+    if let Some((anchor, after)) = insertion.filter(|_| !inserted.is_empty()) {
+        let valid = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM playlist_tracks WHERE playlist_id = ?1 AND rowid = ?2)",
+            params![playlist, anchor], |row| row.get::<_, bool>(0),
+        )?;
+        if !valid || inserted.contains(&anchor) {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        move_tracks(db, playlist, &inserted, anchor, after, None)?;
     }
     Ok(playlist)
 }

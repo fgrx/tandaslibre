@@ -904,9 +904,35 @@ fn submit_picker(app: &mut App) {
     append_track(app, tanda, track);
 }
 
-pub(crate) fn append_track(app: &mut App, tanda: i64, track: i64) {
-    let Ok((_, settings)) = &app.catalog else { return };
-    let result = settings.recorded(Action::TandaTracks(tanda), |db| db.execute(
+pub(crate) fn insert_imported(
+    db: &Connection,
+    tanda: i64,
+    tracks: &[i64],
+    insertion: Option<(i64, bool)>,
+) -> rusqlite::Result<bool> {
+    let Some((anchor, after)) = insertion else {
+        let mut changed = false;
+        for &track in tracks {
+            changed |= append_local_track(db, tanda, track)? > 0;
+        }
+        return Ok(changed);
+    };
+    let original = read(db, Some(tanda))?.pop()
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?.tracks;
+    let index = original.iter().position(|&id| id == anchor)
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)? + usize::from(after);
+    let mut seen: HashSet<_> = original.iter().copied().collect();
+    let mut ordered = original.clone();
+    ordered.splice(index..index, tracks.iter().copied().filter(|id| seen.insert(*id)));
+    if ordered.len() == original.len() {
+        return Ok(false);
+    }
+    replace_tracks(db, tanda, &ordered, &original)?;
+    Ok(true)
+}
+
+fn append_local_track(db: &Connection, tanda: i64, track: i64) -> rusqlite::Result<usize> {
+    db.execute(
         "INSERT INTO tanda_tracks (tanda_id, position, track_id)
          SELECT ?1,
                 (SELECT COALESCE(MAX(position), 0) + 1 FROM tanda_tracks WHERE tanda_id = ?1),
@@ -915,7 +941,12 @@ pub(crate) fn append_track(app: &mut App, tanda: i64, track: i64) {
          WHERE id = ?2 AND is_local = 1
            AND NOT EXISTS (SELECT 1 FROM tanda_tracks WHERE tanda_id = ?1 AND track_id = ?2)",
         params![tanda, track],
-    ));
+    )
+}
+
+pub(crate) fn append_track(app: &mut App, tanda: i64, track: i64) {
+    let Ok((_, settings)) = &app.catalog else { return };
+    let result = settings.recorded(Action::TandaTracks(tanda), |db| append_local_track(db, tanda, track));
     let error = match result {
         Ok(0) => {
             load(app);
@@ -3902,8 +3933,13 @@ fn card<'a>(
                 move |app| add_to_broadcast(app, id),
             ).key("broadcast"),
         );
+    let drop_name = heading_label.to_owned();
     col()
         .key(format!("tanda-{id}"))
+        .on_drop_files(move |app: &mut App, paths, _| {
+            crate::track_import::drop_into(app, paths, crate::track_import::DropTarget::Tanda(id, drop_name.clone()));
+        })
+        .accepts_files(crate::track_import::accepts)
         .reflow_motion(crate::motion::ease(0.2))
         .transition(rune::Transition::asymmetric(rune::Transition::identity(), rune::Transition::opacity()))
         .transition_motion(rune::Anim::INSTANT, crate::motion::ease(0.17))
@@ -3964,13 +4000,14 @@ fn card<'a>(
             )
         }))
         .children(expanded.then(|| crate::motion::rise(card_details(lang, kit, tanda), -4.)))
-        .child(card_tracks(app, kit, id, &tracks))
+        .child(card_tracks(app, kit, id, heading_label, &tracks))
 }
 
 fn card_tracks(
     app: &App,
     card_kit: &rune_kit::Kit,
     id: i64,
+    heading: &str,
     tracks: &[(i64, Option<&Track>, Option<Color>)],
 ) -> El {
     let lang = app.language();
@@ -3992,7 +4029,6 @@ fn card_tracks(
     };
     col()
         .w_full()
-        .gap(2.0)
         .py(4.0)
         .growth(crate::motion::growth())
         .children(tracks.iter().enumerate().map(|(index, &(track_id, track, color))| {
@@ -4065,7 +4101,7 @@ fn card_tracks(
                 .child(number)
                 .child(title);
             let rect = Live::new([0.0; 4]);
-            crate::motion::lift(row(), is_source)
+            let track_row = crate::motion::lift(row(), is_source)
                 .key(format!("tanda-track-{index}"))
                 .motion(kit.motion.control)
                 .transition(rune::Transition::opacity())
@@ -4073,6 +4109,7 @@ fn card_tracks(
                 .hit()
                 .drawn_rect_into(&rect)
                 .data(CardTrackHit { index, rect })
+                .py(1.0)
                 .w_full()
                 .center_y()
                 .gap(4.0)
@@ -4124,7 +4161,10 @@ fn card_tracks(
                         .h(2.0)
                         .fill(kit.c.text_accent)
                         .a11y_hidden()
-                }))
+                }));
+            crate::track_import::drop_row(
+                app, track_row, crate::track_import::DropTarget::Tanda(id, heading.to_owned()), track_id,
+            )
         }))
 }
 

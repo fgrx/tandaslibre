@@ -44,6 +44,8 @@ Dans **Découverte**, les boutons d’écoute en ligne s’affichent directement
 
 Au même endroit, **URL personnalisée** permet d’ajouter un bouton de lien vers un autre site. Activer l’option et enregistrer le début de l’URL, par exemple `https://example.com/search?q=`. L’application y ajoute le nom de l’orchestre et le titre du morceau, séparés par `%20`.
 
+Pour importer des morceaux à une position précise, faites glisser les fichiers sur un morceau dans une carte de **Tandas** ou dans une playlist ouverte de **Tangos** ou **Cortinas** en **Ordre habituel**. Le trait indique où les morceaux seront insérés après validation : visez le haut de la ligne pour les placer avant, le bas pour les placer après. Pour les ajouter à la fin, déposez-les sur le titre de la tanda ou sur le nom de la playlist dans la barre latérale.
+
 Dans **Paramètres → Raccourcis clavier**, cliquez sur une combinaison puis tapez la nouvelle. **Retour arrière** supprime le raccourci, **Échap** annule la saisie et **↺** rétablit la valeur initiale. Les changements sont enregistrés automatiquement. Sur Windows et Linux, utilisez Ctrl à la place de ⌘ et Alt à la place de ⌥.
 
 - **⌘1 à ⌘5** suivent l’ordre des onglets. **⌘F** place le curseur dans la recherche.

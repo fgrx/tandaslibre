@@ -424,6 +424,7 @@ pub(crate) struct MusicUi {
     drag: Option<PlaylistDrag>,
     viewport: ui::DragViewport,
     track_drag: Option<TrackDrag>,
+    pub(crate) file_drop: Option<crate::track_import::FileDrop>,
     track_viewport: ui::DragViewport,
     expanded_folders: HashSet<i64>,
     folder_create_menu: Option<i64>,
@@ -2831,9 +2832,27 @@ fn preview_playlist(app: &mut App) {
     app.audio.preview_sequence(PreviewSource::Playlist(playlist.id), catalog, settings, tracks);
 }
 
+fn playlist_file_drop(zone: El, id: i64, is_cortina: bool) -> El {
+    zone.on_drop_files(move |app: &mut App, paths, _| {
+        crate::track_import::drop_into(app, paths, crate::track_import::DropTarget::Playlist(id, is_cortina));
+    })
+    .accepts_files(crate::track_import::accepts)
+}
+
 fn playlist_track_row(app: &App, i: usize) -> El {
     let result = app.music.results[i];
     let row = ui::track_row(app, result.index, Some(i));
+    let row = match (app.music.active, result.entry) {
+        (Some(id), Some(entry)) if app.music.track_sort(app.music.library_tab()) == TrackSort::Usual => {
+            crate::track_import::drop_row(
+                app, row,
+                crate::track_import::DropTarget::Playlist(id, app.music.library_tab() == Tab::Cortinas),
+                entry.id,
+            )
+        }
+        (Some(id), Some(_)) => playlist_file_drop(row, id, app.music.library_tab() == Tab::Cortinas),
+        _ => row,
+    };
     let Some(drag) = &app.music.track_drag else {
         return row;
     };
@@ -3449,7 +3468,7 @@ fn playlist_group(app: &App, items: &[&Playlist], folder: Option<i64>) -> El {
             .filter(|to| to.folder == folder)
             .and_then(|to| to.beside)
             .filter(|(anchor, _)| *anchor == id);
-        ui::sidebar_row()
+        playlist_file_drop(ui::sidebar_row(), id, playlist.is_cortina)
             .key(format!("music-playlist-{group}-{id}"))
             .w_full()
             .h(PLAYLIST_ROW_HEIGHT)
