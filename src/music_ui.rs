@@ -6189,6 +6189,10 @@ mod tests {
         let track_actions = format!("music-track-actions-{track_index}-trigger");
         click(&mut rt, &track_actions);
         click(&mut rt, "music-menu-edit-track");
+        // The file controls are below the ratings and comments in the scrollable form.
+        let (x, y) = rt.find("music-track-form-scroll").unwrap();
+        rt.wheel(x, y, -300.0);
+        rt.frame(0.3);
         click(&mut rt, "music-track-edit-change-file");
         assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Open);
         rt.resolve_file_dialog(Some(replacement.clone())).unwrap();
