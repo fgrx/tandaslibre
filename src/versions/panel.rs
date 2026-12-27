@@ -1257,6 +1257,7 @@ pub fn settings(a: &App, k: &Kit, can_run: bool) -> El {
                         "Rechercher les doublons",
                         "Buscar duplicados",
                     ))
+                    .control_size(ControlSize::Small)
                     .disabled(!can_run)
                     .on_press(|a: &mut App| {
                         if change(a, |db| super::group(db, &HashMap::new(), true).map(|_| ())) {
@@ -1288,6 +1289,7 @@ pub fn settings(a: &App, k: &Kit, can_run: bool) -> El {
                         "Supprimer les versions non favorites",
                         "Eliminar versiones no favoritas",
                     ))
+                    .control_size(ControlSize::Small)
                     .disabled(!can_run)
                     .on_press(|a: &mut App| prepare(a, Scope::Bulk))
                     .build(k)
