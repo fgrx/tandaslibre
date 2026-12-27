@@ -497,7 +497,8 @@ mod tests {
              UPDATE builtin_tracks SET musical_type_id = 999, is_cortina = 0,
                  primary_orchestra_id = (SELECT primary_orchestra_id FROM tracks WHERE id = 1), is_local = (id = 7)
               WHERE id BETWEEN 1 AND 9;
-             DELETE FROM track_singers WHERE track_id BETWEEN 1 AND 9;
+             UPDATE tracks SET instrumental=1 WHERE id BETWEEN 1 AND 9;
+             UPDATE builtin_tracks SET instrumental=1 WHERE id BETWEEN 1 AND 9;
              UPDATE tracks SET title = 'Départ', date = '1940-01-01' WHERE id = 1;
              UPDATE tracks SET title = 'Lointain', date = '1950-01-01' WHERE id = 2;
              UPDATE tracks SET title = 'Indisponible', date = '1940-01-02' WHERE id = 3;
@@ -714,7 +715,8 @@ mod tests {
                   AND orchestra_id != (SELECT primary_orchestra_id FROM builtin_tracks WHERE id = 176);
              INSERT OR IGNORE INTO track_singers (track_id, singer_id)
                  SELECT 3, singer_id FROM track_singers WHERE track_id = 1;
-             DELETE FROM track_singers WHERE track_id IN (1, 2, 4, 5, 6, 7);
+             UPDATE tracks SET instrumental=1 WHERE id IN (1, 2, 4);
+             UPDATE builtin_tracks SET instrumental=1 WHERE id IN (5, 6, 7);
              UPDATE tracks SET date = '2018', bpm = 130 WHERE id = 2;
              UPDATE tracks SET date = '2008', bpm = 121 WHERE id = 3;
              UPDATE tracks SET date = '2020', bpm = 120 WHERE id = 4;

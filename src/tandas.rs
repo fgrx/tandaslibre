@@ -4692,7 +4692,7 @@ mod tests {
         let db = &settings.db;
         db.execute_batch(
             "UPDATE tracks SET is_local = 1 WHERE id IN (1, 176);
-             DELETE FROM track_singers WHERE track_id = 1;
+             UPDATE tracks SET instrumental=1 WHERE id=1;
              INSERT INTO tags (name) VALUES ('Test tanda');
              INSERT INTO track_tags (track_id, tag_id) VALUES (1, last_insert_rowid());",
         )
@@ -5021,7 +5021,7 @@ mod tests {
             .db
             .execute_batch(
                 "BEGIN;
-                 DELETE FROM track_singers WHERE track_id IN (1, 2);
+                 UPDATE builtin_tracks SET instrumental=1 WHERE id IN (1, 2);
                  INSERT INTO track_singers (track_id, singer_id) VALUES (2, 1);
                  INSERT INTO tandas (id, title, primary_orchestra_id, musical_type_id)
                  SELECT 40, 'Sans chanteur', 1, min(id) FROM musical_types

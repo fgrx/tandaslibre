@@ -4038,7 +4038,7 @@ mod tests {
             .unwrap();
         // Keep both a local and a remote result inside the virtualized viewport.
         connection.execute_batch(
-            "UPDATE builtin_tracks SET title='Bandoneón fixture', instrumental_override=0 WHERE id=-2024095;
+            "UPDATE builtin_tracks SET title='Bandoneón fixture', instrumental=0 WHERE id=-2024095;
              UPDATE builtin_tracks SET title='Other' WHERE id NOT IN (-2016700,-2024095)
                AND title LIKE '%bandone%n%';",
         ).unwrap();

@@ -393,7 +393,7 @@ fn apply(app: &mut App, track_id: i64, recording_id: i64) {
     form.orchestra_draft = None;
     form.singers.selected.clone_from(&recording.singers);
     form.singers.draft = None;
-    form.instrumental_override = recording.singers.is_empty().then_some(recording.is_instrumental());
+    form.instrumental = recording.is_instrumental();
     form.database_selection = None;
     form.database_dialog = false;
     form.tab = SettingsTab::Information;

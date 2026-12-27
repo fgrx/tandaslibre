@@ -333,7 +333,7 @@ mod tests {
         settings
             .db
             .execute(
-                "UPDATE tracks SET instrumental_override=1 WHERE id=-2005925",
+                "UPDATE tracks SET instrumental=1 WHERE id=-2005925",
                 [],
             )
             .unwrap();

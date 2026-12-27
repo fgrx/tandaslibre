@@ -157,7 +157,7 @@ impl BulkForm {
             set("primary_orchestra_id = ?", Value::from(primary));
         }
         if let Some(instrumental) = voice {
-            set("instrumental_override = ?", Value::from(i64::from(instrumental)));
+            set("instrumental = ?", Value::from(i64::from(instrumental)));
         }
         if self.enabled.contains(&Field::Type) {
             let name = self.track_type.value().ok_or_else(|| {
@@ -230,11 +230,6 @@ impl BulkForm {
                         .execute([id])?;
                 }
                 if add_singers {
-                    tx.prepare_cached(
-                        "UPDATE tracks SET instrumental_override = NULL
-                         WHERE id = ?1 AND instrumental_override = 1",
-                    )?
-                    .execute([id])?;
                     self.singers.add_links(&tx, id, "singers", "track_singers", "track_id", "singer_id")?;
                 }
                 if self.enabled.contains(&Field::Tags) {

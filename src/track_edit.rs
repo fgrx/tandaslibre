@@ -293,7 +293,7 @@ pub(crate) struct TrackForm {
     orchestra_drafts: std::ops::Range<usize>,
     orchestra_draft: Option<TextEdit>,
     singers: Names,
-    instrumental_override: Option<bool>,
+    instrumental: bool,
     tags: Names,
     bpm: TextEdit,
     original_bpm: Option<f64>,
@@ -365,7 +365,7 @@ struct TrackInformation {
     track_type: String,
     orchestra: Option<String>,
     singers: Vec<String>,
-    instrumental_override: Option<bool>,
+    instrumental: bool,
     tags: Vec<String>,
     is_cortina: bool,
     rating: Option<u8>,
@@ -380,7 +380,7 @@ impl TrackForm {
         let (mut form, orchestra_id) = db.query_row(
             "SELECT t.title, t.date, ty.name, o.id, t.bpm, t.rating, t.artist, t.is_cortina,
                     t.genre, t.comments, t.file_path, t.display_color,t.restored_file_path,t.prefer_restored,t.original_restored,
-                    t.instrumental_override, n.quality
+                    t.instrumental, n.quality
              FROM tracks t JOIN musical_types ty ON ty.id = t.musical_type_id
              LEFT JOIN version_notes n ON n.path = t.file_path
              LEFT JOIN orchestras o ON o.id = t.primary_orchestra_id
@@ -417,7 +417,7 @@ impl TrackForm {
                     orchestra_drafts: 0..0,
                     orchestra_draft: None,
                      singers: Names::default(),
-                    instrumental_override: row.get(15)?,
+                    instrumental: row.get(15)?,
                     tags: Names::default(),
                     bpm: TextEdit::new(&bpm.map(ui::format_bpm).unwrap_or_default()),
                     original_bpm: bpm,
@@ -465,7 +465,7 @@ impl TrackForm {
             track_type: self.track_type.clone(),
             orchestra: self.orchestra.map(|index| self.orchestras[index].1.clone()),
             singers: self.singers.selected.clone(),
-            instrumental_override: self.instrumental_override,
+            instrumental: self.instrumental,
             tags: self.tags.selected.clone(),
             is_cortina: self.is_cortina,
             rating: self.rating,
@@ -475,8 +475,7 @@ impl TrackForm {
     }
 
     fn is_instrumental(&self) -> bool {
-        self.instrumental_override
-            .unwrap_or_else(|| !self.singers.has_singer_names())
+        self.instrumental
     }
 
     fn has_lyrics_tab(&self) -> bool {
@@ -553,7 +552,7 @@ impl TrackForm {
                 primary_orchestra_id = ?5, bpm = ?6, rating = ?7, artist = ?8, is_cortina = ?9,
                  genre = ?10, comments = ?11,
                    display_color = CASE WHEN ?12 THEN ?13 ELSE display_color END,
-                   instrumental_override = ?14
+                   instrumental = ?14
              WHERE id = ?1 AND is_local = 1",
             params![
                 id,
@@ -569,7 +568,7 @@ impl TrackForm {
                 optional(&self.comments),
                 self.color != self.original_color,
                  self.color.map(|color| color.id),
-                self.instrumental_override,
+                self.instrumental,
             ],
         )? == 0
         {
@@ -748,6 +747,17 @@ mod tests {
         click(&mut rt, "music-track-actions-0-trigger");
         click(&mut rt, "music-menu-edit-track");
         assert!(rt.find("music-track-singers-trigger").is_some());
+        let rect = |key| rt.elements().into_iter()
+            .find(|el| el.key.as_deref() == Some(key)).unwrap().rect;
+        let orchestra = rect("music-track-orchestra-trigger");
+        let voice = rect("music-track-voice-trigger");
+        assert!(voice[1] >= orchestra[1] + orchestra[3]);
+        assert!((voice[0] - orchestra[0]).abs() < 1.0);
+        let add = rect("music-track-orchestra-create");
+        assert!((voice[0] + voice[2] - add[0] - add[2]).abs() < 1.0);
+        let singers = rect("music-track-singers-trigger");
+        assert!(singers[1] >= voice[1] + voice[3]);
+        assert!(rect("music-track-bpm")[1] >= singers[1] + singers[3]);
         click(&mut rt, "music-track-voice-trigger");
         click(&mut rt, "option0");
         assert!(rt.find("music-track-singers-trigger").is_none());
@@ -2022,36 +2032,23 @@ fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) 
                     )
                 }))
         }))
-        .children((form.is_cortina || form.orchestra.is_none()).then(|| {
-            field(
-                "music-track-artist",
-                lang.tr("Artist", "Artiste", "Artista"),
-                lang.tr("Optional", "Facultatif", "Opcional"),
-                &form.artist,
-                |s| &mut s.music.track_form.as_mut().unwrap().artist,
-            )
-        }))
-        .child(
-            row()
-                .gap(10.0)
-                .child(field("music-track-bpm", "BPM", "", &form.bpm, |s| {
-                    &mut s.music.track_form.as_mut().unwrap().bpm
-                }))
-                .child(voice_field(
-                    app,
-                    "music-track-voice",
-                    Some(form.is_instrumental()),
-                    false,
-                    |app, instrumental| {
-                        if let Some(form) = &mut app.music.track_form {
-                            form.instrumental_override = Some(instrumental);
-                        }
-                    },
-                    select_layers,
-                )),
-        )
-        .child(track_ratings(app, form))
-        .children((form.instrumental_override != Some(true)).then(|| {
+        .child(voice_field(
+            app,
+            "music-track-voice",
+            Some(form.is_instrumental()),
+            false,
+            |app, instrumental| {
+                if let Some(form) = &mut app.music.track_form {
+                    form.instrumental = instrumental;
+                    if instrumental {
+                        form.singers.selected.clear();
+                        form.singers.draft = None;
+                    }
+                }
+            },
+            select_layers,
+        ).w_full())
+        .children((!form.instrumental).then(|| {
             names_field(
                 app,
                 kit,
@@ -2072,6 +2069,19 @@ fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) 
                 select_layers,
             )
         }))
+        .children((form.is_cortina || form.orchestra.is_none()).then(|| {
+            field(
+                "music-track-artist",
+                lang.tr("Artist", "Artiste", "Artista"),
+                lang.tr("Optional", "Facultatif", "Opcional"),
+                &form.artist,
+                |s| &mut s.music.track_form.as_mut().unwrap().artist,
+            )
+        }))
+        .child(field("music-track-bpm", "BPM", "", &form.bpm, |s| {
+            &mut s.music.track_form.as_mut().unwrap().bpm
+        }))
+        .child(track_ratings(app, form))
         .child(tags_field(
             app,
             kit,

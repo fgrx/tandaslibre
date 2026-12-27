@@ -366,7 +366,7 @@ mod tests {
         }
         assert!(matches!(
             rt.state.audio.metadata_scan,
-            Scan::Finished(Ok((7, 9)))
+            Scan::Finished(Ok((6, 9)))
         ));
         let (catalog, _) = rt.state.catalog.as_ref().unwrap();
         let known = catalog.find_track(known_id).unwrap();
@@ -392,13 +392,10 @@ mod tests {
             ["Alberto Echagüe"]
         );
         assert_eq!(catalog.find_track(title_id).unwrap().date, "1937-10-29");
-        assert!(catalog
-            .find_track(instrumental_id)
-            .unwrap()
-            .singers
-            .is_empty());
-        for id in [unknown_id, missing_id, cortina_id] {
+        // Even a filename containing "Instrumental" must respect a saved vocal track.
+        for id in [instrumental_id, unknown_id, missing_id, cortina_id] {
             let track = catalog.find_track(id).unwrap();
+            assert!(!track.is_instrumental());
             assert_eq!(track.title, "Titre manuel");
             assert_eq!(track.singers.len(), 1);
         }

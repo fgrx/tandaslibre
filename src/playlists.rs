@@ -587,10 +587,10 @@ pub(crate) fn save_broadcast_track(
         "INSERT INTO tracks (title, date, musical_type_id, rating, primary_orchestra_id,
                              bpm, file_path, is_local, artist, is_cortina,
                                 genre, comments, display_color, playback_start_ms, playback_end_ms,
-                                instrumental_override)
+                                instrumental)
          SELECT title, date, musical_type_id, rating, primary_orchestra_id,
                    bpm, ?2, 1, artist, is_cortina, genre, comments, display_color,
-                    playback_start_ms, playback_end_ms, instrumental_override
+                    playback_start_ms, playback_end_ms, instrumental
           FROM all_tracks WHERE id = ?1
          RETURNING id",
         params![entry.track, file],

@@ -46,13 +46,25 @@ struct Recording {
     singers: Vec<String>,
 }
 
+impl Recording {
+    // Schema 1 snapshots may omit the voice on older recordings.
+    fn is_instrumental(&self) -> bool {
+        self.instrumental.unwrap_or(self.singers.is_empty())
+    }
+}
+
 fn recordings(db: &Connection) -> Result<BTreeMap<i64, Recording>> {
     let mut tracks = BTreeMap::new();
-    let mut q = db.prepare(
-        "SELECT t.id,t.title,t.date,m.name,o.name,t.genre,t.instrumental_override
+    let voice = if super::has_track_column(db, "instrumental")? {
+        "instrumental"
+    } else {
+        "instrumental_override"
+    };
+    let mut q = db.prepare(&format!(
+        "SELECT t.id,t.title,t.date,m.name,o.name,t.genre,t.{voice}
         FROM builtin_tracks t JOIN orchestras o ON o.id=t.primary_orchestra_id
         JOIN musical_types m ON m.id=t.musical_type_id WHERE t.id < -1000000",
-    )?;
+    ))?;
     let mut rows = q.query([])?;
     while let Some(row) = rows.next()? {
         tracks.insert(
@@ -266,10 +278,12 @@ fn merge_tracks(
             field!(title);
             field!(date);
             field!(genre);
-            field!(instrumental);
+            let update_voice = local.is_instrumental() == old.is_instrumental()
+                && local.singers == old.singers;
+            let instrumental = if update_voice { new.is_instrumental() } else { local.is_instrumental() };
             if !merged.title.is_empty() {
-                db.execute("UPDATE builtin_tracks SET title=?2,date=?3,genre=?4,instrumental_override=?5 WHERE id=?1",
-                    params![id,merged.title,merged.date,merged.genre,merged.instrumental])?;
+                db.execute("UPDATE builtin_tracks SET title=?2,date=?3,genre=?4,instrumental=?5 WHERE id=?1",
+                    params![id,merged.title,merged.date,merged.genre,instrumental])?;
             }
             if local.style == old.style && new.style != old.style {
                 db.execute(
@@ -295,18 +309,21 @@ fn merge_tracks(
                     )?;
                 }
             }
-            if local.singers != old.singers || new.singers == old.singers {
+            if !update_voice || new.singers == old.singers {
                 continue;
             }
             db.execute("DELETE FROM track_singers WHERE track_id=?1", [id])?;
         } else {
             let orchestra_id = orchestra(&new.orchestra)?;
-            db.execute("INSERT INTO builtin_tracks(id,title,date,musical_type_id,primary_orchestra_id,genre,instrumental_override)
-                VALUES(?1,?2,?3,?4,?5,?6,?7)",params![id,new.title,new.date,style(&new.style)?,orchestra_id,new.genre,new.instrumental])?;
+            db.execute("INSERT INTO builtin_tracks(id,title,date,musical_type_id,primary_orchestra_id,genre,instrumental)
+                VALUES(?1,?2,?3,?4,?5,?6,?7)",params![id,new.title,new.date,style(&new.style)?,orchestra_id,new.genre,new.is_instrumental()])?;
             db.execute(
                 "INSERT INTO track_orchestras(track_id,orchestra_id) VALUES(?1,?2)",
                 params![id, orchestra_id],
             )?;
+        }
+        if new.is_instrumental() {
+            continue;
         }
         for singer in &new.singers {
             db.execute(
@@ -580,6 +597,7 @@ mod tests {
         record.title = "Revised title".into();
         record.date = Some("1942-06-07".into());
         record.singers = vec!["Test singer".into()];
+        record.instrumental = Some(false);
         let mut addition = record.clone();
         addition.orchestra = "Test orchestra".into();
         data.orchestras.insert(

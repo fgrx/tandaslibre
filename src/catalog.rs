@@ -1070,7 +1070,7 @@ fn tour_only_on_catalog_creation() {
 }
 
 // Increment before shipping a migration incompatible with previous clients.
-const LIBRARY_FORMAT: u32 = 1;
+const LIBRARY_FORMAT: u32 = 2;
 
 fn record_app_version(settings: &mut Settings, created: bool) -> rusqlite::Result<()> {
     let current = env!("CARGO_PKG_VERSION");
@@ -1113,7 +1113,9 @@ fn protect_migration(path: &Path) -> Result<bool, Box<dyn Error>> {
         if value("library_format")?.unwrap_or_else(|| "0".into()).parse::<u32>()? > LIBRARY_FORMAT {
             return Err("This library requires a newer version of Tanda Libre.".into());
         }
-        if value("last_app_version")?.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
+        if value("last_app_version")?.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+            && (!db.table_exists(None, "tracks")? || has_track_column(&db, "instrumental")?)
+        {
             return Ok(false);
         }
     }
@@ -1328,14 +1330,113 @@ pub(crate) fn has_track_column(db: &Connection, column: &str) -> rusqlite::Resul
     )
 }
 
-pub(crate) fn migrate_track_voice(db: &Connection) -> rusqlite::Result<()> {
-    if !has_track_column(db, "instrumental_override")? {
-        // NULL keeps legacy tracks and uncorrected imports classified by their singer credits.
+fn prepare_legacy_voice(db: &Connection) -> rusqlite::Result<()> {
+    if !has_track_column(db, "instrumental")? && !has_track_column(db, "instrumental_override")? {
         db.execute(
             "ALTER TABLE tracks ADD COLUMN instrumental_override INTEGER
                  CHECK (instrumental_override IN (0, 1))",
             [],
         )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn migration_preserves_voice_and_removing_a_singer_keeps_the_track_vocal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("voice.sqlite");
+    seed_user_tracks(&path, &[1, 2, 3, 4]).unwrap();
+    let mut db = connect(&path).unwrap();
+    db.execute_batch(
+        "UPDATE tracks SET instrumental_override=1 WHERE id=2;
+         UPDATE tracks SET instrumental_override=0 WHERE id=3;
+         CREATE TEMP TABLE expected AS
+            SELECT id, coalesce(instrumental_override,
+                NOT EXISTS (SELECT 1 FROM track_singers WHERE track_id=t.id)) AS voice
+            FROM all_tracks t;"
+    ).unwrap();
+    migrate(&mut db).unwrap();
+    migrate(&mut db).unwrap();
+    assert!(!db.prepare(
+        "SELECT id, voice FROM expected EXCEPT SELECT id, instrumental FROM all_tracks"
+    ).unwrap().exists([]).unwrap());
+    assert!(!db.prepare(
+        "SELECT 1 FROM track_singers s JOIN all_tracks t ON t.id=s.track_id WHERE t.instrumental"
+    ).unwrap().exists([]).unwrap());
+    for invalid in ["NULL", "2"] {
+        assert!(db.execute(&format!("UPDATE tracks SET instrumental={invalid} WHERE id=1"), []).is_err());
+    }
+    db.execute_batch(
+        "INSERT INTO track_singers SELECT 4, singer_id FROM track_singers WHERE track_id=1;
+         DELETE FROM track_singers WHERE track_id IN (1,4);"
+    ).unwrap();
+    assert_eq!(db.query_row("SELECT sum(instrumental) FROM tracks", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+pub(crate) fn migrate_track_voice(db: &Connection) -> rusqlite::Result<()> {
+    if has_track_column(db, "instrumental")? {
+        return Ok(());
+    }
+    prepare_legacy_voice(db)?;
+    let split = db.table_exists(None, "builtin_tracks")?;
+    let credits = db.table_exists(None, "track_singers")? && db.table_exists(None, "singers")?;
+    if credits {
+        // Old libraries sometimes used a singer named "Instrumental".
+        let mut names = db.prepare("SELECT id, name FROM singers")?;
+        let mut rows = names.query([])?;
+        while let Some(row) = rows.next()? {
+            if instrumental_label(&row.get::<_, String>(1)?) {
+                db.execute("DELETE FROM track_singers WHERE singer_id=?1", [row.get::<_, i64>(0)?])?;
+            }
+        }
+    }
+    if split {
+        // The UNION view requires both tables to have the same number of columns.
+        db.execute_batch(
+            "DROP TRIGGER IF EXISTS cortina_playlist_track_insert;
+             DROP TRIGGER IF EXISTS cortina_playlist_track_update;
+             DROP TRIGGER IF EXISTS cortina_playlist_type_update;
+             DROP VIEW IF EXISTS all_tracks;"
+        )?;
+    }
+    for table in ["tracks", "builtin_tracks"] {
+        if !split && table == "builtin_tracks" {
+            continue;
+        }
+        let fallback = if credits {
+            "NOT EXISTS (SELECT 1 FROM track_singers WHERE track_id=t.id)"
+        } else {
+            "1"
+        };
+        db.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN instrumental INTEGER NOT NULL DEFAULT 0
+                 CHECK (instrumental IN (0, 1));
+             UPDATE {table} AS t SET instrumental=1 WHERE coalesce(instrumental_override, {fallback});
+             ALTER TABLE {table} DROP COLUMN instrumental_override;"
+        ))?;
+        if credits {
+            db.execute_batch(&format!(
+                "DELETE FROM track_singers WHERE track_id IN (SELECT id FROM {table} WHERE instrumental);
+                 CREATE TRIGGER {table}_clear_singers AFTER UPDATE OF instrumental ON {table}
+                 WHEN NEW.instrumental BEGIN
+                     DELETE FROM track_singers WHERE track_id=NEW.id;
+                 END;"
+            ))?;
+            for (event, name) in [("INSERT", "insert"), ("UPDATE OF track_id", "move")] {
+                db.execute_batch(&format!(
+                    "CREATE TRIGGER {table}_singer_{name} AFTER {event} ON track_singers BEGIN
+                         UPDATE {table} SET instrumental=0 WHERE id=NEW.track_id AND instrumental;
+                     END;"
+                ))?;
+            }
+        }
+    }
+    if split {
+        db.execute_batch(
+            "CREATE VIEW all_tracks AS SELECT *, 1 AS is_user_track FROM tracks
+             UNION ALL SELECT *, 0 AS is_user_track FROM builtin_tracks;"
+        )?;
+        db.execute_batch(&format!(include_str!("playlist_cortina_checks.sql"), table = "all_tracks"))?;
     }
     Ok(())
 }
@@ -1657,7 +1758,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
             ALTER TABLE tracks ADD COLUMN original_restored INTEGER NOT NULL DEFAULT 0;
             CREATE INDEX tracks_restored_path ON tracks(restored_file_path) WHERE restored_file_path IS NOT NULL")?;
     }
-    migrate_track_voice(&transaction)?;
+    prepare_legacy_voice(&transaction)?;
     crate::reference_data::migrate(&transaction)?;
     crate::library_repair::migrate(&transaction)?;
     let transaction = if (has_musical_types || has_legacy_genres)
@@ -1670,6 +1771,7 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
         transaction
     };
     builtin_tracks::migrate(&transaction)?;
+    migrate_track_voice(&transaction)?;
     remove_legacy_lyrics(&transaction)?;
     transaction.execute_batch(
         "CREATE TABLE IF NOT EXISTS manual_classification (
@@ -1791,11 +1893,6 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
     let version = if has_track_column(db,"restored_file_path")? {
         "t.restored_file_path, (t.prefer_restored OR EXISTS(SELECT 1 FROM settings WHERE key='always_restored' AND value='true')), t.original_restored"
     } else {"NULL,0,0"};
-    let voice = if has_track_column(db, "instrumental_override")? {
-        "t.instrumental_override"
-    } else {
-        "NULL"
-    };
     let times = if has_track_column(db, "playback_start_ms")? {
         "t.playback_start_ms, t.playback_end_ms"
     } else {
@@ -1804,7 +1901,7 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
     let mut q = db.prepare(&format!("SELECT t.id,t.title,t.date,ty.name,o.name,t.is_local,
             CASE WHEN ?1 THEN t.file_path END, t.rating, t.is_cortina, t.artist, t.genre,
              t.bpm, t.comments, datetime(t.added_at), t.eq_bass, t.eq_mid, t.eq_treble, t.playback_speed,
-               {gain_db}, o.id, {display_color}, {version}, {voice},
+               {gain_db}, o.id, {display_color}, {version}, t.instrumental,
                {times}
          FROM {table} t
         JOIN musical_types ty ON ty.id=t.musical_type_id JOIN orchestras o ON o.id=t.primary_orchestra_id
@@ -1821,7 +1918,7 @@ pub(crate) fn read_tracks(db: &Connection, user_tracks: bool) -> rusqlite::Resul
         let (ids, names): (Vec<_>, Vec<_>) =
             links.remove(&id).unwrap_or_default().into_iter().unzip();
         let mut singers = singers.remove(&id).unwrap_or_default();
-        let instrumental = row.get::<_, Option<bool>>(24)?.unwrap_or(singers.is_empty());
+        let instrumental: bool = row.get(24)?;
         if instrumental {
             singers.clear();
         }

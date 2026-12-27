@@ -403,7 +403,7 @@ pub(crate) fn guess_track_metadata(
     for (id, file, tags) in files {
         let current = tx
             .prepare_cached(
-                "SELECT title, primary_orchestra_id, date, instrumental_override, musical_type_id
+                "SELECT title, primary_orchestra_id, date, instrumental, musical_type_id
                  FROM tracks WHERE id = ?1 AND file_path = ?2
                      AND is_local = 1 AND is_cortina = 0",
             )?
@@ -412,7 +412,7 @@ pub(crate) fn guess_track_metadata(
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<bool>>(3)?,
+                    row.get::<_, bool>(3)?,
                     row.get::<_, i64>(4)?,
                 ))
             })
@@ -455,13 +455,7 @@ pub(crate) fn guess_track_metadata(
             .execute(params![id, title, orchestra, date, track_type])?;
             update_orchestra_link(&tx, id, old_orchestra, orchestra)?;
         }
-        let voice = classification.instrumental_override;
-        if voice != saved_voice {
-            tx.prepare_cached("UPDATE tracks SET instrumental_override = ?2 WHERE id = ?1")?
-                .execute(params![id, voice])?;
-            changed = true;
-        }
-        let found_singers = voice == Some(true) || !classification.singers.is_empty();
+        let found_singers = saved_voice || !classification.singers.is_empty();
         if found_singers && old_singers != classification.singers {
             tx.prepare_cached("DELETE FROM track_singers WHERE track_id = ?1")?
                 .execute([id])?;
@@ -670,7 +664,7 @@ struct SavedCredits<'a> {
     title: Option<&'a str>,
     orchestra: i64,
     singers: &'a [i64],
-    voice: Option<bool>,
+    voice: bool,
 }
 
 pub(crate) struct Identification {
@@ -782,20 +776,17 @@ impl FileCredits {
                 .filter_map(|tag| tag.title.as_deref())
                 .filter(|title| !title.trim().is_empty())
         };
-        let saved_voice = saved.as_ref().and_then(|s| s.voice);
+        let saved_voice = saved.as_ref().map(|s| s.voice);
         if let Some(saved) = &saved {
-            classification.instrumental_override =
-                saved.voice.or(classification.instrumental_override);
-            if classification.instrumental_override == Some(true) {
+            classification.instrumental_override = Some(saved.voice);
+            if saved.voice {
                 classification.singers.clear();
             }
             if classification.orchestra.is_none()
                 && self.orchestras.iter().any(|(id, _)| *id == saved.orchestra)
             {
                 classification.orchestra = Some(saved.orchestra);
-                if classification.singers.is_empty()
-                    && classification.instrumental_override != Some(true)
-                {
+                if classification.singers.is_empty() && !saved.voice {
                     classification.singers.extend_from_slice(saved.singers);
                 }
             }
@@ -1150,9 +1141,11 @@ impl TrackWriter {
             )?,
         };
         let title = Some(stem.trim()).filter(|title| !title.is_empty());
+        // Unattended scans have no review step. Preserve their historical default.
+        let instrumental = instrumental_override.unwrap_or(singers.is_empty());
         db.prepare_cached(
             "INSERT INTO tracks (title, musical_type_id, primary_orchestra_id, bpm, file_path, date,
-                                  is_local, is_cortina, instrumental_override)
+                                  is_local, is_cortina, instrumental)
              VALUES (?1, ?2, ?3, ?4, ?5, CASE
                  WHEN ?6 GLOB '[0-9][0-9][0-9][0-9]'
                    OR (length(?6) = 7 AND date(?6 || '-01', '+0 days') IS (?6 || '-01'))
@@ -1160,12 +1153,12 @@ impl TrackWriter {
                   THEN ?6 END, 1, ?7, ?8)",
         )?
         .execute(params![
-            title, track_type, orchestra, bpm, file, date, is_cortina, instrumental_override,
+            title, track_type, orchestra, bpm, file, date, is_cortina, instrumental,
         ])?;
         let track = db.last_insert_rowid();
         db.prepare_cached("INSERT INTO track_orchestras (track_id, orchestra_id) VALUES (?1, ?2)")?
             .execute(params![track, orchestra])?;
-        if instrumental_override != Some(true) && !singers.is_empty() {
+        if !instrumental && !singers.is_empty() {
             let mut insert = db.prepare_cached(
                 "INSERT INTO track_singers (track_id, singer_id) VALUES (?1, ?2)",
             )?;
@@ -1236,7 +1229,7 @@ pub(crate) struct Recording {
     track_type: i64,
     pub date: Option<String>,
     singers: Vec<i64>,
-    instrumental_override: Option<bool>,
+    instrumental: bool,
 }
 
 pub(crate) struct CatalogFields<'a> {
@@ -1250,7 +1243,7 @@ pub(crate) struct CatalogFields<'a> {
 
 impl Recording {
     fn instrumental(&self) -> bool {
-        self.instrumental_override.unwrap_or(self.singers.is_empty())
+        self.instrumental
     }
 
     // Audio analysis can distinguish versions, but never override a unique match.
@@ -1284,7 +1277,7 @@ impl CatalogMatches {
         let mut matches = Self::default();
         let mut statement = db.prepare(
             "SELECT id, title, primary_orchestra_id, musical_type_id, date, file_path,
-                    instrumental_override
+                    instrumental
              FROM builtin_tracks WHERE is_cortina = 0",
         )?;
         let mut rows = statement.query([])?;
@@ -1296,7 +1289,7 @@ impl CatalogMatches {
                 track_type: row.get(3)?,
                 date: row.get(4)?,
                 singers: Vec::new(),
-                instrumental_override: row.get(6)?,
+                instrumental: row.get(6)?,
             };
             let file: Option<String> = row.get(5)?;
             // A file can use the main title alone, without the catalog's parenthetical suffix.
@@ -1328,7 +1321,7 @@ impl CatalogMatches {
         while let Some(row) = rows.next()? {
             if let Some(recording) = matches.recordings.get_mut(&row.get::<_, i64>(0)?) {
                 let name: String = row.get(2)?;
-                if recording.instrumental_override != Some(true)
+                if !recording.instrumental
                     && !catalog::instrumental_label(&name)
                 {
                     recording.singers.push(row.get(1)?);

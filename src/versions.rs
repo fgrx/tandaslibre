@@ -132,7 +132,7 @@ fn match_tracks(
         }
         let mut stmt=db.prepare(&format!("SELECT t.id,t.title,t.primary_orchestra_id,t.musical_type_id,coalesce(t.date,''),
             coalesce((SELECT group_concat(singer_id ORDER BY singer_id) FROM track_singers WHERE track_id=t.id),''),
-            instrumental_override,t.file_path FROM {table} t JOIN musical_types m ON m.id=t.musical_type_id
+            instrumental,t.file_path FROM {table} t JOIN musical_types m ON m.id=t.musical_type_id
             JOIN orchestras o ON o.id=t.primary_orchestra_id
             WHERE NOT t.is_cortina AND lower(trim(m.name)) IN ('tango','vals','milonga')
             AND lower(trim(o.name))!='unknown' AND trim(t.title)!='' AND ({builtin} OR trim(t.file_path)!='')
@@ -148,7 +148,7 @@ fn match_tracks(
                     orchestra: row.get(2)?,
                     kind: row.get(3)?,
                     date: row.get(4)?,
-                    instrumental: row.get::<_, Option<bool>>(6)?.unwrap_or(singers.is_empty()),
+                    instrumental: row.get(6)?,
                     singers,
                 };
                 Ok((id, key, row.get::<_, Option<String>>(7)?))
@@ -293,7 +293,7 @@ pub(crate) fn fold_shared_paths(db: &Connection) -> Result<()> {
          WHERE a.is_local AND b.is_local AND NOT a.is_cortina AND NOT b.is_cortina
          AND trim(a.file_path)<>'' AND lower(trim(m.name)) IN ('tango','vals','milonga')
          AND a.title=b.title AND a.date IS b.date AND a.primary_orchestra_id=b.primary_orchestra_id
-         AND a.musical_type_id=b.musical_type_id AND a.instrumental_override IS b.instrumental_override
+         AND a.musical_type_id=b.musical_type_id AND a.instrumental=b.instrumental
          AND a.restored_file_path IS b.restored_file_path AND a.prefer_restored=b.prefer_restored
          AND a.original_restored=b.original_restored
          AND (a.eq_bass,a.eq_mid,a.eq_treble,a.playback_speed,a.playback_gain_db,a.playback_start_ms,a.playback_end_ms)
@@ -364,8 +364,8 @@ fn merge(db: &Connection, owner: i64, other: i64) -> Result<()> {
 }
 
 fn split(db: &Connection, id: i64, path: &str) -> Result<()> {
-    db.execute("INSERT INTO tracks(title,date,musical_type_id,rating,primary_orchestra_id,is_local,artist,genre,comments,bpm,instrumental_override)
-        SELECT title,date,musical_type_id,rating,primary_orchestra_id,1,artist,genre,comments,bpm,instrumental_override FROM tracks WHERE id=?1",[id])?;
+    db.execute("INSERT INTO tracks(title,date,musical_type_id,rating,primary_orchestra_id,is_local,artist,genre,comments,bpm,instrumental)
+        SELECT title,date,musical_type_id,rating,primary_orchestra_id,1,artist,genre,comments,bpm,instrumental FROM tracks WHERE id=?1",[id])?;
     let new = db.last_insert_rowid();
     for (table, col) in [
         ("track_orchestras", "orchestra_id"),

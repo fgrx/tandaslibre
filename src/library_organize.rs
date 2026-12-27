@@ -69,12 +69,7 @@ fn plan(db: &Connection, root: &Path) -> Result<Plan> {
     if !root.is_dir() {
         return Err(format!("Not a directory: {}", root.display()).into());
     }
-    let voice = if catalog::has_track_column(db, "instrumental_override")? {
-        "t.instrumental_override"
-    } else {
-        "NULL"
-    };
-    let mut statement = db.prepare(&format!(
+    let mut statement = db.prepare(
         "SELECT t.id, t.file_path, coalesce(t.title, ''),
                 CASE WHEN t.is_cortina THEN coalesce(nullif(trim(t.artist), ''), o.name)
                      ELSE o.name END,
@@ -84,12 +79,12 @@ fn plan(db: &Connection, root: &Path) -> Result<Plan> {
                     (SELECT s.name FROM track_singers ts JOIN singers s ON s.id = ts.singer_id
                      WHERE ts.track_id = t.id ORDER BY s.name COLLATE NOCASE, s.id)), ''),
                  t.date, t.bpm, t.rating, t.comments, t.is_cortina, t.is_user_track,
-                 {voice}
+                 t.instrumental
          FROM all_tracks t JOIN orchestras o ON o.id = t.primary_orchestra_id
          JOIN musical_types m ON m.id = t.musical_type_id
          WHERE trim(t.file_path) != ''
          ORDER BY t.added_at, t.id",
-    ))?;
+    )?;
     let tracks = statement
         .query_map([], |row| {
             let names: String = row.get(5)?;
@@ -98,9 +93,7 @@ fn plan(db: &Connection, root: &Path) -> Result<Plan> {
                 .filter(|name| !name.trim().is_empty() && !catalog::instrumental_label(name))
                 .collect::<Vec<_>>()
                 .join(" & ");
-            let instrumental = row
-                .get::<_, Option<bool>>(12)?
-                .unwrap_or(singers.is_empty());
+            let instrumental: bool = row.get(12)?;
             if instrumental {
                 singers.clear();
             }

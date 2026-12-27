@@ -149,6 +149,7 @@ struct TrackRow {
     catalog_recordings: Vec<library::Recording>,
     catalog_dates: Vec<String>,
     credit_selects: [rune_kit::ComboboxState; 3],
+    voice_select: rune_kit::ComboboxState,
     tag_select: rune_kit::ComboboxState,
     instrumental_override: Option<bool>,
     analyzed: bool,
@@ -165,17 +166,19 @@ impl TrackRow {
     }
 
     fn voice(&self) -> Option<bool> {
-        self.instrumental_override.or_else(|| {
-            if self.singers().next().is_some() {
-                Some(false)
-            } else {
-                (!self.analyzed).then_some(true)
-            }
-        })
+        self.instrumental_override.or_else(|| self.singers().next().map(|_| false))
     }
 
     fn is_instrumental(&self) -> bool {
-        self.voice().unwrap_or(true)
+        self.voice() == Some(true)
+    }
+
+    fn set_voice(&mut self, instrumental: bool) {
+        self.instrumental_override = Some(instrumental);
+        if instrumental {
+            self.credits[Field::Singer as usize] = None;
+            self.additional_singers.clear();
+        }
     }
 
     fn can_import(&self, destination: Destination) -> bool {
@@ -190,11 +193,12 @@ impl TrackRow {
     }
 
     fn set_credit(&mut self, field: Field, value: Option<usize>) {
+        let had_singer = self.singers().next().is_some();
         self.credits[field as usize] = value;
         match field {
             Field::Singer => {
                 self.additional_singers.clear();
-                if value.is_some() {
+                if value.is_some() || had_singer {
                     self.instrumental_override = Some(false);
                 }
             }
@@ -289,6 +293,7 @@ impl Destination {
 struct ExistingTrack {
     user_id: Option<i64>,
     is_cortina: bool,
+    instrumental: bool,
 }
 
 pub(crate) struct Saved {
@@ -845,7 +850,7 @@ fn model_choice(app: &mut App, enabled: bool) {
 
 fn existing_paths(db: &Connection) -> rusqlite::Result<HashMap<PathBuf, ExistingTrack>> {
     let mut statement = db.prepare(
-        "SELECT path, CASE WHEN is_user_track THEN id END, is_cortina FROM
+        "SELECT path, CASE WHEN is_user_track THEN id END, is_cortina, instrumental FROM
          (SELECT file_path AS path, * FROM all_tracks WHERE file_path IS NOT NULL
           UNION ALL SELECT restored_file_path, * FROM all_tracks WHERE restored_file_path IS NOT NULL)
          ORDER BY is_user_track DESC, is_local DESC, id",
@@ -857,6 +862,7 @@ fn existing_paths(db: &Connection) -> rusqlite::Result<HashMap<PathBuf, Existing
             ExistingTrack {
                 user_id: row.get(1)?,
                 is_cortina: row.get(2)?,
+                instrumental: row.get(3)?,
             },
         ))
     })? {
@@ -866,9 +872,23 @@ fn existing_paths(db: &Connection) -> rusqlite::Result<HashMap<PathBuf, Existing
             .entry(path.canonicalize().unwrap_or(path))
             .or_insert(track);
     }
-    let mut extra=db.prepare("SELECT file_path,track_id FROM audio_versions UNION ALL SELECT restored_file_path,track_id FROM audio_versions WHERE restored_file_path IS NOT NULL")?;
-    for pair in extra.query_map([],|r|Ok((PathBuf::from(r.get::<_,String>(0)?),ExistingTrack{user_id:Some(r.get(1)?),is_cortina:false})))?{
-        let (path,track)=pair?;
+    let mut extra = db.prepare(
+        "SELECT v.path, t.id, t.instrumental FROM (
+            SELECT file_path AS path, track_id FROM audio_versions
+            UNION ALL SELECT restored_file_path, track_id FROM audio_versions WHERE restored_file_path IS NOT NULL
+         ) v JOIN tracks t ON t.id=v.track_id"
+    )?;
+    for pair in extra.query_map([], |r| {
+        Ok((
+            PathBuf::from(r.get::<_, String>(0)?),
+            ExistingTrack {
+                user_id: Some(r.get(1)?),
+                is_cortina: false,
+                instrumental: r.get(2)?,
+            },
+        ))
+    })? {
+        let (path, track) = pair?;
         paths.entry(path).or_insert(track);
     }
     Ok(paths)
@@ -932,6 +952,7 @@ impl Review {
             let title = if files.from_cortinas {
                 path.file_stem().and_then(|s| s.to_str()).unwrap_or(&title).to_owned()
             } else { title };
+            let existing = existing.get(&path).copied();
             let row = TrackRow {
                 title: TextEdit::new(title),
                 credits: [None, orchestra, singers.next()],
@@ -951,11 +972,13 @@ impl Review {
                 catalog_recordings,
                 catalog_dates,
                 credit_selects: Default::default(),
+                voice_select: Default::default(),
                 tag_select: Default::default(),
-                instrumental_override: suggestion.instrumental_override,
+                instrumental_override: existing.map(|t| t.instrumental)
+                    .or(suggestion.instrumental_override),
                 analyzed: false,
                 selected: false,
-                existing: existing.get(&path).copied(),
+                existing,
                 path,
             };
             rows.push(Some(row));
@@ -1283,7 +1306,7 @@ impl Review {
             .flatten()
             .filter(|row| row.selected && row.existing.is_none())
         {
-            row.instrumental_override = Some(instrumental);
+            row.set_voice(instrumental);
         }
     }
 
@@ -1549,7 +1572,7 @@ impl Review {
                     track_type,
                     date: nonempty(&row.date.text).map(str::to_owned),
                     is_cortina,
-                    instrumental_override: row.instrumental_override,
+                    instrumental_override: row.voice(),
                 },
                 crate::track_edit::parse_bpm(&row.bpm, lang)?,
             )?;
@@ -1653,6 +1676,14 @@ impl Review {
                 .map_err(|error| format!("{}: {error}", row.title.text))?;
             crate::track_edit::validate_date(db, nonempty(&row.date.text), lang)
                 .map_err(|error| format!("{}: {error}", row.title.text))?;
+            if row.voice().is_none() {
+                let message = lang.tr(
+                    "Choose Instrumental or Sung.",
+                    "Choisissez Instrumental ou Chanté.",
+                    "Elige Instrumental o Cantado.",
+                );
+                return Err(format!("{}: {message}", row.title.text));
+            }
         }
         Ok(())
     }
@@ -2793,12 +2824,12 @@ fn review_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El>)
                     metadata_select(app, review, Field::Type, None, &mut select_layers)))
                 .child(metadata_select(app, review, Field::Orchestra, None, &mut select_layers))
                 .child({
-                    let mut tracks = review.selected().filter(|row| row.existing.is_none()).peekable();
-                    let disabled = tracks.peek().is_none();
-                    let checked = !disabled && tracks.all(|row| row.voice() == Some(true));
-                    Checkbox::new(checked).label(instrumental_label(lang)).disabled(disabled)
-                        .on_toggle(move |app: &mut App| review_mut(app).assign_voice(!checked))
-                        .build(kit).key("track-import-voice")
+                    let mut tracks = review.selected().filter(|row| row.existing.is_none());
+                    let first = tracks.next();
+                    let voice = first.and_then(TrackRow::voice)
+                        .filter(|&v| tracks.all(|row| row.voice() == Some(v)));
+                    crate::track_edit::voice_field(app, "track-import-voice", voice, first.is_none(),
+                        |app, voice| review_mut(app).assign_voice(voice), &mut select_layers)
                 })
                 .children(
                     review.selected().any(|row| {
@@ -2876,10 +2907,6 @@ fn review_view(app: &App, review: &Review, dialog: Dialog, layers: &mut Vec<El>)
     if let Some(draft) = &review.new_name {
         new_name_dialog(app, draft, layers);
     }
-}
-
-fn instrumental_label(lang: Language) -> &'static str {
-    lang.tr("Instrumental?", "Instrumental ?", "¿Instrumental?")
 }
 
 fn track_row(
@@ -3090,16 +3117,19 @@ fn track_details(
                     metadata_select(app, review, Field::Type, Some(index), layers)
                 })
                 .child(
-                    Checkbox::new(instrumental)
-                        .label(instrumental_label(lang))
-                        .on_toggle(move |app: &mut App| {
-                            review_mut(app).rows[index]
-                                .as_mut()
-                                .unwrap()
-                                .instrumental_override = Some(!instrumental);
-                        })
-                        .build(kit)
-                        .key(format!("track-import-instrumental-{index}")),
+                    col().grow(1.0).min_w(0.0).gap(4.0)
+                        .child(ui::copy(lang.tr("Voice", "Voix", "Voz"), kit))
+                        .child(ui::search_select_with_state(
+                            app,
+                            format!("track-import-voice-{index}"),
+                            lang.tr("Voice", "Voix", "Voz"),
+                            [true, false].into_iter().map(|v| catalog::voice_label(lang, v).to_owned()),
+                            track.voice().map(|v| usize::from(!v)),
+                            lang.tr("Unknown", "Indéterminée", "Indeterminada"),
+                            &track.voice_select,
+                            move |app| &mut review_mut(app).rows[index].as_mut().unwrap().voice_select,
+                            move |app, choice| review_mut(app).rows[index].as_mut().unwrap().set_voice(choice == 0),
+                        ).fill().build(kit, layers)),
                 )
                 .children(
                     (!instrumental)
@@ -3346,6 +3376,11 @@ mod tests {
     }
 
     fn organize(rt: &mut Runtime<App>) {
+        for row in review_mut(&mut rt.state).rows.iter_mut().flatten() {
+            if row.existing.is_none() && row.voice().is_none() {
+                row.set_voice(true);
+            }
+        }
         click(rt, "track-import-next");
         wait_for(rt, "track-import-confirm");
     }
@@ -3937,11 +3972,17 @@ mod tests {
         );
         review.apply_analysis(1, &requests[1].1, models::MusicAnalysis::default());
         assert!(review.needs_review(review.rows[1].as_ref().unwrap(), Language::French));
+        assert!(review.validate(&settings.db, Language::French).unwrap_err().contains("Chanté"));
         let row = review.rows[1].as_mut().unwrap();
         assert!(row.voice().is_none());
+        row.set_credit(Field::Singer, Some(0));
+        row.set_credit(Field::Singer, None);
+        assert_eq!(row.voice(), Some(false));
+        row.set_credit(Field::Singer, Some(0));
         row.selected = true;
         review.assign(Field::Type, review.default_type);
         review.assign_voice(true);
+        assert!(review.rows[1].as_ref().unwrap().singers().next().is_none());
         review.apply_analysis(
             2,
             &requests[2].1,
@@ -4124,6 +4165,7 @@ mod tests {
         review.destination = Destination::NewTango;
         review.playlist_name = TextEdit::new("Tangos");
         review.tanda_name = TextEdit::new("Test");
+        review.rows[0].as_mut().unwrap().set_voice(true);
         review.rows[0].as_mut().unwrap().in_tanda = true;
         let saved = review.save(&mut settings.db, Language::French).unwrap();
         let tango = saved.playlist.unwrap();
@@ -4373,6 +4415,7 @@ mod tests {
         review.destination = Destination::NewTango;
         review.playlist_name = TextEdit::new("Les deux morceaux");
         review.tanda_name = TextEdit::new("Tanda importée");
+        review.rows[1].as_mut().unwrap().set_voice(false);
         let row = review.rows[0].as_mut().unwrap();
         assert!(!row.rename);
         row.rename = true;
@@ -4456,6 +4499,7 @@ mod tests {
             &request,
             models::MusicAnalysis {
                 genre: Some("Hip-hop".into()),
+                instrumental: Some(false),
                 ..Default::default()
             },
         );
@@ -4482,7 +4526,7 @@ mod tests {
         let (_, mut settings) = catalog::open(&database).unwrap();
         settings.db.execute_batch(
             "UPDATE builtin_tracks SET file_path = 'Reference test.mp3', title = 'Référence', date = '1940',
-                 instrumental_override = 1, musical_type_id = (SELECT id FROM musical_types WHERE name = 'Milonga')
+                 instrumental = 1, musical_type_id = (SELECT id FROM musical_types WHERE name = 'Milonga')
              WHERE id = 1;",
         ).unwrap();
         let path = temp.path().join("Reference test.mp3");
@@ -4543,7 +4587,7 @@ mod tests {
         assert_eq!(library::guess_track_metadata(&database, Some(temp.path())).unwrap(), (1, 1));
         let restored: bool = settings.db.query_row(
             "SELECT t.title = b.title AND t.date = b.date AND t.musical_type_id = b.musical_type_id
-                 AND t.primary_orchestra_id = b.primary_orchestra_id AND t.instrumental_override = 1
+                 AND t.primary_orchestra_id = b.primary_orchestra_id AND t.instrumental = 1
              FROM tracks t JOIN builtin_tracks b ON b.id = 1",
             [], |row| row.get(0),
         ).unwrap();
@@ -4638,7 +4682,8 @@ mod tests {
         assert!(review_mut(&mut rt.state).rows[1].as_ref().unwrap().credits
             [Field::Orchestra as usize]
             .is_some());
-        click(&mut rt, "track-import-instrumental-0");
+        click(&mut rt, "track-import-voice-0-trigger");
+        click(&mut rt, "track-import-voice-0-option-1");
         assert_eq!(
             review_mut(&mut rt.state).rows[0].as_ref().unwrap().voice(),
             Some(false)

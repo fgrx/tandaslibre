@@ -65,7 +65,12 @@ impl Recording {
 fn retire_classics(db: &Connection) -> rusqlite::Result<HashMap<Recording, usize>> {
     // Only the published ranges from revisions 1–10. Leave manually classified
     // recordings and any track with personal state or external links in place.
-    db.execute_batch(
+    let unclassified = if super::has_track_column(db, "instrumental")? {
+        "1"
+    } else {
+        "instrumental_override IS NULL"
+    };
+    db.execute_batch(&format!(
         "DELETE FROM builtin_tracks AS t
          WHERE (t.id BETWEEN 1 AND 19132
              OR t.id BETWEEN -1051094 AND -1051001
@@ -81,11 +86,11 @@ fn retire_classics(db: &Connection) -> rusqlite::Result<HashMap<Recording, usize
            AND artist IS NULL AND genre IS NULL AND comments IS NULL AND display_color IS NULL
            AND eq_bass = 0 AND eq_mid = 0 AND eq_treble = 0 AND playback_speed = 100
            AND playback_start_ms = 0 AND playback_end_ms IS NULL AND playback_gain_db = 0
-           AND NOT prefer_restored AND NOT original_restored AND instrumental_override IS NULL
+           AND NOT prefer_restored AND NOT original_restored AND {unclassified}
            AND NOT EXISTS (SELECT 1 FROM track_tags WHERE track_id = t.id)
            AND t.id NOT IN (SELECT track_id FROM tanda_tracks)
            AND t.id NOT IN (SELECT track_id FROM playlist_tracks);",
-    )?;
+    ))?;
     let mut retained = HashMap::new();
     let mut tracks = db.prepare(
         "SELECT t.id, o.name, t.title, t.date FROM builtin_tracks t
@@ -159,6 +164,7 @@ pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
          WHERE link.track_id = ?1",
     )?;
     let mut existing = db.prepare("SELECT 1 FROM track_ids WHERE id = ?1")?;
+    let explicit = super::has_track_column(db, "instrumental")?;
     while let Some(row) = tracks.next()? {
         let id: i64 = row.get(0)?;
         if existing.exists([id])? {
@@ -181,7 +187,11 @@ pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
             }
         }
         insert(db, id, &title, &date, &style, &orchestra)?;
-        if id < CLASSIC_OFFSET {
+        if explicit {
+            db.prepare_cached("UPDATE builtin_tracks SET genre=?2, instrumental=?3 WHERE id=?1")?
+                .execute(params![id, row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<bool>>(6)?.unwrap_or(credits.is_empty())])?;
+        } else if id < CLASSIC_OFFSET {
             db.prepare_cached(
                 "UPDATE builtin_tracks SET genre=?2, instrumental_override=?3 WHERE id=?1",
             )?
@@ -262,7 +272,7 @@ mod tests {
                    AND EXISTS (SELECT 1 FROM builtin_tracks t JOIN track_singers l ON t.id=l.track_id
                                JOIN singers s ON s.id=l.singer_id WHERE t.title='Recuerdos de Bohemia'
                                AND t.date='1946-03-12' AND s.name='Alberto Marino'
-                               AND t.instrumental_override=0 AND t.genre='Tango')
+                               AND t.instrumental=0 AND t.genre='Tango')
                    AND NOT EXISTS (SELECT 1 FROM pragma_foreign_key_check)",
                 [], |row| row.get::<_, bool>(0),
             ).unwrap());
@@ -404,7 +414,7 @@ mod tests {
         assert!(db
             .prepare("SELECT 1 FROM builtin_tracks WHERE title = 'Recuerdos de Bohemia'
                       AND date = '1946-03-12' AND genre = 'Tango'
-                      GROUP BY primary_orchestra_id HAVING count(*) = 2 AND sum(instrumental_override) = 1")
+                      GROUP BY primary_orchestra_id HAVING count(*) = 2 AND sum(instrumental) = 1")
             .unwrap()
             .exists([])
             .unwrap());

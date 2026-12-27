@@ -15,7 +15,7 @@ fn local_recording_without_catalog_entry_requires_full_date_and_close_duration()
     let other = add(db, &b, "1945-06-12");
     fs::write(&b, include_bytes!("../test_audio/tone.flac")).unwrap();
     let tx = db.unchecked_transaction().unwrap();
-    tx.execute("UPDATE tracks SET title='Pelele',instrumental_override=CASE WHEN id=?1 THEN NULL ELSE 1 END, date='1945'", [id]).unwrap();
+    tx.execute("UPDATE tracks SET title='Pelele',instrumental=1, date='1945'", []).unwrap();
     let files = HashMap::from([(other, b)]);
     let uncertain = group(&tx, &files, false).unwrap();
     assert_eq!(uncertain.review, 1);
@@ -154,9 +154,9 @@ fn import_and_switch_preserve_identity_playback_and_review() {
 #[test]
 fn switch_groups_existing_tracks_and_persists_without_undoing_groups() {
     let (dir, s) = setup();
-    let id = add(&s.db, &dir.path().join("a.wav"), "1945-06-12");
+    add(&s.db, &dir.path().join("a.wav"), "1945-06-12");
     add(&s.db, &dir.path().join("b.wav"), "1945-06-12");
-    s.db.execute("UPDATE tracks SET title='Pelele',instrumental_override=CASE WHEN id=?1 THEN NULL ELSE 1 END",[id]).unwrap();
+    s.db.execute("UPDATE tracks SET title='Pelele',instrumental=1",[]).unwrap();
     s.db.execute("DELETE FROM settings WHERE key='group_versions'", [])
         .unwrap();
     let path = s.database_path().to_owned();
