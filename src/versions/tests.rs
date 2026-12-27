@@ -479,6 +479,9 @@ fn multiple_versions_open_from_library_and_allow_bulk_cleanup_selection() {
         "include-in-bulk-cleanup",
     ] {
         if key == "sound-quality/star-3" {
+            // The ratings may fall below the information viewport.
+            rt.update(|_, tx| tx.scroll_into_view("track-ratings"));
+            rt.frame(0.3);
             let (left, y) = rt.find("track-ratings/overall/rating-stars/star-5").unwrap();
             let (right, other_y) = rt.find("sound-quality/star-1").unwrap();
             assert!(left < right && (y - other_y).abs() < 1., "{left},{y} / {right},{other_y}");

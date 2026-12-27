@@ -359,6 +359,7 @@ fn merge(db: &Connection, owner: i64, other: i64) -> Result<()> {
         last_played_at=coalesce(max(tracks.last_played_at,o.last_played_at),tracks.last_played_at,o.last_played_at),
         comments=CASE WHEN tracks.comments IS o.comments THEN tracks.comments ELSE nullif(concat_ws(char(10),tracks.comments,o.comments),'') END
         FROM tracks o WHERE tracks.id=?1 AND o.id=?2",[owner,other])?;
+    db.execute("UPDATE broadcast_plays SET track_id=?1 WHERE track_id=?2", [owner, other])?;
     db.execute("DELETE FROM tracks WHERE id=?1", [other])?;
     Ok(())
 }

@@ -1236,6 +1236,7 @@ impl App {
             self.music.invalidate();
         }
         let lyrics_changed = crate::track_edit::lyrics::poll(self) | crate::karaoke::poll(self, tx);
+        let smart_changed = music_ui::smart::refresh(self,tx);
         let music_changed = self.active_tab.is_music_library()
             && self.catalog.as_ref().is_ok_and(|(db, settings)| match self.music.refresh_results(
                 &db.music_tracks,
@@ -1283,6 +1284,7 @@ impl App {
             }
         }
         tab_changed
+            || smart_changed
             || libraries_changed
             || monitoring_changed
             || restoration_changed
@@ -1823,6 +1825,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             .child(copy(error, kit))
             .child(row().child(export_log_button(lang, kit))),
     };
+    music_ui::smart::dialog(app, &mut layers, cx.layout_size("app-page"));
     if app.about_open {
         about::dialog(app, &mut layers);
     }

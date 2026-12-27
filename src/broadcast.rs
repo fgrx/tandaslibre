@@ -1723,20 +1723,29 @@ impl Broadcast {
                 }
                 self.update_decoded_duration();
                 self.scrub_position = None;
-                let history = settings.db.execute(
-                    "UPDATE tracks SET play_count = play_count + 1, last_played_at = CURRENT_TIMESTAMP
-                     WHERE id = ?1",
-                    [track],
-                ).and_then(|changed| {
-                    if changed != 0 {
-                        return Ok(changed);
-                    }
-                    settings.db.execute(
-                        "UPDATE builtin_tracks SET play_count = play_count + 1,
-                         last_played_at = CURRENT_TIMESTAMP WHERE id = ?1",
+                let history = (|| -> rusqlite::Result<()> {
+                    let tx = settings.db.unchecked_transaction()?;
+                    let changed = tx.execute(
+                        "UPDATE tracks SET play_count = play_count + 1, last_played_at = CURRENT_TIMESTAMP
+                         WHERE id = ?1",
                         [track],
-                    )
-                });
+                    )?;
+                    if changed == 0 {
+                        tx.execute(
+                            "UPDATE builtin_tracks SET play_count = play_count + 1,
+                             last_played_at = CURRENT_TIMESTAMP WHERE id = ?1",
+                            [track],
+                        )?;
+                    }
+                    let (position, size) = graph_tandas(&self.entries)
+                        .find_map(|g| g.iter().position(|e| e.id == id).map(|p| (p + 1, g.len())))
+                        .unwrap_or((0, 0));
+                    tx.execute(
+                        "INSERT INTO broadcast_plays(track_id,group_position,group_size) VALUES(?1,?2,?3)",
+                        params![track, position, size],
+                    )?;
+                    tx.commit()
+                })();
                 if let Err(error) = history {
                     let message = lang.tr(
                         "Could not save playback history",

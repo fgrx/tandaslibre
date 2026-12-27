@@ -1,3 +1,4 @@
+pub(crate) mod smart;
 #[cfg(target_os = "macos")]
 use crate::apple_music;
 use crate::{
@@ -387,6 +388,7 @@ fn playlist_icon(id: Option<&str>) -> &'static PlaylistIcon {
 
 #[derive(Default)]
 pub(crate) struct MusicUi {
+    pub(crate) smart: smart::State,
     pub(crate) versions:crate::versions::panel::State,
     searches: [LibrarySearch; 2],
     library_tab: Tab,
@@ -795,6 +797,7 @@ impl MusicUi {
     }
 
     pub fn close_dialog(&mut self) {
+        self.smart.close();
         self.dialog_tracks = None;
         self.dialog = None;
         self.folder_create_menu = None;
@@ -951,7 +954,8 @@ impl MusicUi {
     }
 
     pub(crate) fn select(&mut self, playlist: Option<i64>) {
-        if self.versions.filter.take().is_some() || self.active != playlist || self.quick_filters != 0 {
+        let smart = self.smart.clear(self.library_tab);
+        if self.versions.filter.take().is_some() || smart || self.active != playlist || self.quick_filters != 0 {
             self.active = playlist;
             self.quick_filters = 0;
             self.clear_selection();
@@ -1026,6 +1030,7 @@ impl MusicUi {
     }
 
     fn track_sort(&self, tab: Tab) -> TrackSort {
+        if self.smart.selected(tab) { return TrackSort::Usual; }
         self.search(tab).sort.unwrap_or(if self.active.is_some() {
             TrackSort::Usual
         } else {
@@ -1260,6 +1265,10 @@ impl MusicUi {
             }
             if !playlist {
                 scope.retain(|row| row.matches & self.quick_filters == self.quick_filters);
+                if self.smart.selected(tab) {
+                    scope.retain(|row| self.smart.includes(tab,row.track));
+                    scope.sort_by_key(|row| self.smart.rank(row.track));
+                }
             }
             self.scope = Some(scope);
         }
@@ -1399,6 +1408,7 @@ pub(crate) fn show_recent_imports(app: &mut App, tab: Tab, playlist: Option<i64>
 }
 
 pub(crate) fn load_playlists(app: &mut App) {
+    smart::load(app);
     let Ok((_, settings)) = &mut app.catalog else {
         return;
     };
@@ -1406,6 +1416,7 @@ pub(crate) fn load_playlists(app: &mut App) {
     match settings.playlists() {
         Ok(playlists) => {
             app.music.playlists = playlists;
+            app.music.smart.sync_playlists(&app.music.playlists);
             if app.music.active.is_some()
                 && !app.music.active_playlist().is_some_and(|playlist| {
                     !app.active_tab.is_music_library()
@@ -1428,6 +1439,7 @@ fn save(app: &mut App, edit: Edit<'_>) -> bool {
         Ok((playlists, created, changed)) => {
             notify_playlist_edit(app, edit, &playlists, changed);
             app.music.playlists = playlists;
+            app.music.smart.sync_playlists(&app.music.playlists);
             if let Edit::DeletePlaylist(id) = edit {
                 app.music.import_skipped.remove(&id);
             }
@@ -2602,6 +2614,8 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
     let show_duplicates = active & DUPLICATES != 0;
     let show_karaokes = active & KARAOKES != 0;
     let title = playlist.map_or_else(||app.music.versions.heading(lang).unwrap_or_else(||all_tracks(app)), |p| p.name.as_str());
+    let smart_title = app.music.smart.heading(app.active_tab,lang);
+    let title = smart_title.as_deref().unwrap_or(title);
     let description = playlist.and_then(|p| p.description.as_deref());
     let count = app.music.results.len();
     let has_tracks = app.music.scope.as_ref().is_some_and(|scope| !scope.is_empty());
@@ -2669,7 +2683,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                                     .truncate()
                                     .help(title),
                             )
-                            .child(track_sort_control(app, layers)),
+                            .child(if smart_title.is_some() { smart::edit_button(app) } else { track_sort_control(app, layers) }),
                     )
                     .child(
                         row()
@@ -2739,6 +2753,8 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                 "Aucun morceau sans playlist.",
                 "No hay temas sin lista.",
             )
+        } else if smart_title.is_some() {
+            lang.tr("No tracks match these rules.", "Aucun morceau ne correspond à ces règles.", "Ningún tema coincide con estas reglas.")
         } else if app.active_tab == Tab::Cortinas {
             if playlist.is_some() {
                 lang.tr(
@@ -3160,7 +3176,7 @@ fn sidebar(app: &App, layers: &mut Vec<El>) -> El {
     } else {
         all_tracks(app)
     };
-    let active = music.active.is_none() && music.versions.filter.is_none();
+    let active = music.active.is_none() && music.versions.filter.is_none() && !music.smart.selected(app.active_tab);
     let mut root_button = sidebar_button(root_label, &LIBRARY_ICON, active, false);
     if active && music.drag.is_none() {
         let check = kit.glyph.check;
@@ -3188,7 +3204,8 @@ fn sidebar(app: &App, layers: &mut Vec<El>) -> El {
     let tree = PlaylistTree::new(music, cortinas, None);
     let root = tree.root(&words);
     let groups = tree.groups(app, &words, PlaylistTreeMode::Sidebar);
-    let mut entries = col().key(ui::SIDEBAR_ROWS).w_full().gap(3.0).pr(5.0);
+    let mut entries = col().key(ui::SIDEBAR_ROWS).w_full().gap(3.0).pr(5.0)
+        .child(smart::sidebar(app, &words));
     if tree.playlists.is_empty() && words.is_empty() {
         entries = entries.child(
             col()
@@ -3197,7 +3214,7 @@ fn sidebar(app: &App, layers: &mut Vec<El>) -> El {
                 .padding(8.0)
                 .gap(4.0)
                 .child(
-                    text(lang.tr("No playlists", "Aucune playlist", "Sin listas"))
+                    text(lang.tr("No regular playlists", "Aucune playlist classique", "Sin listas normales"))
                         .font(kit.ty.body_medium)
                         .color(kit.c.text_base),
                 )
@@ -3213,9 +3230,9 @@ fn sidebar(app: &App, layers: &mut Vec<El>) -> El {
     } else if root.is_empty() && groups.is_empty() && !words.is_empty() {
         entries = entries.child(ui::copy(
             lang.tr(
-                "No matching playlists.",
-                "Aucune playlist correspondante.",
-                "Ninguna lista coincide.",
+                "No matching regular playlists.",
+                "Aucune playlist classique correspondante.",
+                "Ninguna lista normal coincide.",
             ),
             kit,
         ));
@@ -3255,7 +3272,7 @@ fn sidebar(app: &App, layers: &mut Vec<El>) -> El {
         .w(224.0)
         .min_h(0.0)
         .padding(12.0)
-        .gap(9.0)
+        .gap(5.0)
         .fill(kit.c.layer_01)
         .child(toolbar)
         .child(

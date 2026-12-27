@@ -393,8 +393,10 @@ impl Settings {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
-            "DELETE FROM version_notes;
+            "DELETE FROM settings WHERE key='smart_playlists_v1';
+             DELETE FROM version_notes;
              DELETE FROM liked_tracks;
+             DELETE FROM broadcast_plays;
              DELETE FROM playlist_folders;
              DELETE FROM playlists WHERE NOT is_system;
              DELETE FROM playlist_tracks WHERE playlist_id IN (
@@ -1785,7 +1787,15 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
          );"
     )?;
     transaction.execute_batch(
-        "CREATE TABLE IF NOT EXISTS liked_tracks (
+        "CREATE TABLE IF NOT EXISTS broadcast_plays (
+            id INTEGER PRIMARY KEY,
+            track_id INTEGER NOT NULL REFERENCES track_ids(id) ON DELETE CASCADE,
+            played_at INTEGER NOT NULL DEFAULT (unixepoch()),
+            group_position INTEGER NOT NULL,
+            group_size INTEGER NOT NULL
+         ) STRICT;
+         CREATE INDEX IF NOT EXISTS plays_by_track ON broadcast_plays(track_id);
+         CREATE TABLE IF NOT EXISTS liked_tracks (
             track_id INTEGER PRIMARY KEY REFERENCES builtin_tracks(id) ON DELETE CASCADE
         )",
     )?;

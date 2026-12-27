@@ -1963,6 +1963,7 @@ mod tests {
                 key(&mut rt, Key::Command('b'), true);
             }
             for (arrow, row, control) in [
+                (Key::Down, "sidebar-rows", "smart-0"),
                 (Key::Down, "music-playlist-root-88", "select-playlist"),
                 (Key::Down, "music-playlist-root-89", "select-playlist"),
                 (Key::Up, "music-playlist-root-88", "select-playlist"),
@@ -1980,6 +1981,8 @@ mod tests {
                 });
             }
             key(&mut rt, Key::Up, false);
+            key(&mut rt, Key::Up, false);
+            rt.update(|_, tx| assert!(tx.focus_within("smart-0")));
             key(&mut rt, Key::Up, false);
             rt.update(|_, tx| assert!(tx.focus_within("music-all-tracks")));
             key(&mut rt, Key::Escape, false);
@@ -2075,6 +2078,8 @@ mod tests {
         key(&mut rt, Key::Command('b'), true);
         key(&mut rt, Key::Down, false);
         rt.update(|_, tx| assert!(tx.focus_within("tanda-folder-unfiled")));
+        key(&mut rt, Key::Down, false);
+        rt.update(|_, tx| assert!(tx.focus_within("smart-0")));
         key(&mut rt, Key::Down, false);
         rt.update(|_, tx| assert!(tx.focus_within("tanda-folder-91")));
         key(&mut rt, Key::Right, false);

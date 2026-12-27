@@ -53,7 +53,7 @@ const TRACKS_ICON: Icon = Icon::svg(
 #[derive(Clone, PartialEq)]
 pub(crate) struct Tanda {
     id: i64,
-    title: Option<String>,
+    pub(crate) title: Option<String>,
     orchestra: Option<String>,
     orchestra_id: Option<i64>,
     orchestra_rank: Option<i64>,
@@ -61,10 +61,10 @@ pub(crate) struct Tanda {
     musical_type: String,
     type_id: i64,
     comment: Option<String>,
-    created_at: Option<String>,
-    rating: Option<u8>,
+    pub(crate) created_at: Option<String>,
+    pub(crate) rating: Option<u8>,
     equalizer: Option<[i8; 3]>,
-    tags: Vec<String>,
+    pub(crate) tags: Vec<String>,
     tracks: Vec<i64>,
 }
 
@@ -88,6 +88,8 @@ impl Tanda {
 
     pub(crate) fn id(&self) -> i64 { self.id }
     pub(crate) fn tracks(&self) -> &[i64] { &self.tracks }
+    pub(crate) fn orchestra(&self) -> Option<&str> { self.orchestra.as_deref() }
+    pub(crate) fn musical_type(&self) -> &str { &self.musical_type }
 
     pub(crate) fn palette_details(&self, app: &App, db: &Catalog, kit: &rune_kit::Kit, panel: El) -> El {
         let lang = app.language();
@@ -142,6 +144,7 @@ pub(crate) fn show_result(app: &mut App, id: i64, tx: &mut rune::Tx) {
     let Some(tanda) = app.music.tandas.iter().find(|t| t.id == id) else { return };
     let title = tanda.title.as_ref().or(tanda.orchestra.as_ref()).unwrap_or(&tanda.musical_type);
     app.music.tanda_filters = TandaFilters { query: TextEdit::new(title), ..Default::default() };
+    app.music.smart.clear(Tab::Tandas);
     app.music.tanda_folders.show_created(None);
     app.commands.tanda = Some(id);
     tx.scroll_center(format!("tanda-{id}"));
@@ -1038,6 +1041,7 @@ fn submit_create(app: &mut App, confirmed: bool) {
             close(app);
             if from_drop {
                 app.music.tanda_filters = Default::default();
+                app.music.smart.clear(Tab::Tandas);
                 app.music.tanda_folders.show_created(folder);
                 app.forget_tab_scroll(Tab::Tandas, TANDAS_SCROLL);
                 app.select_tab(Tab::Tandas);
@@ -2337,7 +2341,7 @@ fn delete_dialog(
         .build(kit, layers);
 }
 
-fn read(db: &Connection, id: Option<i64>) -> rusqlite::Result<Vec<Tanda>> {
+pub(crate) fn read(db: &Connection, id: Option<i64>) -> rusqlite::Result<Vec<Tanda>> {
     let mut statement = db.prepare(
         "WITH contents AS (
              SELECT tanda_id, position, track_id, NULL AS tag_name FROM tanda_tracks
@@ -3673,7 +3677,7 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         .tandas
         .iter()
         .enumerate()
-        .filter(|(_, tanda)| folders.includes(tanda.id))
+        .filter(|(_, tanda)| folders.includes(tanda.id) && app.music.smart.includes(Tab::Tandas, tanda.id))
         .peekable();
     let empty_scope = scoped.peek().is_none();
     let tracks = if empty_scope { HashMap::new() } else { track_index(catalog) };
@@ -3694,7 +3698,7 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
             .center_y()
             .gap(8.0)
             .child(
-                text(folders.title(lang))
+                text(app.music.smart.heading(Tab::Tandas, lang).unwrap_or_else(||folders.title(lang).to_owned()))
                     .font(TextStyle::new(24.0, 670.0))
                     .color(app.main_title_color())
                     .grow(1.0)
@@ -3703,11 +3707,13 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
                     .truncate()
                     .key("tandas-list-title"),
             )
-            .child(sort_control(app, layers, in_folder, sort)),
+            .child(if app.music.smart.selected(Tab::Tandas) {crate::music_ui::smart::edit_button(app)} else {sort_control(app, layers, in_folder, sort)}),
     );
     if empty_scope {
         app.commands.tanda_grid.borrow_mut().0.clear();
-        let message = if in_folder {
+        let message = if app.music.smart.selected(Tab::Tandas) {
+            lang.tr("No tandas match these rules.", "Aucune tanda ne correspond à ces règles.", "Ninguna tanda coincide con estas reglas.")
+        } else if in_folder {
             lang.tr("This folder is empty.", "Ce dossier est vide.", "Esta carpeta está vacía.")
         } else if app.music.tandas.is_empty() {
             lang.tr("No tandas yet.", "Aucune tanda pour le moment.", "Aún no hay tandas.")
@@ -3721,7 +3727,11 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         .filter(|(_, tanda)| filters.matches_filters(tanda, &track_by_id))
         .map(|(index, _)| index)
         .collect();
-    sort.sort(&mut matches, &app.music.tandas, folders);
+    if app.music.smart.selected(Tab::Tandas) {
+        matches.sort_by_key(|&i| app.music.smart.rank(app.music.tandas[i].id));
+    } else {
+        sort.sort(&mut matches, &app.music.tandas, folders);
+    }
     if matches.is_empty() {
         app.commands.tanda_grid.borrow_mut().0.clear();
         return content.child(ui::copy(

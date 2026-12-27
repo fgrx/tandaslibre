@@ -180,7 +180,7 @@ pub(crate) struct State {
 }
 
 impl State {
-    pub(super) fn show_created(&mut self, folder: Option<i64>) {
+    pub(crate) fn show_created(&mut self, folder: Option<i64>) {
         self.scope = folder.map_or(Scope::All, Scope::Folder);
     }
 
@@ -304,6 +304,20 @@ pub(super) fn add_to_folder(db: &Connection, tanda: i64, folder: i64) -> rusqlit
         params![tanda, folder],
     )?;
     Ok(())
+}
+
+pub(crate) fn snapshot(app: &mut App, name: &str, ids: &[i64]) -> bool {
+    let Some(id) = write(app, |db| {
+        let id = db.query_row("INSERT INTO tanda_folders(name) VALUES (?) RETURNING id",
+            [name], |r| r.get(0))?;
+        for &tanda in ids { add_to_folder(db, tanda, id)?; }
+        Ok(id)
+    }) else { return false };
+    app.music.smart.clear(Tab::Tandas);
+    app.music.tanda_folders.show_created(Some(id));
+    app.music.tanda_filters = Default::default();
+    app.music.tanda_filters.sort = super::TandaSort::FolderAddition;
+    true
 }
 
 fn remove_from_folder(db: &Connection, tanda: i64, folder: i64) -> rusqlite::Result<()> {
@@ -446,7 +460,7 @@ fn reset_scroll(app: &App, tx: &mut Tx) {
 }
 
 fn select_scope(app: &mut App, scope: Scope, tx: &mut Tx) {
-    if app.music.tanda_folders.scope != scope {
+    if app.music.smart.clear(Tab::Tandas) || app.music.tanda_folders.scope != scope {
         app.music.tanda_folders.scope = scope;
         reset_scroll(app, tx);
     }
@@ -466,7 +480,8 @@ pub(super) fn sidebar(app: &App) -> El {
     let state = &app.music.tanda_folders;
     let parent = state.selected_folder();
     let label = new_label(lang, parent);
-    let entries = col().key(ui::SIDEBAR_ROWS).growth(crate::motion::growth()).w_full().gap(3.0).pr(5.0).children(
+    let entries = col().key(ui::SIDEBAR_ROWS).growth(crate::motion::growth()).w_full().gap(3.0).pr(5.0)
+        .child(music_ui::smart::sidebar(app, &[])).children(
         state
             .library
             .tree(|id| state.expanded.contains(&id))
@@ -521,7 +536,7 @@ pub(super) fn sidebar(app: &App) -> El {
                 (Scope::Unfiled, &FOLDER_ICON, "tanda-folder-unfiled"),
             ]
             .map(|(scope, glyph, key)| {
-                music_ui::sidebar_button(scope.label(lang), glyph, state.scope == scope, false)
+                music_ui::sidebar_button(scope.label(lang), glyph, state.scope == scope && !app.music.smart.selected(Tab::Tandas), false)
                     .on_press_tx(move |s, tx| select_scope(s, scope, tx))
                     .build(kit)
                     .press_on_return()

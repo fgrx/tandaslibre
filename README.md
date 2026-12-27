@@ -18,6 +18,20 @@ Cliquez sur le logo de l’application ou, sur macOS, choisissez **Tanda Libre �
 
 ## Utilisation
 
+### Playlists intelligentes
+
+Dans **Tangos**, **Cortinas** ou **Tandas**, ouvrez le dossier **Playlists intelligentes** (icône de cerveau). Le bouton **+** crée une playlist ou un sous-dossier. Le dossier principal est permanent. Vous pouvez modifier et supprimer les modèles, notamment **Mes favoris** (4 étoiles ou plus), **Ajouts récents** (30 jours) et **Jamais diffusés**.
+
+Cliquez sur le nom d’un critère pour ouvrir **Choisir une condition**. La coche indique le critère actuel. Dans **Tandas**, la colonne **Tanda** regroupe les critères portant sur l’ensemble, comme la durée et la note moyenne. Dans la colonne **Au moins un morceau**, il suffit qu’un morceau de la tanda remplisse la condition.
+
+Cliquez sur **Toutes les conditions** pour passer à **Au moins une condition**. Utilisez **Ajouter un groupe** pour combiner les deux logiques. Par exemple, créez deux groupes, « Di Sarli et Rufino » et « D’Arienzo et Echagüe », puis acceptez au moins un groupe. Les valeurs cochées dans une même condition sont des alternatives.
+
+Le nom proposé suit les règles. Saisissez votre propre nom pour le conserver, ou utilisez **↻** pour revenir au nom automatique. Le tri est enregistré avec la playlist. L’aperçu permet de préécouter les résultats ; la durée totale apparaît lorsque toutes les durées sont connues. Les périodes glissantes sont recalculées chaque jour. « Non diffusés depuis 6 mois » inclut les titres jamais diffusés.
+
+Pour ajouter ou retirer des morceaux manuellement, utilisez le crayon puis **Créer une copie classique**. La copie garde les résultats du moment et la playlist intelligente continue de se mettre à jour. Pour les tandas, **Copier dans un dossier classique** crée un dossier contenant les tandas existantes. Seules les playlists classiques peuvent servir de condition.
+
+### Apparence et bibliothèque
+
 Dans **Paramètres → Apparence**, l’interrupteur **Animations** active ou désactive les animations sur les deux écrans. À la réactivation, l’application respecte le réglage de réduction des animations du système. Les **Couleurs des morceaux** sont activées par défaut.
 
 Activez **Numéros des pistes** dans ce même panneau pour afficher le numéro à gauche de chaque case à cocher. La numérotation commence à 1 dans chaque playlist selon l’ordre d’ajout et dans **Toutes les cortinas** selon l’ordre d’import. Le tri et les filtres conservent ces numéros. Ils restent masqués dans **Tous les morceaux**. Cette option est désactivée par défaut.
