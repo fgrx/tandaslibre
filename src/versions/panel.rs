@@ -339,20 +339,12 @@ pub fn select(app: &mut App, f: usize) {
     }
 }
 
-pub fn sidebar(app: &App, k: &Kit) -> El {
+fn version_filters(app: &App, k: &Kit) -> El {
     let l = app.language();
     let s = &app.music.versions;
-    col()
-        .gap(2.)
-        .w_full()
-        .child(text(title(l)).font(k.ty.body_medium).color(k.c.text_muted))
-        .children(s.worker.is_some().then(|| {
-            button(
-                k,
-                l.tr("Cancel analysis", "Annuler l’analyse", "Cancelar análisis"),
-                |a| a.music.versions.worker = None,
-            )
-        }))
+    row()
+        .gap(8.)
+        .flex_wrap()
         .children(labels(l).into_iter().enumerate().map(|(i, name)| {
             let active = s.filter == Some(i);
             let label = if i == MISSING_FILES && !active {
@@ -361,15 +353,13 @@ pub fn sidebar(app: &App, k: &Kit) -> El {
                 format!("{name}  {}", s.totals[i])
             };
             ui::action(&label)
-                .variant(if active {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Ghost
+                .control_size(ControlSize::Small)
+                .disabled(i == MISSING_FILES && s.worker.is_some())
+                .on_press(move |a: &mut App| {
+                    audio_ui::close_dialog(a);
+                    select(a, i);
                 })
-                .on_press(move |a: &mut App| select(a, i))
                 .build(k)
-                .w_full()
-                .justify_start()
                 .key(format!("versions-filter-{i}"))
         }))
 }
@@ -1218,6 +1208,7 @@ pub fn settings(a: &App, k: &Kit, can_run: bool) -> El {
     }
     let busy = a.music.versions.worker.is_some();
     let can_run = can_run && !busy;
+    section = section.child(version_filters(a, k));
     section=section.child(rune_kit::Switch::new(enabled(&s.db,"group_versions").unwrap_or(true))
         .label(l.tr("Automatically group duplicates","Regrouper automatiquement les doublons","Agrupar duplicados automáticamente"))
         .standard().disabled(!can_run || a.audio.broadcast.current().is_some())
@@ -1291,18 +1282,6 @@ pub fn settings(a: &App, k: &Kit, can_run: bool) -> El {
                     .build(k)
                     .key("find-versions"),
                 )
-                .child(button(
-                    k,
-                    l.tr(
-                        "Manage versions",
-                        "Gérer les versions",
-                        "Gestionar versiones",
-                    ),
-                    |a| {
-                        audio_ui::close_dialog(a);
-                        select(a, MULTIPLE)
-                    },
-                ))
                 .child(
                     ui::action(l.tr(
                         "Delete non-favorites",

@@ -3221,9 +3221,6 @@ fn sidebar(app: &App, layers: &mut Vec<El>) -> El {
         ));
     }
     entries = entries.children(groups).child(playlist_group(app, &root, None));
-    if !cortinas && words.is_empty() && music.drag.is_none(){
-        entries=entries.child(crate::versions::panel::sidebar(app,kit).key("version-collections"));
-    }
     let folder = MusicDialog::NewFolder(None);
     let folder_label = playlist_dialog_label(lang, folder);
     let toolbar = row()
