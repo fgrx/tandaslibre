@@ -1905,7 +1905,28 @@ fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) 
         .w_full()
         .padding(FIELDS_PADDING)
         .gap(12.0)
-        .children((!form.is_cortina).then(|| row().child(database::search_button(lang, kit))))
+        .children((!form.is_cortina).then(|| {
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    text(lang.tr("Autofill", "Auto-saisie", "Autocompletar"))
+                        .font(kit.ty.body_medium)
+                        .color(kit.c.text_strong),
+                )
+                .child(
+                    text(lang.tr(
+                        "Enter the title and orchestra, then search the catalog.\nChoose a recording to fill in the track details.",
+                        "Renseignez le titre et l’orchestre, puis lancez la recherche.\nChoisissez un enregistrement pour compléter la fiche du morceau.",
+                        "Indica el título y la orquesta e inicia la búsqueda.\nElige una grabación para completar la ficha del tema.",
+                    ))
+                    .font(kit.ty.ui)
+                    .color(kit.c.text_base)
+                    .wrap(),
+                )
+                .child(row().child(database::search_button(lang, kit)))
+                .child(app.divider(kit, Divider::horizontal()))
+        }))
         .child(field(
             "music-track-title",
             lang.tr("Title", "Titre", "Título"),
