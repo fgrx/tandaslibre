@@ -35,6 +35,7 @@ pub(crate) use likes::toggle as like_button;
 mod release_notes;
 mod review;
 mod search_select;
+mod statistics;
 mod support;
 pub(crate) mod tour;
 pub(crate) mod updates;
@@ -371,6 +372,7 @@ pub struct App {
     support: support::State,
     tour: Option<tour::Tour>,
     about_open: bool,
+    statistics: Option<statistics::State>,
     release_notes: Option<release_notes::Page>,
     #[cfg(target_os = "macos")]
     menu_handle: Option<rune::AppHandle<App>>,
@@ -728,6 +730,7 @@ impl App {
             credits: None,
             support: Default::default(),
             about_open: false,
+            statistics: None,
             #[cfg(target_os = "macos")]
             menu_handle: None,
             error: None,
@@ -1104,7 +1107,7 @@ impl App {
     }
 
     fn poll_discovery_files(&mut self, tx: &mut Tx) -> bool {
-        if self.active_tab != Tab::Database && !self.commands.palette_open() && self.discovery_pending.is_none() {
+        if self.active_tab != Tab::Database && self.statistics.is_none() && !self.commands.palette_open() && self.discovery_pending.is_none() {
             return false;
         }
         let Ok((db, settings)) = &self.catalog else { return false };
@@ -1261,7 +1264,9 @@ impl App {
         if self.secondary_display.is_open() || self.audio.secondary_display_settings_open() {
             crate::secondary_display::refresh(self);
         }
-        let files_changed = self.poll_discovery_files(tx) | commands::refresh(self);
+        let files_changed = self.poll_discovery_files(tx);
+        let statistics_changed = statistics::refresh(self, files_changed);
+        let files_changed = files_changed | commands::refresh(self);
         if organized == Some(true) {
             self.music.clear_selection();
             music_ui::load_playlists(self);
@@ -1285,6 +1290,7 @@ impl App {
         }
         tab_changed
             || smart_changed
+            || statistics_changed
             || libraries_changed
             || monitoring_changed
             || restoration_changed
@@ -1359,6 +1365,7 @@ impl App {
         self.error = None;
         self.query.clear();
         self.review = review::State::default();
+        self.statistics = None;
         self.liked_only = false;
         self.browsed_orchestra = None;
         self.filters = TrackFilters {
@@ -1826,6 +1833,9 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             .child(row().child(export_log_button(lang, kit))),
     };
     music_ui::smart::dialog(app, &mut layers, cx.layout_size("app-page"));
+    if let Some(state) = &app.statistics {
+        statistics::dialog(app, state, cx.layout_size("app-page"), &mut layers);
+    }
     if app.about_open {
         about::dialog(app, &mut layers);
     }
@@ -2719,7 +2729,8 @@ fn discovery_search(app: &App, layers: &mut Vec<El>) -> El {
             review::open_button(app)
         } else {
             likes::open_button(app)
-        });
+        })
+        .child(statistics::button(app));
     col()
         .w_full()
         .gap(8.0)

@@ -30,6 +30,17 @@ Le nom proposé suit les règles. Saisissez votre propre nom pour le conserver, 
 
 Pour ajouter ou retirer des morceaux manuellement, utilisez le crayon puis **Créer une copie classique**. La copie garde les résultats du moment et la playlist intelligente continue de se mettre à jour. Pour les tandas, **Copier dans un dossier classique** crée un dossier contenant les tandas existantes. Seules les playlists classiques peuvent servir de condition.
 
+### Statistiques
+
+Dans **Découverte**, cliquez sur **Statistiques**, ou choisissez **Tanda Libre → Statistiques** dans la barre des menus de macOS. Échap ferme la vue et vous ramène à l’écran précédent.
+
+- **Mes habitudes de DJ** classe les diffusions. Le bouton de lecture permet de préécouter un morceau. Les cortinas ont leur propre classement. La durée diffusée est une estimation à partir des durées connues et du nombre de lectures démarrées.
+- **Ma collection** compare les enregistrements identifiés dans Découverte au catalogue de chaque orchestre. **Manquants** affiche les titres et les dates à rechercher. Plusieurs fichiers associés au même enregistrement ne comptent qu’une fois pour ce pourcentage.
+- **Mes tandas** classe les tandas enregistrées par orchestre, chanteur et genre. Une tanda compte une fois pour son orchestre principal. Si celui-ci est absent, l’application utilise l’orchestre commun aux morceaux ou les regroupe sous **Mixte ou non précisé**.
+- **Mes curiosités** montre notamment vos duos préférés, vos favoris non diffusés et la part de votre collection déjà explorée.
+
+**Toujours** utilise les compteurs existants. Pour les périodes de 30 jours, 6 mois et 1 an, Tanda Libre conserve localement la date de chaque démarrage en diffusion, le morceau et sa position dans le groupe. Les préécoutes sont exclues. Seules les nouvelles diffusions permettent de reconnaître une tanda enregistrée dont tous les morceaux ont démarré dans l’ordre.
+
 ### Apparence et bibliothèque
 
 Dans **Paramètres → Apparence**, l’interrupteur **Animations** active ou désactive les animations sur les deux écrans. À la réactivation, l’application respecte le réglage de réduction des animations du système. Les **Couleurs des morceaux** sont activées par défaut.
