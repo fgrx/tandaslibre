@@ -37,7 +37,7 @@ Dans **Découverte**, cliquez sur **Statistiques**, ou choisissez **Tanda Libre 
 - **Mes habitudes de DJ** classe les diffusions. Le bouton de lecture permet de préécouter un morceau. Les cortinas ont leur propre classement. La durée diffusée est une estimation à partir des durées connues et du nombre de lectures démarrées.
 - **Ma collection** compare les enregistrements identifiés dans Découverte au catalogue de chaque orchestre. **Manquants** affiche les titres et les dates à rechercher. Plusieurs fichiers associés au même enregistrement ne comptent qu’une fois pour ce pourcentage.
 - **Mes tandas** classe les tandas enregistrées par orchestre, chanteur et genre. Une tanda compte une fois pour son orchestre principal. Si celui-ci est absent, l’application utilise l’orchestre commun aux morceaux ou les regroupe sous **Mixte ou non précisé**.
-- **Mes curiosités** montre notamment vos duos préférés, vos favoris non diffusés et la part de votre collection déjà explorée.
+- **Mes curiosités** montre notamment votre orchestre fétiche, votre duo préféré et la part de votre collection déjà explorée.
 
 **Toujours** utilise les compteurs existants. Pour les périodes de 30 jours, 6 mois et 1 an, Tanda Libre conserve localement la date de chaque démarrage en diffusion, le morceau et sa position dans le groupe. Les préécoutes sont exclues. Seules les nouvelles diffusions permettent de reconnaître une tanda enregistrée dont tous les morceaux ont démarré dans l’ordre.
 

@@ -1808,6 +1808,9 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 }
                 page = page.child(crate::motion::rise(player.key("preview-player"), 18.));
             }
+            if let Some(state) = &app.statistics {
+                statistics::dialog(app, state, window_size, &mut layers);
+            }
             app.audio.dialog(app, settings, window_size, &mut layers);
             crate::karaoke::dialog(app, &mut layers);
             if app.support.open && !configuring {
@@ -1833,9 +1836,6 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             .child(row().child(export_log_button(lang, kit))),
     };
     music_ui::smart::dialog(app, &mut layers, cx.layout_size("app-page"));
-    if let Some(state) = &app.statistics {
-        statistics::dialog(app, state, cx.layout_size("app-page"), &mut layers);
-    }
     if app.about_open {
         about::dialog(app, &mut layers);
     }

@@ -76,18 +76,54 @@ struct Timing {
     revision: Option<u64>,
     collection: String,
     played: String,
-    tandas: Vec<Line>,
 }
 
 fn time(d: Duration, l: Language) -> String {
     let s = d.as_secs();
-    let days = s / 86400;
-    let clock = format!("{:02}:{:02}:{:02}", s / 3600 % 24, s / 60 % 60, s % 60);
-    if days == 0 {
-        clock
-    } else {
-        format!("{days} {} {clock}", l.tr("d", "j", "d"))
+    let mut parts = Vec::new();
+    for (n, one, many) in [
+        (
+            s / 86400,
+            l.tr("day", "jour", "día"),
+            l.tr("days", "jours", "días"),
+        ),
+        (
+            s / 3600 % 24,
+            l.tr("hour", "heure", "hora"),
+            l.tr("hours", "heures", "horas"),
+        ),
+        (
+            s / 60 % 60,
+            l.tr("minute", "minute", "minuto"),
+            l.tr("minutes", "minutes", "minutos"),
+        ),
+        (
+            s % 60,
+            l.tr("second", "seconde", "segundo"),
+            l.tr("seconds", "secondes", "segundos"),
+        ),
+    ] {
+        if n > 0 {
+            parts.push(format!("{n} {}", if n == 1 { one } else { many }));
+        }
     }
+    let Some(last) = parts.pop() else {
+        return l.tr("0 seconds", "0 seconde", "0 segundos").into();
+    };
+    if parts.is_empty() {
+        return last;
+    }
+    format!("{} {} {last}", parts.join(", "), l.tr("and", "et", "y"))
+}
+
+fn known(name: &str) -> bool {
+    !name
+        .trim()
+        .eq_ignore_ascii_case(crate::library::UNKNOWN_ORCHESTRA)
+}
+
+fn included(t: &Track) -> bool {
+    known(if t.is_cortina { t.credit() } else { &t.primary }) && known(&t.title)
 }
 
 impl Timing {
@@ -95,10 +131,8 @@ impl Timing {
         let mut total = Duration::ZERO;
         let mut played = Duration::ZERO;
         let mut known = 0;
-        let mut tracks = HashMap::new();
         for t in &db.music_tracks {
-            tracks.insert(t.id, t);
-            if t.is_cortina {
+            if t.is_cortina || !included(t) {
                 continue;
             }
             if let Some(duration) = audio.track_duration(t) {
@@ -116,43 +150,10 @@ impl Timing {
                 time(d, l)
             }
         };
-        let mut lengths: Vec<_> = report
-            .tandas
-            .iter()
-            .filter_map(|t| {
-                let d =
-                    audio.tanda_duration(t.tracks().iter().map(|id| tracks.get(id).copied()))?;
-                Some((d, t))
-            })
-            .collect();
-        lengths.sort_by_key(|(d, _)| *d);
-        let mut tandas = Vec::new();
-        if let (Some((short, a)), Some((long, b))) = (lengths.first(), lengths.last()) {
-            let avg = lengths.iter().map(|(d, _)| *d).sum::<Duration>() / lengths.len() as u32;
-            tandas.push(Line::new(
-                format!(
-                    "{} ({}/{})",
-                    l.tr("Average", "Moyenne", "Promedio"),
-                    lengths.len(),
-                    report.tandas.len()
-                ),
-                time(avg, l),
-            ));
-            for (label, t, d) in [
-                (l.tr("Shortest", "La plus courte", "Más corta"), a, short),
-                (l.tr("Longest", "La plus longue", "Más larga"), b, long),
-            ] {
-                tandas.push(Line::new(
-                    format!("{label} · {}", t.membership_label(l)),
-                    time(*d, l),
-                ));
-            }
-        }
         Self {
             revision: Some(audio.durations_revision),
             collection: duration(total),
             played: duration(played),
-            tandas,
         }
     }
 }
@@ -161,8 +162,9 @@ struct Report {
     tabs: [Vec<Group>; 4],
     count: usize,
     plays: HashMap<i64, u64>,
-    tandas: Vec<Tanda>,
     summary: String,
+    favourite: Option<(String, u64)>,
+    shares: [(&'static str, u64, u64); 3],
 }
 
 struct Group {
@@ -172,8 +174,11 @@ struct Group {
 
 struct Line {
     label: String,
+    credit: Option<String>,
+    orchestra: Option<i64>,
+    rank: Option<usize>,
     value: String,
-    bars: Vec<f32>,
+    bar: Option<f32>,
     track: Option<i64>,
     missing: Vec<String>,
 }
@@ -182,17 +187,34 @@ impl Line {
     fn new(label: impl Into<String>, value: impl ToString) -> Self {
         Self {
             label: label.into(),
+            credit: None,
+            orchestra: None,
+            rank: None,
             value: value.to_string(),
-            bars: vec![],
+            bar: None,
             track: None,
             missing: vec![],
         }
+    }
+
+    fn recording(t: &Track, value: impl ToString) -> Self {
+        let mut line = Self::new(&t.title, value);
+        let artist = if t.is_cortina { t.credit() } else { &t.primary };
+        line.credit = Some(
+            [artist, &t.date]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · "),
+        );
+        line.orchestra = (!t.is_cortina).then_some(t.primary_orchestra_id);
+        line
     }
 }
 
 type Counts = HashMap<String, u64>;
 fn add(counts: &mut Counts, key: &str, n: u64) {
-    if n > 0 && !key.is_empty() {
+    if n > 0 && !key.is_empty() && known(key) {
         *counts.entry(key.to_owned()).or_default() += n;
     }
 }
@@ -201,7 +223,8 @@ fn pct(a: u64, b: u64) -> String {
     if b == 0 {
         "—".into()
     } else {
-        format!("{:.1} %", 100. * a as f64 / b as f64)
+        let value = format!("{:.1}", 100. * a as f64 / b as f64);
+        format!("{} %", value.trim_end_matches(".0"))
     }
 }
 
@@ -215,21 +238,13 @@ fn ranking(name: &'static str, counts: Counts) -> Group {
             .into_iter()
             .enumerate()
             .map(|(i, (k, n))| {
-                let mut line = Line::new(format!("{}.  {k}", i + 1), n);
-                line.bars.push(n as f32 / max as f32);
+                let mut line = Line::new(k, n);
+                line.rank = Some(i + 1);
+                line.bar = Some(n as f32 / max as f32);
                 line
             })
             .collect(),
     }
-}
-
-fn track_label(t: &Track) -> String {
-    [&t.title, &t.primary, &t.date]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join(" · ")
 }
 
 fn top(
@@ -257,7 +272,8 @@ fn top(
             .take(50)
             .enumerate()
             .map(|(i, (t, n))| {
-                let mut line = Line::new(format!("{}.  {}", i + 1, track_label(t)), n);
+                let mut line = Line::recording(t, n);
+                line.rank = Some(i + 1);
                 line.track = Some(t.id);
                 line
             })
@@ -294,7 +310,7 @@ fn coverage(db: &Catalog, files: Option<&DiscoveryMap>, l: Language) -> Group {
     let mut by = HashMap::<_, Coverage>::new();
     let mut owned = 0;
     let mut total = 0;
-    for t in db.tracks.iter().filter(|t| !t.is_cortina) {
+    for t in db.tracks.iter().filter(|t| !t.is_cortina && included(t)) {
         let c = by.entry(&t.primary).or_default();
         total += 1;
         c.total += 1;
@@ -318,7 +334,7 @@ fn coverage(db: &Catalog, files: Option<&DiscoveryMap>, l: Language) -> Group {
     });
     let make = |name: &str, a: u64, b: u64| {
         let mut line = Line::new(name, format!("{a} / {b}    {}", pct(a, b)));
-        line.bars.push(a as f32 / b.max(1) as f32);
+        line.bar = Some(a as f32 / b.max(1) as f32);
         line
     };
     let mut lines = vec![make(
@@ -409,14 +425,20 @@ impl Report {
         l: Language,
         period: usize,
     ) -> rusqlite::Result<Self> {
-        let tandas = crate::tandas::read(&s.db, None)?;
-        let (plays, played_tandas) = history(s, period, &tandas, l)?;
         let tracks: HashMap<_, _> = db
             .tracks
             .iter()
             .chain(&db.music_tracks)
+            .filter(|t| included(t))
             .map(|t| (t.id, t))
             .collect();
+        let mut tandas = crate::tandas::read(&s.db, None)?;
+        tandas.retain(|t| {
+            t.orchestra().is_none_or(known)
+                && t.membership_label(l).split('·').all(known)
+                && t.tracks().iter().all(|id| tracks.contains_key(id))
+        });
+        let (plays, played_tandas) = history(s, period, &tandas, l)?;
         let mut orchestras = Counts::new();
         let mut singers = Counts::new();
         let mut genres = Counts::new();
@@ -443,7 +465,7 @@ impl Report {
                 },
                 n,
             );
-            for singer in &t.singers {
+            for singer in t.singers.iter().filter(|s| known(s)) {
                 add(&mut singers, singer, n);
                 add(&mut duos, &format!("{} · {singer}", t.primary), n);
             }
@@ -463,13 +485,8 @@ impl Report {
         let mut by_orchestra = Counts::new();
         let mut by_singer = Counts::new();
         let mut by_type = Counts::new();
-        let mut sizes = Counts::new();
-        let mut used = HashSet::new();
-        let mut opening = HashMap::new();
-        let mut closing = HashMap::new();
         for tanda in &tandas {
             let items = tanda.tracks();
-            used.extend(items.iter().copied());
             let members: Vec<_> = items.iter().filter_map(|id| tracks.get(id)).collect();
             let orchestra = tanda.orchestra().or_else(|| {
                 let first = members.first()?.primary.as_str();
@@ -492,68 +509,36 @@ impl Report {
                 add(&mut by_singer, singer, 1);
             }
             add(&mut by_type, tanda.musical_type(), 1);
-            add(
-                &mut sizes,
-                &format!("{} {}", items.len(), l.tr("tracks", "morceaux", "temas")),
-                1,
-            );
-            if let Some(&id) = items.first() {
-                *opening.entry(id).or_default() += 1;
-            }
-            if let Some(&id) = items.last() {
-                *closing.entry(id).or_default() += 1;
-            }
         }
-        let mut collection = HashMap::<&str, [u64; 3]>::new();
+        let mut collection = HashMap::<&str, [u64; 2]>::new();
         let mut artists = HashSet::new();
         let mut dates = Counts::new();
         let mut count = 0;
         let mut explored = 0;
-        let mut unused = 0;
         let mut versions = 0;
-        let mut forgotten = Vec::new();
-        for t in db.music_tracks.iter().filter(|t| !t.is_cortina) {
+        for t in db
+            .music_tracks
+            .iter()
+            .filter(|t| !t.is_cortina && included(t))
+        {
             let played = plays.contains_key(&t.id);
-            let in_tanda = used.contains(&t.id);
             count += 1;
             explored += played as u64;
-            unused += (!in_tanda) as u64;
             versions += (!t.alternate_files.is_empty()) as u64;
             let row = collection.entry(&t.primary).or_default();
             row[0] += 1;
-            row[1] += in_tanda as u64;
-            row[2] += played as u64;
-            artists.extend(&t.singers);
+            row[1] += played as u64;
+            artists.extend(t.singers.iter().filter(|s| known(s)));
             if let Some(y) = t.year {
                 add(&mut dates, &y.to_string(), 1);
             }
         }
-        for id in &db.liked_tracks {
-            let Some(t) = tracks.get(id) else { continue };
-            let local = files
-                .and_then(|m| m.get(id))
-                .map(|m| m.tracks.as_slice())
-                .unwrap_or_default();
-            if plays.contains_key(id) || local.iter().any(|id| plays.contains_key(id)) {
-                continue;
-            }
-            let mut line = Line::new(track_label(t), "");
-            line.track = Some(local.first().copied().unwrap_or(*id));
-            forgotten.push(line);
-        }
-        forgotten.sort_by(|a, b| a.label.cmp(&b.label));
-        let mut diversity: Vec<_> = collection.into_iter().collect();
-        diversity.sort_by(|a, b| b.1[0].cmp(&a.1[0]).then(a.0.cmp(b.0)));
+        let favourite = orchestras
+            .iter()
+            .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+            .map(|(name, &n)| (name.clone(), n));
         let mut facts = vec![];
         for (label, counts) in [
-            (
-                l.tr(
-                    "Favourite orchestra",
-                    "Mon orchestre fétiche",
-                    "Mi orquesta favorita",
-                ),
-                &orchestras,
-            ),
             (
                 l.tr("Favourite year", "Mon année préférée", "Mi año favorito"),
                 &years,
@@ -564,13 +549,13 @@ impl Report {
             ),
         ] {
             if let Some((name, n)) = counts.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))) {
-                facts.push(Line::new(label, format!("{name} · {n}")));
+                facts.push(Line::new(label, format!("{name} · {}", play_count(l, *n))));
             }
         }
-        if let Some((name, [all, _, played])) = diversity
+        if let Some((name, [all, played])) = collection
             .iter()
-            .max_by_key(|(_, v)| v[0] - v[2])
-            .filter(|(_, v)| v[0] > v[2])
+            .max_by_key(|(name, v)| (v[0] - v[1], **name))
+            .filter(|(_, v)| v[0] > v[1])
         {
             facts.push(Line::new(
                 l.tr(
@@ -581,22 +566,6 @@ impl Report {
                 format!("{name} · {played} / {all}"),
             ));
         }
-        facts.push(Line::new(
-            l.tr(
-                "Plays recorded before 1960",
-                "Enregistrements d’avant 1960 parmi les diffusions datées",
-                "Grabaciones anteriores a 1960 entre las fechadas",
-            ),
-            pct(before, dated),
-        ));
-        facts.push(Line::new(
-            l.tr(
-                "Collection explored",
-                "Ma collection explorée",
-                "Colección explorada",
-            ),
-            pct(explored, count),
-        ));
         let most = top(
             l.tr("Top 50 · Tracks", "Top 50 · Morceaux", "Top 50 · Temas"),
             &tracks,
@@ -604,18 +573,10 @@ impl Report {
             false,
         );
         let share: u64 = most.lines.iter().filter_map(|r| plays.get(&r.track?)).sum();
-        facts.push(Line::new(
-            l.tr(
-                "Share of plays in my top 50",
-                "Part des diffusions de mon top 50",
-                "Difusiones de mis 50 favoritos",
-            ),
-            pct(share, total),
-        ));
         let summary = format!(
             "{count} {}    ·    {} {}    ·    {} tandas    ·    {total} {}",
             l.tr("tracks", "morceaux", "temas"),
-            diversity.len(),
+            collection.len(),
             l.tr("orchestras", "orchestres", "orquestas"),
             tandas.len(),
             l.tr("plays", "diffusions", "difusiones")
@@ -645,28 +606,37 @@ impl Report {
                 format!("{first} – {last}"),
             ));
         }
-        let mut size_group = Group {
-            name: l.tr("Tanda length", "Composition", "Composición"),
-            lines: sizes
-                .into_iter()
-                .map(|(name, n)| Line::new(name, format!("{n} · {}", pct(n, tandas.len() as u64))))
-                .collect(),
-        };
-        size_group.lines.sort_by(|a, b| a.label.cmp(&b.label));
-        size_group.lines.push(Line::new(
-            l.tr(
-                "Tracks without a tanda",
-                "Morceaux sans tanda",
-                "Temas sin tanda",
-            ),
-            unused,
-        ));
         let cortinas = top("Cortinas", &tracks, &plays, true);
         Ok(Self {
+            favourite,
+            shares: [
+                (
+                    l.tr(
+                        "Collection explored",
+                        "Collection explorée",
+                        "Colección explorada",
+                    ),
+                    explored,
+                    count,
+                ),
+                (
+                    l.tr(
+                        "Pre-1960 recordings",
+                        "Enregistrements avant 1960",
+                        "Grabaciones anteriores a 1960",
+                    ),
+                    before,
+                    dated,
+                ),
+                (
+                    l.tr("Top 50 share", "Part du top 50", "Peso del top 50"),
+                    share,
+                    total,
+                ),
+            ],
             summary,
             count: count as usize,
             plays,
-            tandas,
             tabs: [
                 vec![
                     most,
@@ -691,23 +661,6 @@ impl Report {
                     Group {
                         name: l.tr("Library", "Bibliothèque", "Biblioteca"),
                         lines: overview,
-                    },
-                    Group {
-                        name: l.tr(
-                            "Owned / In tandas / Played",
-                            "Possédés / En tanda / Diffusés",
-                            "Propios / En tandas / Difundidos",
-                        ),
-                        lines: diversity
-                            .into_iter()
-                            .map(|(name, [all, used, played])| {
-                                let mut line =
-                                    Line::new(name, format!("{all} / {used} / {played}"));
-                                line.bars =
-                                    vec![1., used as f32 / all as f32, played as f32 / all as f32];
-                                line
-                            })
-                            .collect(),
                     },
                     ranking(
                         l.tr("Tracks by year", "Morceaux par année", "Temas por año"),
@@ -735,34 +688,11 @@ impl Report {
                         l.tr("Tandas by genre", "Tandas par genre", "Tandas por género"),
                         by_type,
                     ),
-                    size_group,
-                    top(
-                        l.tr("Opening tracks", "Ouvertures", "Aperturas"),
-                        &tracks,
-                        &opening,
-                        false,
-                    ),
-                    top(
-                        l.tr("Closing tracks", "Clôtures", "Cierres"),
-                        &tracks,
-                        &closing,
-                        false,
-                    ),
                 ],
-                vec![
-                    Group {
-                        name: l.tr("My habits", "Mes habitudes", "Mis hábitos"),
-                        lines: facts,
-                    },
-                    Group {
-                        name: l.tr(
-                            "Unplayed favourites",
-                            "Mes trésors oubliés · Favoris non diffusés",
-                            "Favoritos sin difundir",
-                        ),
-                        lines: forgotten,
-                    },
-                ],
+                vec![Group {
+                    name: l.tr("My habits", "Mes habitudes", "Mis hábitos"),
+                    lines: facts,
+                }],
             ],
         })
     }
@@ -770,57 +700,193 @@ impl Report {
 
 const PAGE: usize = 10;
 
+fn progress(kit: &Kit, fraction: f32) -> El {
+    row()
+        .w_full()
+        .h(5.)
+        .radius(2.5)
+        .fill(kit.c.layer_01.mix(kit.c.text_base, 0.12))
+        .child(
+            el().h(5.)
+                .radius(2.5)
+                .grow(fraction)
+                .fill(kit.c.text_accent),
+        )
+        .child(el().grow(1. - fraction))
+}
+
+fn play_count(l: Language, n: u64) -> String {
+    let unit = if n == 1 {
+        l.tr("play", "diffusion", "difusión")
+    } else {
+        l.tr("plays", "diffusions", "difusiones")
+    };
+    format!("{n} {unit}")
+}
+
+fn curiosities(app: &App, kit: &Kit, report: &Report, timing: &Timing, narrow: bool) -> El {
+    let l = app.language();
+    let mut body = col().w_full().gap(16.);
+    if let Some((name, n)) = &report.favourite {
+        let portrait = app
+            .catalog
+            .as_ref()
+            .ok()
+            .and_then(|(db, _)| db.orchestras.iter().find(|o| o.name == *name))
+            .map(|o| orchestra_portrait(app, o, kit, if narrow { 56. } else { 84. }));
+        body = body.child(
+            row().w_full().center_y().gap(16.).children(portrait).child(
+                col()
+                    .grow(1.)
+                    .min_w(0.)
+                    .gap(3.)
+                    .child(
+                        text(l.tr(
+                            "Favourite orchestra",
+                            "Mon orchestre fétiche",
+                            "Mi orquesta favorita",
+                        ))
+                        .font(kit.ty.body_medium)
+                        .color(kit.c.text_muted),
+                    )
+                    .child(
+                        text(name)
+                            .font(TextStyle::new(if narrow { 21. } else { 27. }, 680.))
+                            .color(kit.c.text_base)
+                            .wrap(),
+                    )
+                    .child(
+                        text(play_count(l, *n))
+                            .font(kit.ty.body_medium)
+                            .color(kit.c.text_accent),
+                    ),
+            ),
+        );
+    }
+    let mut metrics = if narrow { col() } else { row() }.w_full().gap(16.);
+    for (name, n, total) in report.shares {
+        if total == 0 {
+            continue;
+        }
+        let meter = col()
+            .gap(6.)
+            .child(
+                text(pct(n, total))
+                    .font(TextStyle::new(21., 650.))
+                    .color(kit.c.text_base),
+            )
+            .child(progress(kit, n as f32 / total as f32))
+            .child(text(name).font(kit.ty.ui).color(kit.c.text_muted).wrap());
+        metrics = metrics.child(if narrow {
+            meter.w_full()
+        } else {
+            meter.w(0.).grow(1.).min_w(0.)
+        });
+    }
+    if report.shares.iter().any(|s| s.2 > 0) {
+        body = body.child(metrics);
+    }
+    let duration = Line::new(
+        l.tr(
+            "My endless milonga",
+            "Ma milonga sans fin",
+            "Mi milonga sin fin",
+        ),
+        &timing.collection,
+    );
+    let mut facts = col().w_full().gap(2.);
+    for line in report.tabs[3][0]
+        .lines
+        .iter()
+        .chain((timing.collection != "—").then_some(&duration))
+    {
+        facts = facts.child(display_line(app, kit, line, 0, narrow));
+    }
+    if report.favourite.is_none() {
+        facts = facts.child(copy(
+            l.tr(
+                "Play tracks in Broadcast to discover your favourite orchestra.",
+                "Diffusez des morceaux pour découvrir votre orchestre fétiche.",
+                "Difunde temas para descubrir tu orquesta favorita.",
+            ),
+            kit,
+        ));
+    }
+    body.child(facts)
+}
+
 fn display_line(app: &App, kit: &Kit, line: &Line, index: usize, narrow: bool) -> El {
     let l = app.language();
     let mut row_view = row().w_full().center_y().gap(10.).py(5.);
-    if let Some(id) = line.track {
-        let playing = app.audio.active_preview().is_some_and(|(t, _)| t.id == id);
-        let label = if playing {
-            l.tr("Pause", "Pause", "Pausa")
-        } else {
-            l.tr("Preview", "Préécouter", "Escuchar")
-        };
+    if let Some(rank) = line.rank {
         row_view = row_view.child(
-            IconButton::new(if playing {
-                &PAUSE_ICON
-            } else {
-                &crate::audio_ui::PLAY_ICON
-            })
-            .label(label)
-            .help(label)
-            .variant(IconButtonVariant::Ghost)
-            .on_press(move |app: &mut App| {
-                if let Ok((db, s)) = &app.catalog {
-                    if let Some(t) = db.find_track(id) {
-                        app.audio.search(s, db, t, PlaybackMode::Preview, None);
+            text(format!("{rank:02}"))
+                .w(28.)
+                .font(kit.ty.ui)
+                .color(kit.c.text_muted),
+        );
+    }
+    if let Some(o) = line.orchestra.and_then(|id| {
+        app.catalog
+            .as_ref()
+            .ok()?
+            .0
+            .orchestras
+            .iter()
+            .find(|o| o.id == id)
+    }) {
+        row_view = row_view.child(orchestra_portrait(app, o, kit, 40.));
+    }
+    let mut actions = row().center_y().gap(4.);
+    if let Some(id) = line.track {
+        let preview = PreviewTrack {
+            id,
+            playlist_entry: None,
+            as_cortina: false,
+        };
+        let listen = l.tr("Preview", "Préécouter", "Escuchar");
+        let (glyph, label, help) =
+            app.audio
+                .preview_action(PreviewSource::Track(preview), l, listen, listen);
+        actions = actions.child(
+            IconButton::new(glyph)
+                .label(label)
+                .help(help)
+                .variant(IconButtonVariant::Neutral)
+                .on_press(move |app: &mut App| {
+                    if let Ok((db, s)) = &app.catalog {
+                        if let Some(t) = db.find_track(id) {
+                            app.audio.search(s, db, t, PlaybackMode::Preview, None);
+                        }
                     }
-                }
-            })
-            .build(kit),
+                })
+                .build(kit)
+                .key(format!("statistics-preview-{id}")),
         );
     }
     let mut label = col().grow(1.).min_w(0.).gap(4.).child(
         text(&line.label)
-            .font(kit.ty.body)
+            .font(if line.credit.is_some() {
+                kit.ty.body_medium
+            } else {
+                kit.ty.body
+            })
             .color(kit.c.text_base)
             .wrap(),
     );
-    for (i, &fraction) in line.bars.iter().enumerate() {
-        let color = [kit.c.text_accent, kit.c.text_base, kit.c.text_muted][i];
-        label = label.child(
-            row()
-                .w_full()
-                .h(4.)
-                .fill(kit.c.layer_02)
-                .child(el().h(4.).grow(fraction).fill(color))
-                .child(el().grow(1. - fraction)),
-        );
+    if let Some(credit) = line.credit.as_ref().filter(|s| !s.is_empty()) {
+        label = label.child(text(credit).font(kit.ty.ui).color(kit.c.text_muted).wrap());
+    }
+    if let Some(fraction) = line.bar {
+        label = label.child(progress(kit, fraction));
     }
     let number = text(&line.value)
         .font(kit.ty.body_medium)
         .color(kit.c.text_accent)
         .wrap();
-    if narrow || line.value.chars().count() > 23 {
+    if line.value.is_empty() {
+        row_view = row_view.child(label);
+    } else if narrow || line.value.chars().count() > 23 {
         row_view = row_view.child(label.child(number));
     } else {
         row_view = row_view.child(label).child(number);
@@ -838,6 +904,9 @@ fn display_line(app: &App, kit: &Kit, line: &Line, index: usize, narrow: bool) -
                 .build(kit)
                 .key(format!("statistics-missing-{index}")),
         );
+    }
+    if line.credit.is_some() {
+        row_view = row_view.child(actions);
     }
     row_view
 }
@@ -866,35 +935,57 @@ fn list(
         .copied()
         .unwrap_or(0)
         .min(pages.saturating_sub(1));
-    let mut body = col().w_full().gap(5.).child(heading(kit, name));
+    let mut body = col().w_full().gap(5.);
+    let mut header = row()
+        .w_full()
+        .gap(6.)
+        .center_y()
+        .child(heading(kit, name).grow(1.).min_w(0.));
     if pages > 1 {
-        let go = |name: &str, target: usize| {
-            Button::new(name)
-                .variant(ButtonVariant::Ghost)
+        let go = |name: &str, target: usize, previous: bool| {
+            const LEFT: Icon = Icon::svg(
+                "stats-left",
+                r#"<svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
+            );
+            const RIGHT: Icon = Icon::svg(
+                "stats-right",
+                r#"<svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
+            );
+            IconButton::new(if previous { &LEFT } else { &RIGHT })
+                .label(name)
+                .help(name)
+                .disabled(target == page)
+                .variant(IconButtonVariant::Ghost)
                 .on_press(move |app: &mut App| {
                     if let Some(s) = &mut app.statistics {
                         s.pages.insert(key, target);
                     }
                 })
                 .build(kit)
+                .key(format!("statistics-page-{key}-{previous}"))
         };
-        body = body.child(
+        header = header.child(
             row()
                 .gap(6.)
                 .center_y()
-                .children(
-                    (page > 0).then(|| go(l.tr("Previous", "Précédent", "Anterior"), page - 1)),
-                )
+                .child(go(
+                    l.tr("Previous", "Précédent", "Anterior"),
+                    page.saturating_sub(1),
+                    true,
+                ))
                 .child(
                     text(format!("{} / {pages}", page + 1))
                         .font(kit.ty.body)
                         .color(kit.c.text_muted),
                 )
-                .children(
-                    (page + 1 < pages).then(|| go(l.tr("Next", "Suivant", "Siguiente"), page + 1)),
-                ),
+                .child(go(
+                    l.tr("Next", "Suivant", "Siguiente"),
+                    (page + 1).min(pages - 1),
+                    false,
+                )),
         );
     }
+    body = body.child(header);
     if lines.is_empty() {
         body = body.child(copy(
             l.tr(
@@ -1042,35 +1133,20 @@ pub(super) fn dialog(app: &App, state: &State, size: Option<[f32; 2]>, layers: &
                 ),
                 &timing.collection,
             )),
-            3 => Some((
-                l.tr(
-                    "My endless milonga",
-                    "Ma milonga sans fin",
-                    "Mi milonga sin fin",
-                ),
-                &timing.collection,
-            )),
             _ => None,
         };
         if let Some((label, value)) = timing_line {
             content = content.child(display_line(app, kit, &Line::new(label, value), 0, narrow));
         }
         for (i, g) in report.tabs[state.tab].iter().enumerate() {
+            if state.tab == 3 && i == 0 {
+                content = content.child(curiosities(app, kit, report, timing, narrow));
+                continue;
+            }
             if i > 0 {
                 content = content.child(app.divider(kit, Divider::horizontal()));
             }
             content = content.child(list(app, kit, state, i, g.name, &g.lines, narrow));
-        }
-        if state.tab == 2 {
-            content = content.child(list(
-                app,
-                kit,
-                state,
-                100,
-                l.tr("Duration", "Durée", "Duración"),
-                &timing.tandas,
-                narrow,
-            ));
         }
     }
     let viewport = col()
@@ -1083,6 +1159,18 @@ pub(super) fn dialog(app: &App, state: &State, size: Option<[f32; 2]>, layers: &
         .min_h(0.)
         .scroll(ScrollSpec::default())
         .child(content);
+    let panel = col()
+        .grow(1.)
+        .min_h(0.)
+        .w_full()
+        .child(kit.scroll_bar(viewport).grow(1.).min_h(0.).shrink())
+        .children(app.audio.tanda_preview(app).map(|player| {
+            col()
+                .key("statistics-player")
+                .w_full()
+                .child(app.divider(kit, Divider::horizontal()))
+                .child(player.px(16.).py(8.))
+        }));
     Dialog::new("statistics", title(l))
         .open(true)
         .width((w - 32.).min(940.))
@@ -1096,7 +1184,7 @@ pub(super) fn dialog(app: &App, state: &State, size: Option<[f32; 2]>, layers: &
             width,
             "statistics-navigation",
             nav,
-            kit.scroll_bar(viewport).grow(1.).min_h(0.).shrink(),
+            panel,
         ))
         .on_close(|s: &mut App| s.statistics = None)
         .build(kit, layers);
@@ -1105,6 +1193,49 @@ pub(super) fn dialog(app: &App, state: &State, size: Option<[f32; 2]>, layers: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statistics_curiosities_paginate_in_wide_and_compact_windows() {
+        for w in [900., 540.] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("stats.sqlite");
+            catalog::seed_user_tracks(&path, &[]).unwrap();
+            let (db, mut s) = catalog::open(&path).unwrap();
+            s.set_language(Language::French).unwrap();
+            s.db.execute(
+                "UPDATE builtin_tracks SET play_count=6 WHERE id BETWEEN 1 AND 13",
+                [],
+            )
+            .unwrap();
+            let mut rt = rune::App::new(spec())
+                .init(move || App::new(Ok((db, s))))
+                .headless_runtime((w, 820.), rune::Env::default());
+            rt.frame(0.);
+            rt.update(|app, _| {
+                open(app);
+                app.statistics.as_mut().unwrap().tab = 3;
+            });
+            rt.frame(0.3);
+            rt.frame(0.3);
+            assert!(rt
+                .elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Mon orchestre fétiche") && e.visible[3] > 0.));
+            rt.update(|app, _| app.statistics.as_mut().unwrap().tab = 0);
+            rt.frame(0.3);
+            for (key, page) in [
+                ("statistics-page-0-false", 1),
+                ("statistics-page-0-true", 0),
+            ] {
+                let (x, y) = rt.find(key).unwrap();
+                assert!(x > 0. && x < w);
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.3);
+                assert_eq!(rt.state.statistics.as_ref().unwrap().pages[&0], page);
+            }
+        }
+    }
 
     #[test]
     fn statistics_navigation_and_missing_recordings() {
@@ -1144,6 +1275,45 @@ mod tests {
         rt.frame(0.3);
         assert!(rt.state.statistics.is_none());
         assert!(rt.find("discover-statistics").is_some());
+    }
+
+    #[test]
+    fn statistics_duration_in_words() {
+        assert_eq!(
+            time(
+                Duration::from_secs(6 * 86400 + 5 * 3600 + 57 * 60 + 55),
+                Language::French
+            ),
+            "6 jours, 5 heures, 57 minutes et 55 secondes"
+        );
+        assert_eq!(
+            time(Duration::from_secs(86401), Language::French),
+            "1 jour et 1 seconde"
+        );
+    }
+
+    #[test]
+    fn statistics_exclude_unknown_orchestras() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stats.sqlite");
+        catalog::seed_user_tracks(&path, &[1]).unwrap();
+        let (_, s) = catalog::open(&path).unwrap();
+        s.db.execute("UPDATE tracks SET is_local=1, play_count=20 WHERE id=1", [])
+            .unwrap();
+        drop(s);
+        let (mut db, s) = catalog::open(&path).unwrap();
+        db.music_tracks[0].primary = " Unknown ".into();
+        db.tracks[0].primary = "UNKNOWN".into();
+        let report =
+            Report::load(&db, &s, Some(&DiscoveryMap::new()), Language::French, 0).unwrap();
+        assert_eq!(report.count, 0);
+        assert!(report.favourite.is_none());
+        assert!(report.tabs[0][0].lines.is_empty());
+        assert_eq!(report.tabs[3].len(), 1);
+        for line in report.tabs.iter().flatten().flat_map(|group| &group.lines) {
+            assert!(!line.label.to_lowercase().contains("unknown"));
+            assert!(!line.value.to_lowercase().contains("unknown"));
+        }
     }
 
     #[test]
@@ -1196,20 +1366,21 @@ mod tests {
         assert_eq!(r.tabs[0][0].lines[0].track, Some(2));
         assert_eq!(r.tabs[0][3].lines[0].track, Some(3));
         assert_eq!(r.tabs[2][0].lines[0].value, "1");
-        assert_eq!(r.tabs[2][4].lines[0].track, Some(1));
-        assert_eq!(r.tabs[2][5].lines[0].track, Some(2));
+        assert_eq!(r.tabs[1].len(), 3);
+        assert_eq!(r.tabs[2].len(), 3);
+        let tandas = crate::tandas::read(&s.db, None).unwrap();
         s.db.execute_batch(
             "INSERT INTO broadcast_plays(track_id,group_position,group_size,played_at)
             VALUES(1,1,2,unixepoch('now','-31 days')),(2,2,2,unixepoch('now','-31 days')),
                   (2,2,2,unixepoch()),(1,1,2,unixepoch()),(2,2,2,unixepoch());",
         )
         .unwrap();
-        let (recent, played) = history(&s, 1, &r.tandas, Language::French).unwrap();
+        let (recent, played) = history(&s, 1, &tandas, Language::French).unwrap();
         assert_eq!(recent[&1], 1);
         assert_eq!(recent[&2], 2);
         assert_eq!(played.lines[0].value, "1");
         assert_eq!(
-            history(&s, 2, &r.tandas, Language::French).unwrap().1.lines[0].value,
+            history(&s, 2, &tandas, Language::French).unwrap().1.lines[0].value,
             "2"
         );
     }

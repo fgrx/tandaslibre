@@ -1631,6 +1631,48 @@ mod tests {
     }
 
     #[test]
+    fn statistics_top_track_controls_the_dialog_player() {
+        use crate::{audio_ui::PreviewTrack, library, ui};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("preview.sqlite");
+        catalog::seed_user_tracks(&db, &[]).unwrap();
+        let path = dir.path().join("preview.wav");
+        library::tests::write_click_track(File::create(&path).unwrap());
+        let (mut catalog, settings) = catalog::open(&db).unwrap();
+        settings.db.execute("UPDATE builtin_tracks SET play_count=1 WHERE id=2", []).unwrap();
+        catalog.tracks.iter_mut().find(|t| t.id == 2).unwrap().file_path = Some(path.clone());
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || ui::App::new(Ok((catalog, settings))))
+            .headless_runtime((900., 650.), rune::Env::default());
+        let (player, _source) = Player::new();
+        player.append(rodio::source::SineWave::new(440.));
+        player.pause();
+        rt.state.audio.set_preview_for_test(
+            PreviewTrack { id: 2, playlist_entry: None, as_cortina: false },
+            Playing {
+                title: "Test".into(), path, player, duration: Some(Duration::from_secs(30)),
+                speed: NORMAL_SPEED, initial_position: Duration::ZERO, start: Duration::ZERO, range: None,
+            },
+        );
+        rt.frame(0.);
+        let click = |rt: &mut rune::Runtime<ui::App>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+        };
+        click(&mut rt, "t-database");
+        click(&mut rt, "discover-statistics");
+        rt.update(|_, tx| tx.scroll_into_view("statistics-preview-2"));
+        rt.frame(0.3);
+        click(&mut rt, "statistics-preview-2");
+        assert!(!rt.state.audio.palette_preview(&rt.state.kit, rt.state.language()).unwrap().paused);
+        assert!(rt.find("statistics-player").is_some());
+        click(&mut rt, "tanda-preview-transport");
+        assert!(rt.state.audio.palette_preview(&rt.state.kit, rt.state.language()).unwrap().paused);
+    }
+
+    #[test]
     fn preview_lyrics_panel_stays_above_player_and_closes_on_track_change() {
         use crate::{appearance::{contrast, Palette}, audio_ui::PreviewTrack, library, ui};
         let directory = tempfile::tempdir().unwrap();
