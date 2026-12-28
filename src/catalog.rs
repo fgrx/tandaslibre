@@ -1375,14 +1375,37 @@ fn migration_preserves_voice_and_removing_a_singer_keeps_the_track_vocal() {
     assert_eq!(db.query_row("SELECT sum(instrumental) FROM tracks", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
 }
 
+#[test]
+fn reopening_after_legacy_scan_repairs_all_tracks() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("voice.sqlite");
+    seed_user_tracks(&path, &[1, 2])?;
+    let mut db = connect(&path)?;
+    migrate(&mut db)?;
+    db.execute_batch(
+        "CREATE TEMP TABLE expected AS SELECT * FROM all_tracks;
+         ALTER TABLE tracks ADD COLUMN instrumental_override INTEGER
+             CHECK (instrumental_override IN (0, 1));
+         UPDATE tracks SET instrumental_override = 1 - instrumental WHERE id = 1;
+         UPDATE expected SET instrumental = 1 - instrumental WHERE id = 1;"
+    )?;
+    assert!(db.prepare("SELECT * FROM all_tracks").is_err());
+    migrate(&mut db)?;
+    migrate(&mut db)?;
+    assert!(!has_track_column(&db, "instrumental_override")?);
+    assert!(!db.prepare("SELECT * FROM expected EXCEPT SELECT * FROM all_tracks")?.exists([])?);
+    Ok(())
+}
+
 pub(crate) fn migrate_track_voice(db: &Connection) -> rusqlite::Result<()> {
-    if has_track_column(db, "instrumental")? {
+    let migrated = has_track_column(db, "instrumental")?;
+    if migrated && !has_track_column(db, "instrumental_override")? {
         return Ok(());
     }
     prepare_legacy_voice(db)?;
     let split = db.table_exists(None, "builtin_tracks")?;
     let credits = db.table_exists(None, "track_singers")? && db.table_exists(None, "singers")?;
-    if credits {
+    if credits && !migrated {
         // Old libraries sometimes used a singer named "Instrumental".
         let mut names = db.prepare("SELECT id, name FROM singers")?;
         let mut rows = names.query([])?;
@@ -1403,6 +1426,17 @@ pub(crate) fn migrate_track_voice(db: &Connection) -> rusqlite::Result<()> {
     }
     for table in ["tracks", "builtin_tracks"] {
         if !split && table == "builtin_tracks" {
+            continue;
+        }
+        if migrated {
+            // Older scanners can re-add the override to personal tracks only.
+            if table == "tracks" {
+                db.execute_batch(
+                    "UPDATE tracks SET instrumental = instrumental_override
+                     WHERE instrumental_override IS NOT NULL AND instrumental <> instrumental_override;
+                     ALTER TABLE tracks DROP COLUMN instrumental_override;"
+                )?;
+            }
             continue;
         }
         let fallback = if credits {
