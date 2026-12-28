@@ -21,11 +21,15 @@ use std::{
 };
 
 mod editor;
+mod removal;
 mod views;
+pub(crate) use removal::Removal;
 pub(crate) use views::{broadcast_control, controls, dialog, status, voice_slider};
 
-const SUFFIX: &str = " - karaoke version.flac";
+const SUFFIX: &str = " - karaoke version.mp3";
+const FLAC_SUFFIX: &str = " - karaoke version.flac";
 const LEGACY_SUFFIX: &str = " - no_voice_version.flac";
+const SUFFIXES: [&str; 3] = [SUFFIX, FLAC_SUFFIX, LEGACY_SUFFIX];
 pub(crate) struct Frame {
     pub before: String,
     pub focus: String,
@@ -91,18 +95,20 @@ pub(crate) fn is_backing(p: &Path) -> bool {
     p.file_name()
         .is_some_and(|s| {
             let name = s.to_string_lossy();
-            name.ends_with(SUFFIX) || name.ends_with(LEGACY_SUFFIX)
+            SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
         })
 }
-fn destination(p: &Path, legacy: bool) -> PathBuf {
+fn destination(p: &Path, suffix: &str) -> PathBuf {
     let mut name = p.file_stem().unwrap_or_default().to_owned();
-    name.push(if legacy { LEGACY_SUFFIX } else { SUFFIX });
+    name.push(suffix);
     p.with_file_name(name)
 }
 
-// Keep the second FLAC out of music imports. A non-NULL level marks ownership.
+// Keep the vocal track out of music imports. A non-NULL level marks ownership.
 pub(crate) fn vocals(backing: &Path) -> PathBuf {
-    backing.with_extension("flac.vocals")
+    let mut name = backing.as_os_str().to_owned();
+    name.push(".vocals");
+    name.into()
 }
 
 pub(crate) fn voice_level(settings: &Settings, backing: &Path) -> Option<u8> {
@@ -118,7 +124,7 @@ pub(crate) fn voice_level(settings: &Settings, backing: &Path) -> Option<u8> {
 }
 
 pub(crate) fn matches_original(original: &Path, backing: &Path) -> bool {
-    backing == destination(original, false) || backing == destination(original, true)
+    SUFFIXES.iter().any(|suffix| backing == destination(original, suffix))
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -127,8 +133,8 @@ struct Job {
     restored: Option<PathBuf>,
     #[serde(default)]
     lyrics_only: bool,
-    #[serde(default)]
-    legacy: bool,
+    #[serde(skip)]
+    legacy: Option<&'static str>,
 }
 impl Job {
     fn source(&self) -> &Path {
@@ -138,7 +144,7 @@ impl Job {
             .unwrap_or(&self.original)
     }
     fn output(&self) -> PathBuf {
-        destination(&self.original, self.legacy)
+        destination(&self.original, self.legacy.unwrap_or(SUFFIX))
     }
 }
 
@@ -167,7 +173,7 @@ fn job(app: &App, id: i64) -> Option<Job> {
     let original = t.file_path.clone()?;
     Some(Job {
         lyrics_only: false,
-        legacy: app.karaoke.legacy.contains(&original),
+        legacy: app.karaoke.legacy.get(&original).copied(),
         original,
         restored: t.version.copy.clone(),
     })
@@ -196,8 +202,9 @@ pub(crate) fn saved_lines(settings: &Settings, original: &Path) -> Option<Vec<St
     .ok()?;
     let json: String = c
         .query_row(
-            "SELECT cues FROM karaoke WHERE backing IN (?1,?3) AND original=?2 ORDER BY backing=?1 DESC LIMIT 1",
-            params![destination(original, false).to_str(), original.to_str(), destination(original, true).to_str()],
+            "SELECT cues FROM karaoke WHERE backing IN (?1,?3,?4) AND original=?2 ORDER BY backing=?1 DESC LIMIT 1",
+            params![destination(original, SUFFIX).to_str(), original.to_str(),
+                destination(original, FLAC_SUFFIX).to_str(), destination(original, LEGACY_SUFFIX).to_str()],
             |r| r.get(0),
         )
         .ok()?;
@@ -236,7 +243,7 @@ pub(crate) struct Session {
     database: PathBuf,
     known: HashSet<PathBuf>,
     levels: HashMap<PathBuf, u8>,
-    legacy: HashSet<PathBuf>,
+    legacy: HashMap<PathBuf, &'static str>,
     untimed: HashSet<PathBuf>,
     queue: VecDeque<Job>,
     worker: Option<mpsc::Receiver<Event>>,
@@ -289,6 +296,20 @@ impl Session {
     }
     fn restore(&mut self) -> Result<()> {
         let c = db(&self.database)?;
+        self.read_versions(&c)?;
+        for json in c
+            .prepare("SELECT jobs FROM karaoke_queue WHERE id=1")?
+            .query_map([], |r| r.get::<_, String>(0))?
+        {
+            self.queue = serde_json::from_str(&json?)?;
+            for job in &mut self.queue {
+                job.legacy = self.legacy.get(&job.original).copied();
+            }
+            self.paused = true;
+        }
+        Ok(())
+    }
+    fn read_versions(&mut self, c: &Connection) -> Result<()> {
         for path in c
             .prepare("SELECT original,cues='[]',backing,voice_level FROM karaoke WHERE NOT lyrics_only")?
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<u8>>(3)?)))?
@@ -298,23 +319,15 @@ impl Session {
                 self.levels.insert(PathBuf::from(&backing), level);
             }
             // Existing playlists and synchronizations refer to the exact filename.
-            if Path::new(&backing) == destination(Path::new(&path), true) {
-                self.legacy.insert(path.clone().into());
+            for suffix in [FLAC_SUFFIX, LEGACY_SUFFIX] {
+                if Path::new(&backing) == destination(Path::new(&path), suffix) {
+                    self.legacy.insert(path.clone().into(), suffix);
+                }
             }
             if empty {
                 self.untimed.insert(path.clone().into());
             }
             self.known.insert(path.into());
-        }
-        for json in c
-            .prepare("SELECT jobs FROM karaoke_queue WHERE id=1")?
-            .query_map([], |r| r.get::<_, String>(0))?
-        {
-            self.queue = serde_json::from_str(&json?)?;
-            for job in &mut self.queue {
-                job.legacy = self.legacy.contains(&job.original);
-            }
-            self.paused = true;
         }
         Ok(())
     }
@@ -341,7 +354,7 @@ impl Session {
 
     pub(crate) fn has_version(&self, original: &Path) -> bool {
         self.known.contains(original)
-            && destination(original, self.legacy.contains(original)).is_file()
+            && destination(original, self.legacy.get(original).copied().unwrap_or(SUFFIX)).is_file()
     }
 }
 
@@ -420,14 +433,25 @@ fn enqueue(app: &mut App) {
     k.persist();
 }
 
+const BACKING_FILE: &str = "instrumental.mp3";
+const VOICE_FILE: &str = "vocals.mp3";
+
 fn generate(database: &Path, j: &Job, tx: &mpsc::Sender<Event>) -> Result<usize> {
     let output = j.output();
     let parent = output.parent().context("Missing folder")?;
     let tmp = if j.lyrics_only {tempfile::tempdir()?} else {tempfile::tempdir_in(parent)?};
-    let backing = tmp.path().join("instrumental.flac");
-    let voice = tmp.path().join("vocals.flac");
+    let backing = tmp.path().join(BACKING_FILE);
+    let voice = tmp.path().join(VOICE_FILE);
     let vocal_output = vocals(&output);
     let mut c = db(database)?;
+    let target = destination(&j.original, SUFFIX);
+    if output != target {
+        ensure!(!target.try_exists()? && !vocals(&target).try_exists()?,
+            "File already exists: {}", target.display());
+    }
+    // Older lyrics-only records have no audio files or playlist references.
+    c.execute("UPDATE OR IGNORE karaoke SET backing=?1 WHERE original=?2 AND lyrics_only AND backing=?3",
+        params![target.to_str(), j.original.to_str(), destination(&j.original, FLAC_SUFFIX).to_str()])?;
     let owned: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM karaoke WHERE backing=?1 AND original=?2 AND NOT lyrics_only)",
         params![output.to_str(), j.original.to_str()],
@@ -443,8 +467,8 @@ fn generate(database: &Path, j: &Job, tx: &mpsc::Sender<Event>) -> Result<usize>
     ensure!(j.lyrics_only || owns_voice || !vocal_output.try_exists()?,
         "File already exists: {}", vocal_output.display());
     // Upgrading an existing karaoke must preserve manually synchronized lyrics.
-    let cached: Option<String> = c.query_row("SELECT cues FROM karaoke WHERE backing=?1 AND original=?2 AND (lyrics_only OR (voice_level IS NULL AND cues!='[]'))",
-        params![output.to_str(),j.original.to_str()],|r|r.get(0)).optional()?;
+    let cached: Option<String> = c.query_row("SELECT cues FROM karaoke WHERE backing=?1 AND original=?2 AND (lyrics_only OR ((voice_level IS NULL OR ?3) AND cues!='[]'))",
+        params![output.to_str(),j.original.to_str(),output != target],|r|r.get(0)).optional()?;
     if j.lyrics_only {
         ensure!(!owned && Model::Demucs.ready() && Speech::Whisper.ready(),"Lyrics analysis unavailable");
         if let Some(json)=cached.as_ref(){return Ok(serde_json::from_str::<Vec<Cue>>(json)?.len())}
@@ -475,14 +499,36 @@ fn generate(database: &Path, j: &Job, tx: &mpsc::Sender<Event>) -> Result<usize>
         !owned || !lines.is_empty(),
         "No vocals detected; existing karaoke preserved"
     );
+    publish_stems(&mut c, j, &lines, &tmp, owned, owns_voice)?;
+    Ok(lines.len())
+}
+
+fn publish_stems(
+    c: &mut Connection,
+    j: &Job,
+    lines: &[Cue],
+    tmp: &tempfile::TempDir,
+    owned: bool,
+    owns_voice: bool,
+) -> Result<()> {
+    let output = j.output();
+    let vocal_output = vocals(&output);
+    let target = destination(&j.original, SUFFIX);
     let transaction = c.transaction()?;
-    store(&transaction, j, &lines)?;
+    if output != target {
+        ensure!(owned && transaction.execute(
+            "UPDATE karaoke SET backing=?1 WHERE backing=?2 AND original=?3 AND NOT lyrics_only",
+            params![target.to_str(), output.to_str(), j.original.to_str()],
+        )? == 1, "Missing karaoke record");
+    }
+    store(&transaction, &Job { legacy: None, ..j.clone() }, lines)?;
     transaction.execute("UPDATE karaoke SET voice_level=COALESCE(voice_level,0) WHERE backing=?1",
-        [output.to_str()])?;
-    let old = tmp.path().join("previous.flac");
-    let old_voice = tmp.path().join("previous-vocals.flac");
-    let backing = tempfile::TempPath::try_from_path(&backing)?;
-    let voice = tempfile::TempPath::try_from_path(&voice)?;
+        [target.to_str()])?;
+    let target_voice = vocals(&target);
+    let old = tmp.path().join("previous");
+    let old_voice = tmp.path().join("previous-vocals");
+    let backing = tempfile::TempPath::try_from_path(tmp.path().join(BACKING_FILE))?;
+    let voice = tempfile::TempPath::try_from_path(tmp.path().join(VOICE_FILE))?;
     if owned && output.is_file() {
         fs::rename(&output, &old)?
     }
@@ -490,14 +536,14 @@ fn generate(database: &Path, j: &Job, tx: &mpsc::Sender<Event>) -> Result<usize>
         if owns_voice && vocal_output.is_file() {
             fs::rename(&vocal_output, &old_voice)?;
         }
-        backing.persist_noclobber(&output)?;
-        if let Err(e) = voice.persist_noclobber(&vocal_output) {
-            fs::remove_file(&output)?;
+        backing.persist_noclobber(&target)?;
+        if let Err(e) = voice.persist_noclobber(&target_voice) {
+            fs::remove_file(&target)?;
             return Err(e.into());
         }
         if let Err(e) = transaction.commit() {
-            fs::remove_file(&vocal_output)?;
-            fs::remove_file(&output)?;
+            fs::remove_file(&target_voice)?;
+            fs::remove_file(&target)?;
             return Err(e.into());
         }
         Ok(())
@@ -511,7 +557,7 @@ fn generate(database: &Path, j: &Job, tx: &mpsc::Sender<Event>) -> Result<usize>
         }
         return Err(e);
     }
-    Ok(lines.len())
+    Ok(())
 }
 
 pub(crate) fn poll(app: &mut App, tx: &mut Tx) -> bool {
@@ -545,7 +591,24 @@ pub(crate) fn poll(app: &mut App, tx: &mut Tx) -> bool {
                         k.refresh_lyrics = true;
                         k.done += 1;
                         k.known.insert(j.original.clone());
-                        k.levels.entry(j.output()).or_insert(0);
+                        let target = destination(&j.original, SUFFIX);
+                        if k.legacy.remove(&j.original).is_some() {
+                            let previous = j.output();
+                            if let Some(level) = k.levels.remove(&previous) {
+                                k.levels.insert(target.clone(), level);
+                            }
+                            if let Ok((_, settings)) = &app.catalog {
+                                match settings.db.execute(
+                                    "UPDATE playlist_tracks SET broadcast_karaoke=?1 WHERE broadcast_karaoke=?2",
+                                    params![target.to_str(), previous.to_str()],
+                                ) {
+                                    Ok(0) => (),
+                                    Ok(_) => app.audio.broadcast.refresh(settings),
+                                    Err(e) => k.error = Some(e.to_string()),
+                                }
+                            }
+                        }
+                        k.levels.entry(target).or_insert(0);
                         app.music.karaoke_versions_changed();
                         if n == 0 {
                             k.untimed.insert(j.original.clone());
@@ -618,6 +681,24 @@ pub(crate) fn poll(app: &mut App, tx: &mut Tx) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn seed_version(settings: &Settings, original: &Path, flac: bool) -> (PathBuf, PathBuf) {
+    let j = Job {
+        original: original.to_owned(),
+        restored: None,
+        lyrics_only: false,
+        legacy: flac.then_some(FLAC_SUFFIX),
+    };
+    let c = db(&lyrics::database_path(settings.database_path())).unwrap();
+    store(&c, &j, &[]).unwrap();
+    let path = j.output();
+    c.execute("UPDATE karaoke SET voice_level=20 WHERE backing=?1", [path.to_str()]).unwrap();
+    let voice = vocals(&path);
+    fs::write(&path, b"backing").unwrap();
+    fs::write(&voice, b"vocals").unwrap();
+    (path, voice)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{catalog, i18n::Language};
@@ -646,7 +727,7 @@ mod tests {
         let j = Job {
             original,
             restored: None,
-            legacy: false,
+            legacy: None,
             lyrics_only: false,
         };
         let (tx, _rx) = mpsc::channel();
@@ -730,7 +811,7 @@ mod tests {
         rt.frame(0.3);
         let lines=saved_lines(&s,&original).unwrap();
         assert!(rt.elements().iter().any(|e|e.text.as_ref()==lines.first()));
-        assert!(!destination(&original,false).exists());
+        assert!(!destination(&original,SUFFIX).exists());
         assert!(!Session::load(&s).known.contains(&original));
         assert!(rt.find("create-karaoke").is_some());
         Ok(())
@@ -748,7 +829,7 @@ mod tests {
         let j = Job {
             original: original.clone(),
             restored: Some(restored.clone()),
-            legacy: false,
+            legacy: None,
             lyrics_only: false,
         };
         assert_eq!(j.source(), original);
@@ -756,7 +837,7 @@ mod tests {
         assert_eq!(j.source(), restored);
         assert_eq!(
             j.output(),
-            dir.path().join("Tango.1945 - karaoke version.flac")
+            dir.path().join("Tango.1945 - karaoke version.mp3")
         );
         assert!(!crate::audio::is_audio(&j.output()));
         let mut k = Session::load(&s);
@@ -771,7 +852,7 @@ mod tests {
         let other = Job {
             original: original.with_extension("wav"),
             restored: None,
-            legacy: false,
+            legacy: None,
             lyrics_only: false,
         };
         assert!(store(&c, &other, &[]).is_err());
@@ -786,17 +867,60 @@ mod tests {
         let old = Job {
             original: dir.path().join("Viejo.wav"),
             restored: None,
-            legacy: true,
+            legacy: Some(LEGACY_SUFFIX),
             lyrics_only: false,
         };
         fs::write(old.output(), [])?;
         store(&c, &old, &sample())?;
-        assert!(Session::load(&s).legacy.contains(&old.original));
+        assert!(Session::load(&s).legacy.contains_key(&old.original));
         assert!(Session::load(&s).has_version(&old.original));
         assert!(matches_original(&old.original, &old.output()));
         assert!(is_backing(&old.output()));
         assert_eq!(saved_lines(&s, &old.original).unwrap(), ["Uno", "Dos"]);
         assert!(!s.db.table_exists(None, "karaoke")?);
+        Ok(())
+    }
+
+    #[test]
+    fn recreate_flac_preserves_cues_and_gain_and_rolls_back_on_collision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("catalog.sqlite");
+        catalog::seed_user_tracks(&path, &[1]).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        let mut c = db(&lyrics::database_path(&path))?;
+        let j = Job {
+            original: dir.path().join("Tango.wav"),
+            restored: None,
+            legacy: Some(FLAC_SUFFIX),
+            lyrics_only: false,
+        };
+        store(&c, &j, &sample())?;
+        c.execute("UPDATE karaoke SET voice_level=40", [])?;
+        fs::write(j.output(), b"old")?;
+        fs::write(vocals(&j.output()), b"old voice")?;
+        assert!(Session::load(&settings).has_version(&j.original));
+        let target = destination(&j.original, SUFFIX);
+        let recreate = || -> Result<tempfile::TempDir> {
+            let tmp = tempfile::tempdir_in(dir.path())?;
+            fs::write(tmp.path().join(BACKING_FILE), b"new")?;
+            fs::write(tmp.path().join(VOICE_FILE), b"new voice")?;
+            Ok(tmp)
+        };
+        fs::write(vocals(&target), b"unrelated")?;
+        assert!(publish_stems(&mut c, &j, &sample(), &recreate()?, true, true).is_err());
+        assert_eq!(fs::read(vocals(&target))?, b"unrelated");
+        assert!(!target.exists());
+        assert_eq!(fs::read(j.output())?, b"old");
+        assert_eq!(fs::read(vocals(&j.output()))?, b"old voice");
+        assert_eq!(voice_level(&settings, &j.output()), Some(40));
+        fs::remove_file(vocals(&target))?;
+        publish_stems(&mut c, &j, &sample(), &recreate()?, true, true)?;
+        assert!(!j.output().exists() && !vocals(&j.output()).exists());
+        assert_eq!(fs::read(&target)?, b"new");
+        assert_eq!(fs::read(vocals(&target))?, b"new voice");
+        assert_eq!(voice_level(&settings, &target), Some(40));
+        assert_eq!(cues(&settings, &target)?[1].start, 20.);
+        assert!(Session::load(&settings).has_version(&j.original));
         Ok(())
     }
 
@@ -923,7 +1047,7 @@ mod tests {
         let j = Job {
             original,
             restored: None,
-            legacy: false,
+            legacy: None,
             lyrics_only: false,
         };
         rt.state.karaoke.pending = None;
@@ -1050,7 +1174,7 @@ mod tests {
         let j = Job {
             original: original.clone(),
             restored: None,
-            legacy: false,
+            legacy: None,
             lyrics_only: false,
         };
         fs::write(j.output(), tone)?;

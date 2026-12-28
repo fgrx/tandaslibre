@@ -4924,6 +4924,15 @@ fn confirm_deletion(app: &mut App, deletion: &Deletion) {
                     "No se pudieron eliminar los temas",
                 )
             };
+            if tracks.iter().any(|(_, path)| app.karaoke.queued_original(path)) {
+                app.music.close_dialog();
+                app.error = Some((heading, lang.tr(
+                    "A selected track is in the karaoke queue.",
+                    "Un morceau sélectionné est dans la file de création des karaokés.",
+                    "Un tema seleccionado está en la cola de karaoke.",
+                ).into()));
+                return;
+            }
             let broadcast = &app.audio.broadcast;
             let is_playing = broadcast.entries.iter().any(|entry| {
                 Some(entry.id) == broadcast.current()
@@ -4956,6 +4965,7 @@ fn confirm_deletion(app: &mut App, deletion: &Deletion) {
             let count = tracks.len();
             match settings.delete_music_tracks(tracks) {
                 Ok((playlists, tracks, warning)) => {
+                    app.karaoke.refresh_versions();
                     catalog.music_tracks = tracks;
                     app.audio.broadcast.refresh(settings);
                     app.music.playlists = playlists;
@@ -5090,15 +5100,15 @@ fn confirmation_dialog(app: &App, layers: &mut Vec<El>) {
             lang.tr("Delete track and file?", "Supprimer le morceau et son fichier ?", "¿Eliminar el tema y su archivo?"),
             if lines.is_empty() {
                 lang.tr(
-                    "The file will be moved to the Trash. This track is in no tandas or playlists.",
-                    "Le fichier sera mis à la corbeille. Ce morceau ne figure dans aucune tanda ni playlist.",
-                    "El archivo se moverá a la papelera. El tema no figura en ninguna tanda ni lista.",
+                    "The file and any associated karaoke files will move to the Trash. This track is in no tandas or playlists.",
+                    "Le fichier et ses éventuels fichiers de karaoké seront mis à la corbeille. Ce morceau ne figure dans aucune tanda ni playlist.",
+                    "El archivo y los archivos de karaoke asociados se moverán a la papelera. El tema no figura en ninguna tanda ni lista.",
                 )
             } else {
                 lang.tr(
-                    "The file will be moved to the Trash. The track will be removed from:",
-                    "Le fichier sera mis à la corbeille. Le morceau sera retiré de :",
-                    "El archivo se moverá a la papelera. El tema se quitará de:",
+                    "The file and any associated karaoke files will move to the Trash. The track will be removed from:",
+                    "Le fichier et ses éventuels fichiers de karaoké seront mis à la corbeille. Le morceau sera retiré de :",
+                    "El archivo y los archivos de karaoke asociados se moverán a la papelera. El tema se quitará de:",
                 )
             },
             tracks[0].1.display().to_string(),
@@ -5106,9 +5116,9 @@ fn confirmation_dialog(app: &App, layers: &mut Vec<El>) {
         Deletion::Tracks(tracks, _) => (
             lang.tr("Delete tracks and files?", "Supprimer les morceaux et leurs fichiers ?", "¿Eliminar los temas y sus archivos?"),
             lang.tr(
-                "The files will be moved to the Trash and the tracks will be removed from all playlists and tandas. Any tanda left empty will be deleted.",
-                "Les fichiers seront mis à la corbeille et les morceaux seront retirés de toutes les playlists et tandas. Les tandas ainsi vidées seront supprimées.",
-                "Los archivos se moverán a la papelera y los temas se quitarán de todas las listas y tandas. Las tandas que queden vacías se eliminarán.",
+                "The files and associated karaoke files will move to the Trash. Tracks will be removed from all playlists and tandas. Any tanda left empty will be deleted.",
+                "Les fichiers et les karaokés associés seront mis à la corbeille. Les morceaux seront retirés de toutes les playlists et tandas. Les tandas ainsi vidées seront supprimées.",
+                "Los archivos y los karaokes asociados se moverán a la papelera. Los temas se quitarán de todas las listas y tandas. Las tandas que queden vacías se eliminarán.",
             ),
             format!("{} {}", tracks.len(), ui::recording_unit(lang, tracks.len())),
         ),

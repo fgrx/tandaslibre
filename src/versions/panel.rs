@@ -107,6 +107,7 @@ fn poll_worker(a: &mut App) -> bool {
                 .to_owned()),
         };
         a.music.versions.cleaning = None;
+        a.karaoke.refresh_versions();
         reload(a);
         match result {
             Ok(()) => a.notify(a.language().tr(
@@ -1430,10 +1431,20 @@ fn confirm(a: &App, k: &Kit, c: &Confirmation, layers: &mut Vec<El>) {
             .child(check(k,if in_editor {l.tr("Move the listed selection to Trash and save track settings.","Mettre la sélection à la corbeille et enregistrer les réglages de la piste.","Mover la selección a la papelera y guardar los ajustes de la pista.")}else{l.tr("I understand these audio files will be deleted and moved to Trash.","Je comprends que ces fichiers audio seront supprimés et déplacés dans la corbeille.","Entiendo que estos archivos de audio se eliminarán y se moverán a la papelera.")},c.checked,|a|{
                 let c=a.music.versions.confirm.as_mut().unwrap();c.checked=!c.checked;
             }))
+            .children(c.items.iter().any(|i|a.karaoke.has_version(Path::new(&i.path))).then(||ui::copy(l.tr(
+                "Associated karaoke files will also move to the Trash.",
+                "Les fichiers de karaoké associés seront aussi mis à la corbeille.",
+                "Los archivos de karaoke asociados también se moverán a la papelera."),k)))
             .children(a.audio.broadcast.current().is_some().then(||ui::copy(l.tr("Wait for the broadcast to end.","Attendez la fin de la diffusion.","Espera al final de la emisión."),k)))
             .child(ui::action(label).icon(&music_ui::TRASH_ICON).variant(ButtonVariant::Danger).disabled(!c.checked||a.audio.broadcast.current().is_some()||!a.audio.can_reset(a)).on_press(|a:&mut App|{
                 let c=a.music.versions.confirm.take().unwrap();
                 if !c.checked||a.audio.broadcast.current().is_some(){return}
+                if c.items.iter().any(|i|a.karaoke.queued_original(Path::new(&i.path))) {
+                    error(a, a.language().tr("A selected track is in the karaoke queue.",
+                        "Un morceau sélectionné est dans la file de création des karaokés.",
+                        "Un tema seleccionado está en la cola de karaoke.").to_owned());
+                    return;
+                }
                 if !matches!(c.scope, Scope::Bulk) && (a.music.versions.editor.as_ref().map(|e|e.id)!=Some(c.items[0].id) || !crate::track_edit::save_versions(a)) {return}
                 if let Ok((_,s))=&a.catalog{
                     let database=s.database_path().to_owned();

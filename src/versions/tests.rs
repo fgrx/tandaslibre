@@ -581,9 +581,11 @@ fn delete_others_only_targets_the_open_track_and_preserves_its_favorite() {
 #[test]
 fn cleanup_rechecks_selection_and_restores_links_if_trash_fails() {
     let (dir, mut s) = setup();
-    let db = &mut s.db;
     let a = dir.path().join("a.wav");
     let b = dir.path().join("b.wav");
+    let (backing, voice) = crate::karaoke::seed_version(&s, &a, true);
+    let (kept, kept_voice) = crate::karaoke::seed_version(&s, &b, false);
+    let db = &mut s.db;
     let id = add(db, &a, "1927-03-09");
     let other = add(db, &b, "1927-03-09");
     let tx = db.transaction().unwrap();
@@ -605,14 +607,18 @@ fn cleanup_rechecks_selection_and_restores_links_if_trash_fails() {
     let replacement = cleanup::plan(db, &one).unwrap();
     assert!(cleanup::run_with(db, &replacement, &one, |_| Err("no permission".into())).is_err());
     assert_eq!(backups(db, id).unwrap()[0].0, b);
+    assert!(backing.exists() && voice.exists());
     cleanup::run_with(db, &replacement, &one, |path| {
-        assert_eq!(path, a);
-        fs::rename(path, dir.path().join("mock-trash"))?;
+        assert!(path == a || path == backing || path == voice);
+        fs::rename(path, dir.path().join("mock-trash").with_extension(path.extension().unwrap()))?;
         Ok(())
     })
     .unwrap();
     assert!(b.exists());
+    assert!(kept.exists() && kept_voice.exists());
+    assert!(!backing.exists() && !voice.exists());
     assert!(backups(db, id).unwrap().is_empty());
+    assert!(crate::karaoke::cues(&s, &backing).is_err());
 }
 
 #[test]

@@ -129,6 +129,7 @@ pub(super) fn run_with(
     scope: &Scope,
     mut trash: impl FnMut(&Path) -> Result<()>,
 ) -> Result<()> {
+    let mut karaoke = crate::karaoke::Removal::open(db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if items.is_empty() || plan(&tx, scope)? != items {
         return Err("Audio selection changed".into());
@@ -175,7 +176,7 @@ pub(super) fn run_with(
             })
             || trash(path).is_err()
         {
-            failures.push(item.path.as_str());
+            failures.push(item.path.clone());
             if safe {
                 tx.execute(
                     "INSERT INTO audio_versions SELECT * FROM pending_versions WHERE file_path=?1",
@@ -186,6 +187,9 @@ pub(super) fn run_with(
                 }
             }
         } else {
+            if let Err(e) = karaoke.after_delete(&tx, path, &mut trash) {
+                failures.push(e.to_string());
+            }
             tx.execute("DELETE FROM version_notes WHERE path=?1", [&item.path])?;
             tx.execute("DELETE FROM audio_fingerprints WHERE path=?1", [&item.path])?;
         }

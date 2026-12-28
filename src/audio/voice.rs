@@ -98,10 +98,14 @@ mod tests {
     use rodio::buffer::SamplesBuffer;
 
     #[test]
-    fn karaoke_flac_stems_seek_together_inside_a_trimmed_range() -> Result<(), Box<dyn Error>> {
+    fn karaoke_stems_seek_together_inside_a_trimmed_range() -> Result<(), Box<dyn Error>> {
+        check_seek("flac", include_bytes!("../test_audio/tone.flac"))?;
+        check_seek("mp3", include_bytes!("../test_audio/tone.mp3"))
+    }
+
+    fn check_seek(extension: &str, tone: &[u8]) -> Result<(), Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
-        let backing = dir.path().join("Test - karaoke version.flac");
-        let tone = include_bytes!("../test_audio/tone.flac");
+        let backing = dir.path().join(format!("Test - karaoke version.{extension}"));
         std::fs::write(&backing, tone)?;
         std::fs::write(karaoke::vocals(&backing), tone)?;
         let voice = Voice {

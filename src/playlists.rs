@@ -909,11 +909,12 @@ impl Settings {
         mut move_to_trash: impl FnMut(&Path) -> Result<(), Box<dyn Error>>,
     ) -> Result<(Playlists, Vec<Track>, Option<String>), Box<dyn Error>> {
         let lang = self.language();
+        let mut karaoke = crate::karaoke::Removal::open(&self.db)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ids: HashSet<_> = selected.iter().map(|(id, _)| *id).collect();
-        let mut files = HashSet::new();
+        let mut files = HashMap::<PathBuf, Vec<&Path>>::new();
         {
             let mut find = tx.prepare(
                 "SELECT file_path FROM tracks WHERE id = ?1 AND is_local = 1",
@@ -932,7 +933,7 @@ impl Settings {
                 }
                 match fs::symlink_metadata(path) {
                     Ok(metadata) if metadata.is_file() => {
-                        files.insert(path.canonicalize()?);
+                        files.entry(path.canonicalize()?).or_default().push(expected_path);
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
@@ -959,7 +960,7 @@ impl Settings {
                 if !ids.contains(&id)
                     && Path::new(&path)
                         .canonicalize()
-                        .is_ok_and(|path| files.contains(&path))
+                        .is_ok_and(|path| files.contains_key(&path))
                 {
                     return Err(lang
                         .tr(
@@ -1004,11 +1005,17 @@ impl Settings {
         tx.commit()?;
         *self.history.get_mut() = Default::default();
         let mut warnings = Vec::new();
-        for path in files {
+        for (path, originals) in files {
             if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
                 warnings.push(path.display().to_string());
             } else if let Err(error) = move_to_trash(&path) {
                 warnings.push(format!("{error}\n{}", path.display()));
+            } else {
+                for original in originals {
+                    if let Err(e) = karaoke.after_delete(&self.db, original, &mut move_to_trash) {
+                        warnings.push(e.to_string());
+                    }
+                }
             }
         }
         let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
@@ -1416,6 +1423,10 @@ mod tests {
         )
         .unwrap();
         let (_, mut settings) = catalog::open(&database).unwrap();
+        let (backing, voice) = crate::karaoke::seed_version(&settings, &file, false);
+        let (other, other_voice) = crate::karaoke::seed_version(&settings, &second, true);
+        let unrelated = directory.path().join("recording - karaoke version.flac");
+        fs::write(&unrelated, b"unrelated").unwrap();
         assert!(settings.delete_music_tracks(&[(1, file.clone())]).is_err());
         assert!(file.is_file());
         db.execute_batch(
@@ -1436,6 +1447,7 @@ mod tests {
             .is_err());
         assert_eq!(fs::read(&file).unwrap(), b"recording");
         assert_eq!(fs::read(&second).unwrap(), b"second");
+        assert!(backing.exists() && voice.exists());
         assert!(catalog::read_tracks(&db, true)
             .unwrap()
             .iter()
@@ -1450,7 +1462,7 @@ mod tests {
                 if path == unavailable {
                     return Err("Trash unavailable".into());
                 }
-                assert_eq!(path, file.canonicalize()?);
+                assert!(path == backing || path == voice || path == file.canonicalize()?);
                 fs::rename(path, bin.join(path.file_name().unwrap()))?;
                 Ok(())
             })
@@ -1458,6 +1470,11 @@ mod tests {
         assert!(warning.unwrap().contains("second.flac"));
         assert_eq!(fs::read(&second).unwrap(), b"second");
         assert_eq!(fs::read(bin.join("recording.flac")).unwrap(), b"recording");
+        assert_eq!(fs::read(bin.join(backing.file_name().unwrap())).unwrap(), b"backing");
+        assert_eq!(fs::read(bin.join(voice.file_name().unwrap())).unwrap(), b"vocals");
+        assert!(crate::karaoke::cues(&settings, &backing).is_err());
+        assert!(other.exists() && other_voice.exists() && unrelated.exists());
+        assert_eq!(crate::karaoke::voice_level(&settings, &other), Some(20));
         assert!(!file.exists());
     }
 

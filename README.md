@@ -148,13 +148,17 @@ Cliquez sur **Créer le karaoké** dans **Réglages de la piste → Paroles et k
 
 La création nécessite `ffmpeg`. Tanda Libre propose d’installer les modèles manquants : HTDemucs sépare la voix et Whisper small transcrit le chant espagnol. Les morceaux sont traités localement, un par un. Le microphone de la barre supérieure permet de suivre le traitement et de reprendre la file après un redémarrage.
 
-Le traitement utilise la version restaurée si elle est disponible. L’accompagnement est enregistré à côté de l’original sous le nom `Titre - karaoke version.flac`. Vérifiez le résultat au casque, surtout sur les enregistrements anciens. Dans **Modifier la synchronisation**, cliquez ou faites glisser le curseur sur la forme d’onde pour choisir un passage. Le compteur affiche la position et la durée totale. Les champs de début et de fin sont exprimés en secondes. Les boutons de décalage déplacent toutes les phrases de 0,1 seconde.
+Le traitement utilise la version restaurée si elle est disponible. L’accompagnement et la voix sont enregistrés en MP3 stéréo à 320 kbit/s par piste, soit environ 4,8 Mo par minute au total. Gardez les deux fichiers ensemble à côté de l’original : `Titre - karaoke version.mp3` et `Titre - karaoke version.mp3.vocals`. Les anciens karaokés FLAC restent lisibles. Pour les remplacer par des MP3, choisissez **Actions du karaoké → Recréer le karaoké** dans la fiche du morceau.
 
-Le curseur **Volume du chant** règle la voix de 0 à 100 % par pas de 10 %. À 0 % (par défaut), seul l’accompagnement est lu. Le réglage est mémorisé par morceau et s’applique immédiatement en préécoute et en diffusion, y compris si les deux lisent le même karaoké. Gardez le fichier `.flac.vocals` avec l’accompagnement. Pour un ancien karaoké, choisissez **Actions du karaoké → Recréer le karaoké** dans la fiche du morceau pour ajouter la piste vocale.
+Vérifiez le résultat au casque, surtout sur les enregistrements anciens. Dans **Modifier la synchronisation**, cliquez ou faites glisser le curseur sur la forme d’onde pour choisir un passage. Le compteur affiche la position et la durée totale. Les champs de début et de fin sont exprimés en secondes. Les boutons de décalage déplacent toutes les phrases de 0,1 seconde.
+
+Le curseur **Volume du chant** règle la voix de 0 à 100 % par pas de 10 %. À 0 % (par défaut), seul l’accompagnement est lu. Le réglage est mémorisé par morceau et s’applique immédiatement en préécoute et en diffusion, y compris si les deux lisent le même karaoké. Si un ancien karaoké ne possède pas de piste vocale, recréez-le pour l’ajouter.
 
 **Essayer le karaoké** lance la préécoute au casque et affiche le décompte et les paroles synchronisées sur l’écran secondaire. Pendant une diffusion, l’essai reste possible si cet écran est fermé : le bouton l’ouvre pour l’essai. L’orchestre et le titre restent en haut de l’écran. Chaque phrase remonte au centre au moment de la chanter.
 
 **Supprimer le karaoké** demande confirmation avant d’effacer l’accompagnement, la piste vocale et les repères de synchronisation. Le morceau original est conservé.
+
+Si vous supprimez un morceau avec son fichier ou une version audio depuis l’application, l’accompagnement et la piste vocale associés à ce fichier vont aussi à la corbeille. Les repères de synchronisation de ce karaoké sont supprimés.
 
 Dans **Diffusion**, utilisez l’interrupteur **Karaoké** avant le départ du morceau, pendant la lecture ou en pause. Le passage entre les versions classique et karaoké conserve la position de lecture. Si le morceau est en pause, il le reste. Le choix s’applique uniquement à ce passage. Ouvrez l’écran secondaire pour afficher le décompte et les phrases à chanter. L’affichage habituel revient dès le retour en mode classique.
 

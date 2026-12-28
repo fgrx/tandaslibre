@@ -30,5 +30,6 @@ peak = max(1., instrumental.abs().max().item(), stems[voice].abs().max().item(),
            (instrumental + stems[voice]).abs().max().item())
 for signal, destination in [(instrumental, backing), (stems[voice], vocals)]:
     signal = signal / peak
-    subprocess.run(cmd + [*pcm, "-i", "pipe:0", destination],
+    subprocess.run(cmd + [*pcm, "-i", "pipe:0", "-c:a", "libmp3lame",
+                          "-b:a", "320k", destination],
                    input=signal.T.contiguous().numpy().tobytes(), check=True)
