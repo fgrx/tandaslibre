@@ -1,0 +1,11 @@
+{
+  "fr": [
+    "Correction d’un problème pouvant empêcher l’analyse de la bibliothèque et l’affichage des morceaux après une mise à jour. Les bibliothèques concernées sont automatiquement réparées au démarrage."
+  ],
+  "en": [
+    "Fixed an issue that could prevent library scanning and tracks from appearing after an update. Affected libraries are automatically repaired at startup."
+  ],
+  "es": [
+    "Se corrigió un problema que podía impedir el análisis de la biblioteca y la visualización de los temas después de una actualización. Las bibliotecas afectadas se reparan automáticamente al iniciar la aplicación."
+  ]
+}
