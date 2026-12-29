@@ -97,6 +97,10 @@ pub(crate) const TANDAS_TAB_ICON: Icon = Icon::svg(
         </g>
     </svg>"#,
 );
+const WARNING_ICON: Icon = Icon::svg(
+    "broadcast-duplicate-warning-icon",
+    r#"<svg viewBox="0 0 24 24"><path d="M10.3 4.7 2.8 18a1.8 1.8 0 0 0 1.6 2.7h15.2a1.8 1.8 0 0 0 1.6-2.7L13.7 4.7a2 2 0 0 0-3.4 0zM12 9v4m0 3v.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
+);
 pub(crate) const BROADCAST_TAB_ICON: Icon = Icon::svg(
     "tangodb-tab-broadcast",
     r#"<svg viewBox="0 0 24 24">
@@ -504,14 +508,10 @@ impl OperationNotices {
     }
 
     fn toasts<'a>(&'a self, lang: Language, app: &'a App) -> impl Iterator<Item = El> + 'a {
-        const WARNING: Icon = Icon::svg(
-            "broadcast-duplicate-warning-icon",
-            r#"<svg viewBox="0 0 24 24"><path d="M10.3 4.7 2.8 18a1.8 1.8 0 0 0 1.6 2.7h15.2a1.8 1.8 0 0 0 1.6-2.7L13.7 4.7a2 2 0 0 0-3.4 0zM12 9v4m0 3v.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
-        );
         self.visible.iter().map(move |notice| {
             let id = notice.id;
             let (key, glyph) = if notice.kind == NoticeKind::Warning {
-                ("broadcast-duplicate-warning".to_owned(), Some(&WARNING))
+                ("broadcast-duplicate-warning".to_owned(), Some(&WARNING_ICON))
             } else {
                 (format!("operation-{id}"), (notice.kind == NoticeKind::Success).then_some(app.kit.glyph.check))
             };

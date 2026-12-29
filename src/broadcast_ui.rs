@@ -42,11 +42,11 @@ const RESET_ICON: Icon = Icon::svg(
     "broadcast-reset-icon",
     r#"<svg viewBox="0 0 24 24"><path d="M3 4v6h6M3.3 10a9 9 0 1 1 2 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
 );
-const STOP_ICON: Icon = Icon::svg(
+pub(crate) const STOP_ICON: Icon = Icon::svg(
     "broadcast-stop-icon",
     r#"<svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></svg>"#,
 );
-const FADE_ICON: Icon = Icon::svg(
+pub(crate) const FADE_ICON: Icon = Icon::svg(
     "broadcast-fade-icon",
     r#"<svg viewBox="0 0 24 24"><path d="M4 5v14m4-11v11m4-8v8m4-5v5m4-2v2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>"#,
 );

@@ -67,7 +67,7 @@ const LIBRARY_ICON: Icon = Icon::svg(
     "tangodb-music-library",
     r#"<svg viewBox="0 0 24 24"><path d="M10 17V5l10-2v12M10 8l10-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><ellipse cx="7" cy="17.5" rx="4" ry="2.5" fill="currentColor"/><ellipse cx="17" cy="15.5" rx="4" ry="2.5" fill="currentColor"/></svg>"#,
 );
-const MICROPHONE_ICON: Icon = Icon::svg(
+pub(crate) const MICROPHONE_ICON: Icon = Icon::svg(
     "tangodb-playlist-microphone",
     r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></svg>"#,
 );
@@ -99,7 +99,7 @@ const CORTINA_MARKER_ICON: Icon = Icon::svg(
     "tangodb-cortina-marker",
     r#"<svg viewBox="0 0 24 24"><path d="M5 21V4m0 1c5-4 9 4 14 0v10c-5 4-9-4-14 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
 );
-const REMOVE_FROM_LIST_ICON: Icon = Icon::svg(
+pub(crate) const REMOVE_FROM_LIST_ICON: Icon = Icon::svg(
     "tangodb-remove-from-list",
     r#"<svg viewBox="0 0 24 24"><path d="M4 6h10M4 12h8M4 18h10m2-6h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>"#,
 );

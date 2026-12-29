@@ -23,7 +23,7 @@ const CONNECTOR: Icon = Icon::svg(
     "broadcast-graph-connector",
     r#"<svg viewBox="0 0 24 24"><path d="M12 0v19m-4-4 4 5 4-5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
 );
-const SAVE_TANDA: Icon = Icon::svg(
+pub(crate) const SAVE_TANDA: Icon = Icon::svg(
     "broadcast-save-tanda-icon",
     r#"<svg viewBox="0 0 24 24"><path d="M5 3h12l4 4v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm2 0v6h9V3M7 21v-8h10v8" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
 );

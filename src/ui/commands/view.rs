@@ -316,6 +316,45 @@ fn emphasized(label: &str, words: &[String]) -> Vec<Span> {
     spans
 }
 
+fn command_icon(action: Action, k: &Kit) -> &'static Icon {
+    use crate::{audio_ui, broadcast_ui};
+    const TABS: Icon = Icon::svg(
+        "command-tabs",
+        r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 10h20M10 4v6"/></svg>"#,
+    );
+    match action {
+        Add | Append | Insert | Playlist | SelectionPlaylist | Create | NewTangoPlaylist
+        | NewCortinaPlaylist => &music_ui::ADD_ICON,
+        DeleteTrack | DeleteSelection => &WARNING_ICON,
+        DeleteTanda => &music_ui::TRASH_ICON,
+        RemoveTanda | RemoveTrack => &music_ui::REMOVE_FROM_LIST_ICON,
+        BroadcastStart | Resume | Current => &BROADCAST_TAB_ICON,
+        BroadcastStop => &broadcast_ui::STOP_ICON,
+        BroadcastFade => &broadcast_ui::FADE_ICON,
+        Previous | BroadcastPrevious | Back | Start => &audio_ui::PREVIOUS_ICON,
+        Next | BroadcastNext | Forward | Ending => &audio_ui::NEXT_ICON,
+        Pause => &audio_ui::PAUSE_ICON,
+        After | TandaEnd => &CLOCK,
+        Cancel | Clear => k.glyph.close,
+        Preview | Listen => &HEADPHONES_ICON,
+        Louder | Quieter => &audio_ui::VOLUME_ICON,
+        Settings => &SETTINGS_ICON,
+        Find => k.glyph.search,
+        Info => &music_ui::INFO_ICON,
+        Edit => &music_ui::EDIT_ICON,
+        Duplicate => &music_ui::DUPLICATE_ICON,
+        Reveal | MoveTanda | ManageFolders => &audio_ui::FOLDER_ICON,
+        RateTanda => &STAR,
+        TandaDetails => k.glyph.eye,
+        SaveTanda => &broadcast_ui::graph::SAVE_TANDA,
+        Screen => &crate::secondary_display::ICON,
+        Karaoke => &music_ui::MICROPHONE_ICON,
+        Mark | SelectAll => k.glyph.check,
+        Open | Tab1 | Tab2 | Tab3 | Tab4 | Tab5 | NextTab | PrevTab | Sidebar => &TABS,
+        Palette => &ICON,
+    }
+}
+
 fn line(app: &App, p: &Popup, k: &Kit, i: usize, r: &Row, words: &[String], compact: bool) -> El {
     let l = app.language();
     let choice = r.choice;
@@ -323,11 +362,12 @@ fn line(app: &App, p: &Popup, k: &Kit, i: usize, r: &Row, words: &[String], comp
     let pinned = app.commands.prefs.pinned(choice);
     let mut symbol = match choice {
         Choice::Result(Item::Track(_, Tab::Cortinas)) => &CUT,
-        Choice::Result(Item::Track(_, tab)) | Choice::AddFrom(tab) => tab_icon(tab),
+        Choice::Result(Item::Track(_, tab)) => tab_icon(tab),
+        Choice::AddFrom(_) => &music_ui::ADD_ICON,
         Choice::Result(Item::Tanda(_)) => &TANDAS_TAB_ICON,
         Choice::Recall(_) => &CLOCK,
         Choice::Complete(_) | Choice::More(_) => k.glyph.search,
-        _ => &ICON,
+        Choice::Command(action) => command_icon(action, k),
     };
     let mut title = r.label.clone();
     let mut sub = String::new();
