@@ -87,10 +87,6 @@ pub(crate) const ADD_ICON: Icon = Icon::svg(
     "tangodb-add",
     r#"<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>"#,
 );
-pub(crate) const TRACK_ACTIONS_ICON: Icon = Icon::svg(
-    "tangodb-track-actions",
-    r#"<svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h6m4-1 3 3 3-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
-);
 pub(crate) const IMPORT_ICON: Icon = Icon::svg(
     "tangodb-import",
     r#"<svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
@@ -2349,6 +2345,15 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
                 .on_select(create_tanda_from_selection),
         )
         .item(
+            MenuItem::new(ui::commands::Action::Append.name(lang))
+                .key("music-selection-add-tanda")
+                .icon(&ADD_ICON)
+                .on_select(|app: &mut App| {
+                    app.music.selection_menu = false;
+                    tandas::open_add_tracks(app, app.music.selected_ids());
+                }),
+        )
+        .item(
             MenuItem::new(if mark_as_cortina {
                 lang.tr(
                     "Mark as cortina",
@@ -4165,8 +4170,8 @@ fn change_track_file(
     Ok(())
 }
 
-pub(crate) fn track_action_button(app: &App, kit: &Kit, index: usize, row: usize) -> El {
-    track_actions(app, kit, TrackMenu::Music { index, row }, ControlSize::Large)
+pub(crate) fn music_track_context(content: El, index: usize, row: usize) -> El {
+    track_context(content, TrackMenu::Music { index, row })
 }
 
 pub(crate) fn catalog_track_context(content: El, index: usize) -> El {
@@ -4177,11 +4182,27 @@ pub(crate) fn broadcast_track_context(content: El, id: i64) -> El {
     track_context(content, TrackMenu::Broadcast(id))
 }
 
+#[cfg(test)]
+pub(crate) fn right_click_track(rt: &mut rune::Runtime<App>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.3);
+}
+
 fn track_context(content: El, menu: TrackMenu) -> El {
+    let anchor = format!("{}-trigger", menu.key());
+    let content = match menu {
+        TrackMenu::Music { .. } | TrackMenu::Preview | TrackMenu::Tanda { .. } => {
+            content.child(el().key(anchor).absolute(0., 0.).w_full().h_full().inert().a11y_hidden())
+        }
+        _ => content.key(anchor),
+    };
     content
-        .key(format!("{}-trigger", menu.key()))
         .on_secondary_press(move |app: &mut App, _, _| {
-            load_playlists(app);
+            if !app.active_tab.is_music_library() {
+                load_playlists(app);
+            }
             app.music.track_menu = Some(menu);
         })
 }
@@ -4230,12 +4251,12 @@ pub(crate) fn listening_button(
         .key(format!("listen-{}", service.id()))
 }
 
-pub(crate) fn preview_actions(app: &App, kit: &Kit) -> El {
-    track_actions(app, kit, TrackMenu::Preview, ControlSize::Large)
+pub(crate) fn preview_context(content: El) -> El {
+    track_context(content, TrackMenu::Preview)
 }
 
-pub(crate) fn tanda_track_actions(app: &App, kit: &Kit, tanda: i64, row: usize, track: i64) -> El {
-    track_actions(app, kit, TrackMenu::Tanda { tanda, row, track }, ControlSize::Small)
+pub(crate) fn tanda_track_context(content: El, tanda: i64, row: usize, track: i64) -> El {
+    track_context(content, TrackMenu::Tanda { tanda, row, track })
 }
 
 pub(crate) fn save_broadcast_button(app: &App, kit: &Kit) -> El {
@@ -4263,28 +4284,6 @@ pub(crate) fn export_broadcast_button(app: &App, kit: &Kit) -> El {
         })
         .build(kit)
         .key("broadcast-export-playlist")
-}
-
-fn track_actions(app: &App, kit: &Kit, menu: TrackMenu, size: ControlSize) -> El {
-    let label = app
-        .language()
-        .tr("Track actions", "Actions de la piste", "Acciones del tema");
-    let open = app.music.track_menu == Some(menu);
-    IconButton::new(&TRACK_ACTIONS_ICON)
-        .control_size(size)
-        .variant(IconButtonVariant::Ghost)
-        .label(label)
-        .help(label)
-        .on_press(move |s: &mut App| {
-            if !open && !s.active_tab.is_music_library() {
-                load_playlists(s);
-            }
-            s.music.track_menu = (!open).then_some(menu);
-        })
-        .build(kit)
-        .key(format!("{}-trigger", menu.key()))
-        .has_popup(HasPopup::Menu)
-        .expanded(open)
 }
 
 pub(crate) fn track_overlays(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) {
@@ -6090,7 +6089,7 @@ mod tests {
             .position(|result| result.track == 1)
             .unwrap();
         let track_actions = format!("music-track-actions-{track_index}-trigger");
-        click(&mut rt, &track_actions);
+        right_click_track(&mut rt, &track_actions);
         click(&mut rt, "music-menu-edit-track");
         // The file controls are below the ratings and comments in the scrollable form.
         let (x, y) = rt.find("music-track-form-scroll").unwrap();
@@ -6100,6 +6099,7 @@ mod tests {
         assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Open);
         rt.resolve_file_dialog(Some(replacement.clone())).unwrap();
         rt.frame(0.3);
+        assert!(rt.find("music-track-edit-reveal-file").is_some());
         let saved_path = || {
             db.query_row("SELECT file_path FROM tracks WHERE id = 1", [], |row| row.get::<_, String>(0))
                 .unwrap()
@@ -6824,7 +6824,7 @@ mod tests {
         assert_eq!(selected(&rt), (1..=17).collect::<Vec<_>>());
         click(&mut rt, "music-select-track-15", 0.0, range);
         assert_eq!(selected(&rt), (1..=16).collect::<Vec<_>>());
-        click(&mut rt, "music-track-actions-15-trigger", 0.0, plain);
+        right_click_track(&mut rt, "music-track-actions-15-trigger");
         assert!(rt.state.music.track_menu.is_some());
         assert_eq!(selected(&rt), (1..=16).collect::<Vec<_>>());
     }
@@ -7956,7 +7956,7 @@ mod tests {
         });
         rt.frame(0.3);
 
-        click(&mut rt, "music-track-actions-0-trigger");
+        right_click_track(&mut rt, "music-track-actions-0-trigger");
         click(&mut rt, "music-menu-remove-track");
         let playlist = rt.state.music.active_playlist().unwrap();
         assert_eq!(
@@ -7971,12 +7971,12 @@ mod tests {
         assert!(added_file.is_file());
         assert_eq!(rt.state.catalog.as_ref().unwrap().0.music_tracks.len(), 3);
 
-        click(&mut rt, "music-track-actions-2-trigger");
+        right_click_track(&mut rt, "music-track-actions-2-trigger");
         click(&mut rt, "music-menu-delete-track");
         assert!(added_file.is_file());
         click(&mut rt, "music-delete-cancel");
         assert!(added_file.is_file());
-        click(&mut rt, "music-track-actions-2-trigger");
+        right_click_track(&mut rt, "music-track-actions-2-trigger");
         click(&mut rt, "music-menu-delete-track");
         click(&mut rt, "music-delete-confirm");
         assert!(!added_file.exists());
@@ -8171,7 +8171,7 @@ mod tests {
         click(&mut rt, "music-all-tracks");
         click(&mut rt, "music-search");
         type_text(&mut rt, "cafe");
-        click(&mut rt, "music-track-actions-0-trigger");
+        right_click_track(&mut rt, "music-track-actions-0-trigger");
         click(&mut rt, "music-menu-add-existing");
         click(&mut rt, &format!("music-add-to-{new_playlist}"));
         click(&mut rt, "music-playlist-search");
@@ -8180,7 +8180,7 @@ mod tests {
         click(&mut rt, &grouped_playlist);
         assert_eq!(result_ids(&rt), [1]);
 
-        click(&mut rt, "music-track-actions-0-trigger");
+        right_click_track(&mut rt, "music-track-actions-0-trigger");
         click(&mut rt, "music-menu-create-playlist");
         click(&mut rt, "music-edit-name");
         type_text(&mut rt, "Nouvelle sélection");
@@ -8189,7 +8189,7 @@ mod tests {
         assert_eq!(result_ids(&rt), [1]);
         let created = format!("music-playlist-root-{with_track}/select-playlist");
         drag(&mut rt, &created, other_playlist, -8.0);
-        click(&mut rt, "music-track-actions-0-trigger");
+        right_click_track(&mut rt, "music-track-actions-0-trigger");
         click(&mut rt, "music-menu-edit-track");
         click(&mut rt, "music-track-title");
         select_all(&mut rt);
@@ -8229,7 +8229,7 @@ mod tests {
         assert_eq!(edited.primary, "Orchestre personnel");
         assert_eq!(edited.bpm, Some(123.5));
 
-        click(&mut rt, "music-track-actions-0-trigger");
+        right_click_track(&mut rt, "music-track-actions-0-trigger");
         click(&mut rt, "music-menu-edit-track");
         assert!(rt.find("music-track-orchestra-trigger").is_some());
         click(&mut rt, "music-track-cortina");
@@ -8342,7 +8342,7 @@ mod tests {
         click(&mut rt, "clear-search");
         click(&mut rt, "music-reset-filters");
         assert!(rt.find(other_playlist).is_none());
-        click(&mut rt, "music-track-actions-0-trigger");
+        right_click_track(&mut rt, "music-track-actions-0-trigger");
         click(&mut rt, "music-menu-create-playlist");
         click(&mut rt, "music-edit-name");
         type_text(&mut rt, "Fin de bal");
@@ -8749,7 +8749,7 @@ mod tests {
         click(&mut rt, "music-reset-filters");
         click(&mut rt, "music-track-0-0/rating-stars/star-2");
 
-        click(&mut rt, "music-track-actions-0-trigger");
+        right_click_track(&mut rt, "music-track-actions-0-trigger");
         assert!(rt.find("music-menu-youtube").is_some());
         assert!(rt.find("music-menu-spotify").is_none());
         assert!(rt.find("music-menu-reveal").is_some());

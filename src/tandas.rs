@@ -333,9 +333,8 @@ pub(crate) struct TandaForm {
     similar: Option<SimilarTanda>,
 }
 
-#[derive(Clone, Copy)]
 enum TandaAction {
-    AddTrack(i64),
+    AddTracks(Vec<i64>),
     Broadcast(QueueTarget, &'static str),
 }
 
@@ -484,7 +483,13 @@ pub(crate) fn open_dropped(app: &mut App, tracks: Vec<i64>) {
 }
 
 pub(crate) fn open_add_track(app: &mut App, track: i64) {
-    open_picker(app, TandaAction::AddTrack(track));
+    open_add_tracks(app, vec![track]);
+}
+
+pub(crate) fn open_add_tracks(app: &mut App, tracks: Vec<i64>) {
+    if !tracks.is_empty() {
+        open_picker(app, TandaAction::AddTracks(tracks));
+    }
 }
 
 pub(crate) fn pick_for_broadcast(app: &mut App, target: QueueTarget, title: &'static str, tx: &mut rune::Tx) {
@@ -906,15 +911,17 @@ fn close_add_track(app: &mut App) {
 fn submit_picker(app: &mut App) {
     let Some(form) = &app.music.add_to_tanda else { return };
     let Some(tanda) = form.selected else { return };
-    let track = match form.action {
-        TandaAction::AddTrack(track) => track,
+    match &form.action {
+        TandaAction::AddTracks(tracks) => {
+            let tracks = tracks.clone();
+            append_tracks(app, tanda, &tracks);
+        }
         TandaAction::Broadcast(target, _) => {
+            let target = *target;
             close_add_track(app);
             enqueue_tanda(app, tanda, target);
-            return;
         }
-    };
-    append_track(app, tanda, track);
+    }
 }
 
 pub(crate) fn insert_imported(
@@ -958,15 +965,23 @@ fn append_local_track(db: &Connection, tanda: i64, track: i64) -> rusqlite::Resu
 }
 
 pub(crate) fn append_track(app: &mut App, tanda: i64, track: i64) {
+    append_tracks(app, tanda, &[track]);
+}
+
+fn append_tracks(app: &mut App, tanda: i64, tracks: &[i64]) {
     let Ok((_, settings)) = &app.catalog else { return };
-    let result = settings.recorded(Action::TandaTracks(tanda), |db| append_local_track(db, tanda, track));
+    let result = settings.recorded(Action::TandaTracks(tanda), |db| {
+        tracks.iter().try_fold(0, |count, &track| {
+            Ok(count + append_local_track(db, tanda, track)?)
+        })
+    });
     let error = match result {
         Ok(0) => {
             load(app);
             if let Some(form) = &mut app.music.add_to_tanda {
                 form.selected = None;
             }
-            if app.music.tandas.iter().any(|t| t.id == tanda && t.tracks.contains(&track)) {
+            if app.music.tandas.iter().any(|t| t.id == tanda && tracks.iter().all(|id| t.tracks.contains(id))) {
                 return;
             }
             app.language().tr(
@@ -975,15 +990,23 @@ pub(crate) fn append_track(app: &mut App, tanda: i64, track: i64) {
                 "El tema ya no está disponible en la biblioteca local.",
             ).to_owned()
         }
-        Ok(_) => {
+        Ok(count) => {
             close_add_track(app);
             load(app);
             let lang = app.language();
-            app.notify(lang.tr(
-                "Track added to the tanda",
-                "Morceau ajouté à la tanda",
-                "Tema añadido a la tanda",
-            ));
+            app.notify(if count == 1 {
+                lang.tr(
+                    "Track added to the tanda",
+                    "Morceau ajouté à la tanda",
+                    "Tema añadido a la tanda",
+                )
+            } else {
+                lang.tr(
+                    "Tracks added to the tanda",
+                    "Morceaux ajoutés à la tanda",
+                    "Temas añadidos a la tanda",
+                )
+            });
             return;
         }
         Err(error) => error.to_string(),
@@ -1504,9 +1527,9 @@ pub(crate) fn picker_dialog(app: &App, form: &TandaPicker, layers: &mut Vec<El>)
     let kit = &app.dialog_kit();
     let lang = app.language();
     let scroll = "tanda-add-results";
-    let (title, track) = match form.action {
-        TandaAction::AddTrack(id) => (add_track_label(lang), Some(id)),
-        TandaAction::Broadcast(_, title) => (title, None),
+    let (title, selection) = match &form.action {
+        TandaAction::AddTracks(ids) => (add_track_label(lang), Some(ids.as_slice())),
+        TandaAction::Broadcast(_, title) => (*title, None),
     };
     let words = catalog::search_words(&form.query.text);
     let tracks = track_index(catalog);
@@ -1515,7 +1538,7 @@ pub(crate) fn picker_dialog(app: &App, form: &TandaPicker, layers: &mut Vec<El>)
     let mut matches: Vec<_> = tandas
         .iter()
         .enumerate()
-        .filter(|(_, tanda)| (track.is_some() || !tanda.tracks.is_empty()) && matches_query(tanda, &words, &track_by_id))
+        .filter(|(_, tanda)| (selection.is_some() || !tanda.tracks.is_empty()) && matches_query(tanda, &words, &track_by_id))
         .map(|(index, _)| index)
         .collect();
     TandaSort::default().sort(&mut matches, tandas, &app.music.tanda_folders);
@@ -1547,7 +1570,7 @@ pub(crate) fn picker_dialog(app: &App, form: &TandaPicker, layers: &mut Vec<El>)
         .children(matches.into_iter().map(|index| {
             let tanda = &tandas[index];
             let id = tanda.id;
-            let added = track.is_some_and(|id| tanda.tracks.contains(&id));
+            let added = selection.is_some_and(|ids| ids.iter().all(|id| tanda.tracks.contains(id)));
             let selected = form.selected == Some(id);
             let title = tanda.title.as_deref().unwrap_or_else(|| untitled(lang));
             let orchestra = tanda.orchestra.as_deref().unwrap_or_else(|| {
@@ -1589,8 +1612,14 @@ pub(crate) fn picker_dialog(app: &App, form: &TandaPicker, layers: &mut Vec<El>)
                 .justify_start()
         }));
     let mut dialog = Dialog::new("music-add-tanda", title);
-    if let Some(id) = track {
-        dialog = dialog.description(track_title(catalog.find_track(id), lang));
+    if let Some([id]) = selection {
+        dialog = dialog.description(track_title(catalog.find_track(*id), lang));
+    } else if selection.is_some() {
+        dialog = dialog.description(lang.tr(
+            "Tracks already in the tanda will be skipped.",
+            "Les morceaux déjà dans la tanda seront ignorés.",
+            "Se omitirán los temas que ya estén en la tanda.",
+        ));
     }
     dialog
         .open(true)
@@ -4170,9 +4199,6 @@ fn card_tracks(
                 track_text(app, kit, track, true)
             }
                 .key(card_track_description_key(id, index))
-                .children(track.filter(|track| track.is_local).map(|_| {
-                    music_ui::tanda_track_actions(app, kit, id, index, track_id)
-                }))
                 .help(help);
             let title = if count > 1 {
                 title
@@ -4201,6 +4227,11 @@ fn card_tracks(
                     .label(track_title(track, lang)))
                 .child(number)
                 .child(title);
+            let description = if track.is_some_and(|track| track.is_local) {
+                music_ui::tanda_track_context(description.into(), id, index, track_id)
+            } else {
+                description.into()
+            };
             let rect = Live::new([0.0; 4]);
             let controls = row().center_y().gap(4.0)
                 .children(track.filter(|_| detailed).map(|track| {
@@ -4691,7 +4722,7 @@ mod tests {
         let actions = "music-track-actions-0-trigger";
 
         click(&mut runtime, "t-cortinas");
-        click(&mut runtime, actions);
+        music_ui::right_click_track(&mut runtime, actions);
         assert!(runtime.find("music-menu-create-tanda").is_none());
         click(&mut runtime, "music-menu-add-tanda");
         click(&mut runtime, "tanda-add-choice-10");
@@ -4702,7 +4733,7 @@ mod tests {
         click(&mut runtime, "music-search");
         type_key(&mut runtime, Key::Text("Morceau à classer".into()));
 
-        click(&mut runtime, actions);
+        music_ui::right_click_track(&mut runtime, actions);
         click(&mut runtime, "music-menu-add-tanda");
         let label = "Tango - Soirée instrumentale - José BASSO";
         assert!(runtime.elements().iter().any(|element| element.text.as_deref() == Some(label)));
@@ -4711,14 +4742,14 @@ mod tests {
         assert!(runtime.find("tanda-add-choice-10").is_some());
         type_key(&mut runtime, Key::Escape);
 
-        click(&mut runtime, actions);
+        music_ui::right_click_track(&mut runtime, actions);
         click(&mut runtime, "music-menu-add-tanda");
         click(&mut runtime, "tanda-add-search");
         type_key(&mut runtime, Key::Text("aucun résultat".into()));
         assert!(runtime.find("tanda-add-empty").is_some());
         type_key(&mut runtime, Key::Escape);
 
-        click(&mut runtime, actions);
+        music_ui::right_click_track(&mut runtime, actions);
         click(&mut runtime, "music-menu-create-tanda");
         let form = runtime.state.music.tanda_form.as_ref().unwrap();
         assert_eq!(form.tracks, [1]);
@@ -4733,7 +4764,7 @@ mod tests {
         assert_eq!(created.title.as_deref(), Some("Tango · Rodolfo BIAGI · 1960 (bis)"));
         assert_eq!(created.tracks, [1]);
 
-        click(&mut runtime, actions);
+        music_ui::right_click_track(&mut runtime, actions);
         click(&mut runtime, "music-menu-add-tanda");
         click(&mut runtime, &format!("tanda-add-choice-{}", created.id));
         assert!(runtime.state.music.add_to_tanda.as_ref().unwrap().selected.is_none());
@@ -4746,7 +4777,7 @@ mod tests {
         assert_eq!(read(db, Some(10)).unwrap()[0].tracks, [3, 176, 2, 1]);
         assert!(runtime.state.music.add_to_tanda.is_none());
 
-        click(&mut runtime, actions);
+        music_ui::right_click_track(&mut runtime, actions);
         click(&mut runtime, "music-menu-add-tanda");
         let elements = runtime.elements();
         let choice = elements.iter().find(|el| el.path.ends_with("/tanda-add-choice-10")).unwrap();
@@ -4758,7 +4789,7 @@ mod tests {
         click(&mut runtime, "t-tandas");
         click(&mut runtime, "tandas-search");
         type_key(&mut runtime, Key::Text("Soirée instrumentale".into()));
-        click(&mut runtime, "tanda-track-actions-10-2-trigger");
+        music_ui::right_click_track(&mut runtime, "tanda-track-actions-10-2-trigger");
         click(&mut runtime, "music-menu-add-tanda");
         click(&mut runtime, "tanda-add-choice-10");
         assert!(runtime.state.music.add_to_tanda.as_ref().unwrap().selected.is_none());
@@ -4766,6 +4797,41 @@ mod tests {
         click(&mut runtime, "tanda-add-submit");
         assert_eq!(read(db, Some(created.id)).unwrap()[0].tracks, [1, 2]);
         assert_eq!(read(db, Some(10)).unwrap()[0].tracks, [3, 176, 2, 1]);
+    }
+
+    #[test]
+    fn appends_selection_in_order_skipping_existing_tracks() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("selection.sqlite");
+        catalog::seed_user_tracks(&path, &[1, 2, 176]).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        let db = &settings.db;
+        db.execute_batch(
+            "BEGIN;
+             UPDATE tracks SET is_local = 1 WHERE id IN (1, 2, 176);
+             INSERT INTO tandas (id, title, primary_orchestra_id, musical_type_id)
+             VALUES (10, 'Soirée', 1, 1);
+             INSERT INTO tanda_tracks (tanda_id, position, track_id) VALUES (10, 1, 2);
+             COMMIT;",
+        ).unwrap();
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((900., 800.), Env::default());
+        rt.frame(0.);
+        for key in ["t-music", "music-select-all", "music-selection-actions-trigger"] {
+            rt.click(key);
+            rt.frame(0.3);
+        }
+        let ids = rt.state.music.selected_ids();
+        assert_eq!(ids.len(), 3);
+        let mut expected = vec![2];
+        expected.extend(ids.into_iter().filter(|&id| id != 2));
+        assert!(rt.find("music-selection-tanda").unwrap().1 < rt.find("music-selection-add-tanda").unwrap().1);
+        for key in ["music-selection-add-tanda", "tanda-add-choice-10", "tanda-add-submit"] {
+            rt.click(key);
+            rt.frame(0.3);
+        }
+        assert_eq!(read(db, Some(10)).unwrap()[0].tracks, expected);
     }
 
     #[test]

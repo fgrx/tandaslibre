@@ -670,7 +670,7 @@ mod tests {
         rt.frame(0.3);
         click(&mut rt, "t-music");
         click(&mut rt, "music-playlist-root-21/select-playlist");
-        click(&mut rt, "music-track-actions-0-trigger");
+        crate::music_ui::right_click_track(&mut rt, "music-track-actions-0-trigger");
         click(&mut rt, "music-menu-edit-track");
         assert_eq!(track_id(&rt), 1);
         let elements = rt.elements();
@@ -710,7 +710,7 @@ mod tests {
         assert!(rt.state.music.track_form.is_none());
 
         click(&mut rt, "t-tandas");
-        click(&mut rt, "tanda-track-actions-10-0-trigger");
+        crate::music_ui::right_click_track(&mut rt, "tanda-track-actions-10-0-trigger");
         click(&mut rt, "music-menu-edit-track");
         assert_eq!(track_id(&rt), 2);
         click(&mut rt, next);
@@ -744,7 +744,7 @@ mod tests {
         };
 
         rt.frame(0.3);
-        click(&mut rt, "music-track-actions-0-trigger");
+        crate::music_ui::right_click_track(&mut rt, "music-track-actions-0-trigger");
         click(&mut rt, "music-menu-edit-track");
         assert!(rt.find("music-track-singers-trigger").is_some());
         let rect = |key| rt.elements().into_iter()
@@ -768,7 +768,7 @@ mod tests {
         let (library, _) = rt.state.catalog.as_ref().unwrap();
         assert!(library.find_track(1).unwrap().is_instrumental());
 
-        click(&mut rt, "music-track-actions-0-trigger");
+        crate::music_ui::right_click_track(&mut rt, "music-track-actions-0-trigger");
         click(&mut rt, "music-menu-edit-track");
         click(&mut rt, "music-track-voice-trigger");
         click(&mut rt, "option1");
@@ -2148,6 +2148,21 @@ fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) 
                             .build(kit)
                             .key("music-track-edit-change-file"),
                         ),
-                ),
+                )
+                .children(path.map(|path| {
+                    let path = path.to_owned();
+                    row().child(
+                        Button::new(lang.tr(
+                            "Open file location",
+                            "Ouvrir l’emplacement du fichier",
+                            "Abrir la ubicación del archivo",
+                        ))
+                        .icon(&crate::audio_ui::FOLDER_ICON)
+                        .variant(ButtonVariant::Outline)
+                        .on_press(move |app: &mut App| app.audio.reveal(&path, lang))
+                        .build(kit)
+                        .key("music-track-edit-reveal-file"),
+                    )
+                })),
         )
 }

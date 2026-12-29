@@ -2148,7 +2148,7 @@ impl AudioUi {
             .child(text(&clock).font(kit.ty.ui).color(kit.c.text_muted));
         let seek_width = main.as_ref().map(|(width, _)| *width);
         body = body.child(if let Some((_, layers)) = main {
-            header
+            let header = header
                 .child(preview_volume_button(app, layers))
                 .children(self.preview_track.and_then(|track| {
                     crate::track_audio_ui::track_button(
@@ -2156,7 +2156,6 @@ impl AudioUi {
                     )
                 }))
                 .children(self.preview_transport(app, ControlSize::Large))
-                .child(music_ui::preview_actions(app, kit))
                 .children(crate::track_edit::lyrics::button(app, kit))
                 .child(
                     crate::motion::add_button(
@@ -2184,7 +2183,8 @@ impl AudioUi {
                         })
                         .build(kit)
                         .key("close-player"),
-                )
+                );
+            music_ui::preview_context(header.into())
         } else {
             header.children(self.preview_transport(app, ControlSize::Regular)
                 .map(|control| control.key("tanda-preview-transport")))

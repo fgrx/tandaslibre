@@ -283,13 +283,12 @@ fn preview(step: Step, l: Language, kit: &Kit) -> El {
                 .center_y()
                 .gap(8.)
                 .child(
-                    el().key("tour-actions-icon")
-                        .size(28., 28.)
-                        .center()
-                        .radius(7.)
-                        .border(1.5, accent)
-                        .label(l.tr("Track actions", "Actions de la piste", "Acciones del tema"))
-                        .child(icon(&music_ui::TRACK_ACTIONS_ICON, 18.).color(accent)),
+                    text(l.tr("Right-click a track", "Clic droit sur un morceau", "Clic derecho en un tema"))
+                        .key("tour-track-context")
+                        .font(kit.ty.ui_medium)
+                        .color(accent)
+                        .shrink()
+                        .wrap(),
                 )
                 .child(text("→").font(kit.ty.body).color(accent))
                 .child(
@@ -334,7 +333,7 @@ fn motion(el: El) -> El {
 }
 
 // Only rendered rows have a layout in the virtual list. Skip a clipped first row.
-fn track_button(cx: &Cx<App>) -> Option<[f32; 4]> {
+fn track_bounds(cx: &Cx<App>) -> Option<[f32; 4]> {
     // Subscribe to the row on the first frame, before the viewport has settled.
     let viewport = cx.window_layout(music_ui::TRACK_SCROLL);
     let list = cx.window_layout("track-list");
@@ -421,20 +420,17 @@ impl Tour {
         let kit = &app.dialog_kit();
         let l = app.language();
         let [w, h] = cx.layout_size("app-page").unwrap_or([640., 480.]);
-        let mut width = (w - 24.).min(420.);
+        let width = (w - 24.).min(420.);
         let compact = h < 380.;
-        let track_step = matches!(self.step(), Some(Step::Sound | Step::Karaoke));
         let target = match self.step() {
             Some(Step::Settings) => cx.window_layout("settings"),
             Some(Step::Tab(tab)) => cx.window_layout(&format!("t-{}", tab.id())),
             Some(Step::Sound | Step::Karaoke) => {
-                track_button(cx).filter(|[x, _, _, _]| *x >= 370. && !compact)
+                let height = cx.layout_size("tour-card").map_or(320., |size| size[1]);
+                track_bounds(cx).filter(|[_, y, _, th]| !compact && y + th + height + 24. <= h)
             }
             _ => None,
         };
-        if let (true, Some([x, ..])) = (track_step, target) {
-            width = width.min(x - 30.);
-        }
         let shade = Color::BLACK.alpha(if kit.dark { 0.64 } else { 0.48 });
         let mut layer = col()
             .key("tour")
@@ -502,14 +498,8 @@ impl Tour {
                         .border(2., kit.c.text_accent),
                 ),
             ));
-            if track_step {
-                let height = cx.layout_size("tour-card").map_or(320., |size| size[1]);
-                let y = (y + (th - height) * 0.5).clamp(10., (h - height - 10.).max(10.));
-                card = motion(card.absolute(left - width - 16., y));
-            } else {
-                let x = (x + tw * 0.5 - width * 0.5).clamp(12., (w - width - 12.).max(12.));
-                card = motion(card.absolute(x, bottom + 14.));
-            }
+            let x = (x + tw * 0.5 - width * 0.5).clamp(12., (w - width - 12.).max(12.));
+            card = motion(card.absolute(x, bottom + 14.));
         } else {
             layer = layer.fill(shade).center();
         }
@@ -532,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn tour_highlights_track_actions() {
+    fn tour_highlights_track_row() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("music.sqlite");
         catalog::seed_user_tracks(&path, &[1]).unwrap();
@@ -542,7 +532,7 @@ mod tests {
             .unwrap();
         let mut rt = rune::App::new(spec())
             .init(move || App::new(catalog::open(&path)))
-            .headless_runtime((640., 480.), rune::Env::default());
+            .headless_runtime((960., 800.), rune::Env::default());
         rt.frame(0.);
         rt.update(|app, _| {
             open(app);
@@ -550,11 +540,13 @@ mod tests {
         });
         rt.frame(0.3);
         for _ in 0..2 {
-            click(&mut rt, "tour-next");
+            rt.click("tour-next");
+            rt.frame(0.3);
+            rt.frame(0.3);
             let (x, y) = rt.find("music-track-actions-0-trigger").unwrap();
             let (fx, fy) = rt.find("tour-focus").unwrap();
             assert!((x - fx).abs() < 2. && (y - fy).abs() < 2.);
-            assert!(rt.find("tour-actions-icon").is_some());
+            assert!(rt.find("tour-track-context").is_some());
         }
     }
 

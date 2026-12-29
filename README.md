@@ -69,6 +69,10 @@ Les deux bornes de la période sont incluses ; saisir l’année ou utiliser les
 
 Dans **Découverte**, les boutons d’écoute en ligne s’affichent directement pour les morceaux sans fichier disponible. Pour les morceaux disponibles, les actions de gestion restent accessibles par un clic droit sur la ligne. Par défaut, seul YouTube est proposé. Dans **Paramètres → Général → Liens d’écoute en ligne**, activer ou désactiver YouTube, Spotify, Deezer et Apple Music individuellement. Dans **Découverte** et **Tangos**, le filtre **Note** sélectionne un nombre exact d’étoiles ou les pistes sans note.
 
+Dans **Tangos** ou **Cortinas**, sélectionnez un ou plusieurs morceaux et choisissez **Ajouter à une tanda** dans le menu de la sélection. Les morceaux sont ajoutés à la fin, dans l’ordre affiché. Ceux qui figurent déjà dans la tanda sont ignorés.
+
+Un clic droit sur un morceau de la bibliothèque, d’une tanda ou du lecteur de préécoute ouvre ses actions. Dans la fiche de modification, sous **Fichier audio**, cliquez sur **Ouvrir l’emplacement du fichier** pour le retrouver dans son dossier.
+
 Au même endroit, **URL personnalisée** permet d’ajouter un bouton de lien vers un autre site. Activer l’option et enregistrer le début de l’URL, par exemple `https://example.com/search?q=`. L’application y ajoute le nom de l’orchestre et le titre du morceau, séparés par `%20`.
 
 Pour importer des morceaux à une position précise, faites glisser les fichiers sur un morceau dans une carte de **Tandas** ou dans une playlist ouverte de **Tangos** ou **Cortinas** en **Ordre habituel**. Le trait indique où les morceaux seront insérés après validation : visez le haut de la ligne pour les placer avant, le bas pour les placer après. Pour les ajouter à la fin, déposez-les sur le titre de la tanda ou sur le nom de la playlist dans la barre latérale.

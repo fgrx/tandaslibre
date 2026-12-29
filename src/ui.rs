@@ -3389,7 +3389,6 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
                 .key(PlaybackMode::Preview.output_key())
         }))
         .children(local.then(broadcast))
-        .children(music_row.map(|row| music_ui::track_action_button(app, kit, index, row)))
         .children(
             (!music && !local)
                 .then(|| settings.listening_links(t))
@@ -3397,7 +3396,9 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
                 .flatten()
                 .map(|(service, url)| music_ui::listening_button(&app.kit, lang, service, url)),
         );
-    let content = if music_row.is_none() && local {
+    let content = if let Some(row) = music_row {
+        music_ui::music_track_context(content.into(), index, row)
+    } else if local {
         music_ui::catalog_track_context(content.into(), index)
     } else {
         content.into()

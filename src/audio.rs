@@ -2235,7 +2235,7 @@ mod tests {
         assert_eq!(weight(&runtime, "Other version"), normal_weight);
         assert_eq!(weight(&runtime, "Preview playlist"), normal_weight);
 
-        click(&mut runtime, "preview-track-actions-trigger");
+        crate::music_ui::right_click_track(&mut runtime, "preview-track-actions-trigger");
         for key in [
             "music-menu-create-playlist",
             "music-menu-edit-track",
@@ -2260,7 +2260,7 @@ mod tests {
         assert_eq!(weight(&runtime, "Preview playlist"), 700.0);
 
         click(&mut runtime, "t-broadcast");
-        click(&mut runtime, "preview-track-actions-trigger");
+        crate::music_ui::right_click_track(&mut runtime, "preview-track-actions-trigger");
         let (_, tanda_y) = runtime.find("music-menu-add-tanda").unwrap();
         let (_, playlist_y) = runtime.find("music-menu-add-existing").unwrap();
         assert!(tanda_y < playlist_y);
