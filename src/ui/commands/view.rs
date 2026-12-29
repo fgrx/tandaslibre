@@ -370,7 +370,8 @@ fn line(app: &App, p: &Popup, k: &Kit, i: usize, r: &Row, words: &[String], comp
             _ => {}
         }
     }
-    let color = if choice.needs_confirmation() {
+    let deletes_files = matches!(choice, Choice::Command(DeleteTrack | DeleteSelection));
+    let color = if choice.needs_confirmation() || deletes_files {
         k.c.danger.fg
     } else {
         k.c.text_base
@@ -396,7 +397,8 @@ fn line(app: &App, p: &Popup, k: &Kit, i: usize, r: &Row, words: &[String], comp
     if let Some(n) = selected {
         line = line.child(keycap(&(n + 1).to_string(), k));
     } else {
-        line = line.child(icon(symbol, 17.).color(k.c.text_muted).a11y_hidden());
+        let icon_color = if deletes_files { color } else { k.c.text_muted };
+        line = line.child(icon(symbol, 17.).color(icon_color).a11y_hidden());
     }
     let mut labels = col().gap(2.).grow(1.).min_w(0.).shrink().child(
         text(&title)
@@ -542,13 +544,33 @@ fn details(app: &App, p: &Popup, k: &Kit, item: Item, width: f32) -> El {
                     .color(k.c.text_base)
                     .wrap(),
             );
-            if p.append.is_none() && allowed.contains(&Append) {
-                panel = panel.child(
-                    small(Append.name(l))
-                        .on_press_tx(|app, tx| activate(app, Choice::Command(Append), tx))
-                        .build(k)
-                        .key("command-append"),
-                );
+            if p.append.is_none() && (allowed.contains(&Append) || tab.is_music_library()) {
+                let mut buttons = row().gap(6.).flex_wrap();
+                if allowed.contains(&Append) {
+                    buttons = buttons.child(
+                        small(Append.name(l))
+                            .on_press_tx(|app, tx| activate(app, Choice::Command(Append), tx))
+                            .build(k)
+                            .key("command-append"),
+                    );
+                }
+                if tab.is_music_library() {
+                    let available = allowed.contains(&DeleteTrack);
+                    buttons = buttons.child(
+                        small(l.tr("Delete", "Supprimer", "Eliminar"))
+                            .variant(ButtonVariant::Danger)
+                            .help(if available {
+                                DeleteTrack.name(l)
+                            } else {
+                                l.tr("File path unknown", "Chemin du fichier inconnu", "Ruta del archivo desconocida")
+                            })
+                            .disabled(!available)
+                            .on_press_tx(|app, tx| activate(app, Choice::Command(DeleteTrack), tx))
+                            .build(k)
+                            .key("command-delete-track"),
+                    );
+                }
+                panel = panel.child(buttons);
             }
             if let Some(t) = p.track(db, id, tab) {
                 let duration = app
@@ -819,6 +841,7 @@ fn basket(app: &App, p: &Popup, k: &Kit) -> El {
     ] {
         bar = bar.child(
             small(label)
+                .variant(if a == DeleteSelection { ButtonVariant::Danger } else { ButtonVariant::Ghost })
                 .help(a.name(l))
                 .disabled(a != Clear && !batch_allowed(app, p, a))
                 .on_press_tx(move |app, tx| batch(app, a, tx))

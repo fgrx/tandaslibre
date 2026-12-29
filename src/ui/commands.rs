@@ -724,6 +724,9 @@ fn run(app: &mut App, a: Action, item: Option<Item>, tx: &mut Tx) {
         Add if item.is_none() && tab.is_music_library() && !app.music.selected_ids().is_empty() => {
             music_ui::add_selection_to_broadcast(app)
         }
+        DeleteSelection if item.is_none() && (tab.is_music_library() || tab == Tab::Tandas) => {
+            music_ui::confirm_selection_deletion(app)
+        }
         Playlist
             if item.is_none() && tab.is_music_library() && !app.music.selected_ids().is_empty() =>
         {
@@ -1438,6 +1441,36 @@ mod tests {
     }
 
     #[test]
+    fn palette_suppr_uses_checked_tracks_before_opening() {
+        let (dir, mut rt) = palette_runtime((1080., 800.));
+        key(&mut rt, Key::Escape, false);
+        rt.update(|app, _| {
+            let (db, settings) = app.catalog.as_mut().unwrap();
+            settings.set_language(Language::French).unwrap();
+            for t in &mut db.music_tracks {
+                t.file_path = Some(dir.path().join(format!("{}.wav", t.id)));
+            }
+        });
+        for i in 0..2 {
+            rt.click(&format!("music-select-track-{i}"));
+            rt.frame(0.3);
+            let ids = rt.state.music.selected_ids();
+            assert_eq!(ids.len(), i + 1);
+            key(&mut rt, Key::Command('p'), true);
+            rt.paste("suppr");
+            rt.frame(0.3);
+            let p = rt.state.commands.popup.as_ref().unwrap();
+            assert_eq!(p.selected(), Some(Choice::Command(DeleteSelection)));
+            assert!(p.rows[0].label.ends_with(&format!("({})", ids.len())));
+            key(&mut rt, Key::Enter, false);
+            assert!(rt.find("music-delete-confirm").is_some());
+            rt.click("music-delete-cancel");
+            rt.frame(0.3);
+            assert_eq!(rt.state.music.selected_ids(), ids);
+        }
+    }
+
+    #[test]
     fn palette_delete_requires_known_files_and_confirmation() {
         let (dir, mut rt) = palette_runtime((640., 480.));
         rt.update(|app, _| {
@@ -1446,6 +1479,14 @@ mod tests {
                 t.file_path = Some(dir.path().join(format!("{}.wav", t.id)));
             }
         });
+        rt.paste("t:");
+        rt.frame(0.3);
+        rt.click("command-delete-track");
+        rt.frame(0.3);
+        assert!(rt.find("music-delete-confirm").is_some());
+        rt.click("music-delete-cancel");
+        rt.frame(0.3);
+        key(&mut rt, Key::Command('p'), true);
         rt.paste("t:");
         rt.frame(0.3);
         key(&mut rt, Key::Enter, false);
@@ -2317,6 +2358,7 @@ fn rows(app: &App, p: &Popup) -> Vec<Row> {
     let mut rows = Vec::new();
     if p.item.is_some() || commands || (source.is_none() && !parsed.filtered()) {
         let mut list = actions(app, p.item);
+        let mut delete_count = p.basket.len();
         if p.item.is_none() {
             if !p.basket.is_empty() {
                 list.retain(|a| !matches!(a, Playlist | SelectionPlaylist));
@@ -2324,6 +2366,11 @@ fn rows(app: &App, p: &Popup) -> Vec<Row> {
                     list.extend([Playlist, SelectionPlaylist]);
                 }
                 if batch_allowed(app, p, DeleteSelection) {
+                    list.push(DeleteSelection);
+                }
+            } else if app.active_tab.is_music_library() || app.active_tab == Tab::Tandas {
+                if let Some(files) = music_ui::selection_files(app) {
+                    delete_count = files.len();
                     list.push(DeleteSelection);
                 }
             }
@@ -2377,7 +2424,12 @@ fn rows(app: &App, p: &Popup) -> Vec<Row> {
                 ).into();
             }
             if p.item.is_none() && matches!(a, Playlist | SelectionPlaylist | DeleteSelection) {
-                let count = if p.basket.is_empty() {
+                let count = if a == DeleteSelection {
+                    if delete_count == 1 {
+                        label = DeleteTrack.name(l).to_string();
+                    }
+                    delete_count
+                } else if p.basket.is_empty() {
                     app.music.selected_ids().len()
                 } else {
                     p.basket.len()

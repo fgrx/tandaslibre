@@ -2675,21 +2675,23 @@ fn remove_selection_from_playlist(app: &mut App) {
     }
 }
 
-fn confirm_selection_deletion(app: &mut App) {
-    app.music.selection_menu = false;
-    let Ok((catalog, _)) = &app.catalog else {
-        return;
-    };
+pub(crate) fn selection_files(app: &App) -> Option<Vec<(i64, PathBuf)>> {
+    let (catalog, _) = app.catalog.as_ref().ok()?;
     let mut seen = HashSet::new();
     let files: Option<Vec<_>> = action_selection(app).into_iter()
         .filter(|result| seen.insert(result.track))
         .map(|result| {
-            let track = &catalog.music_tracks[result.index];
+            let track = catalog.music_tracks.get(result.index).filter(|t| t.id == result.track)?;
             let path = track.file_path.as_ref().filter(|path| path.is_absolute())?;
             Some((track.id, path.clone()))
         })
         .collect();
-    if let Some(files) = files.filter(|files| !files.is_empty()) {
+    files.filter(|files| !files.is_empty())
+}
+
+pub(crate) fn confirm_selection_deletion(app: &mut App) {
+    app.music.selection_menu = false;
+    if let Some(files) = selection_files(app) {
         prepare_track_deletion(app, files);
     }
 }
