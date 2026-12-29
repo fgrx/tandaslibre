@@ -6099,7 +6099,9 @@ mod tests {
         assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Open);
         rt.resolve_file_dialog(Some(replacement.clone())).unwrap();
         rt.frame(0.3);
-        assert!(rt.find("music-track-edit-reveal-file").is_some());
+        let (_, reveal_y) = rt.find("music-track-edit-reveal-file").unwrap();
+        let (_, change_y) = rt.find("music-track-edit-change-file").unwrap();
+        assert!(reveal_y < change_y);
         let saved_path = || {
             db.query_row("SELECT file_path FROM tracks WHERE id = 1", [], |row| row.get::<_, String>(0))
                 .unwrap()

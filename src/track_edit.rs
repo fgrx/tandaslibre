@@ -2131,6 +2131,21 @@ fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) 
             col()
                 .gap(4.0)
                 .child(text(file_label).font(kit.ty.ui_medium).color(kit.c.text_base))
+                .children(path.map(|path| {
+                    let path = path.to_owned();
+                    row().child(
+                        Button::new(lang.tr(
+                            "Open file location",
+                            "Ouvrir l’emplacement du fichier",
+                            "Abrir la ubicación del archivo",
+                        ))
+                        .icon(&crate::audio_ui::FOLDER_ICON)
+                        .variant(ButtonVariant::Outline)
+                        .on_press(move |app: &mut App| app.audio.reveal(&path, lang))
+                        .build(kit)
+                        .key("music-track-edit-reveal-file"),
+                    )
+                }))
                 .child(
                     row()
                         .items_center()
@@ -2148,21 +2163,6 @@ fn information_fields(app: &App, form: &TrackForm, select_layers: &mut Vec<El>) 
                             .build(kit)
                             .key("music-track-edit-change-file"),
                         ),
-                )
-                .children(path.map(|path| {
-                    let path = path.to_owned();
-                    row().child(
-                        Button::new(lang.tr(
-                            "Open file location",
-                            "Ouvrir l’emplacement du fichier",
-                            "Abrir la ubicación del archivo",
-                        ))
-                        .icon(&crate::audio_ui::FOLDER_ICON)
-                        .variant(ButtonVariant::Outline)
-                        .on_press(move |app: &mut App| app.audio.reveal(&path, lang))
-                        .build(kit)
-                        .key("music-track-edit-reveal-file"),
-                    )
-                })),
+                ),
         )
 }
