@@ -683,6 +683,41 @@ fn sequences(db: &Connection) -> rusqlite::Result<HashMap<Vec<i64>, (usize, Stri
     Ok(result)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Builtin {
+    Orphans,
+    WithoutTanda,
+    Duplicates,
+    Karaoke,
+    Restored,
+}
+impl Builtin {
+    fn for_tab(tab: Tab) -> &'static [Self] {
+        use Builtin::*;
+        match tab {
+            Tab::Music => &[Orphans, WithoutTanda, Duplicates, Karaoke, Restored],
+            Tab::Cortinas => &[Orphans, Duplicates, Restored],
+            _ => &[],
+        }
+    }
+
+    fn label(self, l: Language) -> &'static str {
+        match self {
+            Self::Orphans => l.tr("Without a playlist", "Sans playlist", "Sin lista"),
+            Self::WithoutTanda => l.tr("Without a tanda", "Sans tanda", "Sin tanda"),
+            Self::Duplicates => l.tr("Show duplicates", "Voir les doublons", "Ver duplicados"),
+            Self::Karaoke => "Karaokes",
+            Self::Restored => l.tr("Restored", "Restaurés", "Restaurados"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Selection {
+    Builtin(Builtin),
+    Saved(u64),
+}
+
 const KEY: &str = "smart_playlists_v1";
 type Library = [Vec<Entry>; 3];
 #[derive(Default)]
@@ -690,7 +725,7 @@ pub(crate) struct State {
     minute: u64,
     lists: Library,
     loaded: bool,
-    selected: [Option<u64>; 3],
+    selected: [Option<Selection>; 3],
     expanded: HashSet<(usize, u64)>,
     data: Data,
     stamp: Option<(Tab, u64)>,
@@ -699,6 +734,18 @@ pub(crate) struct State {
     edit: Option<editor::Edit>,
 }
 impl State {
+    pub(super) fn builtin(&self, tab: Tab) -> Option<Builtin> {
+        match self.selected[slot(tab)] {
+            Some(Selection::Builtin(kind)) => Some(kind),
+            _ => None,
+        }
+    }
+    pub(super) fn saved(&self, tab: Tab) -> Option<u64> {
+        match self.selected[slot(tab)] {
+            Some(Selection::Saved(id)) => Some(id),
+            _ => None,
+        }
+    }
     pub(crate) fn selected(&self, tab: Tab) -> bool {
         self.selected[slot(tab)].is_some()
     }
@@ -712,10 +759,13 @@ impl State {
         !self.selected(tab) || self.ranks.contains_key(&id)
     }
     pub(crate) fn heading(&self, tab: Tab, l: Language) -> Option<String> {
+        if let Some(kind) = self.builtin(tab) {
+            return Some(kind.label(l).into());
+        }
         let i = slot(tab);
         self.lists[i]
             .iter()
-            .find(|e| Some(e.id) == self.selected[i])
+            .find(|e| Some(e.id) == self.saved(tab))
             .map(|e| e.label(l, &self.data))
     }
     pub(super) fn close(&mut self) {
@@ -773,7 +823,7 @@ fn commit(app: &mut App, lists: Library) -> bool {
     state.close();
     true
 }
-fn select(app: &mut App, id: u64, tx: &mut Tx) {
+fn select(app: &mut App, selection: Selection, tx: &mut Tx) {
     let tab = app.active_tab;
     if tab == Tab::Tandas {
         app.music.tanda_folders.show_created(None);
@@ -789,7 +839,7 @@ fn select(app: &mut App, id: u64, tx: &mut Tx) {
         tx.scroll_to_instant(TRACK_SCROLL, 0., 0.);
     }
     let state = &mut app.music.smart;
-    state.selected[slot(tab)] = Some(id);
+    state.selected[slot(tab)] = Some(selection);
     state.seed = fastrand::u64(..);
     state.stamp = None;
 }
@@ -801,7 +851,7 @@ pub(crate) fn refresh(app: &mut App, tx: &mut Tx) -> bool {
     }
     let i = slot(tab);
     let state = &app.music.smart;
-    if state.edit.is_none() && !state.selected(tab) {
+    if state.edit.is_none() && state.saved(tab).is_none() {
         if app.music.smart.stamp.take().is_some() {
             app.music.smart.data = Data::default();
             app.music.smart.sync_playlists(&app.music.playlists);
@@ -834,7 +884,7 @@ pub(crate) fn refresh(app: &mut App, tx: &mut Tx) -> bool {
     let state = &mut app.music.smart;
     let active = state.lists[i]
         .iter()
-        .find(|e| Some(e.id) == state.selected[i])
+        .find(|e| Some(e.id) == state.saved(tab))
         .and_then(|e| e.query.as_ref());
     let needs_times = active.is_some_and(|q| q.sort == Duration || q.root.uses(Duration));
     let timed = (needs_times || state.edit.as_ref().is_some_and(|e| e.entry.query.is_some()))

@@ -202,7 +202,7 @@ fn persist(a: &mut App, tx: &mut Tx) {
         if is_folder {
             state.expanded.insert((i, id));
         } else {
-            select(a, id, tx)
+            select(a, Selection::Saved(id), tx)
         }
     }
 }
@@ -219,7 +219,7 @@ fn delete(a: &mut App) {
             x.parent = parent
         }
     }
-    if commit(a, lists) && a.music.smart.selected[i] == Some(id) {
+    if commit(a, lists) && a.music.smart.saved(a.active_tab) == Some(id) {
         a.music.smart.clear(a.active_tab);
         a.music.invalidate()
     }
@@ -259,7 +259,7 @@ fn snapshot(a: &mut App) {
 }
 use crate::playlists::Edit as EditPlaylist;
 pub(crate) fn edit_button(a: &App) -> El {
-    let id = a.music.smart.selected[slot(a.active_tab)].unwrap();
+    let id = a.music.smart.saved(a.active_tab).unwrap();
     Button::new(rules_label(a.language()))
         .icon(&BRAIN)
         .on_press(move |a: &mut App| open(a, id, Panel::Form))
@@ -278,6 +278,30 @@ fn tree(a: &App, words: &[String], mut body: El, parent: u64, depth: usize) -> E
     let i = slot(a.active_tab);
     let l = a.language();
     let k = &a.panel_kit(Role::Sidebars);
+    if depth == 1 {
+        for &kind in Builtin::for_tab(a.active_tab) {
+            let name = kind.label(l);
+            if !playlist_name_matches(name, words) {
+                continue;
+            }
+            let active = s.builtin(a.active_tab) == Some(kind);
+            body = body.child(
+                ui::sidebar_row().w_full().pl(8.).child(
+                    sidebar_button(name, &BRAIN, active, false)
+                        .on_press_tx(move |a: &mut App, tx| select(a, Selection::Builtin(kind), tx))
+                        .build(k)
+                        .h(26.)
+                        .grow(1.)
+                        .shrink()
+                        .min_w(0.)
+                        .justify_start()
+                        .press_on_return()
+                        .tab_always(true)
+                        .key(format!("smart-{kind:?}")),
+                ),
+            );
+        }
+    }
     let mut entries: Vec<_> = s.lists[i]
         .iter()
         .filter(|e| e.parent == parent)
@@ -294,14 +318,12 @@ fn tree(a: &App, words: &[String], mut body: El, parent: u64, depth: usize) -> E
             continue;
         }
         let expanded = s.expanded.contains(&(i, id)) || !words.is_empty();
-        let glyph = if id == 0 {
-            &BRAIN
-        } else if folder {
+        let glyph = if folder && id != 0 {
             &FOLDER_ICON
         } else {
-            playlist_icon(None).glyph
+            &BRAIN
         };
-        let mut button = sidebar_button(&name, glyph, s.selected[i] == Some(id), false);
+        let mut button = sidebar_button(&name, glyph, s.saved(a.active_tab) == Some(id), false);
         if id == 0 {
             button = button.label_with(move |_, c| {
                 text(title(l))
@@ -330,7 +352,7 @@ fn tree(a: &App, words: &[String], mut body: El, parent: u64, depth: usize) -> E
                                 set.insert((i, id));
                             }
                         } else {
-                            select(a, id, tx)
+                            select(a, Selection::Saved(id), tx)
                         }
                     })
                     .build(k)

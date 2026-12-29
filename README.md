@@ -22,6 +22,8 @@ Cliquez sur le logo de l’application ou, sur macOS, choisissez **Tanda Libre �
 
 Dans **Tangos**, **Cortinas** ou **Tandas**, ouvrez le dossier **Playlists intelligentes** (icône de cerveau). Le bouton **+** crée une playlist ou un sous-dossier. Le dossier principal est permanent. Vous pouvez modifier et supprimer les modèles, notamment **Mes favoris** (4 étoiles ou plus), **Ajouts récents** (30 jours) et **Jamais diffusés**.
 
+Dans **Tangos**, les cinq premières playlists sont permanentes : **Sans playlist**, **Sans tanda**, **Voir les doublons**, **Karaokes** et **Restaurés**. **Cortinas** propose aussi **Sans playlist**, **Voir les doublons** et **Restaurés**. Ces playlists restent disponibles même lorsqu’elles sont vides.
+
 Cliquez sur le nom d’un critère pour ouvrir **Choisir une condition**. La coche indique le critère actuel. Dans **Tandas**, la colonne **Tanda** regroupe les critères portant sur l’ensemble, comme la durée et la note moyenne. Dans la colonne **Au moins un morceau**, il suffit qu’un morceau de la tanda remplisse la condition.
 
 Cliquez sur **Toutes les conditions** pour passer à **Au moins une condition**. Utilisez **Ajouter un groupe** pour combiner les deux logiques. Par exemple, créez deux groupes, « Di Sarli et Rufino » et « D’Arienzo et Echagüe », puis acceptez au moins un groupe. Les valeurs cochées dans une même condition sont des alternatives.

@@ -30,6 +30,25 @@ fn click(rt: &mut Runtime<App>, key: &str) {
     assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
 }
 #[test]
+fn permanent_playlists_precede_editable_entries() {
+    let (_dir, mut rt) = library((1080., 800.));
+    click(&mut rt, "smart-0");
+    let mut previous = rt.find("smart-0").unwrap().1;
+    for key in ["smart-Orphans", "smart-WithoutTanda", "smart-Duplicates",
+                "smart-Karaoke", "smart-Restored", "smart-1"] {
+        let (_, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(y > previous, "{key}");
+        previous = y;
+    }
+    click(&mut rt, "smart-WithoutTanda");
+    assert!(rt.state.music.results.is_empty());
+    assert!(rt.find("smart-edit").is_none());
+    assert!(rt.find("music-all-tracks-check").is_none());
+    click(&mut rt, "smart-1");
+    assert!(rt.find("smart-edit").is_some());
+    assert_eq!(rt.state.music.results.len(), 1);
+}
+#[test]
 fn condition_picker_layout() {
     for (w, h, tab) in [
         (640., 480., Tab::Music),
@@ -107,7 +126,7 @@ fn create_filter_snapshot_and_reopen() {
     assert!(n > 0);
     click(&mut rt, "smart-save");
     assert_eq!(rt.state.music.results.len(), n);
-    assert_eq!(rt.state.music.smart.selected[0], Some(7));
+    assert_eq!(rt.state.music.smart.saved(Tab::Music), Some(7));
     assert!(rt.state.music.smart.lists[0]
         .last()
         .unwrap()

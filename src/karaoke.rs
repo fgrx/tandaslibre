@@ -925,7 +925,7 @@ mod tests {
     }
 
     #[test]
-    fn music_filter_appears_after_creation_and_disappears_after_deletion() -> Result<()> {
+    fn karaoke_playlist_stays_available_after_deletion() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("catalog.sqlite");
         catalog::seed_user_tracks(&path, &[-2005925, 1]).unwrap();
@@ -962,7 +962,9 @@ mod tests {
         db(&rt.state.karaoke.database)?.execute("UPDATE karaoke SET voice_level=0", [])?;
         send.send(Event::Finished(Ok(2)))?;
         rt.frame(0.3);
-        click(&mut rt, "music-karaoke-filter");
+        click(&mut rt, "smart-0");
+        click(&mut rt, "smart-Karaoke");
+        assert!(rt.find("music-select-track-0").is_some());
 
         rt.update(|app, _| {
             app.karaoke.delete = Some(job);
@@ -978,8 +980,10 @@ mod tests {
         rt.pointer_down(x + w / 2., y + h / 2.);
         rt.pointer_up(x + w / 2., y + h / 2.);
         rt.frame(0.3);
-        assert!(rt.find("music-karaoke-filter").is_none());
+        assert!(rt.find("smart-Karaoke").is_some());
         assert!(!vocal_path.exists());
+        assert!(rt.find("music-select-track-0").is_none());
+        click(&mut rt, "music-all-tracks");
         assert!(rt.find("music-select-track-0").is_some());
         Ok(())
     }
