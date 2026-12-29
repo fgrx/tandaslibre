@@ -3087,6 +3087,38 @@ pub(crate) fn scheduled_background(surface: Color) -> Color {
     Color::BLACK.mix(Color::WHITE, if surface.luminance() > 0.35 { 0.65 } else { 0.095 })
 }
 
+fn track_date(t: &Track, lang: Language) -> &str {
+    if t.date.is_empty() {
+        lang.tr("Unknown date", "Date inconnue", "Fecha desconocida")
+    } else {
+        &t.date
+    }
+}
+
+pub(crate) fn track_lines(t: &Track, lang: Language, title: &str) -> (String, String) {
+    let orchestras = if t.orchestra_names.is_empty() {
+        std::slice::from_ref(&t.primary)
+    } else {
+        &t.orchestra_names[..]
+    }
+    .iter()
+    .map(|name| name.trim())
+    .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(crate::library::UNKNOWN_ORCHESTRA))
+    .collect::<Vec<_>>()
+    .join(", ");
+    let singers = t.singer_credit(lang);
+    let heading = [title, orchestras.as_str(), singers.as_str()]
+        .into_iter()
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let bpm = playback_bpm_label(t.bpm, t.audio.speed);
+    let mut details = vec![t.track_type.as_str(), track_date(t, lang)];
+    details.extend(t.genre.as_deref().map(str::trim).filter(|genre| !genre.is_empty()));
+    details.extend(bpm.as_deref());
+    (heading, details.join(" - "))
+}
+
 pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El {
     let Ok((db, settings)) = &app.catalog else {
         return el();
@@ -3122,14 +3154,9 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         display_title = format!("{display_title} · {}",crate::restoration::badge(lang));
     }
     let title = display_title.as_str();
-    let date = if t.date.is_empty() {
-        lang.tr("Unknown date", "Date inconnue", "Fecha desconocida")
-    } else {
-        &t.date
-    };
     let (heading, details) = if music {
-        let bpm = playback_bpm_label(t.bpm, t.audio.speed);
         let (heading, bold_length, details) = if app.active_tab == Tab::Cortinas {
+            let bpm = playback_bpm_label(t.bpm, t.audio.speed);
             let credit = t.credit();
             let heading = if credit.is_empty() {
                 title.to_owned()
@@ -3138,33 +3165,8 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
             };
             (heading, credit.len(), bpm)
         } else {
-            let orchestras = if t.orchestra_names.is_empty() {
-                std::slice::from_ref(&t.primary)
-            } else {
-                &t.orchestra_names[..]
-            }
-            .iter()
-            .map(|name| name.trim())
-            .filter(|name| {
-                !name.is_empty() && !name.eq_ignore_ascii_case(crate::library::UNKNOWN_ORCHESTRA)
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-            let singers = t.singer_credit(lang);
-            let heading = [title, orchestras.as_str(), singers.as_str()]
-                .into_iter()
-                .filter(|value| !value.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let mut details = vec![t.track_type.as_str(), date];
-            details.extend(
-                t.genre
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|genre| !genre.is_empty()),
-            );
-            details.extend(bpm.as_deref());
-            (heading, title.len(), Some(details.join(" - ")))
+            let (heading, details) = track_lines(t, lang, title);
+            (heading, title.len(), Some(details))
         };
         let (heading, bold_length) = if missing_file {
             let label = missing_file_label(lang);
@@ -3182,6 +3184,7 @@ pub(crate) fn track_row(app: &App, index: usize, music_row: Option<usize>) -> El
         };
         (label, details)
     } else {
+        let date = track_date(t, lang);
         let orchestras = t.orchestra_names.join(" · ");
         let singers = t.singer_credit(lang);
         let mut details = format!("{date}  ·  {}  ·  {orchestras}  ·  {singers}", t.track_type);

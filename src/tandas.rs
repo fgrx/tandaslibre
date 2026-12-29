@@ -3209,6 +3209,20 @@ fn track_text(app: &App, kit: &rune_kit::Kit, track: Option<&Track>, in_card: bo
         None => title,
     };
     let previewing = track.is_some_and(|track| app.music.is_previewing(track, None));
+    if let Some(track) = track.filter(|_| in_card && matches!(app.music.tanda_columns, Some(1 | 2))) {
+        let (heading, details) = ui::track_lines(track, lang, &title);
+        let duration = crate::audio_ui::duration_label(app.audio.track_duration(track));
+        return col()
+            .grow(1.0).min_w(0.0).shrink().gap(3.0)
+            .child(row().center_y().gap(6.0)
+                .children(previewing.then(|| ui::track_preview_indicator(kit, lang)))
+                .child(text(&heading).font(kit.ty.body).color(ink)
+                    .spans(vec![rune::Span::new(0, title.len()).bold()])
+                    .wrap().min_w(0.0).shrink().help(heading))
+                .children(track_audio_ui::modified_label(app, kit, track.audio != catalog::TrackAudio::default())))
+            .child(text(format!("{details}  {duration}")).font(kit.ty.ui)
+                .color(if missing { ink } else { kit.c.text_muted }).wrap());
+    }
     let title_style = if !in_card && previewing {
         TextStyle { weight: 700.0, ..kit.ty.body_medium }
     } else {
@@ -3403,6 +3417,28 @@ fn orchestra_select<'a>(
     )
     .width(220.0)
     .build(&app.kit, layers)
+}
+
+fn columns_control(app: &App, layers: &mut Vec<El>) -> El {
+    let lang = app.language();
+    let label = lang.tr("Tanda columns", "Nombre de colonnes", "Número de columnas");
+    let auto = lang.tr("Auto columns", "Colonnes auto", "Columnas auto");
+    let mut options = vec![auto.to_owned(), lang.tr("1 column", "1 colonne", "1 columna").to_owned()];
+    options.extend((2..=6).map(|n| format!("{n} {}", lang.tr("columns", "colonnes", "columnas"))));
+    ui::select_tx(
+        app, "tandas-columns", label, options, Some(app.music.tanda_columns.unwrap_or(0)), auto,
+        |app, index, tx| {
+            let columns = (index != 0).then_some(index);
+            if app.music.tanda_columns != columns {
+                app.music.tanda_columns = columns;
+                tx.scroll_to_instant(TANDAS_SCROLL, 0.0, 0.0);
+            }
+        },
+    )
+    .appearance(SelectAppearance::Field)
+    .width(144.0)
+    .build(&app.kit, layers)
+    .help(label)
 }
 
 fn sort_control(app: &App, layers: &mut Vec<El>, in_folder: bool, selected: TandaSort) -> El {
@@ -3707,6 +3743,7 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
                     .truncate()
                     .key("tandas-list-title"),
             )
+            .child(columns_control(app, layers))
             .child(if app.music.smart.selected(Tab::Tandas) {crate::music_ui::smart::edit_button(app)} else {sort_control(app, layers, in_folder, sort)}),
     );
     if empty_scope {
@@ -3748,12 +3785,19 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         .map_or(1000.0, |[width, _]| width)
         .max(1.0);
     let gap = 12.0;
-    let columns = ((available + gap) / (340.0 + gap)).floor().max(1.0) as usize;
+    let fixed = app.music.tanda_columns;
+    let columns = fixed.unwrap_or_else(|| ((available + gap) / (340.0 + gap)).floor().max(1.0) as usize);
     *app.commands.tanda_grid.borrow_mut() = (
         matches.iter().map(|&i| app.music.tandas[i].id()).collect(),
         columns,
     );
     let width = ((available + gap) / columns as f32 - gap).floor();
+    let width = match fixed {
+        Some(1 | 2) => width.max(240.0),
+        Some(_) => width.max(148.0),
+        None => width,
+    };
+    let grid_width = (width + gap) * columns as f32 - gap;
     let matches = Rc::new(matches);
     let keys = matches.clone();
     let items = col()
@@ -3762,7 +3806,7 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         .grow(1.0)
         .child(
             col()
-                .w_full()
+                .w(grid_width.max(available))
                 .gap(gap)
                 .growth(GrowthSpec::default())
                 .virtual_rows(
@@ -3770,7 +3814,7 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
                     CARD_ROW_ESTIMATE,
                     move |app: &App, row| {
                         let first = &app.music.tandas[keys[row * columns]];
-                        Cow::Owned(format!("tanda-row-{columns}-{}", first.id))
+                        Cow::Owned(format!("tanda-row-{columns}-{}-{}", fixed.is_some(), first.id))
                     },
                     move |app: &App, index| {
                         let (catalog, _) = app.catalog.as_ref().unwrap();
@@ -3789,6 +3833,7 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     // Keep pointer capture when the source card scrolls out of the virtual list.
     let items = app.music.tanda_viewport.bind(items).on_drag(drag_card);
     let items = app.tab_scroll_for(Tab::Tandas, TANDAS_SCROLL, items);
+    let items = if grid_width > available { items.scroll_xy() } else { items };
     content = content.child(kit.scroll_bar(items).grow(1.0).min_h(0.0));
     content
 }
@@ -3921,7 +3966,7 @@ fn card<'a>(
         lang.tr("Duplicate the tanda", "Dupliquer la tanda", "Duplicar la tanda");
     let actions = row()
         .center_y()
-        .gap(8.0)
+        .gap(if width < 190.0 { 2.0 } else { 8.0 })
         .child(
             IconButton::new(preview_glyph)
                 .label(preview_tanda_label)
@@ -3985,13 +4030,13 @@ fn card<'a>(
         .cursor(if moving { Cursor::Grabbing } else { Cursor::Grab })
         .opacity(if moving { 0.53 } else { 1.0 })
         .w(width)
-        .padding(12.0)
+        .padding(if width < 190.0 { 6.0 } else { 12.0 })
         .gap(6.0)
         .radius(8.0)
         .border(if selected { 3.0 } else { 1.0 }, border)
         .fill(color.unwrap_or(kit.c.layer_01))
         .child(
-            row()
+            (if width < 340.0 { col() } else { row() })
                 .w_full()
                 .items_start()
                 .gap(8.0)
@@ -4037,7 +4082,7 @@ fn card<'a>(
             )
         }))
         .children(expanded.then(|| crate::motion::rise(card_details(lang, kit, tanda), -4.)))
-        .child(card_tracks(app, kit, id, heading_label, &tracks))
+        .child(card_tracks(app, kit, id, heading_label, &tracks, width))
 }
 
 fn card_tracks(
@@ -4046,8 +4091,11 @@ fn card_tracks(
     id: i64,
     heading: &str,
     tracks: &[(i64, Option<&Track>, Option<Color>)],
+    width: f32,
 ) -> El {
     let lang = app.language();
+    let detailed = matches!(app.music.tanda_columns, Some(1 | 2));
+    let stacked = width < if detailed { 590.0 } else { 320.0 };
     let count = tracks.len();
     let remove = remove_track_label(lang);
     let drag = app.music.tanda_drag.as_ref();
@@ -4106,8 +4154,25 @@ fn card_tracks(
             } else {
                 number
             };
-            let title = track_text(app, kit, track, true)
+            let title = if let Some(t) = track.filter(|_| width < 260.0 && !detailed) {
+                let title = t.display_title(lang);
+                let mut details = vec![t.singer_credit(lang)];
+                details.extend(t.year.map(|year| year.to_string()));
+                details.extend(ui::playback_bpm_label(t.bpm, t.audio.speed));
+                details.push(crate::audio_ui::duration_label(app.audio.track_duration(t)));
+                col().grow(1.0).min_w(0.0).shrink()
+                    .child(text(&title).font(kit.ty.body_medium)
+                        .color(if t.missing_file() { kit.c.danger.fg } else { kit.c.text_base })
+                        .wrap().help(title))
+                    .child(text(details.join(" · ")).font(kit.ty.text_small).color(kit.c.text_muted).wrap())
+                    .child(music_ui::compact_rating_summary(app, kit, t.rating))
+            } else {
+                track_text(app, kit, track, true)
+            }
                 .key(card_track_description_key(id, index))
+                .children(track.filter(|track| track.is_local).map(|_| {
+                    music_ui::tanda_track_actions(app, kit, id, index, track_id)
+                }))
                 .help(help);
             let title = if count > 1 {
                 title
@@ -4121,8 +4186,7 @@ fn card_tracks(
             } else {
                 title
             };
-            let description = row()
-                .grow(1.0)
+            let description = (if stacked { row().w_full() } else { row().grow(1.0) })
                 .min_w(0.0)
                 .min_h(34.0)
                 .center_y()
@@ -4138,23 +4202,19 @@ fn card_tracks(
                 .child(number)
                 .child(title);
             let rect = Live::new([0.0; 4]);
-            let track_row = crate::motion::lift(row(), is_source)
-                .key(format!("tanda-track-{index}"))
-                .motion(kit.motion.control)
-                .transition(rune::Transition::opacity())
-                .transition_motion(crate::motion::ease(0.15), crate::motion::ease(0.15))
-                .hit()
-                .drawn_rect_into(&rect)
-                .data(CardTrackHit { index, rect })
-                .py(1.0)
-                .w_full()
-                .center_y()
-                .gap(4.0)
-                .min_h(34.0)
-                .radius(4.0)
-                .fill(color.unwrap_or(Color::TRANSPARENT))
-                .opacity(if is_source { 0.55 } else { 1.0 })
-                .child(description)
+            let controls = row().center_y().gap(4.0)
+                .children(track.filter(|_| detailed).map(|track| {
+                    if track.is_local {
+                        music_ui::rating_stars(app, kit, track.rating, move |app, rating| {
+                            music_ui::rate_track(app, track_id, rating)
+                        })
+                    } else {
+                        music_ui::rating_summary(app, kit, track.rating)
+                    }
+                }))
+                .children((detailed && track.is_some()).then(|| {
+                    music_ui::track_details_button(app, kit, format!("tanda-track-info-{id}-{index}"), track_id)
+                }))
                 .children(crate::track_audio_ui::track_button_in_list(
                     app,
                     track_id,
@@ -4170,9 +4230,6 @@ fn card_tracks(
                     Some(PreviewList::Saved(id)),
                     ControlSize::Small,
                 ))
-                .children(track.filter(|track| track.is_local).map(|_| {
-                    music_ui::tanda_track_actions(app, kit, id, index, track_id)
-                }))
                 .child(
                     IconButton::new(kit.glyph.close)
                         .control_size(ControlSize::Small)
@@ -4185,7 +4242,25 @@ fn card_tracks(
                         .no_press_on_return()
                         .key("remove")
                         .has_popup(HasPopup::Dialog),
-                )
+                );
+            let layout = if stacked { col().items_end() } else { row().center_y() };
+            let track_row = crate::motion::lift(layout, is_source)
+                .key(format!("tanda-track-{index}"))
+                .motion(kit.motion.control)
+                .transition(rune::Transition::opacity())
+                .transition_motion(crate::motion::ease(0.15), crate::motion::ease(0.15))
+                .hit()
+                .drawn_rect_into(&rect)
+                .data(CardTrackHit { index, rect })
+                .py(1.0)
+                .w_full()
+                .gap(4.0)
+                .min_h(34.0)
+                .radius(4.0)
+                .fill(color.unwrap_or(Color::TRANSPARENT))
+                .opacity(if is_source { 0.55 } else { 1.0 })
+                .child(description)
+                .child(controls)
                 .children(target.map(|target| {
                     let after = target.after;
                     el().key("tanda-drop-indicator")
@@ -4916,6 +4991,57 @@ mod tests {
         }
         assert!(runtime.find("tanda-101/edit").is_some());
         assert!(runtime.find("tanda-201/edit").is_none());
+    }
+
+    #[test]
+    fn chooses_tanda_columns_and_shows_full_track_info_in_one_and_two() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("columns.sqlite");
+        catalog::seed_user_tracks(&path, &[]).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        settings.db.execute_batch(
+            "BEGIN;
+             WITH RECURSIVE ids(id) AS (VALUES (101) UNION ALL SELECT id+1 FROM ids WHERE id<107)
+             INSERT INTO tandas (id, musical_type_id)
+             SELECT id, (SELECT min(id) FROM musical_types) FROM ids;
+             INSERT INTO tanda_tracks (tanda_id, position, track_id)
+             SELECT id, 1, 1 FROM tandas WHERE id BETWEEN 101 AND 107;
+             COMMIT;",
+        ).unwrap();
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((1200.0, 800.0), Env::default());
+        rt.frame(0.0);
+        let click = |rt: &mut Runtime<App>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.3);
+        };
+        click(&mut rt, "t-tandas");
+        let automatic = rt.state.commands.tanda_grid.borrow().1;
+        for n in [1, 2, 3, 4, 5, 6, 0] {
+            click(&mut rt, "tandas-columns-trigger");
+            click(&mut rt, &format!("option{n}"));
+            rt.frame(0.3);
+            let columns = if n == 0 { automatic } else { n };
+            assert_eq!(rt.state.commands.tanda_grid.borrow().1, columns);
+            assert_eq!(rt.find("tanda-track-info-107-0").is_some(), matches!(n, 1 | 2));
+            let elements = rt.elements();
+            let card_y = |id| {
+                let key = format!("tanda-{id}");
+                elements.iter().find(|e| !e.exiting && e.key.as_ref() == Some(&key)).unwrap().rect[1]
+            };
+            assert_eq!(card_y(107), card_y(108 - columns));
+            assert!(card_y(107 - columns) > card_y(107));
+            if matches!(n, 1 | 2) {
+                assert!(elements.iter().any(|e| !e.exiting && e.text.as_deref()
+                    .is_some_and(|s| s.contains("Fixture 1") && s.contains("Hugo Duval"))));
+                assert!(elements.iter().any(|e| !e.exiting && e.text.as_deref()
+                    .is_some_and(|s| s.contains("Tango - 1960"))));
+            }
+        }
     }
 
     #[test]

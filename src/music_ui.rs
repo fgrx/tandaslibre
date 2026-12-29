@@ -416,6 +416,7 @@ pub(crate) struct MusicUi {
     pub(crate) tandas: Vec<Tanda>,
     pub(crate) tanda_folders: tandas::folders::State,
     pub(crate) tanda_filters: TandaFilters,
+    pub(crate) tanda_columns: Option<usize>,
     pub(crate) expanded_tanda_details: HashSet<i64>,
     pub(crate) tanda_viewport: ui::DragViewport,
     pub(crate) tanda_drag: Option<tandas::CardTrackDrag>,
