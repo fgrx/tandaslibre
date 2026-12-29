@@ -3827,37 +3827,58 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
         None => width,
     };
     let grid_width = (width + gap) * columns as f32 - gap;
-    let matches = Rc::new(matches);
-    let keys = matches.clone();
+    // Estimate before mounting cards so scrolling never changes their column.
+    // Within each column Rune stacks the cards using their actual heights.
+    let mut lanes = vec![Vec::new(); columns];
+    let mut heights = vec![0; columns];
+    let mut positions = Vec::with_capacity(matches.len());
+    let stacked = width < if matches!(fixed, Some(1 | 2)) { 590.0 } else { 320.0 };
+    for index in matches {
+        let tanda = &app.music.tandas[index];
+        let lane = (0..columns).min_by_key(|&i| heights[i]).unwrap();
+        lanes[lane].push(index);
+        positions.push(lane);
+        heights[lane] += if width < 340.0 { 150 } else { 96 }
+            + tanda.tracks.len() * if stacked { 70 } else { 42 }
+            + usize::from(!tanda.tags.is_empty()) * 20
+            + usize::from(app.music.expanded_tanda_details.contains(&tanda.id)) * 60;
+    }
+    *app.commands.tanda_column_by_index.borrow_mut() = positions;
+    let tracks = Rc::new(tracks);
     let items = col()
         .w_full()
         .min_h(0.0)
         .grow(1.0)
         .child(
-            col()
+            row()
                 .w(grid_width.max(available))
                 .gap(gap)
-                .growth(GrowthSpec::default())
-                .virtual_rows(
-                    matches.len().div_ceil(columns),
-                    CARD_ROW_ESTIMATE,
-                    move |app: &App, row| {
-                        let first = &app.music.tandas[keys[row * columns]];
-                        Cow::Owned(format!("tanda-row-{columns}-{}-{}", fixed.is_some(), first.id))
-                    },
-                    move |app: &App, index| {
-                        let (catalog, _) = app.catalog.as_ref().unwrap();
-                        let track_by_id = |id| indexed_track(catalog, &tracks, id);
-                        let start = index * columns;
-                        let end = (start + columns).min(matches.len());
-                        row().w_full().gap(gap).items_start().children(
-                            matches[start..end].iter().map(|&index| {
-                                card(app, &app.music.tandas[index], &track_by_id, width)
-                            }),
+                .items_start()
+                .children(lanes.into_iter().filter(|lane| !lane.is_empty()).map(|lane| {
+                    let first = app.music.tandas[lane[0]].id;
+                    let lane = Rc::new(lane);
+                    let keys = lane.clone();
+                    let tracks = tracks.clone();
+                    col()
+                        .key(format!("tanda-column-{columns}-{first}"))
+                        .w(width)
+                        .gap(gap)
+                        .growth(GrowthSpec::default())
+                        .virtual_rows(
+                            lane.len(),
+                            CARD_ROW_ESTIMATE,
+                            move |app: &App, row| {
+                                Cow::Owned(format!("tanda-row-{}", app.music.tandas[keys[row]].id))
+                            },
+                            move |app: &App, index| {
+                                let (catalog, _) = app.catalog.as_ref().unwrap();
+                                let track_by_id = |id| indexed_track(catalog, &tracks, id);
+                                let tanda = &app.music.tandas[lane[index]];
+                                col().w(width).child(card(app, tanda, &track_by_id, width))
+                            },
                         )
-                    },
-                )
-                .virtual_overscan(0.75, 0.5),
+                        .virtual_overscan(0.75, 0.5)
+                })),
         );
     // Keep pointer capture when the source card scrolls out of the virtual list.
     let items = app.music.tanda_viewport.bind(items).on_drag(drag_card);
@@ -5107,6 +5128,47 @@ mod tests {
                 assert!(elements.iter().any(|e| !e.exiting && e.text.as_deref()
                     .is_some_and(|s| s.contains("Tango - 1960"))));
             }
+        }
+    }
+
+    #[test]
+    fn short_tandas_stack_on_both_sides_of_a_long_tanda() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stack.sqlite");
+        catalog::seed_user_tracks(&path, &[1, 2, 3, 4, 5]).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        settings.db.execute_batch(
+            "BEGIN;
+             WITH RECURSIVE ids(id) AS (VALUES (101) UNION ALL SELECT id+1 FROM ids WHERE id<105)
+             INSERT INTO tandas (id, musical_type_id)
+             SELECT id, (SELECT min(id) FROM musical_types) FROM ids;
+             INSERT INTO tanda_tracks (tanda_id, position, track_id)
+             VALUES (105,1,1),(104,1,1),(104,2,2),(104,3,3),(104,4,4),(104,5,5),
+                    (103,1,1),(102,1,1),(101,1,1);
+             COMMIT;"
+        ).unwrap();
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((1600.0, 900.0), Env::default());
+        rt.frame(0.0);
+        rt.update(|app, _| {
+            app.music.tanda_columns = Some(3);
+            app.select_tab(Tab::Tandas);
+        });
+        rt.frame(0.3);
+        rt.frame(0.3);
+        let elements = rt.elements();
+        let rect = |id| {
+            let key = format!("tanda-{id}");
+            elements.iter().find(|e| !e.exiting && e.key.as_ref() == Some(&key)).unwrap().rect
+        };
+        let [_, top, _, height] = rect(104);
+        for (above, below) in [(105, 102), (103, 101)] {
+            let [x, y, _, h] = rect(above);
+            let [left, next, _, _] = rect(below);
+            assert_eq!(left, x);
+            assert!((next - y - h - 12.0).abs() < 1.0);
+            assert!(next < top + height);
         }
     }
 

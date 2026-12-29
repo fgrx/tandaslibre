@@ -113,22 +113,21 @@ pub(super) fn handle(app: &mut App, key: &Key, tx: &mut Tx) -> bool {
         Tab::Music | Tab::Cortinas => app.music.navigate_tracks(forward, tx),
         Tab::Tandas => {
             let grid = app.commands.tanda_grid.borrow();
-            let (ids, columns) = &*grid;
+            let (ids, _) = &*grid;
             if ids.is_empty() {
                 return false;
             }
             let current = ids.iter().position(|&id| Some(id) == app.commands.tanda);
-            let stride = if matches!(key, Key::Up | Key::Down) {
-                *columns
-            } else {
-                1
+            let lanes = app.commands.tanda_column_by_index.borrow();
+            let i = match (current, key) {
+                (Some(i), Key::Up) => (0..i).rev().find(|&j| lanes[j] == lanes[i]).unwrap_or(i),
+                (Some(i), Key::Down) => (i + 1..ids.len()).find(|&j| lanes[j] == lanes[i]).unwrap_or(i),
+                _ => step(current, ids.len(), 1, forward),
             };
-            let i = step(current, ids.len(), stride, forward);
             app.commands.tanda = Some(ids[i]);
-            let head = ids[i / columns * columns];
             tx.scroll_center_unless_visible_in_instant(
                 tandas::TANDAS_SCROLL,
-                format!("tanda-row-{columns}-{head}"),
+                format!("tanda-row-{}", ids[i]),
             );
             true
         }

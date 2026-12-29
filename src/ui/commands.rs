@@ -117,6 +117,7 @@ pub(crate) struct State {
     details: Option<i64>,
     pub(crate) tanda: Option<i64>,
     pub(crate) tanda_grid: std::cell::RefCell<(Vec<i64>, usize)>,
+    pub(crate) tanda_column_by_index: std::cell::RefCell<Vec<usize>>,
     pub(crate) queue_card: Option<i64>,
     pub(crate) queue_track: Option<i64>,
     pub(super) discovery_track: Option<i64>,
