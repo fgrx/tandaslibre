@@ -1,0 +1,20 @@
+{
+  "fr": [
+    "Tandas : nouvel affichage en mosaïque avec nombre de colonnes personnalisable et informations détaillées sur les morceaux.",
+    "Améliorations de l’interface utilisateur.",
+    "Amélioration de la navigation au clavier.",
+    "Amélioration du glisser-déposer."
+  ],
+  "en": [
+    "Tandas: new tiled layout with a customizable number of columns and detailed track information.",
+    "User interface improvements.",
+    "Improved keyboard navigation.",
+    "Improved drag and drop."
+  ],
+  "es": [
+    "Tandas: nueva vista en mosaico con un número de columnas personalizable e información detallada de los temas.",
+    "Mejoras en la interfaz de usuario.",
+    "Mejoras en la navegación con el teclado.",
+    "Mejoras en la función de arrastrar y soltar."
+  ]
+}
