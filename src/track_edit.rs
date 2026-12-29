@@ -1112,7 +1112,8 @@ fn dismiss_exit_confirmation(app: &mut App) {
     }
 }
 
-pub(crate) fn open_restoration(app: &mut App,id:i64) {
+#[cfg(test)]
+fn open_restoration(app: &mut App,id:i64) {
     open(app,id);
     if let Some(form)=&mut app.music.track_form { form.tab=SettingsTab::Restoration; }
 }
@@ -1296,6 +1297,16 @@ pub(crate) fn audio_file_path(path: &Path, lang: Language) -> Result<&str, &'sta
         ))
 }
 
+pub(crate) fn write_sound_quality(db: &Connection, id: i64, quality: Option<u8>) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO version_notes(path, quality)
+         SELECT file_path, ?2 FROM tracks WHERE id = ?1 AND trim(file_path) <> ''
+         ON CONFLICT(path) DO UPDATE SET quality = excluded.quality",
+        params![id, quality],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn write_audio_file(
     db: &Connection,
     id: i64,
@@ -1372,12 +1383,7 @@ fn save(app: &mut App, next: Option<usize>) -> Option<SettingsTab> {
         let file_changed = replacement.is_some();
         app.music.versions.write(&tx, form.id)?;
         if form.original.as_ref().is_some_and(|o| o.sound_quality != form.sound_quality) {
-            tx.execute(
-                "INSERT INTO version_notes(path, quality)
-                 SELECT file_path, ?2 FROM tracks WHERE id = ?1 AND trim(file_path) <> ''
-                 ON CONFLICT(path) DO UPDATE SET quality = excluded.quality",
-                params![form.id, form.sound_quality],
-            )?;
+            write_sound_quality(&tx, form.id, form.sound_quality)?;
         }
         if !file_changed && form.restoration.prefer != form.restoration.saved_prefer {
             tx.execute("UPDATE tracks SET prefer_restored=?1 WHERE id=?2", params![form.restoration.prefer,form.id])?;

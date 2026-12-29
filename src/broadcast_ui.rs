@@ -3028,7 +3028,11 @@ mod tests {
         runtime.frame(0.3);
         let open_row = runtime.find(&format!("broadcast-track-{b}")).unwrap();
         assert!((open_row.1 - other_row.1).abs() < 0.5);
-        for value in ["Broadcast cortina comment", "4/5", "Never played"] {
+        assert!(runtime.elements().iter().any(|element| {
+            element.path.contains("track-details-panel")
+                && element.label.as_deref() == Some("Overall rating : 4/5")
+        }));
+        for value in ["Broadcast cortina comment", "Never played"] {
             assert!(
                 runtime.elements().iter().any(|element| {
                     !element.exiting

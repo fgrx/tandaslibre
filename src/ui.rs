@@ -4733,7 +4733,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("track-rows.sqlite");
         crate::catalog::seed_user_tracks(&path, &[1, 2]).unwrap();
-        let (_, settings) = catalog::open(&path).unwrap();
+        let (_, mut settings) = catalog::open(&path).unwrap();
+        settings
+            .set_custom_listening_url(Some("https://example.org/".parse().unwrap()))
+            .unwrap();
+        for service in [catalog::ListeningService::YouTube, catalog::ListeningService::Spotify, catalog::ListeningService::Custom] {
+            settings.set_listening_service(service, true).unwrap();
+        }
         settings
             .db
             .execute_batch(
@@ -4748,7 +4754,10 @@ mod tests {
                   WHERE id = 2;
                  UPDATE tracks SET display_color = 'turquoise' WHERE id = 1;
                  UPDATE tracks SET display_color = 'raspberry' WHERE id = 2;
-                 UPDATE tracks SET rating = 4 WHERE id = 1;
+                 UPDATE tracks SET rating = 4, file_path = '/example/tempo.wav' WHERE id = 1;
+                 INSERT INTO version_notes(path, quality) VALUES ('/example/tempo.wav', 3);
+                 INSERT INTO tags(name) VALUES ('Tempo test');
+                 INSERT INTO track_tags(track_id, tag_id) VALUES (1, last_insert_rowid());
                  INSERT INTO tandas (id, title, musical_type_id)
                  SELECT 40, 'Example tanda', musical_type_id FROM tracks WHERE id = 1;
                  INSERT INTO tanda_tracks (tanda_id, track_id, position) VALUES (40, 1, 1);
@@ -4897,7 +4906,50 @@ mod tests {
                     "Missing {value:?} in {tab:?} details"
                 );
             }
-            let (x, y) = rt.find("track-details-panel").unwrap();
+            let panel_text = |label: &str| {
+                elements.iter().find(|element| {
+                    !element.exiting && element.path.contains("track-details-panel")
+                        && element.text.as_deref() == Some(label)
+                })
+            };
+            assert!(panel_text("Audio file").is_none());
+            assert!(panel_text("Sound enhancement").is_none());
+            assert!(panel_text("Overall rating").is_some());
+            assert!(panel_text("Sound quality").is_some());
+            if tab == Tab::Music {
+                for label in ["Tags", "Tempo test"] {
+                    assert!(panel_text(label).is_some(), "Missing {label}");
+                }
+            }
+            let label = panel_text("Tempo").unwrap().rect;
+            let value = panel_text(tempo).unwrap().rect;
+            assert!(label[0] + label[2] < value[0] && (label[1] - value[1]).abs() < 4.0);
+            let mut y = panel_text("Streaming").unwrap().rect[1];
+            assert!(panel_text("First note\nSecond note").unwrap().rect[1] < y);
+            for service in ["youtube", "spotify", "custom"] {
+                let (_, button_y) = rt.find(&format!("track-details-listen-{service}")).unwrap();
+                assert!(button_y > y, "{tab:?}: {service}");
+                y = button_y;
+            }
+            if tab == Tab::Music {
+                for (star, expected) in [
+                    ("details-overall/star-5", (Some(5), Some(3))),
+                    ("details-sound/star-2", (Some(5), Some(2))),
+                    ("details-sound/star-2", (Some(5), None)),
+                    ("details-overall/star-5", (None, None)),
+                    ("details-overall/star-4", (Some(4), None)),
+                ] {
+                    click(&mut rt, star);
+                    let scores = rt.state.catalog.as_ref().unwrap().1.db.query_row(
+                        "SELECT t.rating, n.quality FROM tracks t
+                         LEFT JOIN version_notes n ON n.path = t.file_path WHERE t.id = 1",
+                        [],
+                        |row| Ok((row.get::<_, Option<u8>>(0)?, row.get::<_, Option<u8>>(1)?)),
+                    ).unwrap();
+                    assert_eq!(scores, expected, "{star}");
+                }
+            }
+            let (x, y) = rt.find("track-details-listen-custom").unwrap();
             rt.pointer_move(x, y);
             rt.frame(0.3);
             assert!(rt.find("track-details-panel").is_some());

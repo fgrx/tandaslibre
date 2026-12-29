@@ -3776,6 +3776,17 @@ pub(crate) fn labeled_stars(
     rating: Option<u8>,
     set: impl Fn(&mut App, Option<u8>) + Copy + 'static,
 ) -> El {
+    star_buttons(app, kit, label, rating, true, set)
+}
+
+fn star_buttons(
+    app: &App,
+    kit: &Kit,
+    label: &'static str,
+    rating: Option<u8>,
+    enabled: bool,
+    set: impl Fn(&mut App, Option<u8>) + Copy + 'static,
+) -> El {
     let lang = app.language();
     row()
         .key("rating-stars")
@@ -3795,6 +3806,7 @@ pub(crate) fn labeled_stars(
                 format!("{label} : {star}/5")
             };
             IconButton::new(if filled { &STAR_FILLED } else { &STAR_OUTLINE })
+                .disabled(!enabled)
                 .control_size(ControlSize::Small)
                 .variant(if filled {
                     IconButtonVariant::Ghost
@@ -3963,6 +3975,24 @@ fn schedule_track_details_close(app: &mut App, anchor: &str, tx: &mut Tx) {
     }
 }
 
+fn rate_sound(app: &mut App, id: i64, quality: Option<u8>) {
+    let Ok((_, settings)) = &app.catalog else { return };
+    match track_edit::write_sound_quality(&settings.db, id, quality) {
+        Ok(()) => {
+            app.music.revision += 1;
+            app.notify_tracks_saved(1);
+        }
+        Err(error) => {
+            let label = settings.language().tr(
+                "Could not save the rating",
+                "Impossible d’enregistrer la note",
+                "No se pudo guardar la puntuación",
+            );
+            app.error = Some((label, error.to_string()));
+        }
+    }
+}
+
 fn track_details_overlay(app: &App, layers: &mut Vec<El>) {
     let (Some(details), Ok((catalog, settings))) = (&app.music.track_details, &app.catalog) else {
         return;
@@ -3970,46 +4000,31 @@ fn track_details_overlay(app: &App, layers: &mut Vec<El>) {
     let kit = &app.panel_kit(Role::Surface);
     let lang = app.language();
     let title = lang.tr("Track details", "Détails de la piste", "Detalles del tema");
-    let field = |label, value: String| {
-        col()
-            .gap(2.0)
-            .child(ui::copy(label, kit))
-            .child(text(value).font(kit.ty.body).color(kit.c.text_base).wrap())
+    let detail_row = |label: &'static str, value: El| {
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(12.0)
+            .child(text(label).font(kit.ty.body).color(kit.c.text_muted).wrap())
+            .child(value)
     };
-    let mut fields = col().w_full().gap(8.0);
+    let field = |label, value: String| {
+        detail_row(label, text(value).font(kit.ty.body_medium).color(kit.c.text_strong).wrap())
+    };
+    let mut fields = col().w_full().gap(12.0);
     let local_track = catalog.music_tracks.iter().find(|track| track.id == details.track);
-    if let Some(track) = local_track {
-        let id = track.id;
-        fields = fields
-            .child(field(
-                lang.tr("Audio file", "Fichier audio", "Archivo de audio"),
-                track.playback_path().map_or_else(
-                    || "—".into(),
-                    |path| path.display().to_string(),
-                ),
-            ))
-            .child(row().child(
-                Button::new(lang.tr(
-                    "Change file",
-                    "Changer de fichier",
-                    "Cambiar archivo",
-                ))
-                .icon(&FOLDER_ICON)
-                .variant(ButtonVariant::Outline)
-                .on_press_tx(move |app, tx| pick_track_file(app, id, tx))
-                .build(kit)
-                .key("track-change-file"),
-            ))
-            .child(ui::action(lang.tr("Sound enhancement","Amélioration du son","Mejora del sonido"))
-                .on_press(move |app: &mut App| {
-                    app.music.track_details=None;
-                    track_edit::open_restoration(app,id);
-                }).build(kit));
-        if track.version.restored() {fields=fields.child(ui::copy(crate::restoration::badge(lang),kit));}
-    }
+    let recording = local_track.or_else(|| catalog.tracks.iter().find(|track| track.id == details.track));
+    let id = details.track;
+    let can_rate = recording.is_some_and(|track| track.is_local) || app.discovery_has_file(id);
+    let can_rate_sound = local_track.is_some_and(|track| {
+        track.file_path.as_ref().is_some_and(|path| !path.as_os_str().is_empty())
+    });
     let metadata = settings.db.query_row(
-        "SELECT bpm, date(added_at), comments, rating, play_count, datetime(last_played_at)
-         FROM all_tracks WHERE id = ?1",
+        "SELECT t.bpm, date(t.added_at), t.comments, t.rating, t.play_count,
+                datetime(t.last_played_at), n.quality
+         FROM all_tracks t LEFT JOIN version_notes n ON n.path = t.file_path
+         WHERE t.id = ?1",
         [details.track],
         |row| {
             Ok((
@@ -4019,11 +4034,14 @@ fn track_details_overlay(app: &App, layers: &mut Vec<El>) {
                 row.get::<_, Option<u8>>(3)?,
                 row.get::<_, i64>(4)?,
                 row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<u8>>(6)?,
             ))
         },
     );
     match metadata {
-        Ok((bpm, added, comments, rating, play_count, last_played)) => {
+        Ok((bpm, added, comments, rating, play_count, last_played, quality)) => {
+            let overall = lang.tr("Overall rating", "Note générale", "Valoración general");
+            let sound = lang.tr("Sound quality", "Note du son", "Calidad de sonido");
             let tempo = match local_track {
                 Some(track) if app.active_tab.is_music_library() => {
                     ui::playback_bpm_label(bpm, track.audio.speed)
@@ -4037,24 +4055,37 @@ fn track_details_overlay(app: &App, layers: &mut Vec<El>) {
                 }
                 None => "—".into(),
             };
-            fields = fields
+            let mut stats = col().w_full().gap(7.0)
                 .child(field(
-                    "BPM",
+                    "Tempo",
                     tempo.unwrap_or_else(|| "—".into()),
                 ))
+                .child(detail_row(
+                    overall,
+                    star_buttons(app, kit, overall, rating, can_rate, move |app, value| {
+                        // Refresh filtered rows without dismissing the open details.
+                        let panel = app.music.track_details.take();
+                        rate_track(app, id, value);
+                        app.music.track_details = panel;
+                    }).key("details-overall"),
+                ))
+                .child(detail_row(
+                    sound,
+                    star_buttons(app, kit, sound, quality, can_rate_sound, move |app, value| {
+                        rate_sound(app, id, value);
+                    }).key("details-sound"),
+                ));
+            if let Some(track) = recording.filter(|track| !track.tags.is_empty()) {
+                stats = stats.child(
+                    col().w_full().gap(4.0)
+                        .child(ui::copy(lang.tr("Tags", "Tags", "Etiquetas"), kit))
+                        .child(text(track.tags.join(", ")).font(kit.ty.body).color(kit.c.text_base).wrap()),
+                );
+            }
+            let stats = stats
                 .child(field(
                     lang.tr("Date added", "Date d’ajout", "Fecha de adición"),
                     added.unwrap_or_else(|| "—".into()),
-                ))
-                .child(field(
-                    lang.tr("Comments", "Commentaires", "Comentarios"),
-                    comments
-                        .filter(|value| !value.trim().is_empty())
-                        .unwrap_or_else(|| "—".into()),
-                ))
-                .child(field(
-                    lang.tr("Rating", "Note", "Puntuación"),
-                    rating.map_or_else(|| "—".into(), |value| format!("{value}/5")),
                 ))
                 .child(field(
                     lang.tr("Play count", "Nombre de lectures", "Número de reproducciones"),
@@ -4064,6 +4095,14 @@ fn track_details_overlay(app: &App, layers: &mut Vec<El>) {
                     lang.tr("Last played", "Dernière lecture", "Última reproducción"),
                     last_played,
                 ));
+            fields = fields.child(stats);
+            if let Some(comment) = comments.filter(|value| !value.trim().is_empty()) {
+                fields = fields.child(
+                    col().w_full().gap(4.0)
+                        .child(ui::copy(lang.tr("Comments", "Commentaires", "Comentarios"), kit))
+                        .child(text(comment).font(kit.ty.body).color(kit.c.text_base).wrap()),
+                );
+            }
         }
         Err(_) => {
             fields = fields.child(ui::copy(
@@ -4076,14 +4115,43 @@ fn track_details_overlay(app: &App, layers: &mut Vec<El>) {
             ));
         }
     }
+    if local_track.is_some_and(|track| track.version.restored()) {
+        fields = fields.child(ui::copy(crate::restoration::badge(lang), kit));
+    }
+    let mut links = recording
+        .into_iter()
+        .flat_map(|track| settings.listening_links(track))
+        .peekable();
+    let has_links = links.peek().is_some();
+    if has_links {
+        let buttons = links.map(|(service, url)| {
+            let (icon, label) = listening_action(service, lang);
+            Button::new(label)
+                .icon(icon)
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |app: &mut App| app.open_in_browser(&url))
+                .build(kit)
+                .key(format!("track-details-listen-{}", service.id()))
+                .w_full()
+                .justify_start()
+                .px(8.0)
+        });
+        fields = fields
+            .child(app.divider(kit, Divider::horizontal()))
+            .child(
+                col().w_full().gap(4.0)
+                    .child(text("Streaming").font(kit.ty.body_medium).color(kit.c.text_strong))
+                    .child(col().w_full().children(buttons)),
+            );
+    }
     let surface = col()
         .key(TRACK_DETAILS_PANEL)
-        .role(if local_track.is_some() { "dialog" } else { "tooltip" })
+        .role(if has_links || can_rate || can_rate_sound { "dialog" } else { "tooltip" })
         .label(title)
-        .w(300.0)
+        .w(356.0)
         .min_h(0.0)
-        .padding(12.0)
-        .gap(8.0)
+        .padding(16.0)
+        .gap(12.0)
         .on_key(|app: &mut App, event, _| {
             if event.key != rune::Key::Escape {
                 return false;
@@ -4105,6 +4173,7 @@ fn track_details_overlay(app: &App, layers: &mut Vec<El>) {
             }
         })
         .child(text(title).font(kit.ty.body_medium).color(kit.c.text_strong))
+        .child(app.divider(kit, Divider::horizontal()))
         .child(popover::fit_scroll(fields));
     layers.push(popover::anchored(
         kit,
@@ -4113,61 +4182,6 @@ fn track_details_overlay(app: &App, layers: &mut Vec<El>) {
         Placement::LeftStart,
         4.0,
     ));
-}
-
-fn pick_track_file(app: &mut App, id: i64, tx: &mut Tx) {
-    let Ok((catalog, settings)) = &app.catalog else {
-        return;
-    };
-    let Some(track) = catalog.music_tracks.iter().find(|track| track.id == id) else {
-        return;
-    };
-    let old_path = track.file_path.clone();
-    let lang = settings.language();
-    tx.open_file(
-        track_edit::audio_file_dialog(settings, old_path.as_deref()),
-        move |app: &mut App, result, _| {
-            let path = match result {
-                Ok(Some(path)) => path,
-                Ok(None) => return,
-                Err(error) => {
-                    app.error = Some((
-                        lang.tr("Could not choose a file", "Impossible de choisir un fichier", "No se pudo elegir un archivo"),
-                        error.to_string(),
-                    ));
-                    return;
-                }
-            };
-            if let Err(error) = change_track_file(app, id, old_path.as_deref(), &path) {
-                app.error = Some((
-                    lang.tr("Could not change the audio file", "Impossible de changer le fichier audio", "No se pudo cambiar el archivo de audio"),
-                    error.to_string(),
-                ));
-            }
-        },
-    );
-}
-
-fn change_track_file(
-    app: &mut App,
-    id: i64,
-    old_path: Option<&Path>,
-    path: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let lang = app.language();
-    let Ok((catalog, settings)) = &mut app.catalog else {
-        return Ok(());
-    };
-    let new_path = track_edit::audio_file_path(path, lang)?;
-    let fingerprint = crate::library_repair::fingerprint(path);
-    let transaction = settings.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    track_edit::write_audio_file(&transaction, id, old_path, new_path, fingerprint, lang)?;
-    let tracks = catalog::read_tracks(&transaction, true)?;
-    transaction.commit()?;
-    catalog.music_tracks = tracks;
-    app.audio.broadcast.refresh(settings);
-    app.tracks_imported();
-    Ok(())
 }
 
 pub(crate) fn music_track_context(content: El, index: usize, row: usize) -> El {
@@ -6110,13 +6124,9 @@ mod tests {
         click(&mut rt, "music-track-save");
         assert_eq!(Path::new(&saved_path()), replacement);
 
-        // The quick action from the information popover still saves the file directly.
         click(&mut rt, "music-library-details-1");
-        click(&mut rt, "track-change-file");
-        assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Open);
-        rt.resolve_file_dialog(Some(replacement.clone())).unwrap();
-        rt.frame(0.3);
-        assert_eq!(Path::new(&saved_path()), replacement);
+        assert!(rt.find(TRACK_DETAILS_PANEL).is_some());
+        assert!(rt.find("track-change-file").is_none());
     }
 
     #[test]
