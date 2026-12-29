@@ -1778,8 +1778,8 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
                 .child(header(app, settings, cx))
                 // Rune cancels pointer capture when the pressed card leaves the tree.
                 // Keep its virtual list mounted offscreen only until this drag ends.
-                .children((app.active_tab == Tab::Broadcast &&
-                    (app.music.tanda_folders.dragging_card() || app.music.dragging_tracks())).then(|| {
+                .children(((app.active_tab == Tab::Broadcast && app.music.tanda_folders.dragging_card())
+                    || (matches!(app.active_tab, Tab::Broadcast | Tab::Tandas) && app.music.dragging_tracks())).then(|| {
                     let (key, source) = if app.music.dragging_tracks() {
                         (app.music.library_tab().id(), music_ui::view(app, &mut Vec::new()))
                     } else {
@@ -1987,7 +1987,7 @@ fn header(app: &App, settings: &Settings, cx: &Cx<App>) -> El {
                 _ => None,
             };
             let destination = match tab {
-                Tab::Tandas => app.music.dragging_tracks() && app.active_tab.is_music_library(),
+                Tab::Tandas => app.music.dragging_tracks(),
                 Tab::Broadcast => app.music.dragging_tracks() || app.music.tanda_folders.dragging_card(),
                 _ => false,
             };

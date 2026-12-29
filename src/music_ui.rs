@@ -659,6 +659,8 @@ struct PlaylistDrag {
 struct TrackDrag {
     preview_at: Option<[f32; 2]>,
     broadcast: BroadcastDrag,
+    tandas_hover: TabHover,
+    tanda_target: Option<tandas::CardTrackTarget>,
     tracks: Vec<MusicResult>,
     source: MusicResult,
     ids: HashSet<i64>,
@@ -668,21 +670,36 @@ struct TrackDrag {
 
 #[derive(Default)]
 pub(crate) struct BroadcastDrag {
-    switch_at: Option<f64>,
+    hover: TabHover,
     pub(crate) insertion: Option<QueueTarget>,
 }
 
 impl BroadcastDrag {
     pub(crate) fn update(&mut self, over_tab: bool, switched: bool, tx: &mut Tx) {
-        if !over_tab || switched {
+        self.hover.update(over_tab && !switched, tx);
+        if over_tab {
+            self.insertion = None;
+        }
+    }
+
+    pub(crate) fn ready(&mut self, now: f64, tx: &mut Tx) -> bool {
+        self.hover.ready(now, tx)
+    }
+}
+
+#[derive(Default)]
+struct TabHover {
+    switch_at: Option<f64>,
+}
+
+impl TabHover {
+    fn update(&mut self, hovering: bool, tx: &mut Tx) {
+        if !hovering {
             self.switch_at = None;
         } else if self.switch_at.is_none() {
             let delay = Duration::from_millis(300);
             self.switch_at = Some(tx.clock() + delay.as_secs_f64());
             tx.wake_after(delay);
-        }
-        if over_tab {
-            self.insertion = None;
         }
     }
 
@@ -699,17 +716,39 @@ impl BroadcastDrag {
 
 pub(crate) fn poll_drag(app: &mut App, now: f64, tx: &mut Tx) {
     if let Some(drag) = &mut app.music.track_drag {
-        if drag.broadcast.ready(now, tx) {
-            let source = app.music.track_drag.take();
-            app.select_tab(Tab::Broadcast);
-            app.music.track_drag = source;
-        }
+        let tab = if drag.broadcast.ready(now, tx) {
+            Tab::Broadcast
+        } else if drag.tandas_hover.ready(now, tx) {
+            Tab::Tandas
+        } else {
+            return;
+        };
+        let source = app.music.track_drag.take();
+        app.select_tab(tab);
+        app.music.track_drag = source;
     } else {
         tandas::folders::poll_drag(app, now, tx);
     }
 }
 
 impl MusicUi {
+    pub(crate) fn tanda_insertion(&self) -> Option<&tandas::CardTrackTarget> {
+        self.track_drag.as_ref()?.tanda_target.as_ref()
+    }
+
+    pub(crate) fn dragged_track_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.track_drag.iter().flat_map(|drag| drag.tracks.iter().map(|r| r.track))
+    }
+
+    pub(crate) fn set_tanda_target(&mut self, target: Option<tandas::CardTrackTarget>, dropping: bool) {
+        if dropping {
+            self.track_drag = None;
+            self.revision += 1;
+        } else if let Some(drag) = &mut self.track_drag {
+            drag.tanda_target = target;
+        }
+    }
+
     pub(crate) fn dragging_tracks(&self) -> bool {
         self.track_drag.as_ref().is_some_and(|drag| drag.preview_at.is_some())
     }
@@ -2861,10 +2900,10 @@ pub(crate) fn drag_preview(app: &App, size: [f32; 2]) -> Option<El> {
     let color = app.track_color(track.color, &track.track_type, track.is_cortina);
     let subtitle = if app.over_tab(Tab::Broadcast, point) {
         lang.tr("Append", "Ajouter à la fin", "Añadir al final")
+    } else if app.over_tab(Tab::Tandas, point) {
+        lang.tr("Choose a tanda", "Choisir une tanda", "Elegir una tanda")
     } else if app.active_tab == Tab::Broadcast {
         lang.tr("Broadcast", "Diffusion", "Difusión")
-    } else if app.over_tab(Tab::Tandas, point) {
-        lang.tr("New tanda", "Nouvelle tanda", "Nueva tanda")
     } else {
         &track.primary
     };
@@ -2911,6 +2950,8 @@ fn drag_track(app: &mut App, drag: &Drag, tx: &mut Tx) {
             music.track_drag = Some(TrackDrag {
                 preview_at: None,
                 broadcast: BroadcastDrag::default(),
+                tandas_hover: TabHover::default(),
+                tanda_target: None,
                 tracks,
                 source,
                 ids,
@@ -2927,27 +2968,30 @@ fn drag_track(app: &mut App, drag: &Drag, tx: &mut Tx) {
     };
     let dropping = drag.phase == Phase::Up;
     let moved = drag.dx.hypot(drag.dy) > 4.0;
-    let switched = app.active_tab == Tab::Broadcast;
+    let switched = matches!(app.active_tab, Tab::Broadcast | Tab::Tandas);
     state.preview_at = (moved || switched).then_some([x, y]);
-    state.broadcast.update(moved && over_broadcast, switched, tx);
-    if moved && over_broadcast {
+    state.broadcast.update(moved && over_broadcast, app.active_tab == Tab::Broadcast, tx);
+    state.tandas_hover.update(moved && over_tandas && app.active_tab != Tab::Tandas, tx);
+    if moved && (over_broadcast || over_tandas) {
         state.target = None;
         state.playlist_target = None;
-        if dropping {
+        state.tanda_target = None;
+        state.broadcast.insertion = None;
+        if dropping && over_tandas {
+            music.track_drag = None;
+            music.revision += 1;
+        } else if dropping {
             broadcast_target(app, Some(QueueTarget::End), true);
             app.select_tab(Tab::Broadcast);
         }
         return;
     }
-    if switched {
+    if app.active_tab == Tab::Broadcast {
         crate::broadcast_ui::drag_from_library(app, [x, y], dropping, tx);
         return;
     }
-    if moved && dropping && over_tandas {
-        let tracks = state.tracks.iter().map(|result| result.track).collect();
-        music.track_drag = None;
-        music.revision += 1;
-        tandas::open_dropped(app, tracks);
+    if app.active_tab == Tab::Tandas {
+        tandas::drag_over_cards(app, [x, y], dropping, tx);
         return;
     }
     let insertion = target
