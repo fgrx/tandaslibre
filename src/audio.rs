@@ -2465,8 +2465,14 @@ mod tests {
             )
             .unwrap();
         let mut runtime = rune::App::new(ui::spec())
+            .on_key_capture(ui::commands::capture)
             .init(move || ui::App::new(catalog::open(&path)))
             .headless_runtime((640.0, 600.0), Env::default());
+        let press = |runtime: &mut Runtime<ui::App>, key| {
+            runtime.key(rune::KeyEvent { key, mods: rune::Mods::default() });
+            runtime.frame(0.3);
+        };
+        let space = || rune::Key::Text(" ".into());
         runtime.frame(0.0);
         let click = |runtime: &mut Runtime<ui::App>, key: &str| {
             let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
@@ -2569,6 +2575,12 @@ mod tests {
         click(&mut runtime, "audio-notice-dialog/header/close");
         assert!(has_button_label(&runtime, "In preview"));
         assert!(runtime.find(frame).is_some());
+        click(&mut runtime, "music-select-track-0");
+        press(&mut runtime, space());
+        assert!(has_button_label(&runtime, "Resume"));
+        press(&mut runtime, space());
+        assert!(has_button_label(&runtime, "Pause preview"));
+        assert_eq!(runtime.state.music.selected_ids(), [1]);
         let playlist_button = "music-playlist-root-21/select-playlist";
         assert!(runtime.find(&format!("{playlist_button}/icon")).is_some());
         let ([indicator_x, _, indicator_width, _], _) = runtime
@@ -2646,12 +2658,37 @@ mod tests {
             mods: rune::Mods::default(),
         });
         runtime.frame(0.3);
-        click(&mut runtime, "tanda-41/tanda-track-1/preview");
+        runtime.update(|_, tx| tx.blur());
+        runtime.frame(0.3);
+        press(&mut runtime, rune::Key::Down);
+        assert_eq!(runtime.state.commands.tanda, Some(41));
+        press(&mut runtime, rune::Key::Enter);
+        press(&mut runtime, rune::Key::Down);
+        runtime.update(|_, tx| assert!(tx.focus_within("tanda-browse-41-1"), "{:?}", tx.focused_path()));
+        press(&mut runtime, space());
+        let selected_source = |id| Some(PreviewSource::TandaTrack(Some(41),
+            PreviewTrack { id, playlist_entry: None, as_cortina: false }));
+        assert!(runtime.state.audio.preview_sequence_source_for_test() == selected_source(1));
         let _source = simulate_playback(&mut runtime, 1, None, "Second in playlist");
         runtime.update(|app, _| crate::audio_ui::close_dialog(app));
         runtime.frame(0.3);
         assert!(!disabled(&runtime, "Previous track"));
         assert!(disabled(&runtime, "Next track"));
+        runtime.update(|_, tx| tx.focus("tanda-browse-41-1", true));
+        runtime.frame(0.3);
+        press(&mut runtime, space());
+        assert!(has_button_label(&runtime, "Resume"));
+        press(&mut runtime, space());
+        assert!(!has_button_label(&runtime, "Resume"));
+        press(&mut runtime, rune::Key::Up);
+        press(&mut runtime, space());
+        assert!(runtime.state.audio.preview_sequence_source_for_test() == selected_source(2));
+        runtime.update(|app, _| crate::audio_ui::close_dialog(app));
+        runtime.frame(0.3);
+        click(&mut runtime, "tanda-41/tanda-track-1/preview");
+        let _source = simulate_playback(&mut runtime, 1, None, "Second in playlist");
+        runtime.update(|app, _| crate::audio_ui::close_dialog(app));
+        runtime.frame(0.3);
         click(&mut runtime, "preview-previous");
         assert!(has_notice(&runtime, "First in playlist"));
     }
@@ -2669,6 +2706,7 @@ mod tests {
         settings.set_language(Language::English).unwrap();
 
         let mut runtime = rune::App::new(ui::spec())
+            .on_key_capture(ui::commands::capture)
             .init(move || ui::App::new(catalog::open(&db_path)))
             .headless_runtime((640.0, 480.0), Env::default());
         runtime.state.active_tab = catalog::Tab::Broadcast;
@@ -2740,6 +2778,25 @@ mod tests {
         runtime.frame(0.3);
         space(&mut runtime);
         assert!(!preview_is_paused(&runtime));
+        runtime.update(|app, _| {
+            let queue = &mut app.audio.broadcast;
+            let (_, settings) = app.catalog.as_ref().unwrap();
+            queue.add(settings, 2, &directory.path().join("other.wav")).unwrap();
+            let id = queue.entries[0].id;
+            app.commands.queue_card = Some(id);
+            app.commands.queue_track = Some(id);
+            app.audio.set_broadcast_preview_for_test(id);
+        });
+        runtime.frame(0.3);
+        space(&mut runtime);
+        assert!(preview_is_paused(&runtime));
+        space(&mut runtime);
+        assert!(!preview_is_paused(&runtime));
+        runtime.update(|app, _| app.commands.queue_track = Some(app.audio.broadcast.entries[1].id));
+        space(&mut runtime);
+        assert!(runtime.find("audio-notice-dialog/header/close").is_some());
+        let queue = &runtime.state.audio.broadcast;
+        assert_eq!(queue.current(), Some(queue.entries[0].id));
     }
 
     #[test]

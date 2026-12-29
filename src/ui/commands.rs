@@ -122,6 +122,7 @@ pub(crate) struct State {
     pub(crate) tanda_column_by_index: std::cell::RefCell<Vec<usize>>,
     pub(crate) queue_card: Option<i64>,
     pub(crate) queue_track: Option<i64>,
+    pub(crate) track_range: Option<navigation::TrackRange>,
     pub(super) discovery_track: Option<i64>,
 }
 
@@ -465,6 +466,16 @@ pub(crate) fn settings(app: &App, k: &Kit) -> El {
     body
 }
 
+pub(crate) fn reorder_shortcut(e: &KeyEvent) -> bool {
+    matches!(e.key, Key::Up | Key::Down)
+        && !e.mods.shift && !e.mods.alt
+        && if cfg!(target_os = "macos") {
+            e.mods.cmd && !e.mods.ctrl
+        } else {
+            e.mods.ctrl || e.mods.cmd
+        }
+}
+
 pub(crate) fn capture(app: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
     if app.tour.is_some() {
         return false;
@@ -490,6 +501,14 @@ pub(crate) fn capture(app: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
     if !app.commands.blocked.get() && app.commands.popup.is_some() {
         return popup_key(app, e, tx);
     }
+    // Let Space preview the selected row before a focused checkbox toggles it.
+    if !tx.text_focused() && app.open_select.is_none() && !app.audio.organization_open()
+        && (tx.focused().is_none() || navigation::focused_tanda_track(tx).is_some()
+            || tx.focused().is_some_and(|k| k.starts_with("music-select-track-") || k == "broadcast-select-track"))
+        && app.commands.lookup(e, tx) == Some(Preview)
+    {
+        return page(app, e, tx);
+    }
     if e.mods == Mods::default()
         && !app.commands.blocked.get()
         && app.open_select.is_none()
@@ -501,18 +520,19 @@ pub(crate) fn capture(app: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if matches!(e.key, Key::Up | Key::Down)
-        && e.mods
-            == (Mods {
-                shift: true,
-                ..Default::default()
-            })
-        && app.active_tab.is_music_library()
         && !app.commands.blocked.get()
         && !tx.text_focused()
         && app.open_select.is_none()
         && app.track_import.is_none()
+        && !app.audio.organization_open()
+        && !crate::audio_ui::folders::required(app)
     {
-        return app.music.extend_selection(e.key == Key::Down, tx);
+        if e.mods == (Mods { shift: true, ..Default::default() }) {
+            return navigation::extend_selection(app, e.key == Key::Down, tx);
+        }
+        if reorder_shortcut(e) && app.commands.lookup(e, tx).is_none() {
+            return navigation::move_selection(app, e.key == Key::Down, tx);
+        }
     }
     // Handle navigation before a focused field or native focus traversal
     // consumes the chord. Leave normal text editing to the focused control.
@@ -610,6 +630,35 @@ fn selection(app: &App) -> Option<Item> {
 }
 
 fn run(app: &mut App, a: Action, item: Option<Item>, tx: &mut Tx) {
+    if a == Preview && item.is_none() {
+        match app.active_tab {
+            Tab::Tandas => {
+                let selected = navigation::focused_tanda_track(tx).and_then(|(id, index)| {
+                    Some((id, *tandas::track_order(app, Some(id))?.get(index)?))
+                }).or_else(|| {
+                    let checked = app.music.tanda_selection.borrow();
+                    (checked.len() == 1).then(|| *checked.iter().next().unwrap())
+                });
+                if let Some((id, track)) = selected {
+                    tandas::preview_saved_track(app, id, track);
+                    return;
+                }
+            }
+            Tab::Broadcast => {
+                let queue = &app.audio.broadcast;
+                let selected = app.commands.queue_track.or_else(|| {
+                    app.commands.queue_card.filter(|&id| queue.entries.iter().any(|e| e.id == id && e.cortina))
+                }).or_else(|| {
+                    (queue.selected.len() == 1).then(|| *queue.selected.iter().next().unwrap())
+                });
+                if let Some(id) = selected {
+                    broadcast_ui::preview_entry(app, id);
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
     let Ok((db, s)) = &app.catalog else { return };
     let tab = app.active_tab;
     let q = &mut app.audio.broadcast;
@@ -658,6 +707,8 @@ fn run(app: &mut App, a: Action, item: Option<Item>, tx: &mut Tx) {
             tx.focus_when_shown("music-edit-name", true);
         }
         Clear => {
+            app.commands.track_range = None;
+            app.audio.broadcast.selected.clear();
             app.commands.tanda = None;
             if app.commands.discovery_track.take().is_some() {
                 app.results_revision += 1;
@@ -2176,6 +2227,11 @@ mod tests {
         key(&mut rt, Key::Down, false);
         rt.update(|_, tx| assert!(tx.focus_within(&format!("tanda-browse-{}-1", ids[3]))));
         assert_eq!(tandas::track_order(&rt.state, Some(ids[3])).unwrap()[1], 5);
+        key(&mut rt, Key::Up, true);
+        assert_eq!(tandas::track_order(&rt.state, Some(ids[3])).unwrap()[0], 5);
+        rt.update(|_, tx| assert!(tx.focus_within(&format!("tanda-browse-{}-0", ids[3]))));
+        key(&mut rt, Key::Down, true);
+        assert_eq!(tandas::track_order(&rt.state, Some(ids[3])).unwrap()[1], 5);
         key(&mut rt, Key::Left, false);
         key(&mut rt, Key::Command('p'), true);
         let rate = RateTanda.name(rt.state.language());
@@ -2211,6 +2267,74 @@ mod tests {
     }
 
     #[test]
+    fn enter_and_shift_arrows_select_and_move_tracks_inside_tandas_and_broadcast() {
+        let (dir, mut rt) = palette_runtime((1120., 900.));
+        key(&mut rt, Key::Escape, false);
+        let file = dir.path().join("track.flac");
+        std::fs::write(&file, []).unwrap();
+        rt.update(|app, _| {
+            let (_, settings) = app.catalog.as_ref().unwrap();
+            settings.db.execute_batch(
+                "BEGIN;
+                 INSERT INTO tandas(id,title,primary_orchestra_id,musical_type_id) VALUES(81,'One',1,1);
+                 INSERT INTO tanda_tracks(tanda_id,position,track_id) VALUES(81,1,1),(81,2,2),(81,3,3);
+                 COMMIT;"
+            ).unwrap();
+            app.audio.broadcast.add_tanda(settings, &[(1, &file), (2, &file), (3, &file)], None).unwrap();
+        });
+        for tab in [Tab::Tandas, Tab::Broadcast] {
+            rt.update(|app, tx| {
+                app.select_tab(tab);
+                if tab == Tab::Broadcast {
+                    let q = &mut app.audio.broadcast;
+                    q.collapsed_tandas.insert(q.entries[0].id);
+                }
+                tx.blur();
+            });
+            rt.frame(0.3);
+            rt.frame(0.3);
+            key(&mut rt, Key::Down, false);
+            key(&mut rt, Key::Enter, false);
+            if tab == Tab::Broadcast {
+                let first = rt.state.audio.broadcast.entries[0].id;
+                assert_eq!(rt.state.commands.queue_track, Some(first));
+                assert!(!rt.state.audio.broadcast.collapsed_tandas.contains(&first));
+            }
+            for (arrow, count) in [(Key::Down, 2), (Key::Down, 3), (Key::Up, 2), (Key::Up, 1), (Key::Down, 2)] {
+                rt.key(KeyEvent { key: arrow, mods: Mods { shift: true, ..Default::default() } });
+                rt.frame(0.3);
+                if tab == Tab::Tandas {
+                    assert_eq!(music_ui::action_ids(&rt.state).len(), count);
+                } else {
+                    assert_eq!(rt.state.audio.broadcast.selected.len(), count);
+                }
+            }
+            key(&mut rt, Key::Down, true);
+            if tab == Tab::Tandas {
+                assert_eq!(tandas::track_order(&rt.state, Some(81)).unwrap(), [3, 1, 2]);
+            } else {
+                let entries = &rt.state.audio.broadcast.entries;
+                assert_eq!(entries.iter().map(|e| e.track).collect::<Vec<_>>(), [3, 1, 2]);
+                assert_eq!(rt.state.commands.queue_track, Some(entries[2].id));
+            }
+            key(&mut rt, Key::Escape, false);
+            assert!(rt.state.music.tanda_selection.borrow().is_empty());
+            assert!(rt.state.audio.broadcast.selected.is_empty());
+        }
+        rt.update(|app, tx| {
+            let q = &mut app.audio.broadcast;
+            q.transport = Transport::Preparing(q.entries[1].id);
+            assert_eq!(app.commands.queue_track, Some(q.entries[2].id));
+            assert!(capture(app, &KeyEvent {
+                key: Key::Up, mods: Mods { shift: true, ..Default::default() }
+            }, tx));
+        });
+        let queue = &rt.state.audio.broadcast;
+        assert!(queue.selected.contains(&queue.entries[2].id));
+        assert!(!queue.selected.contains(&queue.entries[1].id));
+    }
+
+    #[test]
     fn arrows_and_palette_remove_only_the_selected_queue_tanda() {
         let (dir, mut rt) = palette_runtime((1120., 900.));
         key(&mut rt, Key::Escape, false);
@@ -2230,7 +2354,19 @@ mod tests {
         assert_eq!(rt.state.commands.queue_card, Some(ids[2]));
         key(&mut rt, Key::Right, false);
         assert_eq!(rt.state.commands.queue_track, Some(ids[2]));
+        key(&mut rt, Key::Down, true);
+        assert_eq!(rt.state.audio.broadcast.entries[3].id, ids[2]);
+        assert_eq!(rt.state.commands.queue_card, Some(ids[3]));
+        assert_eq!(rt.state.commands.queue_track, Some(ids[2]));
+        key(&mut rt, Key::Down, true);
+        key(&mut rt, Key::Up, true);
+        assert_eq!(rt.state.audio.broadcast.entries[2].id, ids[2]);
+        assert_eq!(rt.state.commands.queue_card, Some(ids[2]));
         key(&mut rt, Key::Left, false);
+        key(&mut rt, Key::Up, true);
+        assert_eq!(rt.state.audio.broadcast.entries[0].id, ids[2]);
+        key(&mut rt, Key::Down, true);
+        assert_eq!(rt.state.audio.broadcast.entries[2].id, ids[2]);
         rt.update(|app, _| {
             app.audio.broadcast.transport = Transport::Preparing(ids[3]);
             assert!(!actions(app, None).contains(&RemoveTanda));

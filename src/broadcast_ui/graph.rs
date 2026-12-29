@@ -304,7 +304,7 @@ pub(super) fn can_drop_tanda(
     can_move_tanda(queue, drag.source, anchor, after)
 }
 
-fn can_move_tanda(queue: &Broadcast, source: i64, anchor: i64, after: bool) -> bool {
+pub(super) fn can_move_tanda(queue: &Broadcast, source: i64, anchor: i64, after: bool) -> bool {
     if queue.entries.iter().any(|e| e.id == source && !e.active) {
         return true;
     }
@@ -335,6 +335,20 @@ fn tanda_exit(view: El) -> El {
         .transition_motion(crate::motion::ease(0.18), Curve::tween(0.32, Easing::EASE_IN_OUT))
 }
 
+pub(super) fn row_ranges(entries: &[Entry]) -> Vec<std::ops::Range<usize>> {
+    let groups: Vec<_> = graph_groups(entries).collect();
+    // Keep parallel alternatives together: their tallest card sets the row height.
+    let mut offset = 0;
+    groups
+        .chunk_by(|a, b| a[0].slot.is_some() && a[0].slot == b[0].slot)
+        .map(|slot| {
+            let start = offset;
+            offset += slot.iter().map(|group| group.len()).sum::<usize>();
+            start..offset
+        })
+        .collect()
+}
+
 pub(super) fn view(
     app: &App,
     keys: Vec<TitleKey>,
@@ -342,17 +356,7 @@ pub(super) fn view(
     render_track: impl Fn(&App, &Entry, &TitleKey) -> El + 'static,
 ) -> El {
     let queue = &app.audio.broadcast;
-    let groups: Vec<_> = graph_groups(&queue.entries).collect();
-    // Keep parallel alternatives together: their tallest card sets the row height.
-    let mut offset = 0;
-    let slots: Vec<_> = groups
-        .chunk_by(|a, b| a[0].slot.is_some() && a[0].slot == b[0].slot)
-        .map(|slot| {
-            let start = offset;
-            offset += slot.iter().map(|group| group.len()).sum::<usize>();
-            start..offset
-        })
-        .collect();
+    let slots = row_ranges(&queue.entries);
     let heads: Vec<_> = slots
         .iter()
         .map(|range| queue.entries[range.start].id)

@@ -1428,6 +1428,28 @@ pub(crate) fn load_playlists(app: &mut App) {
     }
 }
 
+pub(crate) fn shift_tracks(app: &mut App, down: bool, tx: &mut Tx) -> bool {
+    let music = &mut app.music;
+    if !music.can_reorder_tracks(app.active_tab) {
+        return false;
+    }
+    if music.track_drag.is_some() || music.selected.is_empty() {
+        return false;
+    }
+    let mut rows = music.results.iter().enumerate()
+        .filter(|(_, row)| music.selected.contains(&row.key()));
+    let edge = if down { rows.next_back() } else { rows.next() };
+    let Some((index, _)) = edge else { return false };
+    let Some(next) = index.checked_add_signed(if down { 1 } else { -1 }) else { return true };
+    let Some(anchor) = music.results.get(next).and_then(|row| row.entry) else { return true };
+    let ids = music.selected.iter().filter_map(|&(_, id)| id).collect();
+    let playlist = music.active.unwrap();
+    if save(app, Edit::MoveTracks { playlist, ids: &ids, anchor: anchor.id, after: down }) {
+        app.music.reveal_track(next, tx);
+    }
+    true
+}
+
 fn save(app: &mut App, edit: Edit<'_>) -> bool {
     let Ok((_, settings)) = &mut app.catalog else {
         return false;
@@ -6996,6 +7018,7 @@ mod tests {
         ).unwrap();
         let app_path = path.clone();
         let mut rt = rune::App::new(ui::spec())
+            .on_key_capture(ui::commands::capture)
             .init(move || App::new(catalog::open(&app_path)))
             .headless_runtime((640.0, 640.0), Env::default());
         rt.frame(0.0);
@@ -7011,6 +7034,18 @@ mod tests {
         assert!(rt.find("music-track-reorder-hint").is_none());
         click(&mut rt, "music-select-track-0");
         let before = rt.state.music.active_playlist().unwrap().tracks.clone();
+        for (key, count) in [(Key::Down, 2), (Key::Up, 1)] {
+            rt.key(KeyEvent { key, mods: Mods { shift: true, ..Default::default() } });
+            rt.frame(0.3);
+            assert_eq!(rt.state.music.selected.len(), count);
+            assert_eq!(rt.state.music.active_playlist().unwrap().tracks, before);
+        }
+        for (key, index) in [(Key::Down, 1), (Key::Down, 2), (Key::Up, 1), (Key::Up, 0), (Key::Up, 0)] {
+            rt.key(KeyEvent { key, mods: Mods { cmd: true, ..Default::default() } });
+            rt.frame(0.3);
+            assert_eq!(rt.state.music.active_playlist().unwrap().tracks[index].id, before[0].id);
+            assert_eq!(rt.state.music.selected.len(), 1);
+        }
         let key = format!("music-playlist-track-{}/track-description", before[0].id);
         let (x, y) = rt.find(&key).unwrap();
         rt.pointer_move(x, y);

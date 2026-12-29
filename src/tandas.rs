@@ -353,6 +353,7 @@ struct TandaEditor {
     search_instrumentals: bool,
     search_filter_revision: u64,
     preview_rows: std::cell::RefCell<Vec<PreviewRow>>,
+    draft_range: Option<(usize, usize)>,
     inspiration_limits: inspiration::Limits,
     viewport: ui::DragViewport,
     drag: Option<TrackDrag>,
@@ -1171,6 +1172,58 @@ fn rate_tanda(app: &mut App, id: i64, rating: Option<u8>) {
     }
 }
 
+pub(crate) fn shift_tracks(app: &mut App, down: bool, tx: &mut Tx) -> bool {
+    if app.music.tanda_drag.is_some() {
+        return false;
+    }
+    let mut browsing = false;
+    if let Some(id) = app.commands.tanda {
+        let prefix = format!("tanda-browse-{id}-");
+        if let Some(from) = tx.focused().and_then(|k| k.strip_prefix(&prefix))
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            browsing = track_order(app, Some(id)).and_then(|tracks| tracks.get(from))
+                .is_some_and(|&track| app.music.tanda_selection.borrow().contains(&(id, track)));
+            if !browsing {
+                let to = if down { from + 1 } else { from.saturating_sub(1) };
+                if reorder_tanda(app, id, from, to) {
+                    tx.focus(format!("{prefix}{to}"), true);
+                }
+                return true;
+            }
+        }
+    }
+    let selected = app.music.tanda_selection.borrow();
+    let Some(&(id, _)) = selected.iter().next() else { return false };
+    if selected.iter().any(|&(other, _)| other != id) {
+        return false;
+    }
+    let Some(order) = track_order(app, Some(id)) else { return false };
+    let mut tracks = order.to_vec();
+    let mut indices = (0..tracks.len()).filter(|&i| selected.contains(&(id, tracks[i])));
+    let edge = if down { indices.next_back() } else { indices.next() };
+    let Some(edge) = edge else { return false };
+    let Some(to) = edge.checked_add_signed(if down { 1 } else { -1 })
+        .filter(|&i| i < tracks.len()) else { return true };
+    let mut block = Vec::new();
+    tracks.retain(|&track| {
+        if selected.contains(&(id, track)) {
+            block.push(track);
+            false
+        } else {
+            true
+        }
+    });
+    drop(selected);
+    let start = if down { to + 1 - block.len() } else { to };
+    tracks.splice(start..start, block);
+    if update_card_tracks(app, id, tracks) {
+        let prefix = if browsing { "tanda-browse" } else { "tanda-select" };
+        tx.focus(format!("{prefix}-{id}-{to}"), true);
+    }
+    true
+}
+
 fn reorder_tanda(app: &mut App, id: i64, from: usize, to: usize) -> bool {
     let Some(tanda) = app.music.tandas.iter().find(|tanda| tanda.id == id) else {
         return false;
@@ -1291,6 +1344,9 @@ fn change_editor_tracks(app: &mut App, tracks: Vec<i64>) {
     };
     if form.tracks == tracks {
         return;
+    }
+    if let Some(edit) = &mut form.editor {
+        edit.draft_range = None;
     }
     let Some(original) = &mut form.original else {
         form.tracks = tracks;
@@ -2549,20 +2605,52 @@ pub(crate) fn focus_first_preview(app: &App, tx: &mut Tx) -> bool {
     false
 }
 
-pub(crate) fn navigate_previews(app: &App, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
-    if event.mods != rune::Mods::default() || !matches!(event.key, Key::Up | Key::Down)
-        || app.open_select.is_some()
+pub(crate) fn navigate_previews(app: &mut App, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if !matches!(event.key, Key::Up | Key::Down) || app.open_select.is_some()
     {
         return false;
     }
-    let Some(edit) = app.music.tanda_form.as_ref().and_then(|form| form.editor.as_ref()) else {
-        return false;
-    };
+    let Some(form) = &mut app.music.tanda_form else { return false };
+    let Some(edit) = &mut form.editor else { return false };
     if !matches!(edit.tab, EditTab::Tracks | EditTab::Inspiration) {
         return false;
     }
-    let rows = edit.preview_rows.borrow();
     let down = event.key == Key::Down;
+    let extend = event.mods == (rune::Mods { shift: true, ..Default::default() });
+    if (extend || ui::commands::reorder_shortcut(event)) && !tx.text_focused() {
+        let Some(PreviewRow::Draft(from)) = PreviewRow::focused(tx) else { return false };
+        let len = form.tracks.len();
+        if edit.drag.is_some() || from >= len { return false; }
+        let anchor = edit.draft_range.filter(|&(a, end)| a < len && end == from)
+            .map_or(from, |(a, _)| a);
+        let delta = if down { 1 } else { -1 };
+        let to = from.saturating_add_signed(delta).min(len - 1);
+        if extend {
+            edit.draft_range = Some((anchor, to));
+            PreviewRow::Draft(to).focus(edit, tx);
+            return true;
+        }
+        let (first, last) = (anchor.min(from), anchor.max(from));
+        let mut tracks = form.tracks.clone();
+        if down && last + 1 < len {
+            tracks[first..=last + 1].rotate_right(1);
+        } else if !down && first > 0 {
+            tracks[first - 1..=last].rotate_left(1);
+        } else {
+            return true;
+        }
+        PreviewRow::Draft(to).focus(edit, tx);
+        change_editor_tracks(app, tracks);
+        if let Some(edit) = app.music.tanda_form.as_mut().and_then(|f| f.editor.as_mut()) {
+            edit.draft_range = (anchor != from).then_some((anchor.saturating_add_signed(delta), to));
+        }
+        return true;
+    }
+    if event.mods != rune::Mods::default() {
+        return false;
+    }
+    edit.draft_range = None;
+    let rows = edit.preview_rows.borrow();
     let target = if tx.focus_within("tanda-search") {
         if down {
             rows.iter().find(|row| matches!(row, PreviewRow::Result(_)))
@@ -2611,6 +2699,7 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
                 let kit = scheduled_kit.as_ref().unwrap_or(kit);
                 let color = edit.track_color.unwrap_or_else(|| track.and_then(|track| track.color));
                 let moving = edit.drag.as_ref().is_some_and(|drag| drag.from == index);
+                let selected = edit.draft_range.is_some_and(|(a, b)| (a.min(b)..=a.max(b)).contains(&index));
                 let description = row()
                     .key("tanda-draft-track-description")
                     .grow(1.0)
@@ -2635,6 +2724,7 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
                     .filter(|&(anchor, _)| anchor == index);
                 PreviewRow::actions()
                     .key(PreviewRow::Draft(index).key())
+                    .border(if selected { 2.0 } else { 0.0 }, kit.c.border_focus)
                     .w_full()
                     .h(TRACK_HEIGHT)
                     .center_y()
@@ -3143,6 +3233,27 @@ pub(crate) fn palette_track_preview(
     track_preview_button(app, kit, id, track, Some(PreviewList::Saved(tanda)), ControlSize::Small)
 }
 
+pub(crate) fn preview_saved_track(app: &mut App, tanda: i64, id: i64) {
+    let preview = PreviewTrack { id, playlist_entry: None, as_cortina: false };
+    preview_row(app, preview, PreviewSource::TandaTrack(Some(tanda), preview), Some(PreviewList::Saved(tanda)));
+}
+
+fn preview_row(app: &mut App, preview: PreviewTrack, source: PreviewSource, list: Option<PreviewList>) {
+    let Ok((catalog, settings)) = &app.catalog else { return };
+    let Some(track) = catalog.find_track(preview.id) else { return };
+    if let Some(list) = list {
+        let tanda = match list {
+            PreviewList::Saved(id) => Some(id),
+            PreviewList::Draft(_) => None,
+        };
+        let tracks = track_order(app, tanda).unwrap_or_default().iter()
+            .map(|&id| PreviewTrack { id, ..preview }).collect::<Vec<_>>();
+        app.audio.preview_list_track(settings, catalog, track, preview, source, tracks);
+    } else {
+        app.audio.search(settings, catalog, track, PlaybackMode::Preview, None);
+    }
+}
+
 fn track_preview_button(
     app: &App,
     kit: &rune_kit::Kit,
@@ -3172,28 +3283,7 @@ fn track_preview_button(
         .label(format!("{label} : {}", track_title(track, lang)))
         .help(label)
         .disabled(!track.is_some_and(Track::can_find_file))
-        .on_press(move |app: &mut App| {
-            if let Ok((catalog, settings)) = &app.catalog {
-                if let Some(track) = catalog.find_track(id) {
-                    if let Some(list) = list {
-                        let tanda = match list {
-                            PreviewList::Saved(id) => Some(id),
-                            PreviewList::Draft(_) => None,
-                        };
-                        let tracks = track_order(app, tanda)
-                            .unwrap_or_default()
-                            .iter()
-                            .map(|&id| PreviewTrack { id, ..preview })
-                            .collect::<Vec<_>>();
-                        app.audio.preview_list_track(
-                            settings, catalog, track, preview, source, tracks,
-                        );
-                    } else {
-                        app.audio.search(settings, catalog, track, PlaybackMode::Preview, None);
-                    }
-                }
-            }
-        })
+        .on_press(move |app: &mut App| preview_row(app, preview, source, list))
         .build(kit)
         .key("preview")
 }
@@ -4185,6 +4275,9 @@ fn card_tracks(
                     .no_focus_ring()
                     .label(format!("{help} : {}", track_title(track, lang)))
                     .on_key(move |app: &mut App, event, tx| {
+                        if event.mods != rune::Mods::default() && !ui::commands::reorder_shortcut(event) {
+                            return false;
+                        }
                         let destination = match event.key {
                             Key::Up => index.checked_sub(1),
                             Key::Down => Some(index + 1).filter(|&next| next < count),
@@ -4247,6 +4340,7 @@ fn card_tracks(
                     let select = lang.tr("Select track", "Sélectionner le morceau", "Seleccionar tema");
                     Checkbox::new(app.music.tanda_selection.borrow().contains(&key))
                         .on_toggle(move |app: &mut App| {
+                            app.commands.track_range = None;
                             let selected = app.music.tanda_selection.get_mut();
                             if !selected.remove(&key) {
                                 selected.insert(key);
@@ -4874,6 +4968,13 @@ mod tests {
         let trigger = "music-selection-actions-trigger";
         click(&mut rt, "t-tandas");
         assert!(rt.find(trigger).is_none());
+        click(&mut rt, "tanda-select-10-0");
+        for (key, order) in [(Key::Down, [1, 2]), (Key::Up, [2, 1])] {
+            rt.key(KeyEvent { key, mods: Mods { cmd: true, ..Default::default() } });
+            rt.frame(0.3);
+            assert_eq!(track_order(&rt.state, Some(10)).unwrap(), order);
+        }
+        click(&mut rt, "tanda-select-10-0");
         click(&mut rt, "tanda-select-20-0");
         let toolbar_y = rt.find(trigger).unwrap().1;
         assert!(rt.find("tandas-list-title").unwrap().1 < toolbar_y);
@@ -6105,6 +6206,19 @@ mod tests {
         click(&mut runtime, "tanda-41/edit");
         assert!(runtime.find("tanda-name").is_none());
         assert!(runtime.find("tanda-save").is_none());
+        runtime.update(|_, tx| tx.focus_when_shown_in("tanda-draft-0", "preview", true));
+        runtime.frame(0.3);
+        for (key, end) in [(Key::Down, 1), (Key::Up, 0)] {
+            runtime.key(KeyEvent { key, mods: Mods { shift: true, ..Default::default() } });
+            runtime.frame(0.3);
+            let editor = runtime.state.music.tanda_form.as_ref().unwrap().editor.as_ref().unwrap();
+            assert_eq!(editor.draft_range, Some((0, end)));
+        }
+        for (key, order) in [(Key::Down, [2, 1]), (Key::Up, [1, 2])] {
+            runtime.key(KeyEvent { key, mods: Mods { cmd: true, ..Default::default() } });
+            runtime.frame(0.3);
+            assert_eq!(read(db, Some(41)).unwrap()[0].tracks, order);
+        }
         let (_, track_y) = runtime.find("tanda-draft-0/preview").unwrap();
         let (_, search_y) = runtime.find("tanda-search").unwrap();
         assert!(track_y < search_y);

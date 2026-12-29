@@ -1395,6 +1395,7 @@ impl App {
 
     pub(crate) fn select_tab(&mut self, tab: Tab) {
         if self.active_tab != tab {
+            self.commands.track_range = None;
             if self.music.track_form.is_some() {
                 crate::track_edit::close(self);
             }

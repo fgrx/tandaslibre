@@ -23,9 +23,105 @@ pub(super) fn toggle_sidebar(tab: Tab, tx: &mut Tx) {
     }
 }
 
+pub(crate) struct TrackRange {
+    card: i64,
+    anchor: i64,
+    end: i64,
+    added: Vec<i64>,
+}
+
+pub(super) fn focused_tanda_track(tx: &Tx) -> Option<(i64, usize)> {
+    let key = tx.focused()?;
+    let row = ["tanda-browse-", "tanda-select-", "tanda-track-focus-"]
+        .iter().find_map(|prefix| key.strip_prefix(prefix))?;
+    let (id, index) = row.rsplit_once('-')?;
+    Some((id.parse().ok()?, index.parse().ok()?))
+}
+
+pub(super) fn extend_selection(app: &mut App, down: bool, tx: &mut Tx) -> bool {
+    if app.active_tab.is_music_library() {
+        return app.music.extend_selection(down, tx);
+    }
+    if sidebar(app.active_tab).is_some_and(|s| tx.focus_within(s))
+        || tx.focus_within("preview-waveform") || tx.focus_within("broadcast-waveform")
+    {
+        return false;
+    }
+    let (card, tracks, from) = match app.active_tab {
+        Tab::Tandas => {
+            let Some((id, i)) = focused_tanda_track(tx) else { return false };
+            let Some(order) = tandas::track_order(app, Some(id)) else { return false };
+            (id, order.to_vec(), i)
+        }
+        Tab::Broadcast => {
+            let queue = &app.audio.broadcast;
+            let Some(id) = app.commands.queue_track else { return false };
+            let Some(group) = graph_groups(&queue.entries)
+                .find(|g| !g[0].cortina && g.iter().any(|e| e.id == id)) else { return false };
+            let i = group.iter().position(|e| e.id == id).unwrap();
+            (group[0].id, group.iter().map(|e| e.id).collect(), i)
+        }
+        _ => return false,
+    };
+    let Some(&current) = tracks.get(from) else { return false };
+    let to = step(Some(from), tracks.len(), 1, down);
+    let mut range = app.commands.track_range.take()
+        .filter(|r| r.card == card && r.end == current && tracks.contains(&r.anchor))
+        .unwrap_or(TrackRange { card, anchor: current, end: current, added: Vec::new() });
+    let anchor = tracks.iter().position(|&id| id == range.anchor).unwrap();
+    range.end = tracks[to];
+    let selected = &tracks[anchor.min(to)..=anchor.max(to)];
+    // Only undo checks made by this gesture when the user reverses direction.
+    if app.active_tab == Tab::Tandas {
+        let checked = app.music.tanda_selection.get_mut();
+        for id in range.added.drain(..) {
+            checked.remove(&(card, id));
+        }
+        range.added.extend(selected.iter().copied().filter(|&id| checked.insert((card, id))));
+        app.commands.tanda = Some(card);
+        tx.focus(format!("tanda-browse-{card}-{to}"), true);
+    } else {
+        let queue = &mut app.audio.broadcast;
+        let playing = queue.current();
+        for id in range.added.drain(..) {
+            queue.selected.remove(&id);
+        }
+        range.added.extend(selected.iter().copied()
+            .filter(|&id| Some(id) != playing && queue.selected.insert(id)));
+        app.commands.queue_track = Some(range.end);
+        queue.collapsed_tandas.remove(&card);
+        tx.blur();
+        tx.scroll_into_view(format!("broadcast-track-{}", range.end));
+    }
+    app.commands.track_range = Some(range);
+    true
+}
+
+pub(super) fn move_selection(app: &mut App, down: bool, tx: &mut Tx) -> bool {
+    app.commands.track_range = None;
+    if app.catalog.is_err() || sidebar(app.active_tab).is_some_and(|s| tx.focus_within(s))
+        || tx.focus_within("preview-waveform") || tx.focus_within("broadcast-waveform")
+    {
+        return false;
+    }
+    match app.active_tab {
+        Tab::Music | Tab::Cortinas => music_ui::shift_tracks(app, down, tx),
+        Tab::Tandas => tandas::shift_tracks(app, down, tx),
+        Tab::Broadcast => broadcast_ui::shift_tracks(app, down, tx),
+        Tab::Database => false,
+    }
+}
+
 pub(super) fn handle(app: &mut App, key: &Key, tx: &mut Tx) -> bool {
     if app.catalog.is_err() || (app.active_tab == Tab::Database && app.review.open) {
         return false;
+    }
+    if matches!(key, Key::Up | Key::Down | Key::Left | Key::Right | Key::Escape | Key::Enter) {
+        app.commands.track_range = None;
+    }
+    if *key == Key::Escape && app.active_tab == Tab::Broadcast && !app.audio.broadcast.selected.is_empty() {
+        app.audio.broadcast.selected.clear();
+        return true;
     }
     if *key == Key::Escape && !tx.key_repeat() && music_ui::deselect_checked_tracks(app) {
         return true;
@@ -40,6 +136,17 @@ pub(super) fn handle(app: &mut App, key: &Key, tx: &mut Tx) -> bool {
         || (tx.focus_within(TAB_STRIP) && matches!(key, Key::Left | Key::Right))
     {
         return false;
+    }
+    if app.active_tab == Tab::Broadcast && tx.focused().is_none() {
+        if *key == Key::Escape && app.commands.queue_track.is_some() {
+            return navigate_queue(app, key, false, tx);
+        }
+        if *key == Key::Enter && app.commands.queue_track.is_none()
+            && graph_groups(&app.audio.broadcast.entries)
+                .any(|g| Some(g[0].id) == app.commands.queue_card && !g[0].cortina)
+        {
+            return navigate_queue(app, &Key::Right, true, tx);
+        }
     }
     if app.active_tab == Tab::Tandas
         && side.is_none()
@@ -187,7 +294,7 @@ fn navigate_queue(app: &mut App, key: &Key, forward: bool, tx: &mut Tx) -> bool 
     if let Some(i) = current {
         let group = groups[i];
         let track = group.iter().position(|e| Some(e.id) == state.queue_track);
-        if *key == Key::Left && track.is_some() {
+        if matches!(key, Key::Left | Key::Escape) && track.is_some() {
             state.queue_track = None;
             tx.scroll_into_view(format!("broadcast-tanda-{}", group[0].id));
             return true;

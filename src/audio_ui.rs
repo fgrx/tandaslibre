@@ -1362,6 +1362,16 @@ impl AudioUi {
     }
 
     #[cfg(test)]
+    pub(crate) fn preview_sequence_source_for_test(&self) -> Option<PreviewSource> {
+        self.preview_sequence.as_ref().map(|s| s.source)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_broadcast_preview_for_test(&mut self, id: i64) {
+        self.preview_source = Some(PreviewSource::Broadcast(id));
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_preview_for_test(&mut self, track: PreviewTrack, playing: audio::Playing) {
         self.preview_track = Some(track);
         self.preview_source = Some(

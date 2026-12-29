@@ -1303,6 +1303,76 @@ pub(crate) fn drag_preview(app: &App, size: [f32; 2]) -> Option<El> {
     }
 }
 
+pub(crate) fn preview_entry(app: &mut App, id: i64) {
+    let Ok((_, settings)) = &app.catalog else { return };
+    let Some(entry) = app.audio.broadcast.entries.iter().find(|entry| entry.id == id)
+    else { return };
+    let Some(path) = &entry.path else { return };
+    app.audio.play_preview(
+        PreviewSource::Broadcast(id),
+        PreviewTrack { id: entry.track, playlist_entry: None, as_cortina: entry.cortina },
+        entry.label(settings.language()),
+        path.clone(),
+        settings,
+    );
+}
+
+pub(crate) fn shift_tracks(app: &mut App, down: bool, tx: &mut Tx) -> bool {
+    use crate::broadcast::graph_groups;
+    let queue = &app.audio.broadcast;
+    if queue.drag.is_some() || queue.pending_removal.is_some() {
+        return false;
+    }
+    let track = app.commands.queue_track;
+    let Some(group) = graph_groups(&queue.entries).find(|group| {
+        if let Some(id) = track {
+            group.iter().any(|e| e.id == id)
+        } else if !queue.selected.is_empty() {
+            group.iter().any(|e| queue.selected.contains(&e.id))
+        } else {
+            Some(group[0].id) == app.commands.queue_card
+        }
+    }) else { return false };
+    let first = group[0].id;
+    let whole_tanda = track.is_none() && queue.selected.is_empty();
+    let (ids, anchor, focus) = if whole_tanda {
+        let rows = graph::row_ranges(&queue.entries);
+        let row = rows.iter().position(|r| queue.entries[r.clone()].iter().any(|e| e.id == first)).unwrap();
+        let Some(neighbor) = row.checked_add_signed(if down { 1 } else { -1 })
+            .and_then(|i| rows.get(i)) else { return true };
+        let anchor = queue.entries[if down { neighbor.end - 1 } else { neighbor.start }].id;
+        if !graph::can_move_tanda(queue, first, anchor, down) {
+            return true;
+        }
+        (group.iter().map(|e| e.id).collect(), anchor, None)
+    } else {
+        let ids = match track {
+            Some(id) if !queue.selected.contains(&id) => HashSet::from([id]),
+            _ => queue.selected.clone(),
+        };
+        let indices: Vec<_> = group.iter().enumerate()
+            .filter_map(|(i, e)| ids.contains(&e.id).then_some(i)).collect();
+        if indices.len() != ids.len() { return true; }
+        let edge = if down { *indices.last().unwrap() } else { indices[0] };
+        let Some(next) = edge.checked_add_signed(if down { 1 } else { -1 })
+            .and_then(|i| group.get(i)) else { return true };
+        (ids, next.id, Some(track.unwrap_or(group[edge].id)))
+    };
+    edit_queue(app, Edit::Move { ids: &ids, anchor, after: down, whole_tanda });
+    let queue = &mut app.audio.broadcast;
+    if let Some(id) = focus {
+        if let Some(group) = graph_groups(&queue.entries).find(|g| g.iter().any(|e| e.id == id)) {
+            app.commands.queue_card = Some(group[0].id);
+            app.commands.queue_track = Some(id);
+            queue.collapsed_tandas.remove(&group[0].id);
+            tx.scroll_into_view(format!("broadcast-track-{id}"));
+        }
+    } else {
+        tx.scroll_into_view(format!("broadcast-row-{first}"));
+    }
+    true
+}
+
 fn drag_entries(app: &mut App, id: i64, whole_tanda: bool, drag: &Drag, tx: &mut Tx) {
     let queue = &mut app.audio.broadcast;
     if queue.current() == Some(id) || drag.cancelled() {
@@ -1598,9 +1668,15 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
             Checkbox::new(!current && queue.selected.contains(&id))
                 .disabled(current)
                 .on_toggle(move |app: &mut App| {
+                    app.commands.track_range = None;
                     let queue = &mut app.audio.broadcast;
                     if queue.current() != Some(id) && !queue.selected.remove(&id) {
                         queue.selected.insert(id);
+                        if !cortina {
+                            app.commands.queue_track = Some(id);
+                            app.commands.queue_card = crate::broadcast::graph_groups(&queue.entries)
+                                .find(|g| g.iter().any(|e| e.id == id)).map(|g| g[0].id);
+                        }
                     }
                 })
                 .build(kit)
@@ -1648,19 +1724,7 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
                 .label(label)
                 .help(help)
                 .disabled(missing)
-                .on_press(move |app: &mut App| {
-                    let Ok((_, settings)) = &app.catalog else { return };
-                    let Some(entry) = app.audio.broadcast.entries.iter().find(|entry| entry.id == id)
-                    else { return };
-                    let Some(path) = &entry.path else { return };
-                    app.audio.play_preview(
-                        source,
-                        PreviewTrack { id: entry.track, playlist_entry: None, as_cortina: entry.cortina },
-                        entry.label(settings.language()),
-                        path.clone(),
-                        settings,
-                    );
-                })
+                .on_press(move |app: &mut App| preview_entry(app, id))
                 .build(kit)
                 .key("broadcast-preview")
         })
