@@ -1,7 +1,116 @@
-use crate::{appearance::contrasting_tint, audio::WaveformWindow, i18n::Language};
-use rune::{canvas_with, row, text, Color, El, Path, Shape};
+use crate::{
+    appearance::contrasting_tint,
+    audio::{Waveform, WaveformWindow},
+    i18n::Language,
+    ui::App,
+};
+use rune::{canvas_with, col, row, text, Color, El, Path, Shape};
 use rune_kit::Kit;
-use std::sync::Arc;
+use std::{path::Path as FilePath, sync::Arc, time::Duration};
+
+#[derive(Default)]
+pub(crate) struct CandidateTimeline {
+    wave: Option<Waveform>,
+    scrub: Option<Duration>,
+}
+
+pub(crate) fn poll_candidates<'a>(
+    files: impl Iterator<Item = (&'a FilePath, &'a mut CandidateTimeline)>,
+    waker: &Option<rune::Waker>,
+    tx: &mut rune::Tx,
+) -> bool {
+    let mut changed = false;
+    let mut loading = 0;
+    for (path, timeline) in files {
+        let wave = timeline
+            .wave
+            .get_or_insert_with(|| Waveform::start(path, false, None, waker.clone()));
+        changed |= wave.poll(tx);
+        if wave.loading() {
+            loading += 1;
+            if loading == 2 {
+                break;
+            }
+        }
+    }
+    changed
+}
+
+impl CandidateTimeline {
+    pub(crate) fn view(
+        &self,
+        app: &App,
+        kit: &Kit,
+        prefix: &'static str,
+        index: usize,
+        lookup: impl Fn(&mut App) -> Option<&mut Self> + 'static,
+    ) -> El {
+        const HEIGHT: f32 = 40.;
+        let lang = app.language();
+        let Some(wave) = &self.wave else {
+            return pending(kit, lang, true).h(HEIGHT);
+        };
+        let Some(analysis) = wave.result.as_ref().filter(|a| !a.duration.is_zero()) else {
+            return pending(kit, lang, wave.loading()).h(HEIGHT);
+        };
+        let duration = analysis.duration;
+        let path = wave.path.clone();
+        let position = self
+            .scrub
+            .or_else(|| app.audio.candidate_position(&path))
+            .unwrap_or_default()
+            .min(duration);
+        let canvas = view(
+            kit,
+            lang,
+            analysis.envelope.clone(),
+            position.as_secs_f32() / duration.as_secs_f32(),
+            HEIGHT,
+            0.,
+            peak_scale(&analysis.envelope),
+        )
+        .key(format!("{prefix}-waveform-{index}"))
+        .cursor(rune::Cursor::Pointer)
+        .on_drag(move |app: &mut App, drag, _| {
+            let Some(timeline) = lookup(app) else { return };
+            if !timeline
+                .wave
+                .as_ref()
+                .is_some_and(|wave| wave.matches(&path, None))
+            {
+                return;
+            }
+            if drag.cancelled() || drag.w <= 0. {
+                timeline.scrub = None;
+                return;
+            }
+            let target = duration
+                .mul_f64(f64::from((drag.x / drag.w).clamp(0., 1.)))
+                .min(duration.saturating_sub(Duration::from_millis(1)));
+            if drag.phase != rune::Phase::Up {
+                timeline.scrub = Some(target);
+                return;
+            }
+            timeline.scrub = None;
+            if let Ok((_, settings)) = &app.catalog {
+                app.audio.candidate_preview(&path, settings, Some(target));
+            }
+        });
+        let clock_len = super::duration_label(Some(duration)).len();
+        let clock = super::duration_label(Some(position));
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.)
+            .child(col().grow(1.).min_w(0.).child(canvas))
+            .child(
+                text(format!("{clock:>clock_len$}"))
+                    .font(kit.ty.ui.mono())
+                    .color(kit.c.text_base)
+                    .key(format!("{prefix}-clock-{index}")),
+            )
+    }
+}
 
 pub(crate) const PLAYER_HEIGHT: f32 = 26.0;
 // Half the diameter of the mini slider's knob.

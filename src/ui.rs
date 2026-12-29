@@ -1190,7 +1190,7 @@ impl App {
     fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         music_ui::poll_drag(self, now, tx);
         let libraries_changed = crate::audio_ui::folders::poll(self, tx);
-        let import_changed = track_import::poll(self);
+        let import_changed = track_import::poll(self, tx);
         let versions_changed = crate::versions::panel::poll(self, tx);
         let playlist_import_changed = music_ui::poll_import(self);
         let restoration_changed = crate::track_edit::restore::poll(self,tx);

@@ -19,7 +19,6 @@ use std::sync::{
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    time::Duration,
 };
 
 enum Outcome {
@@ -69,25 +68,11 @@ fn start(
 pub fn poll(a: &mut App, tx: &mut rune::Tx) -> bool {
     let mut changed = false;
     if let Some(editor) = &mut a.music.versions.editor {
-        // Bound concurrent decodes even for large groups of possible matches.
-        let mut loading = 0;
-        for file in &mut editor.files {
-            let wave = file.wave.get_or_insert_with(|| {
-                crate::audio::Waveform::start(
-                    Path::new(&file.path),
-                    false,
-                    None,
-                    a.audio.waker.clone(),
-                )
-            });
-            changed |= wave.poll(tx);
-            if wave.loading() {
-                loading += 1;
-                if loading == 2 {
-                    break;
-                }
-            }
-        }
+        changed = audio_ui::waveform::poll_candidates(
+            editor.files.iter_mut().map(|file| (Path::new(&file.path), &mut file.timeline)),
+            &a.audio.waker,
+            tx,
+        );
     }
     poll_worker(a) || changed
 }
@@ -220,8 +205,7 @@ struct File {
     note: TextEdit,
     quality: Option<u8>,
     details: String,
-    wave: Option<crate::audio::Waveform>,
-    scrub: Option<Duration>,
+    timeline: audio_ui::waveform::CandidateTimeline,
 }
 
 pub const MULTIPLE: usize = 0;
@@ -476,8 +460,7 @@ fn load(db: &Connection, id: i64, l: Language) -> rusqlite::Result<Editor> {
                 restored: r.get(5)?,
                 duplicate_of: None,
                 details: info(Path::new(&path), l),
-                wave: None,
-                scrub: None,
+                timeline: Default::default(),
                 path,
                 name: TextEdit::new(r.get::<_, String>(2)?),
                 note: TextEdit::new(r.get::<_, String>(3)?),
@@ -619,76 +602,9 @@ const SPLIT_ICON: rune::Icon = rune::Icon::svg(
 );
 
 fn timeline(a: &App, k: &Kit, i: usize, f: &File) -> El {
-    use audio_ui::waveform;
-    const HEIGHT: f32 = 40.;
-    let l = a.language();
-    let wave = f.wave.as_ref();
-    let Some(analysis) = wave
-        .and_then(|w| w.result.as_ref())
-        .filter(|r| !r.duration.is_zero())
-    else {
-        return waveform::pending(k, l, wave.is_none_or(|w| w.loading())).h(HEIGHT);
-    };
-    let duration = analysis.duration;
-    let position = f
-        .scrub
-        .or_else(|| a.audio.candidate_position(Path::new(&f.path)))
-        .unwrap_or_default()
-        .min(duration);
-    let path = f.path.clone();
-    let canvas = waveform::view(
-        k,
-        l,
-        analysis.envelope.clone(),
-        position.as_secs_f32() / duration.as_secs_f32(),
-        HEIGHT,
-        0.,
-        waveform::peak_scale(&analysis.envelope),
-    )
-    .key(format!("version-waveform-{i}"))
-    .cursor(rune::Cursor::Pointer)
-    .on_drag(move |a: &mut App, drag, _| {
-        let Some(file) = a
-            .music
-            .versions
-            .editor
-            .as_mut()
-            .and_then(|e| e.files.get_mut(i))
-            .filter(|f| f.path == path)
-        else {
-            return;
-        };
-        if drag.cancelled() || drag.w <= 0. {
-            file.scrub = None;
-            return;
-        }
-        let target = duration
-            .mul_f64(f64::from((drag.x / drag.w).clamp(0., 1.)))
-            .min(duration.saturating_sub(Duration::from_millis(1)));
-        if drag.phase != rune::Phase::Up {
-            file.scrub = Some(target);
-            return;
-        }
-        file.scrub = None;
-        if let Ok((_, settings)) = &a.catalog {
-            a.audio
-                .candidate_preview(Path::new(&path), settings, Some(target));
-        }
-    });
-    // Reserve enough digits even when playback crosses 10 minutes or an hour.
-    let clock_len = audio_ui::duration_label(Some(duration)).len();
-    let clock = audio_ui::duration_label(Some(position));
-    row()
-        .w_full()
-        .center_y()
-        .gap(8.)
-        .child(col().grow(1.).min_w(0.).child(canvas))
-        .child(
-            text(format!("{clock:>clock_len$}"))
-                .font(k.ty.ui.mono())
-                .color(k.c.text_base)
-                .key(format!("version-clock-{i}")),
-        )
+    f.timeline.view(a, k, "version", i, move |a| {
+        Some(&mut a.music.versions.editor.as_mut()?.files.get_mut(i)?.timeline)
+    })
 }
 
 fn file_row(a: &App, k: &Kit, e: &Editor, i: usize, f: &File) -> El {

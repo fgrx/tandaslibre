@@ -131,6 +131,7 @@ struct Choice {
 
 struct TrackRow {
     path: PathBuf,
+    timeline: crate::audio_ui::waveform::CandidateTimeline,
     title: TextEdit,
     credits: [Option<usize>; 3],
     additional_singers: Vec<usize>,
@@ -577,7 +578,22 @@ fn discover(directory: &Path, dropped: &[PathBuf], from_cortinas: bool) -> std::
     Ok(files)
 }
 
-pub(crate) fn poll(app: &mut App) -> bool {
+pub(crate) fn poll(app: &mut App, tx: &mut Tx) -> bool {
+    let changed = poll_import(app);
+    let Some(State::Review(review)) = &mut app.track_import else {
+        return changed;
+    };
+    if review.organizing {
+        return changed;
+    }
+    crate::audio_ui::waveform::poll_candidates(
+        review.rows.iter_mut().flatten().map(|row| (row.path.as_path(), &mut row.timeline)),
+        &app.audio.waker,
+        tx,
+    ) || changed
+}
+
+fn poll_import(app: &mut App) -> bool {
     if let Some(State::Analyzing {
         receiver,
         installing,
@@ -954,6 +970,7 @@ impl Review {
             } else { title };
             let existing = existing.get(&path).copied();
             let row = TrackRow {
+                timeline: Default::default(),
                 title: TextEdit::new(title),
                 credits: [None, orchestra, singers.next()],
                 additional_singers: singers.collect(),
@@ -2976,22 +2993,24 @@ fn track_row(
                     }
                 })
                 .build(kit)
-                .mt(if editable { 24.0 } else { 0.0 })
+                .mt(10.0)
                 .label(filename.as_ref())
                 .key(format!("track-import-select-{index}")),
         )
         .child(
-            crate::audio_ui::candidate_preview_button(app, &track.path, index).mt(if editable {
-                24.0
-            } else {
-                0.0
-            }),
+            crate::audio_ui::candidate_preview_button(app, &track.path, index).mt(10.0),
         )
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(6.0)
+                .child(track.timeline.view(app, kit, "track-import", index, move |app| {
+                    let State::Review(review) = app.track_import.as_mut()? else {
+                        return None;
+                    };
+                    Some(&mut review.rows.get_mut(index)?.as_mut()?.timeline)
+                }))
                 .child(fields)
                 .children((!editable).then(|| {
                     ui::copy(
@@ -3440,6 +3459,21 @@ mod tests {
             rt.find("track-import-use-ai").unwrap().0 > rt.find("track-import-skip-ai").unwrap().0
         );
         classify_without_models(&mut rt);
+        wait_for(&mut rt, "track-import-waveform-0");
+        let ([x, y, w, h], _) = rt.presented("track-import-waveform-0").unwrap();
+        assert!(w > 200. && h >= 40.);
+        let clock = |rt: &Runtime<App>| {
+            rt.elements().iter()
+                .find(|e| e.key.as_deref() == Some("track-import-clock-0"))
+                .unwrap().text.clone()
+        };
+        let before = clock(&rt);
+        rt.pointer_down(x + w * 0.1, y + h * 0.5);
+        rt.pointer_move(x + w * 0.95, y + h * 0.5);
+        rt.frame(0.1);
+        assert_ne!(before, clock(&rt));
+        rt.pointer_up(x + w * 0.95, y + h * 0.5);
+        rt.frame(0.1);
         assert_eq!(rt.state.catalog.as_ref().unwrap().1.local_ai(), None);
         review_mut(&mut rt.state).rows[0].as_mut().unwrap().bpm = TextEdit::new("120,5");
         let edited = review_mut(&mut rt.state).rows[0]
