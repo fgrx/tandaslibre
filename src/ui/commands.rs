@@ -65,6 +65,8 @@ commands! {
     NewCortinaPlaylist,"","Create a cortina playlist","Créer une playlist de cortinas","Crear una playlist de cortinas";
     Duplicate,"mod+d","Duplicate tanda","Dupliquer la tanda","Duplicar la tanda";
     Reveal,"mod+shift+r","Show file","Afficher le fichier","Mostrar archivo";
+    DeleteTrack,"","Delete track and file","Supprimer le morceau et son fichier","Eliminar el tema y su archivo";
+    DeleteSelection,"","Delete tracks and files","Supprimer les morceaux et leurs fichiers","Eliminar los temas y sus archivos";
     SelectAll,"mod+a","Select all","Tout sélectionner","Seleccionar todo";
     Clear,"mod+shift+a","Deselect all","Tout désélectionner","Deseleccionar todo";
     Pause,"","Pause now","Mettre en pause maintenant","Pausar ahora";
@@ -799,6 +801,11 @@ fn run(app: &mut App, a: Action, item: Option<Item>, tx: &mut Tx) {
                     }
                     Add => app.audio.search(s, db, t, PlaybackMode::Broadcast, None),
                     Reveal => app.audio.reveal_track(s, db, t),
+                    DeleteTrack if source.is_music_library() => {
+                        if let Some(path) = t.file_path.as_ref().filter(|path| path.is_absolute()) {
+                            music_ui::prepare_track_deletion(app, vec![(id, path.clone())]);
+                        }
+                    }
                     Info if db.music_tracks.iter().any(|t| t.id == id && t.is_local) => {
                         crate::track_edit::open(app, id)
                     }
@@ -978,8 +985,20 @@ fn actions(app: &App, item: Option<Item>) -> Vec<Action> {
     if let Some(item) = item {
         return match item {
             Item::Tanda(id) => tanda_actions(app, id, vec![Listen, Add, Edit, Duplicate, Open]),
-            Item::Track(_, Tab::Music) => vec![Listen, Add, Info, Append, Playlist, Reveal, Open],
-            Item::Track(_, Tab::Cortinas) => vec![Listen, Add, Info, Playlist, Reveal, Open],
+            Item::Track(id, tab @ (Tab::Music | Tab::Cortinas)) => {
+                let mut list = vec![Listen, Add, Info];
+                if tab == Tab::Music {
+                    list.push(Append);
+                }
+                list.extend([Playlist, Reveal, Open]);
+                if app.catalog.as_ref().ok()
+                    .and_then(|(db, _)| app.commands.popup.as_ref()?.track(db, id, tab))
+                    .is_some_and(music_ui::has_absolute_file)
+                {
+                    list.push(DeleteTrack);
+                }
+                list
+            }
             Item::Track(id, Tab::Database) if app.discovery_has_file(id) => {
                 vec![Listen, Add, Append, Info, Open]
             }
@@ -1419,6 +1438,43 @@ mod tests {
     }
 
     #[test]
+    fn palette_delete_requires_known_files_and_confirmation() {
+        let (dir, mut rt) = palette_runtime((640., 480.));
+        rt.update(|app, _| {
+            let db = &mut app.catalog.as_mut().unwrap().0;
+            for t in &mut db.music_tracks {
+                t.file_path = Some(dir.path().join(format!("{}.wav", t.id)));
+            }
+        });
+        rt.paste("t:");
+        rt.frame(0.3);
+        key(&mut rt, Key::Enter, false);
+        let p = rt.state.commands.popup.as_ref().unwrap();
+        let i = p.rows.iter().position(|r| r.choice == Choice::Command(DeleteTrack)).unwrap();
+        for _ in 0..i {
+            key(&mut rt, Key::Down, false);
+        }
+        key(&mut rt, Key::Enter, false);
+        assert!(rt.find("music-delete-confirm").is_some());
+        rt.click("music-delete-cancel");
+        rt.frame(0.3);
+        key(&mut rt, Key::Command('p'), true);
+        rt.update(|app, _| {
+            app.commands.popup.as_mut().unwrap().basket = vec![3, 1];
+            let db = &mut app.catalog.as_mut().unwrap().0;
+            let t = db.music_tracks.iter_mut().find(|t| t.id == 1).unwrap();
+            let path = t.file_path.take();
+            assert!(!batch_allowed(app, app.commands.popup.as_ref().unwrap(), DeleteSelection));
+            let db = &mut app.catalog.as_mut().unwrap().0;
+            db.music_tracks.iter_mut().find(|t| t.id == 1).unwrap().file_path = path;
+        });
+        rt.frame(0.3);
+        rt.click("command-batch-DeleteSelection");
+        rt.frame(0.3);
+        assert!(rt.find("music-delete-confirm").is_some());
+    }
+
+    #[test]
     fn palette_new_playlist_uses_cortinas_in_selection_order() {
         let (_dir, mut rt) = palette_runtime((1000., 800.));
         rt.update(|app, _| {
@@ -1452,6 +1508,27 @@ mod tests {
             list.tracks.iter().map(|t| t.track).collect::<Vec<_>>(),
             [3, 1]
         );
+    }
+
+    #[test]
+    fn escape_closes_dialog_before_unchecking_tracks() {
+        let (_dir, mut rt) = palette_runtime((1080., 800.));
+        key(&mut rt, Key::Escape, false);
+        for i in 0..3 {
+            rt.click(&format!("music-select-track-{i}"));
+            rt.frame(0.3);
+        }
+        let ids = rt.state.music.selected_ids();
+        assert_eq!(ids.len(), 3);
+        rt.click("music-selection-create-tanda");
+        rt.frame(0.3);
+        assert!(rt.state.music.tanda_form.is_some());
+        key(&mut rt, Key::Escape, false);
+        assert!(rt.state.music.tanda_form.is_none());
+        assert_eq!(rt.state.music.selected_ids(), ids);
+        key(&mut rt, Key::Escape, false);
+        assert!(rt.state.music.selected_ids().is_empty());
+        assert!(rt.find("music-selection-clear-button").is_none());
     }
 
     #[test]
@@ -2246,6 +2323,9 @@ fn rows(app: &App, p: &Popup) -> Vec<Row> {
                 if batch_allowed(app, p, Playlist) {
                     list.extend([Playlist, SelectionPlaylist]);
                 }
+                if batch_allowed(app, p, DeleteSelection) {
+                    list.push(DeleteSelection);
+                }
             }
             let mut other = vec![
                 Settings,
@@ -2296,7 +2376,7 @@ fn rows(app: &App, p: &Popup) -> Vec<Row> {
                     "Difusión: volver a reproducir la lista",
                 ).into();
             }
-            if p.item.is_none() && matches!(a, Playlist | SelectionPlaylist) {
+            if p.item.is_none() && matches!(a, Playlist | SelectionPlaylist | DeleteSelection) {
                 let count = if p.basket.is_empty() {
                     app.music.selected_ids().len()
                 } else {
@@ -2579,7 +2659,7 @@ fn activate(app: &mut App, choice: Choice, tx: &mut Tx) {
             if p.append.is_some() && !keep_open {
                 return;
             }
-            if matches!(a, Playlist | SelectionPlaylist) && p.item.is_none() && !p.basket.is_empty()
+            if matches!(a, Playlist | SelectionPlaylist | DeleteSelection) && p.item.is_none() && !p.basket.is_empty()
             {
                 batch(app, a, tx);
                 return;
@@ -2696,13 +2776,16 @@ fn batch_allowed(app: &App, p: &Popup, a: Action) -> bool {
         let Some(t) = p.track(db, id, Tab::Music) else {
             return false;
         };
+        if a == DeleteSelection && !music_ui::has_absolute_file(t) {
+            return false;
+        }
         regular += usize::from(!t.is_cortina);
     }
     !p.basket.is_empty()
         && match a {
             Create => matches!(regular, 3 | 4) && regular == p.basket.len(),
             Playlist | SelectionPlaylist => regular == 0 || regular == p.basket.len(),
-            Add => true,
+            Add | DeleteSelection => true,
             _ => false,
         }
 }
@@ -2750,6 +2833,15 @@ fn batch(app: &mut App, a: Action, tx: &mut Tx) {
                 Tab::Music
             };
             music_ui::create_playlist_with_tracks(app, p.basket, tab);
+        }
+        DeleteSelection => {
+            let Ok((db, _)) = &app.catalog else { return };
+            let files = p.basket.iter().map(|&id| {
+                Some((id, p.track(db, id, Tab::Music)?.file_path.clone()?))
+            }).collect::<Option<Vec<_>>>();
+            if let Some(files) = files {
+                music_ui::prepare_track_deletion(app, files);
+            }
         }
         Create => tandas::open(app, p.basket),
         _ => {}
@@ -2825,7 +2917,7 @@ fn popup_key(app: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             return true;
         }
-        if let Some(a @ (Create | Playlist | SelectionPlaylist | Add | Clear)) = shortcut {
+        if let Some(a @ (Create | Playlist | SelectionPlaylist | DeleteSelection | Add | Clear)) = shortcut {
             if !p.basket.is_empty() && p.item.is_none() {
                 if !tx.key_repeat() {
                     batch(app, a, tx);
@@ -2847,7 +2939,7 @@ fn popup_key(app: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
-    if let Some(a @ (Listen | Add | Info | Edit | Append | Playlist | Duplicate | Open | Reveal)) =
+    if let Some(a @ (Listen | Add | Info | Edit | Append | Playlist | Duplicate | Open | Reveal | DeleteTrack)) =
         shortcut.filter(|_| e.mods.cmd || e.mods.ctrl || e.mods.alt)
     {
         let item = p.item.or_else(|| {

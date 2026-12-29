@@ -835,7 +835,7 @@ pub fn group_label(l: Language) -> &'static str {
 }
 
 fn selection(a: &App) -> Vec<i64> {
-    let mut ids = a.music.selected_ids();
+    let mut ids = crate::music_ui::action_ids(a);
     let mut seen = HashSet::new();
     ids.retain(|id| seen.insert(*id));
     ids

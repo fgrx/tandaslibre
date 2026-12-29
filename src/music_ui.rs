@@ -408,6 +408,8 @@ pub(crate) struct MusicUi {
     pub(crate) tandas: Vec<Tanda>,
     pub(crate) tanda_folders: tandas::folders::State,
     pub(crate) tanda_filters: TandaFilters,
+    pub(crate) tanda_selection: std::cell::RefCell<HashSet<(i64, i64)>>,
+    tanda_results: std::cell::RefCell<Vec<MusicResult>>,
     pub(crate) tanda_columns: Option<usize>,
     pub(crate) expanded_tanda_details: HashSet<i64>,
     pub(crate) tanda_viewport: ui::DragViewport,
@@ -1081,11 +1083,17 @@ impl MusicUi {
     }
 
     pub(crate) fn clear_selection(&mut self) {
+        self.clear_tanda_selection();
         self.selection_range = None;
         self.selected.clear();
         self.selection_anchor = None;
-        self.selection_menu = false;
         self.revision += 1;
+    }
+
+    pub(crate) fn clear_tanda_selection(&mut self) {
+        self.tanda_selection.get_mut().clear();
+        self.tanda_results.get_mut().clear();
+        self.selection_menu = false;
     }
 
     fn select_track(&mut self, row: usize, mods: Mods, checkbox: bool) {
@@ -2234,15 +2242,93 @@ pub(crate) fn create_playlist_with_tracks(app: &mut App, tracks: Vec<i64>, tab: 
     app.music.dialog_tracks = Some(tracks);
 }
 
-fn create_tanda_from_selection(app: &mut App) {
-    app.music.selection_menu = false;
-    tandas::open(app, app.music.selected_ids());
+pub(crate) fn tanda_toolbar(
+    app: &App,
+    layers: &mut Vec<El>,
+    matches: &[usize],
+    indices: &HashMap<i64, usize>,
+) -> Option<El> {
+    let (catalog, _) = app.catalog.as_ref().ok()?;
+    let mut checked = app.music.tanda_selection.borrow_mut();
+    let mut results = app.music.tanda_results.borrow_mut();
+    results.clear();
+    if checked.is_empty() {
+        return None;
+    }
+    // Include offscreen cards, in list order, but never act on filtered-out rows.
+    let mut visible = HashSet::new();
+    let mut seen = HashSet::new();
+    for &i in matches {
+        let tanda = &app.music.tandas[i];
+        for &track in tanda.tracks() {
+            let key = (tanda.id(), track);
+            if !checked.contains(&key) {
+                continue;
+            }
+            let Some(index) = indices.get(&track).and_then(|i| i.checked_sub(catalog.tracks.len())) else {
+                continue;
+            };
+            if !catalog.music_tracks[index].is_local {
+                continue;
+            }
+            visible.insert(key);
+            if seen.insert(track) {
+                let number = results.len() + 1;
+                results.push(MusicResult { number, index, track, entry: None });
+            }
+        }
+    }
+    *checked = visible;
+    let count = results.len();
+    drop(results);
+    (count > 0).then(|| row().w_full().child(selection_toolbar(app, layers, count)))
 }
 
-fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
+fn action_selection(app: &App) -> Vec<MusicResult> {
+    if app.active_tab == Tab::Tandas {
+        app.music.tanda_results.borrow().clone()
+    } else {
+        app.music.selection().collect()
+    }
+}
+
+pub(crate) fn action_ids(app: &App) -> Vec<i64> {
+    if app.active_tab == Tab::Tandas {
+        app.music.tanda_results.borrow().iter().map(|r| r.track).collect()
+    } else {
+        app.music.selected_ids()
+    }
+}
+
+pub(crate) fn deselect_checked_tracks(app: &mut App) -> bool {
+    let checked = match app.active_tab {
+        Tab::Tandas => !app.music.tanda_selection.borrow().is_empty(),
+        Tab::Music | Tab::Cortinas => !app.music.selected.is_empty(),
+        _ => false,
+    };
+    if checked {
+        deselect(app);
+    }
+    checked
+}
+
+fn deselect(app: &mut App) {
+    if app.active_tab == Tab::Tandas {
+        app.music.clear_tanda_selection();
+    } else {
+        app.music.clear_selection();
+    }
+}
+
+fn create_tanda_from_selection(app: &mut App) {
+    app.music.selection_menu = false;
+    tandas::open(app, action_ids(app));
+}
+
+fn selection_toolbar(app: &App, layers: &mut Vec<El>, selected: usize) -> El {
     let kit = &app.kit;
     let lang = app.language();
-    let selected = app.music.selected.len();
+    let in_tandas = app.active_tab == Tab::Tandas;
     let label = lang.tr(
         "Selection actions",
         "Actions de la sélection",
@@ -2295,7 +2381,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
                 .child(
                     Button::new(clear_label)
                         .variant(ButtonVariant::Outline)
-                        .on_press(|app: &mut App| app.music.clear_selection())
+                        .on_press(deselect)
                         .build(kit)
                         .key("music-selection-clear-button"),
                 ),
@@ -2307,9 +2393,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
         return toolbar;
     };
     let tracks = &catalog.music_tracks;
-    let known_paths = app
-        .music
-        .selection()
+    let known_paths = action_selection(app).iter()
         .all(|result| has_absolute_file(&tracks[result.index]));
     let active = app.music.active;
     let mark_as_cortina = app.active_tab != Tab::Cortinas;
@@ -2324,7 +2408,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
                 .icon(&EDIT_ICON)
                 .on_select(edit_selection),
         );
-    let menu = if selected > 1 && app.active_tab == Tab::Music {
+    let menu = if selected > 1 && matches!(app.active_tab, Tab::Music | Tab::Tandas) {
         menu.item(MenuItem::new(crate::versions::panel::group_label(lang))
             .key("music-selection-group")
             .icon(&track_edit::VERSIONS_ICON)
@@ -2334,13 +2418,13 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
                 crate::versions::panel::request_group(app);
             }))
     } else { menu };
-    menu
+    let menu = menu
         .item(MenuItem::new(lang.tr("Create karaoke versions","Créer les versions karaoké","Crear versiones de karaoke"))
             .key("music-selection-karaoke")
             .icon(&MICROPHONE_ICON)
             .on_select(|app: &mut App| {
                 app.music.selection_menu=false;
-                let ids=app.music.selection().map(|r|r.track).collect();
+                let ids = action_ids(app);
                 crate::karaoke::request(app,ids);
             }))
         .item(
@@ -2351,17 +2435,23 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
             ))
             .key("music-selection-broadcast")
             .icon(&ui::BROADCAST_TAB_ICON)
-            .shortcut(app.commands.label(ui::commands::Action::Add))
+            .shortcut(if in_tandas { String::new() } else { app.commands.label(ui::commands::Action::Add) })
             .on_select(add_selection_to_broadcast),
         )
         .item(
             MenuItem::new(add_track_label(lang))
                 .key("music-selection-playlist")
                 .icon(&PLAYLIST_ICON)
-                .shortcut(app.commands.label(ui::commands::Action::Playlist))
+                .shortcut(if in_tandas { String::new() } else { app.commands.label(ui::commands::Action::Playlist) })
                 .on_select(|app: &mut App| {
                     app.music.selection_menu = false;
-                    app.music.open_add_dialog(MusicDialog::AddSelection);
+                    if app.active_tab == Tab::Tandas {
+                        let ids = action_ids(app);
+                        load_playlists(app);
+                        app.music.choose_palette_playlist(ids);
+                    } else {
+                        app.music.open_add_dialog(MusicDialog::AddSelection);
+                    }
                 }),
         )
         .item(
@@ -2369,7 +2459,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
                 .key("music-selection-new-playlist")
                 .icon(&ADD_ICON)
                 .on_select(|app: &mut App| {
-                    create_playlist_with_tracks(app, app.music.selected_ids(), app.active_tab);
+                    create_playlist_with_tracks(app, action_ids(app), app.active_tab);
                 }),
         )
         .item(
@@ -2389,7 +2479,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
                 .icon(&ADD_ICON)
                 .on_select(|app: &mut App| {
                     app.music.selection_menu = false;
-                    tandas::open_add_tracks(app, app.music.selected_ids());
+                    tandas::open_add_tracks(app, action_ids(app));
                 }),
         )
         .item(
@@ -2405,8 +2495,11 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
             .key("music-selection-cortina")
             .icon(&CORTINA_MARKER_ICON)
             .on_select(move |app: &mut App| set_selection_cortina_status(app, mark_as_cortina)),
-        )
-        .item(
+        );
+    let menu = if in_tandas {
+        menu
+    } else {
+        menu.item(
             MenuItem::new(lang.tr(
                 "Remove from playlist",
                 "Retirer de la playlist",
@@ -2417,6 +2510,8 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
             .disabled(active.is_none())
             .on_select(remove_selection_from_playlist),
         )
+    };
+    menu
         .item(
             MenuItem::new(lang.tr(
                 "Delete tracks and files",
@@ -2434,7 +2529,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
             MenuItem::new(clear_label)
                 .key("music-selection-clear")
                 .icon(kit.glyph.clear)
-                .on_select(|app: &mut App| app.music.clear_selection()),
+                .on_select(deselect),
         )
         .build(&app.menu_kit(), layers);
     toolbar
@@ -2443,9 +2538,7 @@ fn selection_toolbar(app: &App, layers: &mut Vec<El>) -> El {
 fn edit_selection(app: &mut App) {
     app.music.selection_menu = false;
     let mut seen = HashSet::new();
-    let ids = app
-        .music
-        .selection()
+    let ids = action_selection(app).into_iter()
         .map(|result| result.track)
         .filter(|&id| seen.insert(id))
         .collect();
@@ -2454,7 +2547,7 @@ fn edit_selection(app: &mut App) {
 
 pub(crate) fn add_selection_to_broadcast(app: &mut App) {
     app.music.selection_menu = false;
-    let tracks = app.music.selection().collect();
+    let tracks = action_selection(app);
     enqueue_selection(app, tracks, QueueTarget::End);
 }
 
@@ -2470,7 +2563,7 @@ pub(crate) fn insert_cortina(app: &mut App, target: QueueTarget) {
 }
 
 fn enqueue_selection(app: &mut App, tracks: Vec<MusicResult>, target: QueueTarget) {
-    let clear = tracks.iter().any(|result| app.music.selected.contains(&result.key()));
+    let clear = app.active_tab == Tab::Tandas || tracks.iter().any(|result| app.music.selected.contains(&result.key()));
     enqueue_indexed(app, tracks.into_iter().map(|r| (r.index, r.track)), target, clear);
 }
 
@@ -2508,7 +2601,11 @@ fn enqueue_indexed(
     }) {
         Ok((count, duplicates)) => {
             if clear {
-                app.music.clear_selection();
+                if app.active_tab == Tab::Tandas {
+                    app.music.clear_tanda_selection();
+                } else {
+                    app.music.clear_selection();
+                }
             }
             app.audio.notify_broadcast_added(settings, count, &duplicates);
         }
@@ -2529,9 +2626,7 @@ fn set_selection_cortina_status(app: &mut App, is_cortina: bool) {
     app.music.selection_menu = false;
     let lang = app.language();
     let mut seen = HashSet::new();
-    let ids: Vec<_> = app
-        .music
-        .selection()
+    let ids: Vec<_> = action_selection(app).into_iter()
         .map(|result| result.track)
         .filter(|&id| seen.insert(id))
         .collect();
@@ -2586,9 +2681,7 @@ fn confirm_selection_deletion(app: &mut App) {
         return;
     };
     let mut seen = HashSet::new();
-    let files: Option<Vec<_>> = app
-        .music
-        .selection()
+    let files: Option<Vec<_>> = action_selection(app).into_iter()
         .filter(|result| seen.insert(result.track))
         .map(|result| {
             let track = &catalog.music_tracks[result.index];
@@ -2685,7 +2778,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) -> El {
                             .flex_wrap()
                             .gap(8.0)
                             .child(select_all_checkbox(app, count))
-                            .children((!app.music.selected.is_empty()).then(|| selection_toolbar(app, layers))),
+                            .children((!app.music.selected.is_empty()).then(|| selection_toolbar(app, layers, app.music.selected.len()))),
                     )
                     .children(description.map(|description| {
                         ui::copy(description, kit).max_lines(3).help(description)
@@ -3800,7 +3893,7 @@ fn preview_music_track<'a>(
     by_path(path).or_else(|| by_path(&path.canonicalize().ok()?))
 }
 
-fn has_absolute_file(recording: &Track) -> bool {
+pub(crate) fn has_absolute_file(recording: &Track) -> bool {
     recording.file_path.as_deref().is_some_and(Path::is_absolute)
 }
 
@@ -4919,7 +5012,7 @@ fn confirm_deletion(app: &mut App, deletion: &Deletion) {
     }
 }
 
-fn prepare_track_deletion(app: &mut App, files: Vec<(i64, PathBuf)>) {
+pub(crate) fn prepare_track_deletion(app: &mut App, files: Vec<(i64, PathBuf)>) {
     if let [(id, _)] = files.as_slice() {
         if app.catalog.as_ref().ok().and_then(|(c, _)| c.find_track(*id))
             .is_some_and(|t| !t.alternate_files.is_empty() && crate::versions::eligible(t))

@@ -3768,6 +3768,7 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
             .child(if app.music.smart.selected(Tab::Tandas) {crate::music_ui::smart::edit_button(app)} else {sort_control(app, layers, in_folder, sort)}),
     );
     if empty_scope {
+        music_ui::tanda_toolbar(app, layers, &[], &tracks);
         app.commands.tanda_grid.borrow_mut().0.clear();
         let message = if app.music.smart.selected(Tab::Tandas) {
             lang.tr("No tandas match these rules.", "Aucune tanda ne correspond à ces règles.", "Ninguna tanda coincide con estas reglas.")
@@ -3790,6 +3791,7 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     } else {
         sort.sort(&mut matches, &app.music.tandas, folders);
     }
+    let toolbar = music_ui::tanda_toolbar(app, layers, &matches, &tracks);
     if matches.is_empty() {
         app.commands.tanda_grid.borrow_mut().0.clear();
         return content.child(ui::copy(
@@ -3876,8 +3878,8 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     let items = app.music.tanda_viewport.bind(items).on_drag(drag_card);
     let items = app.tab_scroll_for(Tab::Tandas, TANDAS_SCROLL, items);
     let items = if grid_width > available { items.scroll_xy() } else { items };
-    content = content.child(kit.scroll_bar(items).grow(1.0).min_h(0.0));
-    content
+    content.children(toolbar)
+        .child(kit.scroll_bar(items).grow(1.0).min_h(0.0))
 }
 
 fn card_type<'a>(declared: &'a str, tracks: impl Iterator<Item = (&'a str, bool)>) -> &'a str {
@@ -4240,6 +4242,20 @@ fn card_tracks(
                     .absolute(0., 0.).w(1.).h_full()
                     .focusable(true).tab_index(-1).no_focus_ring()
                     .label(track_title(track, lang)))
+                .children(track.filter(|t| t.is_local).map(|t| {
+                    let key = (id, track_id);
+                    let select = lang.tr("Select track", "Sélectionner le morceau", "Seleccionar tema");
+                    Checkbox::new(app.music.tanda_selection.borrow().contains(&key))
+                        .on_toggle(move |app: &mut App| {
+                            let selected = app.music.tanda_selection.get_mut();
+                            if !selected.remove(&key) {
+                                selected.insert(key);
+                            }
+                        })
+                        .build(kit)
+                        .label(format!("{select} : {}", t.display_title(lang)))
+                        .key(format!("tanda-select-{id}-{index}"))
+                }))
                 .child(number)
                 .child(title);
             let description = if track.is_some_and(|track| track.is_local) {
@@ -4829,6 +4845,62 @@ mod tests {
         click(&mut runtime, "tanda-add-submit");
         assert_eq!(read(db, Some(created.id)).unwrap()[0].tracks, [1, 2]);
         assert_eq!(read(db, Some(10)).unwrap()[0].tracks, [3, 176, 2, 1]);
+    }
+
+    #[test]
+    fn selects_tracks_across_tanda_cards_for_shared_actions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("selection.sqlite");
+        catalog::seed_user_tracks(&path, &[1, 2]).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        settings.db.execute_batch(
+            "BEGIN;
+             UPDATE tracks SET is_local = 1 WHERE id IN (1, 2);
+             INSERT INTO tandas (id, title, musical_type_id) VALUES (10, 'Primera', 1), (20, 'Segunda', 1);
+             INSERT INTO tanda_tracks (tanda_id, position, track_id)
+              VALUES (10, 1, 2), (10, 2, 1), (20, 1, 1);
+              COMMIT;"
+        ).unwrap();
+        let mut rt = rune::App::new(ui::spec())
+            .on_key_capture(ui::commands::capture)
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((900., 800.), Env::default());
+        rt.frame(0.);
+        let click = |rt: &mut Runtime<App>, key: &str| {
+            assert!(rt.find(key).is_some(), "missing {key}");
+            rt.click(key);
+            rt.frame(0.3);
+        };
+        let trigger = "music-selection-actions-trigger";
+        click(&mut rt, "t-tandas");
+        assert!(rt.find(trigger).is_none());
+        click(&mut rt, "tanda-select-20-0");
+        let toolbar_y = rt.find(trigger).unwrap().1;
+        assert!(rt.find("tandas-list-title").unwrap().1 < toolbar_y);
+        assert!(toolbar_y < rt.find("tanda-select-20-0").unwrap().1);
+        click(&mut rt, "tanda-select-10-1");
+        assert_eq!(music_ui::action_ids(&rt.state), [1]);
+        click(&mut rt, "tanda-select-10-0");
+        rt.update(|app, _| app.music.tanda_filters.query = TextEdit::new("Segunda"));
+        rt.frame(0.3);
+        assert_eq!(music_ui::action_ids(&rt.state), [1]);
+        rt.update(|app, _| app.music.tanda_filters.query.clear());
+        rt.frame(0.3);
+        assert_eq!(music_ui::action_ids(&rt.state), [1]);
+        click(&mut rt, "music-selection-clear-button");
+        assert!(rt.find(trigger).is_none());
+        click(&mut rt, "tanda-select-20-0");
+        click(&mut rt, "tanda-select-10-0");
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.3);
+        assert!(music_ui::action_ids(&rt.state).is_empty());
+        assert!(rt.find(trigger).is_none());
+        click(&mut rt, "tanda-select-10-1");
+        click(&mut rt, "tanda-select-10-0");
+        click(&mut rt, trigger);
+        assert!(rt.find("music-selection-remove").is_none());
+        click(&mut rt, "music-selection-tanda");
+        assert_eq!(rt.state.music.tanda_form.as_ref().unwrap().tracks, [2, 1]);
     }
 
     #[test]

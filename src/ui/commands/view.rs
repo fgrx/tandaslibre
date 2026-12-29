@@ -814,6 +814,7 @@ fn basket(app: &App, p: &Popup, k: &Kit) -> El {
             SelectionPlaylist,
             l.tr("New playlist", "Nouvelle playlist", "Nueva lista"),
         ),
+        (DeleteSelection, l.tr("Delete files", "Supprimer les fichiers", "Eliminar archivos")),
         (Clear, l.tr("Clear", "Vider", "Vaciar")),
     ] {
         bar = bar.child(

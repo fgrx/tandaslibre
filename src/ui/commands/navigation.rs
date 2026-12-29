@@ -27,6 +27,9 @@ pub(super) fn handle(app: &mut App, key: &Key, tx: &mut Tx) -> bool {
     if app.catalog.is_err() || (app.active_tab == Tab::Database && app.review.open) {
         return false;
     }
+    if *key == Key::Escape && !tx.key_repeat() && music_ui::deselect_checked_tracks(app) {
+        return true;
+    }
     let side = sidebar(app.active_tab).filter(|scope| tx.focus_within(scope));
     if *key == Key::Escape && side.is_some() {
         tx.blur();

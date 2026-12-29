@@ -1399,6 +1399,9 @@ impl App {
                 crate::track_edit::close(self);
             }
             self.music.close_dialog();
+            if self.active_tab == Tab::Tandas {
+                self.music.clear_tanda_selection();
+            }
             self.audio.broadcast.pending_removal = None;
             self.audio.broadcast.history.preview_path = None;
             self.audio.broadcast.drag = None;
