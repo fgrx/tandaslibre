@@ -1840,6 +1840,64 @@ mod tests {
     }
 
     #[test]
+    fn track_settings_scrub_only_the_edited_preview() {
+        use crate::{audio_ui::PreviewTrack, track_edit, ui};
+
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("settings.sqlite");
+        catalog::seed_user_tracks(&db, &[1, 2]).unwrap();
+        catalog::open(&db).unwrap().1.db.execute_batch(
+            "UPDATE tracks SET is_local = 1, file_path = id || '.wav' WHERE id IN (1, 2);",
+        ).unwrap();
+        let mut app = ui::App::new(catalog::open(&db));
+        track_edit::open(&mut app, 1);
+        let mut rt = rune::App::new(ui::spec())
+            .init(move || app)
+            .headless_runtime((640.0, 620.0), rune::Env::default());
+        rt.frame(0.0);
+        rt.frame(0.3);
+        let ([x, y, w, h], _) = rt.presented("track-preview-start").unwrap();
+        for key in ["music-track-cancel", "music-track-save"] {
+            let ([left, top, _, height], _) = rt.presented(key).unwrap();
+            assert!(x + w < left && (y + h / 2.0 - top - height / 2.0).abs() < 1.0);
+        }
+        let (player, _source) = Player::new();
+        player.append(rodio::source::SineWave::new(440.0));
+        player.pause();
+        rt.state.audio.set_preview_for_test(
+            PreviewTrack { id: 1, playlist_entry: Some((21, 42)), as_cortina: false },
+            Playing {
+                title: "Test preview".into(),
+                path: directory.path().join("1.wav"),
+                player,
+                duration: Some(Duration::from_secs(120)),
+                speed: NORMAL_SPEED,
+                initial_position: Duration::ZERO,
+                start: Duration::ZERO,
+                range: None,
+            },
+        );
+        for width in [1080.0, 640.0] {
+            rt.set_viewport((width, 620.0), 1.0);
+            rt.frame(0.3);
+            rt.frame(0.3);
+            let ([x, y, w, h], _) = rt.presented("track-preview-seek").unwrap();
+            let ([_, save_y, _, _], _) = rt.presented("music-track-save").unwrap();
+            assert!(w >= 270.0 && x + w <= width && y + h <= save_y);
+        }
+        let (x, y) = rt.find("track-preview-seek").unwrap();
+        rt.pointer_down(x - 50.0, y);
+        rt.pointer_move(x, y);
+        rt.frame(0.3);
+        assert!(rt.elements().iter().any(|el| el.text.as_deref() == Some("1:00 / 2:00")));
+        rt.pointer_up(x, y);
+        track_edit::open(&mut rt.state, 2);
+        rt.frame(0.3);
+        assert!(rt.find("track-preview-seek").is_none());
+        assert!(rt.find("track-preview-start").is_some());
+    }
+
+    #[test]
     fn tanda_inspiration_can_scrub_a_paused_preview() {
         use crate::{audio_ui::PreviewTrack, tandas, ui};
 

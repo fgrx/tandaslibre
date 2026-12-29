@@ -87,6 +87,10 @@ impl Step {
 }
 
 impl State {
+    pub(super) fn stop_comparison(&mut self) {
+        self.player.stop();
+    }
+
     pub(super) fn has_unsaved_versions(&self) -> bool {
         self.render.is_some()
     }

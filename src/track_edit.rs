@@ -1538,6 +1538,18 @@ pub(crate) fn dialog(
     let restored = app.catalog.as_ref().ok().and_then(|(db,_)|db.find_track(form.id)).is_some_and(|t|t.version.restored());
     let heading = if restored {format!("{} · {}",settings_label(lang),crate::restoration::badge(lang))} else {settings_label(lang).into()};
     let panel = form.tab.scroll_key();
+    let previewing = app.audio.preview_track().is_some_and(|(track, _)| track.id == form.id);
+    let actions = lyrics::edit_actions(app, &form.lyrics, kit)
+        .unwrap_or_else(|| footer(form.sequence.as_ref(), kit, lang));
+    let actions = match (!previewing).then(|| preview_button(app, form.id, kit)).flatten() {
+        Some(button) => row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(button)
+            .child(col().w(0.0).grow(1.0).min_w(0.0).child(actions)),
+        None => actions,
+    };
     Dialog::new("music-track-edit", heading)
         .open(true)
         .on_key(move |app, event, tx| {
@@ -1573,11 +1585,11 @@ pub(crate) fn dialog(
             col()
                 .padding(FIELDS_PADDING)
                 .gap(8.0)
+                .children(previewing.then(|| app.audio.track_preview(app)).flatten())
                 .children(form.error.as_ref().map(|error| {
                     crate::motion::feedback(ui::copy(error, kit).wrap().color(kit.c.danger.fg), true)
                 }))
-                .child(lyrics::edit_actions(app, &form.lyrics, kit)
-                    .unwrap_or_else(|| footer(form.sequence.as_ref(), kit, lang))),
+                .child(actions),
         )
         .build(kit, layers);
     layers.extend(select_layers);
@@ -1587,6 +1599,29 @@ pub(crate) fn dialog(
     if let Some(exit) = form.pending_exit {
         exit_confirmation(kit, lang, exit, layers);
     }
+}
+
+fn preview_button(app: &App, id: i64, kit: &Kit) -> Option<El> {
+    let (db, settings) = app.catalog.as_ref().ok()?;
+    let track = db.find_track(id)?;
+    if !track.can_find_file() || (track.file_path.is_none() && settings.music_directory().is_none()) {
+        return None;
+    }
+    let label = app.language().tr("Preview track", "Préécouter la piste", "Escuchar el tema");
+    Some(
+        ui::action(label)
+            .icon(&crate::audio_ui::PLAY_ICON)
+            .on_press(move |app: &mut App| {
+                let Ok((db, settings)) = &app.catalog else { return };
+                let Some(track) = db.find_track(id) else { return };
+                if let Some(form) = &mut app.music.track_form {
+                    form.restoration.stop_comparison();
+                }
+                app.audio.search(settings, db, track, catalog::PlaybackMode::Preview, None);
+            })
+            .build(kit)
+            .key("track-preview-start"),
+    )
 }
 
 fn footer(sequence: Option<&TrackSequence>, kit: &Kit, lang: Language) -> El {

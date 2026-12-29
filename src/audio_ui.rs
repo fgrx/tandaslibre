@@ -40,6 +40,12 @@ mod bpm;
 mod durations;
 mod metadata;
 mod organize;
+
+enum PreviewSurface<'a> {
+    Main(f32, &'a mut Vec<El>),
+    Tanda,
+    Track,
+}
 pub(crate) mod waveform;
 pub(crate) mod local_models;
 pub(crate) mod video_component;
@@ -1942,7 +1948,7 @@ impl AudioUi {
             .map_or(0.0, |_| waveform_width + waveform_margin);
         let body_width = width - artwork_width - waveform_space;
         let seek_width = (body_width - 2.0 * PLAYER_INSET).max(1.0);
-        let player = self.preview_controls(app, Some((seek_width, layers)))?;
+        let player = self.preview_controls(app, PreviewSurface::Main(seek_width, layers))?;
         Some(
             player_background(col(), kit)
                 .w_full()
@@ -2008,9 +2014,13 @@ impl AudioUi {
         Some(waveform.key("preview-waveform"))
     }
 
-    fn preview_transport(&self, app: &App, size: ControlSize) -> Option<El> {
+    fn preview_transport(&self, app: &App, surface: &PreviewSurface<'_>) -> Option<El> {
         self.preview.playing.as_ref()?;
         let status = self.status?;
+        let size = match surface {
+            PreviewSurface::Main(..) => ControlSize::Large,
+            _ => ControlSize::Regular,
+        };
         let lang = app.language();
         let (transport_icon, command) = if status.ended || status.failed {
             (
@@ -2033,14 +2043,16 @@ impl AudioUi {
                     s.audio.toggle_preview(settings);
                 }
             })
-            .build(&app.kit)
-            .key("transport");
+            .build(&app.kit);
+        if matches!(surface, PreviewSurface::Track) {
+            return Some(transport.key("track-preview-transport"));
+        }
         Some(
             row()
                 .center_y()
                 .gap(4.0)
                 .children(self.preview_skip_button(app, size, true))
-                .child(transport)
+                .child(transport.key("transport"))
                 .children(self.preview_skip_button(app, size, false)),
         )
     }
@@ -2093,13 +2105,17 @@ impl AudioUi {
     }
 
     pub(crate) fn tanda_preview(&self, app: &App) -> Option<El> {
-        self.preview_controls(app, None)
+        self.preview_controls(app, PreviewSurface::Tanda)
     }
 
-    fn preview_controls(&self, app: &App, main: Option<(f32, &mut Vec<El>)>) -> Option<El> {
+    pub(crate) fn track_preview(&self, app: &App) -> Option<El> {
+        self.preview_controls(app, PreviewSurface::Track)
+    }
+
+    fn preview_controls(&self, app: &App, surface: PreviewSurface<'_>) -> Option<El> {
         let playing = self.preview.playing.as_ref()?;
         let status = self.status?;
-        let in_dialog = main.is_none();
+        let in_dialog = !matches!(surface, PreviewSurface::Main(..));
         let kit = &if in_dialog { app.dialog_kit() } else { app.panel_kit(Role::Surface) };
         let lang = app.language();
         let label = lang.tr("Preview", "Écoute", "Escucha");
@@ -2146,8 +2162,13 @@ impl AudioUi {
                     .truncate(),
             )
             .child(text(&clock).font(kit.ty.ui).color(kit.c.text_muted));
-        let seek_width = main.as_ref().map(|(width, _)| *width);
-        body = body.child(if let Some((_, layers)) = main {
+        let transport = self.preview_transport(app, &surface);
+        let (player_key, seek_key, seek_width) = match &surface {
+            PreviewSurface::Main(width, _) => ("player-0", "seek-0", Some(*width)),
+            PreviewSurface::Tanda => ("tanda-preview-player", "tanda-preview-seek", None),
+            PreviewSurface::Track => ("track-preview-player", "track-preview-seek", None),
+        };
+        body = body.child(if let PreviewSurface::Main(_, layers) = surface {
             let header = header
                 .child(preview_volume_button(app, layers))
                 .children(self.preview_track.and_then(|track| {
@@ -2155,7 +2176,7 @@ impl AudioUi {
                         app, track.id, "preview-track-equalizer", ControlSize::Large,
                     )
                 }))
-                .children(self.preview_transport(app, ControlSize::Large))
+                .children(transport)
                 .children(crate::track_edit::lyrics::button(app, kit))
                 .child(
                     crate::motion::add_button(
@@ -2185,9 +2206,10 @@ impl AudioUi {
                         .key("close-player"),
                 );
             music_ui::preview_context(header.into())
+        } else if matches!(surface, PreviewSurface::Tanda) {
+            header.children(transport.map(|control| control.key("tanda-preview-transport")))
         } else {
-            header.children(self.preview_transport(app, ControlSize::Regular)
-                .map(|control| control.key("tanda-preview-transport")))
+            header.children(transport)
         });
         if status.failed {
             body = body.child(
@@ -2203,9 +2225,10 @@ impl AudioUi {
             );
         } else if let Some(duration) = duration {
             let progress = (position.as_secs_f64() / duration.as_secs_f64()) as f32;
+            let slider = Slider::new(seek_key, progress);
             let slider = match seek_width {
-                Some(width) => Slider::new("seek-0", progress).width(width),
-                None => Slider::new("tanda-preview-seek", progress).fill(),
+                Some(width) => slider.width(width),
+                None => slider.fill(),
             };
             body = body.child(
                 slider
@@ -2241,7 +2264,7 @@ impl AudioUi {
                 .wrap(),
             );
         }
-        Some(body.key(if in_dialog { "tanda-preview-player" } else { "player-0" }))
+        Some(body.key(player_key))
     }
 
     pub(crate) fn set_voice_level(&self, path: &Path, level: u8) {
