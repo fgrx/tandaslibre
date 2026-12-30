@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{mpsc, Arc},
     time::Duration,
@@ -17,6 +17,10 @@ pub(crate) use editor::{button, dialog, profile_button, report_button};
 mod engine;
 #[cfg(test)]
 mod tests;
+
+fn rank_index(ranking: Option<usize>) -> usize {
+    ranking.unwrap_or(4).clamp(1, 4) - 1
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Period {
@@ -156,7 +160,7 @@ impl Plan {
             minutes: 0,
             ranks: [50, 35, 10, 5],
             sizes: [4, 3, 3],
-            mode: 0,
+            mode: 1,
             folder: None,
             playlist: None,
             rating: 0,
@@ -192,9 +196,12 @@ pub(crate) struct Item {
     pub eq: Option<[i8; 3]>,
     pub fingerprint: Option<crate::library_repair::Fingerprint>,
 }
+const OPENING_LEN: usize = 3;
+const OPENING_HISTORY: usize = 3;
 struct Output {
     items: Vec<Item>,
     report: Vec<String>,
+    openings: Option<Vec<Vec<i64>>>,
 }
 type Response = Result<Output, String>;
 type Signature = Vec<(i64, i64, bool, bool)>;
@@ -251,6 +258,7 @@ struct Pool {
     saved: Vec<Source>,
     cortinas: Vec<(i64, PathBuf)>,
     recent: Vec<(i64, String, i32)>,
+    openings: Vec<Vec<i64>>,
     titles: HashSet<String>,
     next: usize,
     separator: bool,
@@ -309,7 +317,7 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
         orch.insert(
             id,
             (
-                r.get::<_, Option<usize>>(2)?.unwrap_or(4).clamp(1, 4) - 1,
+                rank_index(r.get(2)?),
                 r.get::<_, bool>(3)?,
                 profile(s, id, &name),
             ),
@@ -355,6 +363,7 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
         saved: vec![],
         cortinas: vec![],
         recent: vec![],
+        openings: vec![],
         titles: HashSet::new(),
         next: 0,
         separator: false,
@@ -405,6 +414,9 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
                 track_energy(g, entry.bpm, entry.speed, fallback)
             })
         }));
+    }
+    if pool.recent.is_empty() {
+        pool.openings = read(s, "ball.openings").unwrap_or_default();
     }
     for t in &catalog.music_tracks {
         let Some(path) = t.playback_path() else {
@@ -540,7 +552,16 @@ pub(crate) fn poll(app: &mut App) -> bool {
     let Ok((_, s)) = &app.catalog else {
         return true;
     };
-    match result.and_then(|out| q.enqueue_ball(s, &out.items).map(|_| out.report)) {
+    match result.and_then(|out| {
+        q.enqueue_ball(s, &out.items)?;
+        if let Some(openings) = out.openings {
+            // The queue is already committed; a history write failure cannot undo it.
+            if let Err(e) = save(s, "ball.openings", &openings) {
+                q.error = Some(e.to_string());
+            }
+        }
+        Ok(out.report)
+    }) {
         Ok(report) => {
             q.ball.report = report;
             q.ball.form = None;

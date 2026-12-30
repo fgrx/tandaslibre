@@ -1,10 +1,6 @@
 use super::*;
 use crate::appearance::{Button, IconButton};
 
-const BRAIN: Icon = Icon::svg(
-    "smart-brain",
-    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 0 0-6 0v1a4 4 0 0 0-2.7 6.2A4 4 0 0 0 5 19a3.6 3.6 0 0 0 7-.6V5Zm0 0a3 3 0 0 1 6 0v1a4 4 0 0 1 2.7 6.2A4 4 0 0 1 19 19a3.6 3.6 0 0 1-7-.6M6 6a3 3 0 0 0 2 3m10-3a3 3 0 0 1-2 3M5 19a3.5 3.5 0 0 1 3-4m11 4a3.5 3.5 0 0 0-3-4m-4-5a3 3 0 0 1-3 3m3-3a3 3 0 0 0 3 3"/></svg>"#,
-);
 fn new_label(l: Language, tab: Tab) -> &'static str {
     if tab == Tab::Tandas {
         return l.tr("New smart folder", "Nouveau dossier intelligent", "Nueva carpeta inteligente");
@@ -264,7 +260,7 @@ use crate::playlists::Edit as EditPlaylist;
 pub(crate) fn edit_button(a: &App) -> El {
     let id = a.music.smart.saved(a.active_tab).unwrap();
     Button::new(rules_label(a.language()))
-        .icon(&BRAIN)
+        .icon(&ui::BRAIN_ICON)
         .on_press(move |a: &mut App| open(a, id, Panel::Form))
         .build(&a.kit)
         .key("smart-edit")
@@ -290,7 +286,7 @@ fn tree(a: &App, words: &[String], mut body: El, parent: u64, depth: usize) -> E
             let active = s.builtin(a.active_tab) == Some(kind);
             body = body.child(
                 ui::sidebar_row().w_full().pl(8.).child(
-                    sidebar_button(name, &BRAIN, active, false)
+                    sidebar_button(name, &ui::BRAIN_ICON, active, false)
                         .on_press_tx(move |a: &mut App, tx| select(a, Selection::Builtin(kind), tx))
                         .build(k)
                         .h(26.)
@@ -325,7 +321,7 @@ fn tree(a: &App, words: &[String], mut body: El, parent: u64, depth: usize) -> E
         let glyph = if folder && id != 0 {
             &FOLDER_ICON
         } else {
-            &BRAIN
+            &ui::BRAIN_ICON
         };
         let mut button = sidebar_button(&name, glyph, s.saved(a.active_tab) == Some(id), false);
         if id == 0 {
@@ -438,7 +434,7 @@ fn actions(a: &App, k: &Kit, e: &Edit, width: f32, height: f32) -> El {
         return body
             .child(
                 ui::action(new_label(l, a.active_tab))
-                    .icon(&BRAIN)
+                    .icon(&ui::BRAIN_ICON)
                     .variant(ButtonVariant::Submit)
                     .on_press(move |a: &mut App| new(a, p, Panel::Form, false))
                     .build(k)
@@ -528,7 +524,7 @@ fn actions(a: &App, k: &Kit, e: &Edit, width: f32, height: f32) -> El {
         .key("smart-rename");
     if e.entry.query.is_some() {
         let rules = ui::action(rules_label(l))
-            .icon(&BRAIN)
+            .icon(&ui::BRAIN_ICON)
             .variant(ButtonVariant::Submit)
             .on_press(|a: &mut App| current(a).panel = Panel::Form)
             .build(k)

@@ -125,6 +125,26 @@ impl Round<'_> {
         let genre = if self.finale { 0 } else { CYCLE[pool.next] };
         let size = self.p.sizes[genre];
         let songs = &pool.songs;
+        // Vary the order of ranks without accumulating drift: each round
+        // recalculates the deficit from the actual number of tandas played.
+        // Share the draw across a rank so a larger catalogue gets no extra votes.
+        let rank_bias: [i32; 4] = std::array::from_fn(|_| fastrand::i32(0..40));
+        let position = pool.recent.len();
+        let opening_repeats = |orch: i64| {
+            if self.finale || position >= OPENING_LEN {
+                return 0;
+            }
+            // Newest opening first. If all orchestras have been used,
+            // prefer one that played at a different position.
+            pool.openings
+                .iter()
+                .take(OPENING_HISTORY)
+                .fold(0, |n, ids| {
+                    n * 4
+                        + 2 * i32::from(ids.contains(&orch))
+                        + i32::from(ids.get(position) == Some(&orch))
+                })
+        };
         let mut best: Option<Choice> = None;
         let mut consider = |ids: Vec<i64>, saved: bool, eq| {
             if ids.len() != size {
@@ -178,14 +198,28 @@ impl Round<'_> {
             if self.p.ranks[t.rank] == 0 {
                 level = 6;
             }
-            score += deficit * 3 + fastrand::i32(0..10);
+            // Let comparable tandas trade places, keeping spacing, source
+            // and coherence ahead of the randomized musical score.
+            score += (deficit + rank_bias[t.rank]) * 3 + fastrand::i32(0..48);
             // Exhaust well-spaced saved tandas before composing new ones.
-            let priority = |level: i32, saved: bool, coherence: i32, score: i32| {
-                (level.max(4), !saved, coherence, -score)
+            let priority = |level: i32, saved: bool, coherence: i32, orch, score: i32| {
+                (
+                    level.max(4),
+                    !saved,
+                    coherence,
+                    opening_repeats(orch),
+                    -score,
+                )
             };
             if best.as_ref().is_none_or(|b| {
-                priority(level, saved, coherence, score)
-                    < priority(b.level, b.saved, b.coherence, b.score)
+                priority(level, saved, coherence, t.orch, score)
+                    < priority(
+                        b.level,
+                        b.saved,
+                        b.coherence,
+                        songs[&b.ids[0]].orch,
+                        b.score,
+                    )
             }) {
                 best = Some(Choice {
                     ids,
@@ -218,7 +252,7 @@ impl Round<'_> {
                 groups.entry(t.orch).or_default().push(t);
             }
             for mut group in groups.into_values().filter(|g| g.len() >= size) {
-                group.sort_by_cached_key(|t| -(self.weight(t) + fastrand::i32(0..10)));
+                group.sort_by_cached_key(|t| -(self.weight(t) + fastrand::i32(0..32)));
                 let anchors: Vec<_> = group
                     .iter()
                     .copied()
@@ -600,5 +634,19 @@ fn plan_ball(
             counts[3]
         ),
     );
-    Ok((Output { items, report }, elapsed, first_late))
+    let openings = (!extension).then(|| {
+        let opening = pool.recent.iter().take(OPENING_LEN).map(|r| r.0).collect();
+        pool.openings.insert(0, opening);
+        pool.openings.truncate(OPENING_HISTORY);
+        std::mem::take(&mut pool.openings)
+    });
+    Ok((
+        Output {
+            items,
+            report,
+            openings,
+        },
+        elapsed,
+        first_late,
+    ))
 }

@@ -403,6 +403,8 @@ pub(crate) const MODERN_ORCHESTRAS: &[(&str, &[&str])] = &[
     ("Tosca Tango Orchestra", &["Tosca Tango"]),
 ];
 const ADDITIONAL_CLASSIC_ORCHESTRAS: &[(&str, &[&str], Option<i64>)] = &[
+    ("Manuel Pizarro", &[], Some(4)),
+    ("Quintin Verdu", &[], Some(4)),
     ("Julio Pollero", &[], None),
     ("Juan Cambareri", &[], None),
     ("Hugo Díaz", &[], None),
@@ -518,8 +520,10 @@ fn migrate_builtin_orchestras(db: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     let builtins = db
-        .prepare("SELECT name, is_modern FROM orchestras WHERE is_builtin")?
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))?
+        .prepare("SELECT name, is_modern, ranking FROM orchestras WHERE is_builtin")?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, (row.get::<_, bool>(1)?, row.get::<_, Option<i64>>(2)?)))
+        })?
         .collect::<Result<HashMap<_, _>, _>>()?;
     let mut seeds = MODERN_ORCHESTRAS
         .iter()
@@ -529,7 +533,10 @@ fn migrate_builtin_orchestras(db: &Connection) -> rusqlite::Result<()> {
                 .iter()
                 .map(|&(name, aliases, ranking)| (name, aliases, false, ranking)),
         )
-        .filter(|&(name, _, modern, _)| builtins.get(name) != Some(&modern))
+        .filter(|&(name, _, modern, ranking)| match builtins.get(name) {
+            Some(&(current, rank)) => current != modern || (rank.is_none() && ranking.is_some()),
+            None => true,
+        })
         .peekable();
     if seeds.peek().is_none() {
         return Ok(());
@@ -800,7 +807,8 @@ mod tests {
                  ('Fulvio Salamanca', 'Rafael Canaro', 'Juan Cambareri', 'Miguel Villasboas', 'Julio Pollero');
              INSERT INTO orchestras (id, name) VALUES (9000, 'juan cambareri');
              INSERT INTO orchestras (id, name, ranking) VALUES (9001, 'Fluvio Salamanca', 4);
-             UPDATE orchestras SET is_builtin = 1, is_modern = 1 WHERE name = 'Bandonegro';
+              UPDATE orchestras SET is_builtin = 1, is_modern = 1 WHERE name = 'Bandonegro';
+              UPDATE orchestras SET is_builtin = 1, ranking = NULL WHERE name = 'Quintin Verdu';
              UPDATE orchestras SET name = 'El Arranque' WHERE name = 'Orquesta El Arranque';
              INSERT INTO track_orchestras (track_id, orchestra_id)
              SELECT 1, id FROM orchestras WHERE name IN ('El Arranque', 'juan cambareri', 'Fluvio Salamanca');",
@@ -835,6 +843,13 @@ mod tests {
                 .unwrap()
             };
             assert_eq!(flags("Juan Cambareri"), (9000, true, false));
+            for name in ["Manuel Pizarro", "Quintin Verdu"] {
+                assert!(db.query_row(
+                    "SELECT is_builtin AND NOT is_modern AND ranking = 4 FROM orchestras WHERE name = ?1",
+                    [name],
+                    |row| row.get::<_, bool>(0),
+                ).unwrap());
+            }
             assert_eq!(flags("Fulvio Salamanca"), (9001, true, false));
             assert_eq!(
                 db.query_row("SELECT ranking FROM orchestras WHERE id = 9001", [], |row| {

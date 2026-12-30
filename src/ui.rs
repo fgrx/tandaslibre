@@ -46,7 +46,9 @@ pub(crate) const CLASSIC_NAMED_PORTRAITS: &[(&str, &[u8])] = &[
     ("Fulvio Salamanca", include_bytes!("../assets/fulvio-salamanca.jpg")),
     ("Juan Cambareri", include_bytes!("../assets/juan-cambareri.jpg")),
     ("Julio Pollero", include_bytes!("../assets/julio-pollero.jpg")),
+    ("Manuel Pizarro", include_bytes!("../assets/manuel-pizarro.jpg")),
     ("Miguel Villasboas", include_bytes!("../assets/miguel-villasboas.jpg")),
+    ("Quintin Verdu", include_bytes!("../assets/quintin-verdu.jpg")),
     ("Rafael Canaro", include_bytes!("../assets/rafael-canaro.jpg")),
 ];
 pub(crate) const MODERN_PORTRAITS: &[(&str, &[u8])] = include!("../assets/modern-orchestras/portraits.rs");
@@ -69,6 +71,11 @@ pub(crate) const TAB_CONTENT_INSET: f32 = 16.0;
 pub(crate) const TRACK_ROW_HEIGHT: f32 = 72.0;
 pub(crate) const TRACK_ROW_PADDING: f32 = 10.0;
 pub(crate) const NOTIFICATION_DURATION: Duration = Duration::from_secs(3);
+
+pub(crate) const BRAIN_ICON: Icon = Icon::svg(
+    "smart-brain",
+    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 0 0-6 0v1a4 4 0 0 0-2.7 6.2A4 4 0 0 0 5 19a3.6 3.6 0 0 0 7-.6V5Zm0 0a3 3 0 0 1 6 0v1a4 4 0 0 1 2.7 6.2A4 4 0 0 1 19 19a3.6 3.6 0 0 1-7-.6M6 6a3 3 0 0 0 2 3m10-3a3 3 0 0 1-2 3M5 19a3.5 3.5 0 0 1 3-4m11 4a3.5 3.5 0 0 0-3-4m-4-5a3 3 0 0 1-3 3m3-3a3 3 0 0 0 3 3"/></svg>"#,
+);
 
 const EXPLORE_TAB_ICON: Icon = Icon::svg(
     "tangodb-tab-explore",

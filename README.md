@@ -138,17 +138,21 @@ Dans **Diffusion**, cliquer ou faire glisser le curseur du lecteur pour changer 
 
 Dans **Diffusion → Générer un bal**, indiquez la **durée à ajouter**. Le générateur conserve la file, reprend le cycle tango, tango, valse, tango, tango, milonga et ajoute des tandas entières. Il compte 40 secondes par cortina entre les tandas, y compris à la jonction avec la file existante. Les réglages de lecture des cortinas restent inchangés. La durée réelle peut donc différer de l’estimation.
 
-Les rangs A à D sont des objectifs en nombre de tandas pour la partie ajoutée. Les orchestres sans rang sont regroupés avec D. Choisissez des tandas enregistrées, des créations à partir des fichiers locaux ou le mode mixte. Une tanda trop longue est raccourcie dans la file en tenant compte des notes puis de la position des morceaux. La bibliothèque reste intacte. Pour garder une nouvelle tanda, utilisez l’action d’enregistrement de la tanda dans Diffusion.
+Les pourcentages indiquent la part souhaitée des tandas ajoutées pour chaque groupe d’orchestres : **A : principaux**, **B : secondaires**, **C : complémentaires** et **D : découvertes**. Survolez le **?** pour voir les orchestres du groupe. Le groupe D inclut les orchestres sans rang.
+
+Dans **Source des tandas**, choisissez **Préfaites** (vos tandas enregistrées, par défaut), **Générées** (créées à partir des fichiers locaux) ou **Les deux**. Au lancement de la génération, l’application mémorise vos réglages et les retrouve même après un redémarrage.
 
 Les tandas d’**Osvaldo Pugliese** et d’**Alfredo Gobbi** ne peuvent commencer qu’à partir de la moitié de la durée estimée du bal, file active comprise. Cette règle vaut aussi pour les tandas préfaites et le final.
 
 L’énergie de chaque morceau part du profil de l’orchestre pour la période concernée. Le générateur compare ensuite le tempo à la vitesse de lecture choisie au tempo de référence du genre (125 BPM pour le tango, 65 pour la valse et 110 pour la milonga). Il augmente ou diminue la note d’un niveau dès 5 % d’écart et de deux dès 15 %, entre 1 et 5. Sans BPM, la note du profil reste inchangée. Le rapport indique la moyenne arrondie de la tanda.
 
+Une tanda trop longue est raccourcie dans la file en tenant compte des notes puis de la position des morceaux. La bibliothèque reste intacte. Pour garder une nouvelle tanda, utilisez l’action d’enregistrement de la tanda dans Diffusion.
+
 Dans **Sélection musicale**, réglez les seuils de note et de qualité, la période et le nombre de jours à exclure. Le curseur de découverte utilise la **Popularité** de la fiche du morceau (1 : rare, 5 : incontournable). Sans indication, le morceau reçoit une valeur neutre pour le calcul. Dans **Découverte**, ouvrez un orchestre puis **Profil musical** pour adapter les sept critères par période. Les profils proposés sont des estimations éditables ; les périodes non couvertes sont neutres.
 
-Dans **Plan de musicalisation**, sélectionnez un modèle, puis une phase pour la modifier. **Diviser** crée une phase supplémentaire. Les durées relatives doivent totaliser 100 %. En cours de bal, **Continuer le bal** conserve le niveau d’énergie de la dernière tanda. **Préparer la fin** applique la dernière partie du plan. Avec **Terminer par La Cumparsita**, le cycle se poursuit si nécessaire jusqu’à une tanda de tango qui se termine par ce morceau.
+Dans **Plan de musicalisation**, sélectionnez une phase pour la modifier. Vous pouvez aussi partir d’un préréglage. Pour chaque phase, indiquez si vous préférez les morceaux instrumentaux ou chantés et choisissez le style musical à privilégier. **Diviser** crée une phase supplémentaire. Les durées relatives doivent totaliser 100 %. En cours de bal, **Continuer le bal** conserve le niveau d’énergie de la dernière tanda. **Préparer la fin** applique la dernière partie du plan. Avec **Terminer par La Cumparsita**, le cycle se poursuit si nécessaire jusqu’à une tanda de tango qui se termine par ce morceau.
 
-Le calcul fonctionne hors connexion. **Dernière génération** détaille les choix de la session. Si les fichiers et les critères ne permettent pas d’atteindre la durée demandée, aucun morceau n’est ajouté. L’ajout complet peut être annulé en une fois.
+Le calcul fonctionne hors connexion. **Explication de la génération** détaille les choix du dernier bal généré. Si les fichiers et les critères ne permettent pas d’atteindre la durée demandée, aucun morceau n’est ajouté. L’ajout complet peut être annulé en une fois.
 
 ## Paroles et traduction locales
 

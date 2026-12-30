@@ -791,12 +791,21 @@ impl FileCredits {
                 }
             }
         }
+        let tagged_date = tags
+            .iter()
+            .filter_map(|tag| tag.date.as_deref())
+            .find_map(recording_date::from_tag);
         let recordings = if force_cortina {
             classification.track_type = None;
             Vec::new()
         } else {
             self.recordings
-                .find_candidates(stem, titles().chain(saved_title), &classification)
+                .find_candidates(
+                    stem,
+                    titles().chain(saved_title),
+                    &classification,
+                    tagged_date.as_deref(),
+                )
                 .into_iter()
                 .cloned()
                 .collect()
@@ -812,8 +821,9 @@ impl FileCredits {
         } else if let Some(singers) = fields.singers {
             classification.singers = singers.to_vec();
         }
-        classification.date =
-            preferred_date(fields.date, classification.date.as_deref()).map(str::to_owned);
+        classification.date = preferred_date(fields.date, classification.date.as_deref())
+            .map(str::to_owned)
+            .or(tagged_date);
         let aliases = classification
             .orchestra
             .and_then(|id| self.orchestra_aliases.get(&id))
@@ -935,12 +945,7 @@ impl FileCredits {
             date: std::iter::once(stem)
                 .chain(titles())
                 .chain(saved_title)
-                .find_map(recording_date::in_text)
-                .or_else(|| {
-                    tags.iter()
-                        .filter_map(|tag| tag.date.as_deref())
-                        .find_map(recording_date::from_tag)
-                }),
+                .find_map(recording_date::in_text),
             is_cortina: force_cortina || is_cortina,
             instrumental_override: instrumental.then_some(true),
         };
@@ -1337,7 +1342,7 @@ impl CatalogMatches {
         titles: impl Iterator<Item = &'a str>,
         hints: &TrackClassification,
     ) -> Option<&Recording> {
-        match self.find_candidates(stem, titles, hints).as_slice() {
+        match self.find_candidates(stem, titles, hints, None).as_slice() {
             [recording] => Some(*recording),
             _ => None,
         }
@@ -1348,6 +1353,7 @@ impl CatalogMatches {
         stem: &str,
         titles: impl Iterator<Item = &'a str>,
         hints: &TrackClassification,
+        tagged_date: Option<&str>,
     ) -> Vec<&Recording> {
         // A unique reference filename takes precedence over conflicting file tags.
         if let Some([id]) = self.filenames.get(&catalog::key(stem)).map(Vec::as_slice) {
@@ -1396,12 +1402,14 @@ impl CatalogMatches {
                 {
                     continue;
                 }
-                let date_precision = match date.zip(recording.date.as_deref()) {
+                // A tag may describe the release or file creation. It can break a
+                // tie, but only a date in the name or saved hints can rule out a take.
+                let date_precision = match date.or(tagged_date).zip(recording.date.as_deref()) {
                     Some((hint, known)) if hint.starts_with(known) || known.starts_with(hint) => {
                         hint.len().min(known.len())
                     }
-                    Some(_) => continue,
-                    None => 0,
+                    Some(_) if date.is_some() => continue,
+                    _ => 0,
                 };
                 let rank = (
                     filename,
@@ -1526,6 +1534,28 @@ pub(crate) mod tests {
             "SELECT file_path FROM tracks WHERE file_path IS NOT NULL", [], |row| row.get(0)
         ).unwrap();
         assert!(Path::new(&file).ends_with("B.mp3"));
+    }
+
+    #[test]
+    fn catalog_date_precedes_file_tags_when_matching_by_title_and_orchestra() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("catalog.sqlite");
+        fs::write(&database, catalog::SHIPPED_DATABASE).unwrap();
+        let (_, settings) = catalog::open(&database).unwrap();
+        let credits = FileCredits::load(&settings.db).unwrap();
+        let identify = |title: &str, date: &str| {
+            let tags = TrackTags {
+                title: Some(title.into()),
+                artist: Some("Rodolfo Biagi".into()),
+                date: Some(date.into()),
+                ..Default::default()
+            };
+            credits.identify(Path::new("Piste 01.wav"), None, &[&tags], false)
+        };
+        let matched = identify("Tu Melodía", "2024-01-02");
+        assert_eq!(matched.classification.date.as_deref(), Some("1945-05-25"));
+        let unknown = identify("Titre inédit", "2024-01-02");
+        assert_eq!(unknown.classification.date.as_deref(), Some("2024-01-02"));
     }
 
     #[test]

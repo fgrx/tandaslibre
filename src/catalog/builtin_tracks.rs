@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension, MAIN_DB};
 use std::collections::HashMap;
 
 const REVISION_KEY: &str = "builtin_tracks_revision";
-const REVISION: u32 = 12;
+const REVISION: u32 = 13;
 const CLASSIC_OFFSET: i64 = -2_000_000;
 pub(super) const TRACK_ID_OFFSET: i64 = -1_000_000;
 
@@ -391,7 +391,7 @@ mod tests {
                 "SELECT o.name, count(*) FROM orchestras o
                  JOIN builtin_tracks t ON t.primary_orchestra_id = o.id
                  WHERE o.name IN ('Fulvio Salamanca', 'Horacio SALGÁN', 'Rafael Canaro', 'Juan Cambareri',
-                                  'Miguel Villasboas', 'Julio Pollero')
+                                  'Miguel Villasboas', 'Julio Pollero', 'Manuel Pizarro', 'Quintin Verdu')
                    AND o.is_builtin AND NOT o.is_modern AND NOT t.is_local
                  GROUP BY o.name ORDER BY o.name",
             )
@@ -407,7 +407,9 @@ mod tests {
                 ("Horacio SALGÁN".into(), 393),
                 ("Juan Cambareri".into(), 92),
                 ("Julio Pollero".into(), 47),
+                ("Manuel Pizarro".into(), 241),
                 ("Miguel Villasboas".into(), 46),
+                ("Quintin Verdu".into(), 80),
                 ("Rafael Canaro".into(), 92),
             ]
         );
