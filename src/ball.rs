@@ -216,6 +216,7 @@ struct Job {
     _lifetime: Arc<()>,
 }
 
+#[derive(Clone)]
 struct Song {
     id: i64,
     path: PathBuf,
@@ -235,11 +236,15 @@ struct Song {
     end: Option<u32>,
     speed: u8,
 }
+#[derive(Clone)]
 struct Source {
     ids: Vec<i64>,
     eq: Option<[i8; 3]>,
 }
+#[derive(Clone)]
 struct Pool {
+    existing: Duration,
+    second_half: HashSet<i64>,
     lifetime: Option<std::sync::Weak<()>>,
     known_files: HashSet<PathBuf>,
     songs: HashMap<i64, Song>,
@@ -259,6 +264,32 @@ fn genre(name: &str) -> Option<usize> {
         _ => None,
     }
 }
+fn second_half_only(name: &str) -> bool {
+    name.split(|c: char| !c.is_alphabetic())
+        .any(|part| matches!(key(part).as_str(), "pugliese" | "gobbi"))
+}
+
+fn track_energy(g: usize, bpm: Option<f64>, speed: u8, base: i32) -> i32 {
+    use audio::TempoStyle::{Milonga, Tango, Vals};
+    let style = [Tango, Vals, Milonga][g];
+    let dance = bpm.map(|b| style.dance_bpm(b));
+    let Some(tempo) = crate::ui::playback_bpm(dance, speed) else {
+        return base;
+    };
+    // Keep speed conversion noise from shifting a tempo across a threshold.
+    let tempo = (tempo * 1000.0).round() / 1000.0;
+    let reference = style.reference_bpm();
+    let adjustment = ((tempo - reference) * 10.0 / reference)
+        .round()
+        .clamp(-2.0, 2.0);
+    (base + adjustment as i32).clamp(1, 5)
+}
+
+fn mean_energy(values: impl Iterator<Item = i32>) -> i32 {
+    let (sum, n) = values.fold((0, 0), |(sum, n), v| (sum + v, n + 1));
+    (sum + n / 2) / n
+}
+
 fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
     let (catalog, s) = app
         .catalog
@@ -266,11 +297,15 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
         .map_err(|_| anyhow::anyhow!("Catalogue"))?;
     let db = &s.db;
     let mut orch = HashMap::new();
+    let mut second_half = HashSet::new();
     let mut query = db.prepare("SELECT id,name,ranking,is_modern FROM orchestras")?;
     let mut rows = query.query([])?;
     while let Some(r) = rows.next()? {
         let id = r.get::<_, i64>(0)?;
         let name: String = r.get(1)?;
+        if second_half_only(&name) {
+            second_half.insert(id);
+        }
         orch.insert(
             id,
             (
@@ -312,6 +347,8 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
         .query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))?
         .collect::<Result<_, _>>()?;
     let mut pool = Pool {
+        existing: Duration::ZERO,
+        second_half,
         lifetime: None,
         known_files,
         songs: HashMap::new(),
@@ -335,6 +372,13 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
     let tracks: HashMap<_, _> = catalog.music_tracks.iter().map(|t| (t.id, t)).collect();
     for group in broadcast::graph_groups(&q.entries).filter(|g| g[0].active) {
         let e = &group[0];
+        for entry in group {
+            pool.existing += if entry.cortina {
+                Duration::from_secs(40)
+            } else {
+                app.audio.broadcast_duration(entry).unwrap_or_default()
+            };
+        }
         pool.separator = !e.cortina;
         if e.cortina {
             continue;
@@ -351,6 +395,16 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
             .get(&e.orchestra_id)
             .and_then(|o| o.2.iter().find(|a| (a.from..=a.to).contains(&year)))
             .map_or([3; 7], |a| a.traits);
+        pool.last[0] = mean_energy(group.iter().map(|entry| {
+            let year = tracks.get(&entry.track).and_then(|t| t.year).unwrap_or(0);
+            let fallback = orch
+                .get(&entry.orchestra_id)
+                .and_then(|o| o.2.iter().find(|a| (a.from..=a.to).contains(&year)))
+                .map_or(3, |a| a.traits[0]);
+            genre(&entry.musical_type).map_or(fallback, |g| {
+                track_energy(g, entry.bpm, entry.speed, fallback)
+            })
+        }));
     }
     for t in &catalog.music_tracks {
         let Some(path) = t.playback_path() else {
@@ -383,6 +437,11 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
         {
             continue;
         }
+        let mut traits = periods
+            .iter()
+            .find(|a| (a.from..=a.to).contains(&year))
+            .map_or([3; 7], |a| a.traits);
+        traits[0] = track_energy(g, t.bpm, t.audio.speed, traits[0]);
         pool.songs.insert(
             t.id,
             Song {
@@ -401,10 +460,7 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
                     .round() as i32,
                 rating: t.rating.unwrap_or_default().into(),
                 pop,
-                traits: periods
-                    .iter()
-                    .find(|a| (a.from..=a.to).contains(&year))
-                    .map_or([3; 7], |a| a.traits),
+                traits,
                 start: t.start_ms,
                 end: t.end_ms,
                 speed: t.audio.speed,

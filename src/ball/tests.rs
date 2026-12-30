@@ -21,6 +21,61 @@ fn library(path: &std::path::Path) -> App {
     App::new(catalog::open(&db))
 }
 #[test]
+fn energy_uses_dance_tempo_and_playback_speed() {
+    for (g, bpm) in [(0, 125.), (1, 65.), (2, 110.)] {
+        assert_eq!(track_energy(g, Some(bpm), 100, 1), 1);
+        assert_eq!(track_energy(g, Some(bpm), 110, 1), 2);
+        assert_eq!(track_energy(g, Some(bpm), 90, 5), 4);
+        assert_eq!(track_energy(g, Some(bpm), 115, 3), 5);
+        assert_eq!(track_energy(g, Some(bpm), 85, 2), 1);
+        assert_eq!(track_energy(g, None, 100, 4), 4);
+    }
+    assert_eq!(track_energy(1, Some(195.), 100, 1), 1);
+    assert_eq!(track_energy(2, Some(220.), 100, 1), 1);
+}
+
+#[test]
+fn late_orchestras_wait_until_half_of_the_complete_set() {
+    assert!(second_half_only("Osvaldo PUGLIESE"));
+    assert!(second_half_only("Alfredo Gobbi"));
+    assert!(!second_half_only("Carlos Di Sarli"));
+    let dir = tempfile::tempdir().unwrap();
+    let app = library(dir.path());
+    let l = Language::French;
+    let mut p = Plan::new(l);
+    p.sizes = [2; 3];
+    p.hours = 0;
+    p.minutes = 1;
+    let mut pool = snapshot(&app, &p).unwrap();
+    pool.songs.retain(|&id, _| id <= 6);
+    pool.second_half = HashSet::from([42]);
+    for ids in [[1, 2], [3, 4], [5, 6]] {
+        pool.saved.push(Source {
+            ids: ids.to_vec(),
+            eq: None,
+        });
+    }
+    for mode in [1, 2] {
+        p.mode = mode;
+        for song in pool.songs.values_mut() {
+            song.orch = if song.id >= 5 { 42 } else { 1 };
+        }
+        let out = engine::generate(pool.clone(), &p, l).unwrap();
+        assert!(out.items[6..].iter().all(|i| matches!(i.id, 5 | 6)));
+        // The second tango starts after 30 s, but before half of the
+        // actual duration once the full vals and both cortinas are included.
+        for id in [3, 4] {
+            pool.songs.get_mut(&id).unwrap().orch = 42;
+        }
+        assert!(engine::generate(pool.clone(), &p, l).is_err());
+        let mut extension = pool.clone();
+        extension.existing = Duration::from_secs(120);
+        extension.recent.push((1, String::new(), 1940));
+        assert!(engine::generate(extension, &p, l).is_ok());
+    }
+}
+
+#[test]
 fn cycle_append_and_finale() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = library(dir.path());

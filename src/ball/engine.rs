@@ -86,6 +86,7 @@ struct Round<'a> {
     ph: &'a Phase,
     counts: [i32; 4],
     energy: i32,
+    allow_late: bool,
     finale: bool,
 }
 impl Round<'_> {
@@ -130,7 +131,10 @@ impl Round<'_> {
                 return;
             }
             let t = &songs[&ids[0]];
-            if t.genre != genre || self.finale != cum(&songs[ids.last().unwrap()]) {
+            if (!self.allow_late && pool.second_half.contains(&t.orch))
+                || t.genre != genre
+                || self.finale != cum(&songs[ids.last().unwrap()])
+            {
                 return;
             }
             let mut level = 0;
@@ -207,7 +211,9 @@ impl Round<'_> {
         if self.p.mode != 1 {
             let mut groups: HashMap<i64, Vec<&Song>> = HashMap::new();
             for t in songs.values().filter(|t| {
-                t.genre == genre && (self.finale || (!cum(t) && !reserved.contains(&t.id)))
+                t.genre == genre
+                    && (self.allow_late || !pool.second_half.contains(&t.orch))
+                    && (self.finale || (!cum(t) && !reserved.contains(&t.id)))
             }) {
                 groups.entry(t.orch).or_default().push(t);
             }
@@ -286,13 +292,6 @@ pub(super) fn generate(mut pool: Pool, p: &Plan, l: Language) -> Response {
             .into());
     }
     let target = Duration::from_secs((p.hours * 3600 + p.minutes * 60) as u64);
-    let extension = !pool.recent.is_empty();
-    let initial = pool.last[0];
-    let mut elapsed = Duration::ZERO;
-    let mut counts = [0; 4];
-    let mut items = vec![];
-    let mut report = vec![];
-    let mut times = HashMap::new();
     let lifetime = pool.lifetime.take();
     let check = || {
         if lifetime.as_ref().is_some_and(|w| w.strong_count() == 0) {
@@ -306,6 +305,51 @@ pub(super) fn generate(mut pool: Pool, p: &Plan, l: Language) -> Response {
         .retain(|_, t| audio::local_file_available(&t.path));
     pool.cortinas
         .retain(|(_, path)| audio::local_file_available(path));
+    let can_retry = pool
+        .songs
+        .values()
+        .any(|t| pool.second_half.contains(&t.orch));
+    let mut times = HashMap::new();
+    let mut known_files = std::mem::take(&mut pool.known_files);
+    let mut minimum = target;
+    // Whole tandas and the closing cycle can move the midpoint. Replan
+    // against the longer duration if a restricted tanda would start too soon.
+    loop {
+        check()?;
+        let mut backup = can_retry.then(|| pool.clone());
+        let (mut output, elapsed, first_late) =
+            plan_ball(&mut pool, p, l, target, minimum, &mut times, &check)?;
+        if first_late.is_some_and(|start| pool.existing + start * 2 < elapsed) {
+            pool = backup.take().unwrap();
+            minimum = elapsed;
+            continue;
+        }
+        for item in &mut output.items {
+            check()?;
+            if known_files.insert(item.path.clone()) {
+                item.fingerprint = crate::library_repair::fingerprint(&item.path);
+            }
+        }
+        return Ok(output);
+    }
+}
+
+fn plan_ball(
+    pool: &mut Pool,
+    p: &Plan,
+    l: Language,
+    target: Duration,
+    minimum: Duration,
+    times: &mut HashMap<i64, Duration>,
+    check: &impl Fn() -> Result<(), String>,
+) -> Result<(Output, Duration, Option<Duration>), String> {
+    let extension = !pool.recent.is_empty();
+    let initial = pool.last[0];
+    let mut elapsed = Duration::ZERO;
+    let mut first_late = None;
+    let mut counts = [0; 4];
+    let mut items = vec![];
+    let mut report = vec![];
     fastrand::shuffle(&mut pool.cortinas);
     let mut ci = 0;
     let mut finish = false;
@@ -319,10 +363,11 @@ pub(super) fn generate(mut pool: Pool, p: &Plan, l: Language) -> Response {
             check()?;
             let closing = Round {
                 p,
-                pool: &pool,
+                pool,
                 ph,
                 counts,
                 energy: ph.energy,
+                allow_late: true,
                 finale: true,
             };
             let Some(choice) = closing.choose(&reserved) else {
@@ -371,10 +416,11 @@ pub(super) fn generate(mut pool: Pool, p: &Plan, l: Language) -> Response {
         };
         let round = Round {
             p,
-            pool: &pool,
+            pool,
             ph,
             counts,
             energy,
+            allow_late: pool.existing + (elapsed + gap) * 2 >= minimum,
             finale: finish,
         };
         let Some(choice) = round.choose(&reserved) else {
@@ -498,6 +544,10 @@ pub(super) fn generate(mut pool: Pool, p: &Plan, l: Language) -> Response {
             l.tr("Balanced profile", "Profil équilibré", "Perfil equilibrado")
         };
         let start = elapsed + gap;
+        if pool.second_half.contains(&t.orch) {
+            first_late.get_or_insert(start);
+        }
+        let actual_energy = mean_energy(choice.ids.iter().map(|id| pool.songs[id].traits[0]));
         report.push(format!(
             "{}:{:02} · {genre} · {} · {} · {source}\n{} · {contrast} · {} {}/5 → {}/5 · {reason}",
             start.as_secs() / 3600,
@@ -506,11 +556,12 @@ pub(super) fn generate(mut pool: Pool, p: &Plan, l: Language) -> Response {
             ["A", "B", "C", "D"][t.rank],
             ph.name,
             l.tr("Energy / target", "Énergie / cible", "Energía / objetivo"),
-            t.traits[0],
+            actual_energy,
             energy
         ));
         counts[t.rank] += 1;
         pool.last = t.traits;
+        pool.last[0] = actual_energy;
         pool.recent.push((t.orch, t.voice.clone(), t.year));
         let mut paths = HashSet::new();
         for (i, id) in choice.ids.into_iter().enumerate() {
@@ -536,12 +587,6 @@ pub(super) fn generate(mut pool: Pool, p: &Plan, l: Language) -> Response {
         finish = p.finale && elapsed >= target && CYCLE[pool.next] == 0;
     }
     let seconds = elapsed.as_secs();
-    for item in &mut items {
-        check()?;
-        if pool.known_files.insert(item.path.clone()) {
-            item.fingerprint = crate::library_repair::fingerprint(&item.path);
-        }
-    }
     report.insert(
         0,
         format!(
@@ -555,5 +600,5 @@ pub(super) fn generate(mut pool: Pool, p: &Plan, l: Language) -> Response {
             counts[3]
         ),
     );
-    Ok(Output { items, report })
+    Ok((Output { items, report }, elapsed, first_late))
 }

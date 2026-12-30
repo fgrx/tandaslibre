@@ -140,6 +140,10 @@ Dans **Diffusion → Générer un bal**, indiquez la **durée à ajouter**. Le g
 
 Les rangs A à D sont des objectifs en nombre de tandas pour la partie ajoutée. Les orchestres sans rang sont regroupés avec D. Choisissez des tandas enregistrées, des créations à partir des fichiers locaux ou le mode mixte. Une tanda trop longue est raccourcie dans la file en tenant compte des notes puis de la position des morceaux. La bibliothèque reste intacte. Pour garder une nouvelle tanda, utilisez l’action d’enregistrement de la tanda dans Diffusion.
 
+Les tandas d’**Osvaldo Pugliese** et d’**Alfredo Gobbi** ne peuvent commencer qu’à partir de la moitié de la durée estimée du bal, file active comprise. Cette règle vaut aussi pour les tandas préfaites et le final.
+
+L’énergie de chaque morceau part du profil de l’orchestre pour la période concernée. Le générateur compare ensuite le tempo à la vitesse de lecture choisie au tempo de référence du genre (125 BPM pour le tango, 65 pour la valse et 110 pour la milonga). Il augmente ou diminue la note d’un niveau dès 5 % d’écart et de deux dès 15 %, entre 1 et 5. Sans BPM, la note du profil reste inchangée. Le rapport indique la moyenne arrondie de la tanda.
+
 Dans **Sélection musicale**, réglez les seuils de note et de qualité, la période et le nombre de jours à exclure. Le curseur de découverte utilise la **Popularité** de la fiche du morceau (1 : rare, 5 : incontournable). Sans indication, le morceau reçoit une valeur neutre pour le calcul. Dans **Découverte**, ouvrez un orchestre puis **Profil musical** pour adapter les sept critères par période. Les profils proposés sont des estimations éditables ; les périodes non couvertes sont neutres.
 
 Dans **Plan de musicalisation**, sélectionnez un modèle, puis une phase pour la modifier. **Diviser** crée une phase supplémentaire. Les durées relatives doivent totaliser 100 %. En cours de bal, **Continuer le bal** conserve le niveau d’énergie de la dernière tanda. **Préparer la fin** applique la dernière partie du plan. Avec **Terminer par La Cumparsita**, le cycle se poursuit si nécessaire jusqu’à une tanda de tango qui se termine par ce morceau.
