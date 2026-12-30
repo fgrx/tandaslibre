@@ -134,6 +134,18 @@ Dans le panneau **Sets précédents**, charger une ou plusieurs playlists M3U, M
 
 Dans **Diffusion**, cliquer ou faire glisser le curseur du lecteur pour changer la position de lecture. Le bouton casque de chaque piste préécoute sa version sur la sortie d’écoute. Le réglage **Fondu auto des cortinas**, désactivé par défaut, peut déclencher un fondu à une position réglable dans les cortinas (30 secondes par défaut).
 
+### Générer un bal
+
+Dans **Diffusion → Générer un bal**, indiquez la **durée à ajouter**. Le générateur conserve la file, reprend le cycle tango, tango, valse, tango, tango, milonga et ajoute des tandas entières. Il compte 40 secondes par cortina entre les tandas, y compris à la jonction avec la file existante. Les réglages de lecture des cortinas restent inchangés. La durée réelle peut donc différer de l’estimation.
+
+Les rangs A à D sont des objectifs en nombre de tandas pour la partie ajoutée. Les orchestres sans rang sont regroupés avec D. Choisissez des tandas enregistrées, des créations à partir des fichiers locaux ou le mode mixte. Une tanda trop longue est raccourcie dans la file en tenant compte des notes puis de la position des morceaux. La bibliothèque reste intacte. Pour garder une nouvelle tanda, utilisez l’action d’enregistrement de la tanda dans Diffusion.
+
+Dans **Sélection musicale**, réglez les seuils de note et de qualité, la période et le nombre de jours à exclure. Le curseur de découverte utilise la **Popularité** de la fiche du morceau (1 : rare, 5 : incontournable). Sans indication, le morceau reçoit une valeur neutre pour le calcul. Dans **Découverte**, ouvrez un orchestre puis **Profil musical** pour adapter les sept critères par période. Les profils proposés sont des estimations éditables ; les périodes non couvertes sont neutres.
+
+Dans **Plan de musicalisation**, sélectionnez un modèle, puis une phase pour la modifier. **Diviser** crée une phase supplémentaire. Les durées relatives doivent totaliser 100 %. En cours de bal, **Continuer le bal** conserve le niveau d’énergie de la dernière tanda. **Préparer la fin** applique la dernière partie du plan. Avec **Terminer par La Cumparsita**, le cycle se poursuit si nécessaire jusqu’à une tanda de tango qui se termine par ce morceau.
+
+Le calcul fonctionne hors connexion. **Dernière génération** détaille les choix de la session. Si les fichiers et les critères ne permettent pas d’atteindre la durée demandée, aucun morceau n’est ajouté. L’ajout complet peut être annulé en une fois.
+
 ## Paroles et traduction locales
 
 Dans l’onglet **Paroles et karaoké** de la fiche du morceau ou dans **Paramètres → Modèles locaux**, activez **Utiliser l’IA locale**, puis téléchargez les modèles souhaités. **Whisper small** transcrit le chant en espagnol. **Marian ES → FR** et **Marian ES → EN** traduisent la transcription en français et en anglais respectivement. Chaque modèle peut être supprimé séparément dans les paramètres. Le moteur commun reste installé pour les autres modèles.

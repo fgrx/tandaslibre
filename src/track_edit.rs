@@ -298,6 +298,7 @@ pub(crate) struct TrackForm {
     bpm: TextEdit,
     original_bpm: Option<f64>,
     rating: Option<u8>,
+    popularity: Option<u8>,
     pub(crate) sound_quality: Option<u8>,
     color: Option<TrackColor>,
     original_color: Option<TrackColor>,
@@ -369,6 +370,7 @@ struct TrackInformation {
     tags: Vec<String>,
     is_cortina: bool,
     rating: Option<u8>,
+    popularity: Option<u8>,
     sound_quality: Option<u8>,
     color: Option<TrackColor>,
 }
@@ -380,7 +382,8 @@ impl TrackForm {
         let (mut form, orchestra_id) = db.query_row(
             "SELECT t.title, t.date, ty.name, o.id, t.bpm, t.rating, t.artist, t.is_cortina,
                     t.genre, t.comments, t.file_path, t.display_color,t.restored_file_path,t.prefer_restored,t.original_restored,
-                    t.instrumental, n.quality
+                    t.instrumental, n.quality,
+                    (SELECT CAST(value AS INTEGER) FROM settings WHERE key='ball.pop.' || t.id)
              FROM tracks t JOIN musical_types ty ON ty.id = t.musical_type_id
              LEFT JOIN version_notes n ON n.path = t.file_path
              LEFT JOIN orchestras o ON o.id = t.primary_orchestra_id
@@ -422,6 +425,7 @@ impl TrackForm {
                     bpm: TextEdit::new(&bpm.map(ui::format_bpm).unwrap_or_default()),
                     original_bpm: bpm,
                     rating: row.get(5)?,
+                    popularity: row.get(17)?,
                     sound_quality: row.get(16)?,
                     color,
                     original_color: color,
@@ -469,6 +473,7 @@ impl TrackForm {
             tags: self.tags.selected.clone(),
             is_cortina: self.is_cortina,
             rating: self.rating,
+            popularity: self.popularity,
             sound_quality: self.sound_quality,
             color: self.color,
         }
@@ -1382,6 +1387,14 @@ fn save(app: &mut App, next: Option<usize>) -> Option<SettingsTab> {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let file_changed = replacement.is_some();
         app.music.versions.write(&tx, form.id)?;
+        if form.original.as_ref().is_some_and(|o| o.popularity != form.popularity) {
+            let key = format!("ball.pop.{}", form.id);
+            if let Some(value) = form.popularity {
+                tx.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)", params![key, value.to_string()])?;
+            } else {
+                tx.execute("DELETE FROM settings WHERE key=?1", [key])?;
+            }
+        }
         if form.original.as_ref().is_some_and(|o| o.sound_quality != form.sound_quality) {
             write_sound_quality(&tx, form.id, form.sound_quality)?;
         }
@@ -1804,6 +1817,12 @@ fn track_ratings(app: &App, form: &TrackForm) -> El {
         .key("track-ratings")
         .gap(10.0)
         .child(field(overall, stars).key("overall"))
+        .children((!form.is_cortina).then(|| {
+            let label = lang.tr("Popularity", "Popularité", "Popularidad");
+            field(label, crate::music_ui::labeled_stars(app, kit, label, form.popularity, |s, value| {
+                s.music.track_form.as_mut().unwrap().popularity = value;
+            })).key("popularity").help(lang.tr("1: rare · 5: essential", "1 : rare · 5 : incontournable", "1: raro · 5: imprescindible"))
+        }))
         .children(form.file_path.is_some().then(|| {
             let stars = crate::music_ui::labeled_stars(app, kit, sound, form.sound_quality, |s, value| {
                 s.music.track_form.as_mut().unwrap().sound_quality = value;

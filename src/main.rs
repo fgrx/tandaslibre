@@ -6,6 +6,7 @@ mod audio;
 mod audio_ui;
 mod broadcast;
 mod broadcast_ui;
+mod ball;
 mod monitoring;
 mod catalog;
 mod diagnostics;

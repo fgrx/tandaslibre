@@ -346,6 +346,7 @@ impl History {
 }
 
 pub(crate) struct Broadcast {
+    pub ball: crate::ball::State,
     pub backup_notice: Option<String>,
     pub entries: Vec<Entry>,
     scheduled: HashSet<i64>,
@@ -392,6 +393,7 @@ impl Default for Broadcast {
             scheduled: HashSet::new(),
             scheduled_paths: HashSet::new(),
             schedule_revision: 0,
+            ball: Default::default(),
             playback: Playback::default(),
             transport: Transport::Idle,
             pending_removal: None,
@@ -925,11 +927,37 @@ impl Broadcast {
         equalizer: Option<[i8; 3]>,
         destination: QueueTarget,
     ) -> Result<Vec<String>, String> {
-        let fingerprints = tracks
-            .iter()
-            .map(|&(_, path)| crate::library_repair::new_fingerprint(&settings.db, path))
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|error| error.to_string())?;
+        self.enqueue_batch(settings, tracks, starts_tanda, equalizer, destination, &[])
+    }
+
+    pub(crate) fn enqueue_ball(
+        &mut self,
+        settings: &Settings,
+        items: &[crate::ball::Item],
+    ) -> Result<(), String> {
+        let tracks: Vec<_> = items.iter().map(|item| (item.id, item.path.as_path())).collect();
+        self.enqueue_batch(settings, &tracks, false, None, QueueTarget::End, items)
+            .map(|_| ())
+    }
+
+    fn enqueue_batch(
+        &mut self,
+        settings: &Settings,
+        tracks: &[(i64, &Path)],
+        starts_tanda: bool,
+        equalizer: Option<[i8; 3]>,
+        destination: QueueTarget,
+        items: &[crate::ball::Item],
+    ) -> Result<Vec<String>, String> {
+        let fingerprints = if items.is_empty() {
+            tracks
+                .iter()
+                .map(|&(_, path)| crate::library_repair::new_fingerprint(&settings.db, path))
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|error| error.to_string())?
+        } else {
+            items.iter().map(|item| item.fingerprint).collect()
+        };
         let tx = settings.record(crate::history::Action::QueueAdd)
             .map_err(|error| error.to_string())?;
         let existing = read_entries(&tx).map_err(|error| error.to_string())?;
@@ -960,8 +988,11 @@ impl Broadcast {
              FROM playlists p CROSS JOIN all_tracks t
              WHERE p.name = 'broadcast' AND p.is_system = 1 AND t.id = ?1"
         ).map_err(|error| error.to_string())?;
-        let [bass, mid, treble] = equalizer.map_or([None; 3], |gains| gains.map(Some));
         for (index, &(track, path)) in tracks.iter().enumerate() {
+            let item = items.get(index);
+            let start = item.map_or(starts_tanda && index == 0, |item| item.start);
+            let [bass, mid, treble] = item.and_then(|item| item.eq).or(equalizer)
+                .map_or([None; 3], |gains| gains.map(Some));
             let new_track = scheduled.insert(track);
             let new_path = paths.insert(path);
             let path = path.to_str().ok_or_else(|| {
@@ -972,7 +1003,7 @@ impl Broadcast {
                 )
             })?;
             let changed = insert
-                .execute(params![track, path, starts_tanda && index == 0, bass, mid, treble, played])
+                .execute(params![track, path, start, bass, mid, treble, played])
                 .map_err(|error| error.to_string())?;
             if changed == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows.to_string());
@@ -1390,6 +1421,7 @@ impl Broadcast {
         self.collapsed_tandas.clear();
         self.pending_removal = None;
         self.playlist_picker = None;
+        self.ball = Default::default();
         self.drag = None;
         self.last_finished = None;
         self.error = None;

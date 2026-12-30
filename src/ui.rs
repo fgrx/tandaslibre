@@ -1196,7 +1196,7 @@ impl App {
         let restoration_changed = crate::track_edit::restore::poll(self,tx);
         let eq_diagnostic_changed = crate::track_edit::eq_diagnostic::poll(self);
         let notices_changed = self.audio.operation_notices.poll(tx) | self.audio.addition.poll(tx);
-        let notices_changed = updates::poll(self, tx) | notices_changed;
+        let notices_changed = updates::poll(self, tx) | crate::ball::poll(self) | notices_changed;
         let track_details_changed = self.music.poll_track_details(now, tx);
         let Ok((db, settings)) = &mut self.catalog else {
             return notices_changed;
@@ -1767,6 +1767,7 @@ fn view(app: &App, cx: &mut Cx<App>) -> El {
             };
             let window_size = cx.layout_size("app-page");
             music_ui::track_overlays(app, cx, &mut layers);
+            crate::ball::dialog(app, &mut layers);
             let preview = app.audio.preview_player(app, cx, &mut layers);
             let content = if preview.is_some()
                 && (app.active_tab.is_music_library() || app.active_tab == Tab::Broadcast)
@@ -2422,6 +2423,7 @@ fn repertoire(app: &App, db: &Catalog) -> El {
         .items_start()
         .gap(12.0)
         .child(heading)
+        .children(orchestra.map(|o| crate::ball::profile_button(app, o.id)))
         .children(
             orchestra.map(|o| orchestra_portrait(app, o, kit, 72.0).key("repertoire-portrait")),
         );

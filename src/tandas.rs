@@ -69,6 +69,9 @@ pub(crate) struct Tanda {
 }
 
 impl Tanda {
+    pub(crate) fn ball_source(&self) -> (i64, &[i64], Option<[i8; 3]>) {
+        (self.id, &self.tracks, self.equalizer)
+    }
     pub(crate) fn membership_label(&self, lang: Language) -> String {
         let title = self.title.as_deref().filter(|s| !s.trim().is_empty())
             .map(str::to_owned).unwrap_or_else(|| format!("{} #{}", untitled(lang), self.id));

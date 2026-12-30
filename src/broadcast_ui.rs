@@ -272,6 +272,8 @@ fn sidebar(app: &App) -> El {
                 .w_full()
                 .gap(8.0)
                 .pb(12.0)
+                .child(crate::ball::button(app, &button_kit))
+                .children(crate::ball::report_button(app, &button_kit))
                 .child(
                     Button::new(load_playlist_label(app))
                         .icon(&music_ui::IMPORT_ICON)
