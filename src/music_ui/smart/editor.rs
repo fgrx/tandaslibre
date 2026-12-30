@@ -734,7 +734,15 @@ fn control(k: &Kit, label: &str, path: &[usize], panel: Panel) -> El {
     Button::new(label)
         .variant(ButtonVariant::Outline)
         .help(label)
-        .label_with(move |font, c| text(name).font(font).color(c).truncate().shrink().min_w(0.))
+        .label_with(move |font, c| {
+            text(name)
+                .font(font)
+                .color(c)
+                .grow(1.)
+                .truncate()
+                .shrink()
+                .min_w(0.)
+        })
         .trailing_with(move |c| icon(arrow, 12.).color(c))
         .on_press(move |a: &mut App| pick(a, path.clone(), panel))
         .build(k)
@@ -747,7 +755,7 @@ fn rules(a: &App, k: &Kit, body: El, r: &Rule, path: Vec<usize>) -> El {
     let group = r.field.group();
     let mut line = row()
         .w_full()
-        .pl((path.len().min(5) * 12) as f32)
+        .pl((path.len().saturating_sub(1).min(5) * 16) as f32)
         .gap(6.)
         .center_y();
     if group {
@@ -845,7 +853,7 @@ fn rules(a: &App, k: &Kit, body: El, r: &Rule, path: Vec<usize>) -> El {
         };
         body = body.child(
             row()
-                .pl((path.len().min(5) * 12) as f32)
+                .pl((path.len().min(5) * 16) as f32)
                 .gap(6.)
                 .child(add(false))
                 .child(add(true)),
@@ -1018,6 +1026,7 @@ fn condition_picker(a: &App, k: &Kit, e: &Edit, width: f32, compact: bool) -> El
 fn pager(k: &Kit, page: usize, pages: usize, preview: bool) -> El {
     let step = |next: bool| {
         Button::new(if next { "›" } else { "‹" })
+            .variant(ButtonVariant::Outline)
             .disabled(if next { page + 1 >= pages } else { page == 0 })
             .on_press(move |a: &mut App| {
                 let e = current(a);
@@ -1207,26 +1216,32 @@ fn preview(a: &App, k: &Kit, e: &Edit) -> El {
         .iter()
         .map(|id| items.get(id)?.first(Duration).parse::<u64>().ok())
         .sum::<Option<u64>>();
-    let duration = crate::audio_ui::duration_label(seconds.map(std::time::Duration::from_secs));
-    let kind = if tanda {
-        "tandas"
-    } else {
-        l.tr("tracks", "morceaux", "temas")
+    let kind = match (tanda, count) {
+        (true, 1) => "tanda",
+        (true, _) => "tandas",
+        (false, 1) => l.tr("track", "morceau", "tema"),
+        (false, _) => l.tr("tracks", "morceaux", "temas"),
     };
-    let mut head = row()
-        .w_full()
-        .center_y()
-        .gap(6.)
-        .child(
-            text(format!("{count} {kind}  ·  {duration}"))
-                .font(k.ty.body_medium)
-                .color(k.c.text_base),
-        )
-        .child(spacer());
-    if count > 10 {
-        head = head.child(pager(k, e.page, count.div_ceil(10), true))
+    let mut head = row().w_full().center_y().gap(6.).child(
+        text(format!("{count} {kind}"))
+            .font(k.ty.body_medium)
+            .color(k.c.text_base),
+    );
+    if let Some(seconds) = seconds.filter(|_| count > 0) {
+        let duration =
+            crate::audio_ui::duration_label(Some(std::time::Duration::from_secs(seconds)));
+        head = head.child(
+            text(format!("·  {duration}"))
+                .font(k.ty.ui)
+                .color(k.c.text_muted),
+        );
     }
-    let mut body = col().w_full().gap(3.).child(head);
+    if count > 10 {
+        head = head
+            .child(spacer())
+            .child(pager(k, e.page, count.div_ceil(10), true))
+    }
+    let mut body = col().w_full().gap(2.).child(head.pb(4.));
     for &id in e.preview.iter().skip(e.page * 10).take(10) {
         let Some(x) = items.get(&id) else { continue };
         let playing = a
@@ -1293,7 +1308,7 @@ fn preview(a: &App, k: &Kit, e: &Edit) -> El {
                 )
                 .child(
                     text(meta)
-                        .font(k.ty.body)
+                        .font(k.ty.ui)
                         .color(k.c.text_muted)
                         .shrink()
                         .min_w(0.)
@@ -1305,7 +1320,7 @@ fn preview(a: &App, k: &Kit, e: &Edit) -> El {
 }
 fn form(a: &App, k: &Kit, e: &Edit) -> El {
     let l = a.language();
-    let mut body = col().w_full().gap(10.);
+    let mut body = col().w_full().gap(8.);
     let label = l.tr("Name", "Nom", "Nombre");
     let input = TextInput::new(&e.name)
         .label(label)
@@ -1322,6 +1337,7 @@ fn form(a: &App, k: &Kit, e: &Edit) -> El {
     if e.entry.query.is_some() {
         name = name.child(
             Button::new("↻")
+                .variant(ButtonVariant::Outline)
                 .help(auto_label(l))
                 .disabled(e.auto_name.as_deref() == Some(&e.name.text))
                 .on_press(|a: &mut App| {
@@ -1359,6 +1375,7 @@ fn form(a: &App, k: &Kit, e: &Edit) -> El {
             )
             .child(
                 Button::new(if q.desc { "↓" } else { "↑" })
+                    .variant(ButtonVariant::Outline)
                     .disabled(q.sort == Random)
                     .help(l.tr("Reverse order", "Inverser le tri", "Invertir orden"))
                     .on_press(|a: &mut App| {
@@ -1369,11 +1386,11 @@ fn form(a: &App, k: &Kit, e: &Edit) -> El {
                     })
                     .build(k),
             );
-        body = rules(a, k, body.child(line), &q.root, vec![]);
+        let divider = || el().w_full().h(1.).fill(k.c.text_base.alpha(0.16));
+        let conditions = rules(a, k, col().w_full().gap(6.), &q.root, vec![]);
+        body = body.child(line).child(divider()).child(conditions);
         if q.root.valid() {
-            body = body
-                .child(el().w_full().h(1.).fill(k.c.layer_02))
-                .child(preview(a, k, e));
+            body = body.child(divider()).child(preview(a, k, e));
         } else {
             body = body.child(ui::copy(
                 l.tr(
@@ -1468,7 +1485,7 @@ pub(crate) fn dialog(a: &App, layers: &mut Vec<El>, size: Option<[f32; 2]>) {
             90.
         } else {
             let limit = if is_form {
-                (200. + e.query().root.rows() as f32 * 36. + e.preview.len().min(10) as f32 * 30.)
+                (120. + e.query().root.rows() as f32 * 32. + e.preview.len().min(10) as f32 * 26.)
                     .min(500.)
             } else {
                 420.
@@ -1480,7 +1497,12 @@ pub(crate) fn dialog(a: &App, layers: &mut Vec<El>, size: Option<[f32; 2]>) {
             .h(height)
             .key(format!("smart-scroll-{}", e.panel as u8))
             .scroll(ScrollSpec::default())
-            .child(content.pr(9.));
+            .child(if is_form && !folder {
+                // Leave room inside the scroll clip for the name field's focus ring.
+                content.pl(4.).pr(10.).py(3.)
+            } else {
+                content.pr(9.)
+            });
         let mut footer = row()
             .key(format!("smart-footer-{}", e.panel as u8))
             .w_full()
@@ -1496,6 +1518,7 @@ pub(crate) fn dialog(a: &App, layers: &mut Vec<El>, size: Option<[f32; 2]>) {
             footer = footer
                 .child(
                     ui::action(l.tr("Cancel", "Annuler", "Cancelar"))
+                        .variant(ButtonVariant::Outline)
                         .on_press(close)
                         .build(k),
                 )
@@ -1551,9 +1574,13 @@ pub(crate) fn dialog(a: &App, layers: &mut Vec<El>, size: Option<[f32; 2]>) {
                 .key("smart-back"),
             );
         }
-        col()
+        let panel = if is_form && !folder {
+            col().px(12.).pb(12.)
+        } else {
+            col().padding(12.)
+        };
+        panel
             .w_full()
-            .padding(12.)
             .gap(10.)
             .fill(k.c.layer_01)
             .child(k.scroll_bar(viewport))

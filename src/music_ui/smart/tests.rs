@@ -83,6 +83,29 @@ fn condition_picker_layout() {
     }
 }
 #[test]
+fn smart_form_layout() {
+    for (w, h) in [(640., 480.), (1080., 800.)] {
+        let (_dir, mut rt) = library((w, h));
+        click(&mut rt, "smart-0");
+        click(&mut rt, "smart-actions-1");
+        click(&mut rt, "smart-rules");
+        rt.frame(0.3);
+        let rect = |key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.path.ends_with(key))
+                .unwrap()
+                .visible
+        };
+        let name = rect("smart-name");
+        let field = rect("smart-field-[0]");
+        let save = rect("smart-save");
+        assert!((name[0] - field[0]).abs() < 2.);
+        assert!(field[1] > name[1] && field[3] > 20.);
+        assert!(save[1] > field[1] && save[3] > 20. && save[1] + save[3] <= h);
+    }
+}
+#[test]
 fn action_dialog_layout() {
     for (w, h) in [(640., 480.), (1080., 800.)] {
         let (_dir, mut rt) = library((w, h));
