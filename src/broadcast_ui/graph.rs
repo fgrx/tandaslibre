@@ -27,11 +27,11 @@ pub(crate) const SAVE_TANDA: Icon = Icon::svg(
     "broadcast-save-tanda-icon",
     r#"<svg viewBox="0 0 24 24"><path d="M5 3h12l4 4v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm2 0v6h9V3M7 21v-8h10v8" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
 );
-const MOVE_UP: Icon = Icon::svg(
+pub(crate) const MOVE_UP: Icon = Icon::svg(
     "broadcast-tanda-up-icon",
     r#"<svg viewBox="0 0 24 24"><path d="M12 19V5m-5 5 5-5 5 5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
 );
-const MOVE_DOWN: Icon = Icon::svg(
+pub(crate) const MOVE_DOWN: Icon = Icon::svg(
     "broadcast-tanda-down-icon",
     r#"<svg viewBox="0 0 24 24"><path d="M12 5v14m-5-5 5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
 );

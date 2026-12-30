@@ -8,10 +8,17 @@ const HELP: Icon = Icon::svg(
     r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M9 9a3 3 0 1 1 4.5 2.6C12.5 12.2 12 12.7 12 14M12 17v.1"/></svg>"#,
 );
 
+const FIRST_YEAR: i32 = 1925;
+const OPEN_PHASE: Icon = Icon::svg(
+    "ball-open-phase",
+    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>"#,
+);
+
 enum Page {
     Setup,
     Filters,
     Phases,
+    Phase,
     Profile(i64, String),
     Report,
 }
@@ -19,6 +26,7 @@ pub(super) struct Form {
     page: Page,
     plan: Plan,
     rank_help: [String; 4],
+    current_year: i32,
     folders: Vec<(i64, String)>,
     periods: Vec<Period>,
     index: usize,
@@ -26,11 +34,62 @@ pub(super) struct Form {
     pub(super) error: Option<String>,
 }
 impl Form {
+    fn normalize_years(&mut self) {
+        let last = self.current_year;
+        let normalize = |from: &mut i32, to: &mut i32| {
+            *from = (*from).clamp(FIRST_YEAR, last);
+            *to = if *to == 0 {
+                last
+            } else {
+                (*to).clamp(FIRST_YEAR, last)
+            };
+        };
+        for phase in &mut self.plan.phases {
+            normalize(&mut phase.from, &mut phase.to);
+        }
+    }
     fn select(&mut self, index: usize) {
         self.index = index;
         if let Some(ph) = self.plan.phases.get(index) {
             self.name = TextEdit::new(&ph.name);
         }
+    }
+    fn add_phase(&mut self, l: Language) {
+        let phases = &mut self.plan.phases;
+        let total: i32 = phases.iter().map(|p| p.share).sum();
+        // Use unallocated time first. Keep at least 1% for each existing phase.
+        let available = total - phases.len() as i32;
+        let share = if total < 100 {
+            100 - total
+        } else {
+            available.min(10)
+        };
+        if share <= 0 {
+            return;
+        }
+        if total >= 100 {
+            let mut weight = 0;
+            let mut taken = 0;
+            for phase in phases.iter_mut() {
+                weight += phase.share - 1;
+                let target = (weight * share + available / 2) / available;
+                phase.share -= target - taken;
+                taken = target;
+            }
+        }
+        let index = phases.len();
+        phases.push(Phase {
+            name: l.tr("New phase", "Nouvelle phase", "Nueva fase").into(),
+            share,
+            energy: 3,
+            style: 0,
+            classics: self.plan.classics,
+            voice: 0,
+            from: FIRST_YEAR,
+            to: self.current_year,
+        });
+        self.select(index);
+        self.page = Page::Phase;
     }
     fn sync(&mut self) {
         if let Some(ph) = self.plan.phases.get_mut(self.index) {
@@ -70,6 +129,7 @@ fn open(a: &mut App, page: Page) {
             .and_then(|mut q| q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
             .unwrap_or_default();
     let mut f = Form {
+        current_year: current_year(s),
         rank_help: if matches!(page, Page::Setup) {
             rank_help(s).unwrap_or_default()
         } else {
@@ -83,10 +143,18 @@ fn open(a: &mut App, page: Page) {
         name: TextEdit::default(),
         error: None,
     };
+    f.normalize_years();
     f.select(0);
     a.audio.broadcast.ball.form = Some(Box::new(f));
 }
 fn close(a: &mut App) {
+    if let Some(f) = a.audio.broadcast.ball.form.as_deref_mut() {
+        if matches!(f.page, Page::Phase) {
+            f.sync();
+            f.page = Page::Phases;
+            return;
+        }
+    }
     a.audio.broadcast.ball.pending = None;
     a.audio.broadcast.ball.form = None;
     a.open_select = None;
@@ -208,37 +276,23 @@ fn range(
     max: i32,
     set: impl Fn(&mut Form, i32) + Copy + 'static,
 ) -> El {
-    range_with_help(k, label, None, v, min, max, set)
+    range_row(k, label, caption(k, label), v, min, max, set)
 }
-fn range_with_help(
+fn range_row(
     k: &Kit,
     label: &str,
-    help: Option<&str>,
+    title: El,
     v: i32,
     min: i32,
     max: i32,
     set: impl Fn(&mut Form, i32) + Copy + 'static,
 ) -> El {
     let id = format!("ball-{label}");
-    let year = max == 2100;
-    let min = if year { 1899 } else { min };
-    let apply = move |f: &mut Form, x: i32| {
-        set(
-            f,
-            if year && x <= min {
-                0
-            } else {
-                x.clamp(min, max)
-            },
-        )
-    };
-    let title = match help {
-        Some(names) => row()
-            .center_y()
-            .gap(6.)
-            .child(caption(k, label))
-            .child(icon(&HELP, 16.).color(k.c.text_base).help(names)),
-        None => caption(k, label),
+    let apply = move |f: &mut Form, x: i32| set(f, x.clamp(min, max));
+    let (value, width) = match max {
+        MAX_MINUTES => (format!("{} h {:02} min", v / 60, v % 60), 85.),
+        100 => (format!("{v} %"), 46.),
+        _ => (v.to_string(), 46.),
     };
     line()
         .key(&id)
@@ -247,7 +301,7 @@ fn range_with_help(
         .child(
             Slider::new(
                 format!("{id}-slider"),
-                (v.max(min) - min) as f32 / (max - min) as f32,
+                (v - min) as f32 / (max - min) as f32,
             )
             .width(138.)
             .label(label)
@@ -257,18 +311,8 @@ fn range_with_help(
             })
             .build(k),
         )
-        .child(action(k, "+", false, move |f| apply(f, v.max(min) + 1)).help(format!("+ {label}")))
-        .child(
-            caption(
-                k,
-                if year && v == 0 {
-                    "—".into()
-                } else {
-                    v.to_string()
-                },
-            )
-            .w(46.),
-        )
+        .child(action(k, "+", false, move |f| apply(f, v + 1)).help(format!("+ {label}")))
+        .child(caption(k, value).w(width))
 }
 fn check(k: &Kit, label: &'static str, v: bool, set: impl Fn(&mut Plan) + 'static) -> El {
     Checkbox::new(v)
@@ -323,34 +367,27 @@ fn source(
         .build(k, popups),
     )
 }
+const MAX_MINUTES: i32 = 24 * 60 + 59;
 fn setup(a: &App, k: &Kit, f: &Form, popups: &mut Vec<El>) -> El {
     let l = a.language();
     let p = &f.plan;
     let total = p.ranks.iter().sum::<i32>();
     let mut body = stack()
         .gap(6.)
-        .child(
-            heading(
-                k,
-                l.tr("Time to add", "Durée à ajouter", "Duración a añadir"),
-            )
-            .child(caption(k, format!("{} h {:02} min", p.hours, p.minutes))),
-        )
-        .child(range(
+        .child(heading(
             k,
-            l.tr("Hours", "Heures", "Horas"),
-            p.hours,
-            0,
-            24,
-            |f, v| f.plan.hours = v,
+            l.tr("Time to add", "Durée à ajouter", "Duración a añadir"),
         ))
         .child(range(
             k,
-            l.tr("Minutes", "Minutes", "Minutos"),
-            p.minutes,
-            0,
-            59,
-            |f, v| f.plan.minutes = v,
+            l.tr("Duration", "Durée", "Duración"),
+            p.hours * 60 + p.minutes,
+            1,
+            MAX_MINUTES,
+            |f, v| {
+                f.plan.hours = v / 60;
+                f.plan.minutes = v % 60;
+            },
         ))
         .child(ui::copy(
             l.tr(
@@ -370,28 +407,30 @@ fn setup(a: &App, k: &Kit, f: &Form, popups: &mut Vec<El>) -> El {
             total,
         ));
     let ranks = [
-        l.tr("A: Main (%)", "A : principaux (%)", "A: principales (%)"),
-        l.tr(
-            "B: Secondary (%)",
-            "B : secondaires (%)",
-            "B: secundarias (%)",
-        ),
-        l.tr(
-            "C: Complementary (%)",
-            "C : complémentaires (%)",
-            "C: complementarias (%)",
-        ),
-        l.tr(
-            "D: Discoveries (%)",
-            "D : découvertes (%)",
-            "D: descubrimientos (%)",
-        ),
+        l.tr("Main", "Principaux", "Principales"),
+        l.tr("Secondary", "Secondaires", "Secundarias"),
+        l.tr("Complementary", "Complémentaires", "Complementarias"),
+        l.tr("Other", "Autres", "Otras"),
     ];
     for (i, v) in p.ranks.iter().enumerate() {
-        body = body.child(range_with_help(
+        let names = &f.rank_help[i];
+        let help = row()
+            .key(format!("ball-help-{i}"))
+            .padding(4.)
+            .child(icon(&HELP, 16.).color(k.c.text_base))
+            .help(if names.is_empty() {
+                l.tr("No orchestras", "Aucun orchestre", "Sin orquestas")
+            } else {
+                names.as_str()
+            });
+        body = body.child(range_row(
             k,
             ranks[i],
-            Some(&f.rank_help[i]),
+            row()
+                .center_y()
+                .gap(6.)
+                .child(caption(k, ranks[i]))
+                .child(help),
             *v,
             0,
             100,
@@ -429,8 +468,11 @@ fn setup(a: &App, k: &Kit, f: &Form, popups: &mut Vec<El>) -> El {
         .child(
             line().children(
                 [
-                    (1, l.tr("Saved", "Préfaites", "Guardadas")),
-                    (2, l.tr("Generated", "Générées", "Generadas")),
+                    (1, l.tr("Your tandas", "Vos tandas", "Tus tandas")),
+                    (
+                        2,
+                        l.tr("Generated tandas", "Tandas générées", "Tandas generadas"),
+                    ),
                     (0, l.tr("Both", "Les deux", "Ambas")),
                 ]
                 .into_iter()
@@ -505,13 +547,14 @@ fn setup(a: &App, k: &Kit, f: &Form, popups: &mut Vec<El>) -> El {
         },
     ))
 }
-fn filters(l: Language, k: &Kit, p: &Plan) -> El {
+fn filters(l: Language, k: &Kit, f: &Form) -> El {
+    let p = &f.plan;
     stack()
         .child(ui::copy(
             l.tr(
-                "0 disables a minimum or history filter. A dash means no year limit.",
-                "0 désactive un seuil ou l’exclusion récente. Un tiret indique une année libre.",
-                "0 desactiva un mínimo o la exclusión reciente. Un guion indica un año libre.",
+                "0 disables a minimum or history filter.",
+                "0 désactive un seuil ou l’exclusion récente.",
+                "0 desactiva un mínimo o la exclusión reciente.",
             ),
             k,
         ))
@@ -534,22 +577,6 @@ fn filters(l: Language, k: &Kit, p: &Plan) -> El {
             0,
             5,
             |f, v| f.plan.quality = v,
-        ))
-        .child(range(
-            k,
-            l.tr("From", "À partir de", "Desde"),
-            p.from,
-            0,
-            2100,
-            |f, v| f.plan.from = v,
-        ))
-        .child(range(
-            k,
-            l.tr("To", "Jusqu’à", "Hasta"),
-            p.to,
-            0,
-            2100,
-            |f, v| f.plan.to = v,
         ))
         .child(range(
             k,
@@ -646,7 +673,7 @@ fn periods(l: Language, k: &Kit, f: &Form, name: &str) -> El {
                 k,
                 l.tr("From", "De", "Desde"),
                 p.from,
-                0,
+                1900,
                 2100,
                 |f, v| f.periods[f.index].from = v.max(1900),
             ))
@@ -654,7 +681,7 @@ fn periods(l: Language, k: &Kit, f: &Form, name: &str) -> El {
                 k,
                 l.tr("To", "À", "Hasta"),
                 p.to,
-                0,
+                1900,
                 2100,
                 |f, v| f.periods[f.index].to = v.max(1900),
             ));
@@ -748,11 +775,64 @@ fn phase_columns(time: El, name: El, share: El, energy: El) -> El {
     row()
         .w_full()
         .center_y()
-        .gap(10.)
-        .child(time.w(112.))
+        .gap(6.)
+        .child(time.w(108.))
         .child(name.grow(1.).min_w(0.).truncate())
-        .child(share.w(66.))
-        .child(energy.w(80.))
+        .child(share.w(48.))
+        .child(energy.w(72.))
+}
+fn phase_controls(l: Language, k: &Kit, i: usize, count: usize) -> El {
+    use crate::appearance::IconButton;
+    use crate::broadcast_ui::graph::{MOVE_DOWN, MOVE_UP};
+    let control =
+        |glyph, label: &'static str, disabled, key: &str, change: fn(&mut Vec<Phase>, usize)| {
+            IconButton::new(glyph)
+                .variant(rune_kit::IconButtonVariant::Ghost)
+                .label(label)
+                .help(label)
+                .disabled(disabled)
+                .on_press(move |a: &mut App| {
+                    let f = edit(a);
+                    f.error = None;
+                    f.sync();
+                    change(&mut f.plan.phases, i);
+                    f.select(0);
+                })
+                .build(k)
+                .w(28.)
+                .key(format!("ball-phase-{key}-{i}"))
+        };
+    row()
+        .center_y()
+        .child(control(
+            &MOVE_UP,
+            l.tr("Move earlier", "Avancer cette phase", "Adelantar esta fase"),
+            i == 0,
+            "up",
+            |list, i| list.swap(i, i - 1),
+        ))
+        .child(control(
+            &MOVE_DOWN,
+            l.tr("Move later", "Reculer cette phase", "Retrasar esta fase"),
+            i + 1 == count,
+            "down",
+            |list, i| list.swap(i, i + 1),
+        ))
+        .child(control(
+            &crate::music_ui::TRASH_ICON,
+            l.tr(
+                "Remove phase",
+                "Supprimer cette phase",
+                "Eliminar esta fase",
+            ),
+            count == 1,
+            "remove",
+            |list, i| {
+                let old = list.remove(i);
+                let neighbor = &mut list[i.saturating_sub(1)];
+                neighbor.share = (neighbor.share + old.share).min(100);
+            },
+        ))
 }
 fn schedule(l: Language, k: &Kit, f: &Form) -> El {
     let mins = f.plan.hours * 60 + f.plan.minutes;
@@ -772,6 +852,7 @@ fn schedule(l: Language, k: &Kit, f: &Form) -> El {
                 ui::copy(traits(l)[0], k),
             )
             .px(8.)
+            .pr(8. + 22. + 3. * 28.)
             .pb(3.),
         )
         .children(f.plan.phases.iter().enumerate().map(|(i, p)| {
@@ -782,12 +863,8 @@ fn schedule(l: Language, k: &Kit, f: &Form) -> El {
             let share = format!("{} %", p.share);
             let energy = p.energy;
             let label = format!("{span} · {name} · {share} · {} {energy}/5", traits(l)[0]);
-            ui::action(&label)
-                .variant(if i == f.index {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Ghost
-                })
+            let open = ui::action(&label)
+                .variant(ButtonVariant::Ghost)
                 .label_with(move |font, ink| {
                     let cell = |s: String| text(s).font(font).color(ink);
                     phase_columns(
@@ -806,25 +883,32 @@ fn schedule(l: Language, k: &Kit, f: &Form) -> El {
                             })))
                             .child(cell(format!("{energy}/5"))),
                     )
+                    .child(icon(&OPEN_PHASE, 16.).color(ink))
                 })
-                .help(label)
+                .help(l.tr("Edit phase", "Modifier la phase", "Editar fase"))
                 .on_press(move |a: &mut App| {
                     a.open_select = None;
                     let f = edit(a);
                     f.error = None;
                     f.sync();
                     f.select(i);
+                    f.page = Page::Phase;
                 })
                 .build(k)
                 .px(8.)
-                .w_full()
-                .key(format!("ball-phase-{i}"))
+                .grow(1.)
+                .min_w(0.)
+                .key(format!("ball-phase-{i}"));
+            row().center_y().w_full().child(open).child(phase_controls(
+                l,
+                k,
+                i,
+                f.plan.phases.len(),
+            ))
         }))
 }
 fn phases(l: Language, k: &Kit, f: &Form) -> El {
-    let idx = f.index;
     let list = &f.plan.phases;
-    let ph = &list[idx];
     let total = list.iter().map(|p| p.share).sum::<i32>();
     let names = [
         l.tr("Balanced", "Équilibré", "Equilibrado"),
@@ -833,7 +917,7 @@ fn phases(l: Language, k: &Kit, f: &Form) -> El {
         l.tr("Romantic", "Romantique", "Romántico"),
         l.tr("Beginners", "Débutants", "Principiantes"),
     ];
-    let body = stack()
+    stack()
         .gap(6.)
         .child(heading(
             k,
@@ -842,6 +926,7 @@ fn phases(l: Language, k: &Kit, f: &Form) -> El {
         .child(line().children(names.into_iter().enumerate().map(|(i, s)| {
             action(k, s, false, move |f| {
                 f.plan.phases = preset(l, i);
+                f.normalize_years();
                 f.select(0)
             })
         })))
@@ -854,88 +939,75 @@ fn phases(l: Language, k: &Kit, f: &Form) -> El {
             ),
             total,
         ))
-        .child(ui::copy(
-            l.tr(
-                "Select a phase to edit it below.",
-                "Sélectionnez une phase pour la modifier ci-dessous.",
-                "Selecciona una fase para editarla abajo.",
-            ),
-            k,
-        ))
-        .child(schedule(l, k, f))
         .child(
-            heading(
+            line()
+                .child(
+                    ui::copy(
+                        l.tr(
+                            "Select a phase to edit its settings.",
+                            "Sélectionnez une phase pour ouvrir ses réglages.",
+                            "Selecciona una fase para abrir sus ajustes.",
+                        ),
+                        k,
+                    )
+                    .grow(1.),
+                )
+                .child(
+                    ui::action(l.tr("Add a phase", "Ajouter une phase", "Añadir una fase"))
+                        .icon(&crate::music_ui::ADD_ICON)
+                        .variant(ButtonVariant::Outline)
+                        .disabled(list.len() >= 100)
+                        .on_press(move |a: &mut App| {
+                            let f = edit(a);
+                            f.error = None;
+                            f.sync();
+                            f.add_phase(l);
+                        })
+                        .build(k)
+                        .key("ball-add-phase"),
+                ),
+        )
+        .child(schedule(l, k, f))
+}
+fn phase_settings(l: Language, k: &Kit, f: &Form) -> El {
+    let idx = f.index;
+    let list = &f.plan.phases;
+    let ph = &list[idx];
+    let body = stack()
+        .gap(6.)
+        .child(
+            allocation(
                 k,
-                format!(
+                &format!(
                     "{} {} · {}",
                     l.tr("Phase", "Phase", "Fase"),
                     idx + 1,
-                    ph.name
+                    if f.name.text.trim().is_empty() {
+                        &ph.name
+                    } else {
+                        f.name.text.trim()
+                    }
                 ),
+                list.iter().map(|p| p.share).sum(),
             )
             .key(format!("ball-phase-editor-{idx}")),
         )
         .child(
-            line()
-                .child(
-                    TextInput::new(&f.name)
-                        .label(l.tr("Phase", "Phase", "Fase"))
-                        .width(Some(180.))
-                        .on_edit(|a: &mut App| &mut edit(a).name)
-                        .build(k)
-                        .key("phase-name"),
-                )
-                .children((idx > 0).then(|| {
-                    action(k, "↑", false, move |f| {
-                        f.plan.phases.swap(idx, idx - 1);
-                        f.select(idx - 1)
-                    })
-                    .help(l.tr(
-                        "Move earlier",
-                        "Avancer cette phase",
-                        "Adelantar esta fase",
-                    ))
-                }))
-                .children((idx + 1 < list.len()).then(|| {
-                    action(k, "↓", false, move |f| {
-                        f.plan.phases.swap(idx, idx + 1);
-                        f.select(idx + 1)
-                    })
-                    .help(l.tr(
-                        "Move later",
-                        "Reculer cette phase",
-                        "Retrasar esta fase",
-                    ))
-                }))
-                .children((ph.share > 1).then(|| {
-                    action(k, l.tr("Split", "Diviser", "Dividir"), false, move |f| {
-                        let mut new = f.plan.phases[idx].clone();
-                        new.share /= 2;
-                        new.name.push_str(" 2");
-                        f.plan.phases[idx].share -= new.share;
-                        f.plan.phases.insert(idx + 1, new);
-                        f.select(idx + 1)
-                    })
-                }))
-                .children((list.len() > 1).then(|| {
-                    action(
-                        k,
-                        l.tr("Remove", "Supprimer", "Eliminar"),
-                        false,
-                        move |f| {
-                            let old = f.plan.phases.remove(idx);
-                            f.plan.phases[idx.saturating_sub(1)].share += old.share;
-                            f.select(idx.saturating_sub(1))
-                        },
-                    )
-                })),
+            line().child(
+                TextInput::new(&f.name)
+                    .label(l.tr("Phase", "Phase", "Fase"))
+                    .width(Some(280.))
+                    .on_edit(|a: &mut App| &mut edit(a).name)
+                    .build(k)
+                    .key("phase-name"),
+            ),
         )
         .child(range(
             k,
             l.tr(
-                "Share of set (%)",
-                "Part de la durée du bal (%)",
-                "Parte de la milonga (%)",
+                "Share of set",
+                "Part de la durée du bal",
+                "Parte de la milonga",
             ),
             ph.share,
             1,
@@ -947,7 +1019,7 @@ fn phases(l: Language, k: &Kit, f: &Form) -> El {
         }))
         .child(range(
             k,
-            l.tr("Classics (%)", "Part de classiques (%)", "Clásicos (%)"),
+            l.tr("Classics", "Part de classiques", "Clásicos"),
             ph.classics,
             0,
             100,
@@ -956,25 +1028,25 @@ fn phases(l: Language, k: &Kit, f: &Form) -> El {
         .child(heading(
             k,
             l.tr(
-                "Preferred recording years",
-                "Années d’enregistrement à privilégier",
-                "Años de grabación preferidos",
+                "Recording years for this phase",
+                "Années d’enregistrement de cette phase",
+                "Años de grabación de esta fase",
             ),
         ))
         .child(range(
             k,
             l.tr("From year", "À partir de", "Desde"),
             ph.from,
-            0,
-            2100,
+            FIRST_YEAR,
+            f.current_year,
             move |f, v| f.plan.phases[idx].from = v,
         ))
         .child(range(
             k,
             l.tr("Through year", "Jusqu’à", "Hasta"),
             ph.to,
-            0,
-            2100,
+            FIRST_YEAR,
+            f.current_year,
             move |f, v| f.plan.phases[idx].to = v,
         ))
         .child(heading(
@@ -1033,6 +1105,7 @@ fn submit(a: &mut App) {
     f.sync();
     f.error = None;
     match f.page {
+        Page::Phase => f.page = Page::Phases,
         Page::Report => close(a),
         Page::Profile(id, _) => {
             let mut rows = f.periods.clone();
@@ -1074,6 +1147,20 @@ pub(crate) fn dialog(a: &App, layers: &mut Vec<El>) {
     let busy = state.pending.is_some();
     let mut tabs = None;
     let (title, mut body, confirm, invalid) = match &f.page {
+        Page::Phase => (
+            l.tr(
+                "Phase settings",
+                "Réglages de la phase",
+                "Ajustes de la fase",
+            ),
+            phase_settings(l, k, f),
+            l.tr(
+                "Back to timeline",
+                "Retour au déroulement",
+                "Volver al plan",
+            ),
+            false,
+        ),
         Page::Report => (
             report_label(l),
             stack().children(state.report.iter().map(|s| ui::copy(s, k))),
@@ -1128,7 +1215,7 @@ pub(crate) fn dialog(a: &App, layers: &mut Vec<El>) {
                 tabs = Some(nav);
                 match f.page {
                     Page::Setup => setup(a, k, f, &mut popups),
-                    Page::Filters => filters(l, k, &f.plan),
+                    Page::Filters => filters(l, k, f),
                     _ => phases(l, k, f),
                 }
             };
@@ -1168,6 +1255,7 @@ pub(crate) fn dialog(a: &App, layers: &mut Vec<El>) {
                             .key(match f.page {
                                 Page::Filters => "ball-filter-scroll",
                                 Page::Phases => "ball-phases-scroll",
+                                Page::Phase => "ball-phase-settings-scroll",
                                 _ => "ball-scroll",
                             })
                             .w_full()
@@ -1187,10 +1275,17 @@ pub(crate) fn dialog(a: &App, layers: &mut Vec<El>) {
                         .justify_end()
                         .gap(8.)
                         .children(
-                            (!matches!(f.page, Page::Report))
+                            (!matches!(f.page, Page::Report | Page::Phase))
                                 .then(|| ui::action(l.cancel()).on_press(close).build(k)),
                         )
                         .children((!busy).then(|| {
+                            if matches!(f.page, Page::Phase) {
+                                return crate::track_edit::lyrics::blue_button(
+                                    ui::action(confirm).icon(&ui::BACK_ICON).on_press(submit),
+                                    k,
+                                )
+                                .key("ball-submit");
+                            }
                             ui::action(confirm)
                                 .variant(ButtonVariant::Submit)
                                 .disabled(invalid)

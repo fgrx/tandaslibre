@@ -106,12 +106,10 @@ impl Round<'_> {
             5 => a[5] - a[6],
             _ => 0,
         };
-        let era = (ph.from == 0 || t.year >= ph.from) && (ph.to == 0 || t.year <= ph.to);
         let known = (self.p.classics + ph.classics - 100).clamp(-50, 50);
         contrast * 6 + style * 7 - (a[0] - self.energy).abs() * 9
             + known * (t.pop - 3) / 4
             + if self.p.prefer { t.rating * 4 } else { 0 }
-            + if era { 8 } else { 0 }
             + if ph.voice == 0 || t.instrumental == (ph.voice == 1) {
                 6
             } else {
@@ -123,6 +121,9 @@ impl Round<'_> {
         let genre = if self.finale { 0 } else { CYCLE[pool.next] };
         let size = self.p.sizes[genre];
         let songs = &pool.songs;
+        let in_phase = |t: &Song| {
+            t.year >= self.ph.from && (self.ph.to == 0 || (t.year != 0 && t.year <= self.ph.to))
+        };
         // Vary the order of ranks without accumulating drift: each round
         // recalculates the deficit from the actual number of tandas played.
         // Share the draw across a rank so a larger catalogue gets no extra votes.
@@ -227,7 +228,7 @@ impl Round<'_> {
             }
         };
         for src in &pool.saved {
-            if src.ids.len() < size || !src.ids.iter().all(|i| songs.contains_key(i)) {
+            if src.ids.len() < size || !src.ids.iter().all(|i| songs.get(i).is_some_and(in_phase)) {
                 continue;
             }
             let mut ids = src.ids.clone();
@@ -241,6 +242,7 @@ impl Round<'_> {
             let mut groups: HashMap<i64, Vec<&Song>> = HashMap::new();
             for t in songs.values().filter(|t| {
                 t.genre == genre
+                    && in_phase(t)
                     && (self.allow_late || !pool.second_half.contains(&t.orch))
                     && (self.finale || (!cum(t) && !reserved.contains(&t.id)))
             }) {
@@ -422,17 +424,22 @@ fn plan_ball(
             l.tr("Vals", "Valse", "Vals"),
             "Milonga",
         ][g];
-        let progress = elapsed.as_secs_f64() / target.as_secs_f64();
-        let ph = phase(p, progress, extension);
-        let energy = if extension && !p.closing {
-            initial
-        } else {
-            ph.energy
-        };
         let gap = if pool.separator {
             Duration::from_secs(40)
         } else {
             Duration::ZERO
+        };
+        // The cortina may cross a phase boundary before the tanda starts.
+        let progress = (elapsed + gap).as_secs_f64() / target.as_secs_f64();
+        let ph = if finish {
+            p.phases.last().unwrap()
+        } else {
+            phase(p, progress, extension)
+        };
+        let energy = if extension && !p.closing {
+            initial
+        } else {
+            ph.energy
         };
         let round = Round {
             p,

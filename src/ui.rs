@@ -116,7 +116,7 @@ pub(crate) const BROADCAST_TAB_ICON: Icon = Icon::svg(
     </svg>"#,
 );
 
-const BACK_ICON: Icon = Icon::svg(
+pub(crate) const BACK_ICON: Icon = Icon::svg(
     "tangodb-back",
     r#"<svg viewBox="0 0 24 24">
         <path d="M20 12H4m7-7-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>

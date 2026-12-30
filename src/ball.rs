@@ -145,8 +145,6 @@ struct Plan {
     unrated: bool,
     modern: bool,
     prefer: bool,
-    from: i32,
-    to: i32,
     days: i32,
     classics: i32,
     finale: bool,
@@ -168,8 +166,6 @@ impl Plan {
             unrated: true,
             modern: false,
             prefer: true,
-            from: 0,
-            to: 0,
             days: 0,
             classics: 50,
             finale: false,
@@ -181,7 +177,6 @@ impl Plan {
         self.hours * 60 + self.minutes > 0
             && self.ranks.iter().sum::<i32>() == 100
             && self.sizes.iter().all(|n| (2..=8).contains(n))
-            && (self.to == 0 || self.from <= self.to)
             && self.phases.iter().map(|p| p.share).sum::<i32>() == 100
             && self
                 .phases
@@ -446,8 +441,6 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
             || quality < p.quality
             || (p.days > 0 && recent)
             || t.rating.map_or(!p.unrated, |v| i32::from(v) < p.rating)
-            || year < p.from
-            || (p.to > 0 && (year == 0 || year > p.to))
         {
             continue;
         }
@@ -500,6 +493,18 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
     Ok(pool)
 }
 
+fn current_year(s: &Settings) -> i32 {
+    s.db.query_row(
+        "SELECT CAST(strftime('%Y','now','localtime') AS INTEGER)",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or_else(|_| {
+        use chrono::Datelike;
+        chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).year()
+    })
+}
+
 fn launch(app: &mut App, p: Plan) -> anyhow::Result<()> {
     let mut pool = snapshot(app, &p)?;
     let lifetime = Arc::new(());
@@ -509,7 +514,15 @@ fn launch(app: &mut App, p: Plan) -> anyhow::Result<()> {
     let wake = app.audio.waker.clone();
     let q = &mut app.audio.broadcast;
     if let Ok((_, s)) = &app.catalog {
-        save(s, "ball.plan", &p)?;
+        // Keep the upper endpoint dynamic when reopening the editor next year.
+        let year = current_year(s);
+        let mut saved = p.clone();
+        for phase in &mut saved.phases {
+            if phase.to == year {
+                phase.to = 0;
+            }
+        }
+        save(s, "ball.plan", &saved)?;
     }
     std::thread::Builder::new()
         .name("ball".into())

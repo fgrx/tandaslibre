@@ -35,6 +35,44 @@ fn energy_uses_dance_tempo_and_playback_speed() {
 }
 
 #[test]
+fn recording_years_filter_each_phase_for_both_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = library(dir.path());
+    let l = Language::French;
+    let mut p = Plan::new(l);
+    p.sizes = [2; 3];
+    p.hours = 0;
+    p.minutes = 1;
+    p.phases.truncate(2);
+    for (phase, year) in p.phases.iter_mut().zip([1930, 1950]) {
+        phase.from = year;
+        phase.to = year;
+        phase.share = 50;
+    }
+    let mut pool = snapshot(&app, &p).unwrap();
+    pool.songs.retain(|&id, _| id <= 6);
+    for song in pool.songs.values_mut() {
+        song.orch = 1;
+        song.year = if song.id <= 2 { 1930 } else { 1950 };
+    }
+    for ids in [[1, 2], [3, 4], [5, 6]] {
+        pool.saved.push(Source {
+            ids: ids.to_vec(),
+            eq: None,
+        });
+    }
+    for mode in [1, 2] {
+        p.mode = mode;
+        let out = engine::generate(pool.clone(), &p, l).unwrap();
+        assert!(out.items[..2].iter().all(|i| matches!(i.id, 1 | 2)));
+        assert!(out.items[3..5].iter().all(|i| matches!(i.id, 3 | 4)));
+        let mut outside = pool.clone();
+        outside.songs.get_mut(&1).unwrap().year = 1931;
+        assert!(engine::generate(outside, &p, l).is_err());
+    }
+}
+
+#[test]
 fn late_orchestras_wait_until_half_of_the_complete_set() {
     assert!(second_half_only("Osvaldo PUGLIESE"));
     assert!(second_half_only("Alfredo Gobbi"));
@@ -369,15 +407,26 @@ fn generator_fits_broadcast_window() {
     rt.frame(0.5);
     assert!(rt.state.audio.broadcast.ball.form.is_some());
     for label in [
-        "A : principaux",
-        "B : secondaires",
-        "C : complémentaires",
-        "D : découvertes",
+        "Durée",
+        "Principaux",
+        "Secondaires",
+        "Complémentaires",
+        "Autres",
     ] {
-        let key = format!("ball-{label} (%)");
+        let key = format!("ball-{label}");
         let ([_, y, _, h], _) = rt.presented(&key).unwrap();
         let ([_, sy, _, sh], _) = rt.presented(&format!("{key}-slider")).unwrap();
         assert!((y + h / 2. - sy - sh / 2.).abs() < 2., "{label}");
+    }
+    for i in 0..4 {
+        let ([x, y, w, h], _) = rt.presented(&format!("ball-help-{i}")).unwrap();
+        rt.pointer_move(x + w / 2., y + h / 2.);
+        rt.frame(1.);
+        let (names, _) = rt.help_tooltip().expect("orchestras on hover");
+        assert!(names.contains(','), "{names}");
+        rt.pointer_move(0., 0.);
+        rt.frame(1.);
+        assert!(rt.help_tooltip().is_none());
     }
     let ([x, y, w, h], _) = rt.presented("ball-submit").unwrap();
     assert!(
@@ -388,17 +437,50 @@ fn generator_fits_broadcast_window() {
         rt.click(tab);
         rt.frame(0.5);
         assert!(rt.find("ball-submit").is_some());
+        if tab == "ball-filters" {
+            assert!(rt.find("ball-À partir de").is_none());
+            assert!(rt.find("ball-Jusqu’à").is_none());
+        }
         if tab == "ball-phases" {
-            assert!(rt.presented("phase-name").is_some());
+            assert!(rt.find("phase-name").is_none());
             let mut bottom = 0.;
             for i in 0..5 {
                 let ([x, y, w, h], _) = rt.presented(&format!("ball-phase-{i}")).unwrap();
                 assert!(x >= 0. && x + w <= 640. && y >= bottom && h > 0.);
+                let mut right = x + w;
+                for action in ["up", "down", "remove"] {
+                    let ([left, top, width, height], _) =
+                        rt.presented(&format!("ball-phase-{action}-{i}")).unwrap();
+                    assert!(left >= right - 1. && left + width <= 640.);
+                    assert!((top + height / 2. - y - h / 2.).abs() < 2.);
+                    right = left + width;
+                }
                 bottom = y + h;
             }
             rt.click("ball-phase-2");
             rt.frame(0.5);
             assert!(rt.find("ball-phase-editor-2").is_some());
+            assert!(rt.find("phase-name").is_some());
+            assert!(rt.find("ball-À partir de").is_some());
+            assert!(rt.find("ball-Jusqu’à").is_some());
+            assert!(rt.find("ball-phase-remove-2").is_none());
+            assert!(rt.find("ball-phase-2").is_none());
+            rt.click("ball-submit");
+            rt.frame(0.5);
+            rt.click("ball-add-phase");
+            rt.frame(0.5);
+            assert!(rt.find("ball-phase-editor-5").is_some());
+            rt.click("ball-submit");
+            rt.frame(0.5);
+            assert!(rt.find("ball-phase-5").is_some());
+            rt.click("ball-phase-down-0");
+            rt.frame(0.5);
+            rt.click("ball-phase-up-1");
+            rt.frame(0.5);
+            rt.click("ball-phase-remove-0");
+            rt.frame(0.5);
+            assert!(rt.find("ball-phase-4").is_some());
+            assert!(rt.find("ball-phase-5").is_none());
         }
     }
 }
@@ -409,6 +491,8 @@ fn background_result_does_not_overwrite_a_changed_queue() {
     let mut app = library(dir.path());
     let mut plan = Plan::new(Language::French);
     plan.mode = 0;
+    plan.phases[1].to = current_year(&app.catalog.as_ref().unwrap().1);
+    plan.phases[0].to = 1955;
     plan.hours = 0;
     plan.minutes = 1;
     plan.sizes = [2; 3];
@@ -417,6 +501,9 @@ fn background_result_does_not_overwrite_a_changed_queue() {
         let _ = wake.send(());
     }));
     launch(&mut app, plan).unwrap();
+    let saved = read::<Plan>(&app.catalog.as_ref().unwrap().1, "ball.plan").unwrap();
+    assert_eq!(saved.phases[1].to, 0);
+    assert_eq!(saved.phases[0].to, 1955);
     let (_, s) = app.catalog.as_ref().unwrap();
     app.audio
         .broadcast
