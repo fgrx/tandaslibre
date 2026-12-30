@@ -20,6 +20,9 @@ fn cum(t: &Song) -> bool {
         && (t.title.starts_with("lacumparsita")
             || matches!(t.title.as_str(), "cumparsita" | "sisupieraslacumparsita"))
 }
+fn same_song(a: &Song, b: &Song) -> bool {
+    a.path == b.path || (!a.title.is_empty() && a.title == b.title)
+}
 fn trim(ids: &mut Vec<i64>, songs: &HashMap<i64, Song>, size: usize) {
     while ids.len() > size {
         let mid = ids.len() - 1;
@@ -114,11 +117,6 @@ impl Round<'_> {
             } else {
                 0
             }
-            - if self.pool.titles.contains(&t.title) {
-                120
-            } else {
-                0
-            }
     }
     fn choose(&self, reserved: &HashSet<i64>) -> Option<Choice> {
         let pool = self.pool;
@@ -167,11 +165,8 @@ impl Round<'_> {
                 score += self.weight(a);
                 for prev in &ids[..i] {
                     let b = &songs[prev];
-                    if a.path == b.path {
+                    if same_song(a, b) {
                         return;
-                    }
-                    if a.title == b.title {
-                        score -= 150;
                     }
                     level = level.max(stage(a, b));
                 }
@@ -267,25 +262,11 @@ impl Round<'_> {
                                 break;
                             }
                             if !cum(t)
-                                && selected.iter().all(|a| {
-                                    a.path != t.path && stage(a, t) <= limit && t.title != a.title
-                                })
+                                && selected
+                                    .iter()
+                                    .all(|a| !same_song(a, t) && stage(a, t) <= limit)
                             {
                                 selected.push(t);
-                            }
-                        }
-                        if selected.len() < size {
-                            for &t in &group {
-                                if selected.len() == size {
-                                    break;
-                                }
-                                if !cum(t)
-                                    && selected
-                                        .iter()
-                                        .all(|a| a.path != t.path && stage(a, t) <= limit)
-                                {
-                                    selected.push(t);
-                                }
                             }
                         }
                         if selected.len() == size {
@@ -338,7 +319,7 @@ pub(super) fn generate(mut pool: Pool, p: &Plan, l: Language) -> Response {
     pool.songs
         .retain(|_, t| audio::local_file_available(&t.path));
     pool.cortinas
-        .retain(|(_, path)| audio::local_file_available(path));
+        .retain(|(_, path, _)| audio::local_file_available(path));
     let can_retry = pool
         .songs
         .values()
@@ -385,7 +366,8 @@ fn plan_ball(
     let mut items = vec![];
     let mut report = vec![];
     fastrand::shuffle(&mut pool.cortinas);
-    let mut ci = 0;
+    let mut paths = HashSet::new();
+    let mut titles = HashSet::new();
     let mut finish = false;
     let mut regular = false;
     // Keep an eligible closing tanda available even when only one orchestra
@@ -423,7 +405,11 @@ fn plan_ball(
                 }
             }
             if ok {
-                reserved.extend(choice.ids);
+                for song in pool.songs.values() {
+                    if choice.ids.iter().any(|id| same_song(song, &pool.songs[id])) {
+                        reserved.insert(song.id);
+                    }
+                }
                 break;
             }
         }
@@ -470,9 +456,9 @@ fn plan_ball(
                 )
             } else {
                 l.tr(
-                    "No complete tanda. Check files, sources and filters",
-                    "Tanda complète impossible. Vérifie les fichiers, sources et filtres",
-                    "No hay tanda completa. Revisa archivos, fuentes y filtros",
+                    "No complete tanda without repeats. Check files, sources and filters",
+                    "Tanda complète impossible sans doublon. Vérifie les fichiers, sources et filtres",
+                    "No hay tanda completa sin repeticiones. Revisa archivos, fuentes y filtros",
                 )
             };
             return Err(format!("{genre} · {why} ({} min)", elapsed.as_secs() / 60));
@@ -505,24 +491,37 @@ fn plan_ball(
             continue;
         }
         if pool.separator {
-            if pool.cortinas.is_empty() {
+            let Some((id, path, title)) =
+                std::iter::from_fn(|| pool.cortinas.pop()).find(|(_, path, title)| {
+                    !paths.contains(path)
+                        && !titles.contains(title)
+                        && choice
+                            .ids
+                            .iter()
+                            .chain(&reserved)
+                            .filter_map(|id| pool.songs.get(id))
+                            .all(|t| t.path != *path && (title.is_empty() || t.title != *title))
+                })
+            else {
                 return Err(l
                     .tr(
-                        "Choose a playlist with playable cortinas.",
-                        "Choisis une playlist contenant des cortinas disponibles.",
-                        "Elige una lista con cortinas disponibles.",
+                        "Not enough distinct playable cortinas. Choose a larger playlist.",
+                        "Pas assez de cortinas distinctes disponibles. Choisis une playlist plus fournie.",
+                        "No hay suficientes cortinas distintas disponibles. Elige una lista más amplia.",
                     )
                     .into());
+            };
+            paths.insert(path.clone());
+            if !title.is_empty() {
+                titles.insert(title);
             }
-            let (id, path) = &pool.cortinas[ci % pool.cortinas.len()];
             items.push(Item {
-                id: *id,
-                path: path.clone(),
+                id,
+                path,
                 start: false,
                 eq: None,
                 fingerprint: None,
             });
-            ci += 1;
         }
         let t = &pool.songs[&choice.ids[0]];
         let reasons = [
@@ -597,10 +596,11 @@ fn plan_ball(
         pool.last = t.traits;
         pool.last[0] = actual_energy;
         pool.recent.push((t.orch, t.voice.clone(), t.year));
-        let mut paths = HashSet::new();
         for (i, id) in choice.ids.into_iter().enumerate() {
             let t = pool.songs.remove(&id).unwrap();
-            pool.titles.insert(t.title);
+            if !t.title.is_empty() {
+                titles.insert(t.title);
+            }
             paths.insert(t.path.clone());
             items.push(Item {
                 id,
@@ -610,7 +610,8 @@ fn plan_ball(
                 fingerprint: None,
             });
         }
-        pool.songs.retain(|_, t| !paths.contains(&t.path));
+        pool.songs
+            .retain(|_, t| !paths.contains(&t.path) && !titles.contains(&t.title));
         elapsed += length;
         if elapsed >= target && (!p.finale || finish) {
             break;

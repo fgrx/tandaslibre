@@ -256,10 +256,9 @@ struct Pool {
     known_files: HashSet<PathBuf>,
     songs: HashMap<i64, Song>,
     saved: Vec<Source>,
-    cortinas: Vec<(i64, PathBuf)>,
+    cortinas: Vec<(i64, PathBuf, String)>,
     recent: Vec<(i64, String, i32)>,
     openings: Vec<Vec<i64>>,
-    titles: HashSet<String>,
     next: usize,
     separator: bool,
     last: [i32; 7],
@@ -364,19 +363,17 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
         cortinas: vec![],
         recent: vec![],
         openings: vec![],
-        titles: HashSet::new(),
         next: 0,
         separator: false,
         last: [3; 7],
     };
     let mut used = HashSet::new();
+    let mut titles = HashSet::new();
     let mut paths: HashSet<&std::path::Path> = HashSet::new();
     for e in &q.entries {
-        if !e.cortina {
-            used.insert(e.track);
-            paths.extend(e.path.as_deref());
-            pool.titles.insert(key(&e.title));
-        }
+        used.insert(e.track);
+        paths.extend(e.path.as_deref());
+        titles.insert(key(&e.title));
     }
     let tracks: HashMap<_, _> = catalog.music_tracks.iter().map(|t| (t.id, t)).collect();
     for group in broadcast::graph_groups(&q.entries).filter(|g| g[0].active) {
@@ -422,9 +419,16 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
         let Some(path) = t.playback_path() else {
             continue;
         };
+        let title = key(&t.title);
+        if used.contains(&t.id)
+            || paths.contains(path)
+            || (!title.is_empty() && titles.contains(&title))
+        {
+            continue;
+        }
         if t.is_cortina {
             if allowed.as_ref().is_none_or(|a| a.contains(&t.id)) {
-                pool.cortinas.push((t.id, path.to_owned()));
+                pool.cortinas.push((t.id, path.to_owned(), title));
             }
             continue;
         }
@@ -436,10 +440,8 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
         };
         let (quality, pop, recent) = info.get(&t.id).copied().unwrap_or((0, 3, false));
         let year = t.year.unwrap_or(0);
-        if used.contains(&t.id)
-            || paths.contains(path)
-            || t.primary
-                .eq_ignore_ascii_case(crate::library::UNKNOWN_ORCHESTRA)
+        if t.primary
+            .eq_ignore_ascii_case(crate::library::UNKNOWN_ORCHESTRA)
             || (*modern && !p.modern)
             || quality < p.quality
             || (p.days > 0 && recent)
@@ -459,7 +461,7 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
             Song {
                 id: t.id,
                 path: path.to_owned(),
-                title: key(&t.title),
+                title,
                 orch: t.primary_orchestra_id,
                 name: t.primary.clone(),
                 rank: *rank,

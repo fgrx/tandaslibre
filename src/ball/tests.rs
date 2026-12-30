@@ -3,14 +3,14 @@ use crate::{catalog, ui};
 
 fn library(path: &std::path::Path) -> App {
     let db = path.join("ball.sqlite");
-    catalog::seed_user_tracks(&db, &(1..=15).collect::<Vec<_>>()).unwrap();
+    catalog::seed_user_tracks(&db, &(1..=20).collect::<Vec<_>>()).unwrap();
     {
         let (_, s) = catalog::open(&db).unwrap();
-        for id in 1..=15 {
+        for id in 1..=20 {
             let file = path.join(format!("{id}.wav"));
             std::fs::write(&file, include_bytes!("../test_audio/tone.wav")).unwrap();
             s.db.execute(
-                "UPDATE tracks SET is_local=1,file_path=?1,is_cortina=(id=15),
+                "UPDATE tracks SET is_local=1,file_path=?1,is_cortina=(id>=15),
                 musical_type_id=CASE WHEN id IN (5,6) THEN 2 WHEN id IN (11,12) THEN 3 ELSE 1 END,
                 title=CASE WHEN id=14 THEN 'La Cumparsita' ELSE title END WHERE id=?2",
                 rusqlite::params![file.to_str(), id],
@@ -95,7 +95,7 @@ fn cycle_append_and_finale() {
     p.closing = true;
     let second = engine::generate(snapshot(&app, &p).unwrap(), &p, l).unwrap();
     assert!(second.openings.is_none());
-    assert_eq!(second.items.first().unwrap().id, 15);
+    assert!(second.items.first().unwrap().id >= 15);
     assert_eq!(second.items.last().unwrap().id, 14);
     app.audio.broadcast.enqueue_ball(s, &second.items).unwrap();
     assert!(signature(&app.audio.broadcast).starts_with(&old));
@@ -117,10 +117,50 @@ fn cycle_append_and_finale() {
         14
     );
     assert_eq!(entries.iter().filter(|e| e.cortina).count(), 6);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| e.track)
+            .collect::<HashSet<_>>()
+            .len(),
+        20
+    );
     assert!(engine::generate(snapshot(&app, &p).unwrap(), &p, l).is_err());
     s.history.borrow_mut().apply(&s.db, false, None).unwrap();
     app.audio.broadcast.refresh(s);
     assert_eq!(signature(&app.audio.broadcast), old);
+}
+
+#[test]
+fn repeated_titles_cannot_fill_missing_tracks_or_cortinas() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = library(dir.path());
+    let l = Language::French;
+    let mut p = Plan::new(l);
+    p.sizes = [2; 3];
+    p.hours = 0;
+    p.minutes = 1;
+    let mut pool = snapshot(&app, &p).unwrap();
+    pool.songs.retain(|&id, _| id <= 6);
+    pool.saved = [[1, 2], [3, 4], [5, 6]]
+        .map(|ids| Source {
+            ids: ids.to_vec(),
+            eq: None,
+        })
+        .into();
+    for mode in [1, 2] {
+        p.mode = mode;
+        for id in [2, 3] {
+            let mut duplicate = pool.clone();
+            duplicate.songs.get_mut(&id).unwrap().title = pool.songs[&1].title.clone();
+            assert!(engine::generate(duplicate, &p, l).is_err());
+        }
+    }
+    for (_, _, title) in &mut pool.cortinas {
+        *title = key("Même cortina");
+    }
+    let error = engine::generate(pool, &p, l).err().unwrap();
+    assert!(error.contains("cortinas distinctes"));
 }
 
 #[test]
@@ -237,7 +277,7 @@ fn saved_tandas_can_change_order_despite_a_rating_gap() {
         let ids: Vec<_> = result.items.iter().map(|t| t.id).collect();
         assert!(matches!(
             ids.as_slice(),
-            [1, 2, 15, 3, 4, 15, 5, 6] | [3, 4, 15, 1, 2, 15, 5, 6]
+            [1, 2, 15..=20, 3, 4, 15..=20, 5, 6] | [3, 4, 15..=20, 1, 2, 15..=20, 5, 6]
         ));
         openings.insert(ids[0]);
     }
