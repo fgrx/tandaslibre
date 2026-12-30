@@ -116,9 +116,13 @@ fn rank_help(s: &Settings) -> rusqlite::Result<[String; 4]> {
 fn open(a: &mut App, page: Page) {
     let l = a.language();
     let Ok((_, s)) = &a.catalog else { return };
-    let plan = read::<Plan>(s, "ball.plan")
+    let mut plan = read::<Plan>(s, "ball.plan")
         .filter(Plan::valid)
         .unwrap_or_else(|| Plan::new(l));
+    if plan.hours * 60 + plan.minutes > MAX_MINUTES {
+        plan.hours = MAX_MINUTES / 60;
+        plan.minutes = MAX_MINUTES % 60;
+    }
     let periods = if let Page::Profile(id, name) = &page {
         profile(s, *id, name)
     } else {
@@ -367,7 +371,7 @@ fn source(
         .build(k, popups),
     )
 }
-const MAX_MINUTES: i32 = 24 * 60 + 59;
+const MAX_MINUTES: i32 = 10 * 60;
 fn setup(a: &App, k: &Kit, f: &Form, popups: &mut Vec<El>) -> El {
     let l = a.language();
     let p = &f.plan;
