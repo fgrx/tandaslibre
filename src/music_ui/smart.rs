@@ -15,7 +15,10 @@ fn slot(tab: Tab) -> usize {
         _ => 0,
     }
 }
-fn title(l: Language) -> &'static str {
+fn title(l: Language, tab: Tab) -> &'static str {
+    if tab == Tab::Tandas {
+        return l.tr("Smart folders", "Dossiers intelligents", "Carpetas inteligentes");
+    }
     l.tr(
         "Smart playlists",
         "Playlists intelligentes",
@@ -794,7 +797,7 @@ pub(super) fn load(app: &mut App) {
         Ok(Some(json)) => match serde_json::from_str::<Library>(&json) {
             Ok(lists) => lists,
             Err(e) => {
-                app.error = Some((title(app.language()), e.to_string()));
+                app.error = Some((title(app.language(), app.active_tab), e.to_string()));
                 return;
             }
         },

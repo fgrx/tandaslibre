@@ -203,6 +203,8 @@ fn scopes_and_tanda_copy() {
     for (tab, id) in [(Tab::Music, 1), (Tab::Cortinas, 3), (Tab::Tandas, 50)] {
         rt.update(move |a, _| a.select_tab(tab));
         rt.frame(0.3);
+        let heading = if tab == Tab::Tandas { "Dossiers intelligents" } else { "Playlists intelligentes" };
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(heading)));
         click(&mut rt, "smart-0");
         click(&mut rt, "smart-1");
         assert_eq!(rt.state.music.smart.ranks, HashMap::from([(id, 0)]));
@@ -212,6 +214,8 @@ fn scopes_and_tanda_copy() {
     }
     let state = &rt.state.music.smart;
     assert_eq!(state.data.tandas[&50].first(Plays), "1");
+    assert!(rt.elements().iter().any(|e| e.path.ends_with("tandas-list-count")
+        && e.text.as_deref() == Some("(1)") && e.visible[2] > 0.));
     click(&mut rt, "smart-actions-1");
     click(&mut rt, "smart-snapshot");
     let s = &rt.state.catalog.as_ref().unwrap().1;

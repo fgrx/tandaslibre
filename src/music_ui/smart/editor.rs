@@ -5,7 +5,10 @@ const BRAIN: Icon = Icon::svg(
     "smart-brain",
     r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 0 0-6 0v1a4 4 0 0 0-2.7 6.2A4 4 0 0 0 5 19a3.6 3.6 0 0 0 7-.6V5Zm0 0a3 3 0 0 1 6 0v1a4 4 0 0 1 2.7 6.2A4 4 0 0 1 19 19a3.6 3.6 0 0 1-7-.6M6 6a3 3 0 0 0 2 3m10-3a3 3 0 0 1-2 3M5 19a3.5 3.5 0 0 1 3-4m11 4a3.5 3.5 0 0 0-3-4m-4-5a3 3 0 0 1-3 3m3-3a3 3 0 0 0 3 3"/></svg>"#,
 );
-fn new_label(l: Language) -> &'static str {
+fn new_label(l: Language, tab: Tab) -> &'static str {
+    if tab == Tab::Tandas {
+        return l.tr("New smart folder", "Nouveau dossier intelligent", "Nueva carpeta inteligente");
+    }
     l.tr(
         "New smart playlist",
         "Nouvelle playlist intelligente",
@@ -313,7 +316,8 @@ fn tree(a: &App, words: &[String], mut body: El, parent: u64, depth: usize) -> E
     for e in entries {
         let id = e.map_or(0, |x| x.id);
         let folder = e.is_none_or(|e| e.query.is_none());
-        let name = e.map_or_else(|| title(l).into(), |x| x.label(l, &s.data));
+        let root = title(l, a.active_tab);
+        let name = e.map_or_else(|| root.into(), |x| x.label(l, &s.data));
         if !folder && !playlist_name_matches(&name, words) {
             continue;
         }
@@ -326,7 +330,7 @@ fn tree(a: &App, words: &[String], mut body: El, parent: u64, depth: usize) -> E
         let mut button = sidebar_button(&name, glyph, s.saved(a.active_tab) == Some(id), false);
         if id == 0 {
             button = button.label_with(move |_, c| {
-                text(title(l))
+                text(root)
                     .font(TextStyle::new(12., 600.))
                     .color(c)
                     .wrap()
@@ -366,11 +370,19 @@ fn tree(a: &App, words: &[String], mut body: El, parent: u64, depth: usize) -> E
                     .key(format!("smart-{id}")),
             );
         if folder {
-            let label = l.tr(
-                "Add playlist or subfolder",
-                "Ajouter une playlist ou un sous-dossier",
-                "Añadir lista o subcarpeta",
-            );
+            let label = if a.active_tab == Tab::Tandas {
+                l.tr(
+                    "Add smart folder or subfolder",
+                    "Ajouter un dossier intelligent ou un sous-dossier",
+                    "Añadir carpeta inteligente o subcarpeta",
+                )
+            } else {
+                l.tr(
+                    "Add playlist or subfolder",
+                    "Ajouter une playlist ou un sous-dossier",
+                    "Añadir lista o subcarpeta",
+                )
+            };
             line = line.child(
                 IconButton::new(&ADD_ICON)
                     .variant(IconButtonVariant::Ghost)
@@ -425,7 +437,7 @@ fn actions(a: &App, k: &Kit, e: &Edit, width: f32, height: f32) -> El {
     if e.panel == Panel::Add {
         return body
             .child(
-                ui::action(new_label(l))
+                ui::action(new_label(l, a.active_tab))
                     .icon(&BRAIN)
                     .variant(ButtonVariant::Submit)
                     .on_press(move |a: &mut App| new(a, p, Panel::Form, false))
@@ -687,7 +699,7 @@ fn pick(a: &mut App, path: Vec<usize>, panel: Panel) {
     }
     if panel == Panel::Folder {
         let edit = &state.edit.as_ref().unwrap().entry;
-        options.insert("0".into(), title(l).into());
+        options.insert("0".into(), title(l, tab).into());
         for folder in state.lists[slot(tab)].iter().filter(|e| e.query.is_none()) {
             let mut names = vec![];
             let mut next = Some(folder);
@@ -1322,7 +1334,7 @@ fn form(a: &App, k: &Kit, e: &Edit) -> El {
         );
     }
     body = body.child(name);
-    let folder = entry(a, e.entry.parent).map_or(title(l), |e| &e.name);
+    let folder = entry(a, e.entry.parent).map_or(title(l, a.active_tab), |e| &e.name);
     let mut line = row()
         .w_full()
         .center_y()
@@ -1390,20 +1402,27 @@ pub(crate) fn dialog(a: &App, layers: &mut Vec<El>, size: Option<[f32; 2]>) {
         _ => 710.,
     });
     let heading = match e.panel {
-        Panel::Add => title(l).into(),
+        Panel::Add => title(l, a.active_tab).into(),
         Panel::Actions if !folder => format!(
             "{} — {}",
-            l.tr(
-                "Smart playlist",
-                "Playlist intelligente",
-                "Lista inteligente"
-            ),
+            if a.active_tab == Tab::Tandas {
+                l.tr("Smart folder", "Dossier intelligent", "Carpeta inteligente")
+            } else {
+                l.tr("Smart playlist", "Playlist intelligente", "Lista inteligente")
+            },
             e.entry.label(l, &a.music.smart.data)
         ),
         Panel::Actions | Panel::Delete => e.entry.label(l, &a.music.smart.data),
-        Panel::Form if e.entry.id == 0 => if folder { add_folder(l) } else { new_label(l) }.into(),
+        Panel::Form if e.entry.id == 0 => if folder { add_folder(l) } else { new_label(l, a.active_tab) }.into(),
         Panel::Form if folder => l
             .tr("Edit folder", "Modifier le dossier", "Editar carpeta")
+            .into(),
+        Panel::Form if a.active_tab == Tab::Tandas => l
+            .tr(
+                "Edit smart folder",
+                "Modifier le dossier intelligent",
+                "Editar carpeta inteligente",
+            )
             .into(),
         Panel::Form => l
             .tr(
@@ -1542,7 +1561,13 @@ pub(crate) fn dialog(a: &App, layers: &mut Vec<El>, size: Option<[f32; 2]>) {
             .key("smart-content")
     };
     let mut dialog = Dialog::new("smart-dialog", &heading);
-    if explain {
+    if explain && a.active_tab == Tab::Tandas {
+        dialog = dialog.description(l.tr(
+            "This folder updates automatically as your tandas change.",
+            "Ce dossier se met à jour automatiquement lorsque vos tandas changent.",
+            "Esta carpeta se actualiza automáticamente cuando cambian tus tandas.",
+        ));
+    } else if explain {
         dialog = dialog.description(l.tr(
             "This playlist updates automatically as your music library changes.",
             "Cette playlist se met à jour automatiquement lorsque votre bibliothèque musicale évolue.",

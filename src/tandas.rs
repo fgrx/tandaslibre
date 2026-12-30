@@ -3829,7 +3829,9 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
     let empty_scope = scoped.peek().is_none();
     let tracks = if empty_scope { HashMap::new() } else { track_index(catalog) };
     let track_by_id = |id| indexed_track(catalog, &tracks, id);
+    let mut total = 0;
     let candidates: Vec<_> = scoped
+        .inspect(|_| total += 1)
         .filter(|(_, tanda)| matches_query(tanda, &words, &track_by_id))
         .collect();
     content = content.child(search_controls(
@@ -3845,14 +3847,27 @@ fn tanda_list(app: &App, cx: &Cx<App>, layers: &mut Vec<El>) -> El {
             .center_y()
             .gap(8.0)
             .child(
-                text(app.music.smart.heading(Tab::Tandas, lang).unwrap_or_else(||folders.title(lang).to_owned()))
-                    .font(TextStyle::new(24.0, 670.0))
-                    .color(app.main_title_color())
+                row()
+                    .center_y()
+                    .gap(8.0)
                     .grow(1.0)
                     .min_w(0.0)
                     .shrink()
-                    .truncate()
-                    .key("tandas-list-title"),
+                    .child(
+                        text(app.music.smart.heading(Tab::Tandas, lang).unwrap_or_else(|| folders.title(lang).to_owned()))
+                            .font(TextStyle::new(24.0, 670.0))
+                            .color(app.main_title_color())
+                            .min_w(0.0)
+                            .shrink()
+                            .truncate()
+                            .key("tandas-list-title"),
+                    )
+                    .child(
+                        text(format!("({total})"))
+                            .font(TextStyle::new(18.0, 500.0))
+                            .color(kit.c.text_muted)
+                            .key("tandas-list-count"),
+                    ),
             )
             .child(columns_control(app, layers))
             .child(if app.music.smart.selected(Tab::Tandas) {crate::music_ui::smart::edit_button(app)} else {sort_control(app, layers, in_folder, sort)}),

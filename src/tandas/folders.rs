@@ -1487,6 +1487,11 @@ mod tests {
         click(&mut runtime, "t-tandas");
         let parent = create(&mut runtime, "Archives");
         let child = create(&mut runtime, "Soirées");
+        let count = |rt: &Runtime<App>| {
+            rt.elements().into_iter().find(|e| e.path.ends_with("tandas-list-count"))
+                .unwrap().text.unwrap()
+        };
+        assert_eq!(count(&runtime), "(0)");
         let (root, _) = runtime.presented("tanda-folder-all").unwrap();
         let (folder, _) = runtime
             .presented(&format!("tanda-folder-{parent}"))
@@ -1502,6 +1507,7 @@ mod tests {
         click(&mut runtime, "tanda-folder-all");
         let other = create(&mut runtime, "Favoris");
         click(&mut runtime, &format!("tanda-folder-{child}"));
+        assert_eq!(count(&runtime), "(1)");
         click(&mut runtime, "tanda-folder-edit");
         click(&mut runtime, "tanda-folder-parent-trigger");
         click(&mut runtime, "option2");
