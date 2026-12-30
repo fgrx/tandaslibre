@@ -1581,6 +1581,14 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
             _ => None,
         });
     let line = |after| crate::motion::insertion(insertion == Some((id, after)), kit);
+    let title = entry.title(lang);
+    let track = app.catalog.as_ref().ok()
+        .filter(|_| !cortina)
+        .and_then(|(catalog, _)| catalog.find_track(entry.track));
+    let display_title = match track {
+        Some(track) => format!("{title} · {}", track.singer_credit(lang)),
+        None => title.to_owned(),
+    };
     let description = row()
         .key("broadcast-drag-track")
         .hit()
@@ -1594,14 +1602,14 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
                 .gap(2.0)
                 .child(music_ui::broadcast_track_context(
                     row().center_y().gap(6.0).min_w(0.0)
-                        .child(text(entry.title(lang))
+                        .child(text(display_title.clone())
                             .font(if current {
                                 TextStyle::new(21.0, 750.0)
                             } else {
                                 kit.ty.body_medium
                             })
                             .color(title_color)
-                            .help(entry.title(lang))
+                            .help(display_title)
                             .min_w(0.0)
                             .shrink()
                             .max_lines(1))
@@ -1630,6 +1638,9 @@ fn track_row(app: &App, entry: &Entry, compact: bool, duplicate: bool, past: &[P
                         .min_w(0.0)
                         .shrink()
                         .max_lines(1))
+                    .children(track.and_then(|track| track.year).map(|year| {
+                        text(year.to_string()).font(kit.ty.ui).color(kit.c.text_muted)
+                    }))
                     .children(ui::playback_bpm_label(entry.bpm, entry.speed).map(|bpm| {
                         text(bpm).font(kit.ty.ui).color(kit.c.text_muted)
                     }))
@@ -2070,6 +2081,11 @@ mod tests {
         fs::write(&file, []).unwrap();
         queue.add(settings, 4660, &file).unwrap();
         let template = queue.entries[0].clone();
+        let lang = app.language();
+        let track = app.catalog.as_ref().unwrap().0.find_track(template.track).unwrap();
+        let expected_title = format!("{} · {}", template.title(lang), track.singer_credit(lang));
+        let expected_year = track.year.unwrap().to_string();
+        let queue = &mut app.audio.broadcast;
         queue.entries = (1..=200)
             .map(|id| {
                 let mut entry = template.clone();
@@ -2084,6 +2100,8 @@ mod tests {
             .headless_runtime((1080.0, 740.0), Env::default());
         rt.frame(0.0);
         assert!(rt.find("broadcast-track-1").is_some());
+        assert!(rt.elements().iter().any(|item| item.text.as_deref() == Some(expected_title.as_str())));
+        assert!(rt.elements().iter().any(|item| item.text.as_deref() == Some(expected_year.as_str())));
         assert!(rt.find("broadcast-track-200").is_none());
         rt.update(|_, tx| tx.scroll_to_instant(LIST, 0.0, 100_000.0));
         for _ in 0..5 {
