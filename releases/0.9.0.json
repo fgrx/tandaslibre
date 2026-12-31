@@ -2,7 +2,7 @@
   "fr": [
     "Générateur de bal : créez ou prolongez un bal à partir de vos tandas enregistrées, de tandas générées automatiquement ou des deux.",
     "Personnalisez votre plan de musicalisation : durée, énergie, répartition des orchestres, périodes d’enregistrement et critères de sélection musicale.",
-    "Évitez les répétitions de titres et de cortinas, et préparez la fin du bal avec La Cumparsita.",
+    "Suggestions musicales : demandez une tanda ou une cortina, préécoutez la proposition et ajoutez-la au bal ou demandez-en une autre.",
     "Diffusion : affichage des chanteurs, de la mention Instrumental et de l’année d’enregistrement.",
     "Amélioration de l’éditeur de playlists intelligentes et affichage du nombre de tandas par dossier.",
     "Enrichissement du catalogue avec Manuel Pizarro et Quintin Verdu, et amélioration de la reconnaissance des dates d’enregistrement."
@@ -10,15 +10,15 @@
   "en": [
     "Milonga generator: create or extend a milonga using saved tandas, automatically generated tandas, or both.",
     "Customize your musical plan: duration, energy, orchestra distribution, recording periods and music selection criteria.",
-    "Avoid repeated titles and cortinas, and plan your finale with La Cumparsita.",
-    "Playback: display singers, instrumental tracks and recording years.",
+    "Music suggestions: request a tanda or cortina, preview it and add it to your milonga or ask for another suggestion.",
+    "Playback: see singers, the Instrumental label and recording years.",
     "Improved smart playlist editor and tanda counts per folder.",
     "Expanded catalog with Manuel Pizarro and Quintin Verdu, and improved recording date recognition."
   ],
   "es": [
     "Generador de milongas: crea o prolonga una milonga con tus tandas guardadas, tandas generadas automáticamente o ambas.",
     "Personaliza tu plan de musicalización: duración, energía, distribución de orquestas, períodos de grabación y criterios de selección musical.",
-    "Evita repetir títulos y cortinas, y prepara el cierre con La Cumparsita.",
+    "Sugerencias musicales: solicita una tanda o una cortina, preescúchala y añádela a la milonga o pide otra propuesta.",
     "Reproducción: visualización de los cantores, la indicación Instrumental y el año de grabación.",
     "Mejoras en el editor de listas inteligentes y visualización del número de tandas por carpeta.",
     "Ampliación del catálogo con Manuel Pizarro y Quintin Verdu, y mejoras en el reconocimiento de las fechas de grabación."
