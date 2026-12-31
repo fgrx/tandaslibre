@@ -1350,6 +1350,9 @@ fn change_editor_tracks(app: &mut App, tracks: Vec<i64>) {
     }
     if let Some(edit) = &mut form.editor {
         edit.draft_range = None;
+        if form.tracks.len() != tracks.len() {
+            edit.search_filter_revision += 1;
+        }
     }
     let Some(original) = &mut form.original else {
         form.tracks = tracks;
@@ -2673,6 +2676,16 @@ pub(crate) fn navigate_previews(app: &mut App, event: &rune::KeyEvent, tx: &mut 
     true
 }
 
+fn track_section_heading(kit: &rune_kit::Kit, label: &str) -> El {
+    text(label)
+        .font(TextStyle {
+            size: kit.ty.body_medium.size * 1.2,
+            weight: 700.0,
+            ..kit.ty.body_medium
+        })
+        .color(kit.c.text_base)
+}
+
 fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut Vec<El>) -> El {
     let kit = &app.dialog_kit();
     let lang = app.language();
@@ -2794,7 +2807,7 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
     );
     let current = col()
         .w_full()
-        .h(26.0 + count.clamp(1, 4) as f32 * TRACK_HEIGHT)
+        .h(32.0 + count.clamp(1, 4) as f32 * TRACK_HEIGHT)
         .shrink()
         .min_h(0.0)
         .gap(6.0)
@@ -2803,11 +2816,8 @@ fn editor_tracks(app: &App, form: &TandaForm, edit: &TandaEditor, popups: &mut V
                 .w_full()
                 .center_y()
                 .gap(12.0)
-                .child(
-                    text(format!("{tracks_label} ({count}) · {duration}"))
-                        .font(kit.ty.body_medium)
-                        .color(kit.c.text_base),
-                )
+                .child(track_section_heading(kit, tracks_label))
+                .child(text(format!("({count}) · {duration}")).font(kit.ty.body).color(kit.c.text_muted))
                 .children((form.original.is_none() && !form.name.text.trim().is_empty()).then(|| {
                     text(&form.name.text)
                         .key("tanda-draft-title")
@@ -2944,6 +2954,43 @@ fn drag_track(app: &mut App, drag: &mut Drag, tx: &mut Tx) {
     }
 }
 
+fn rank_matches(tracks: &[Track], matches: &mut [usize], draft: &[&Track]) {
+    if draft.is_empty() {
+        return;
+    }
+    // Keep library order for ties. Each track in the tanda has one vote per criterion.
+    matches.sort_by_cached_key(|&index| {
+        let candidate = &tracks[index];
+        let mut types = 0;
+        let mut orchestras = 0;
+        let mut voices = 0;
+        let mut year_distance = 0_u64;
+        let mut added = false;
+        for track in draft {
+            added |= candidate.id == track.id;
+            if candidate.track_type == track.track_type && !track.track_type.is_empty() {
+                types += 1;
+            }
+            if candidate.primary_orchestra_id == track.primary_orchestra_id
+                && !track.primary.is_empty()
+                && !track.primary.eq_ignore_ascii_case(crate::library::UNKNOWN_ORCHESTRA)
+            {
+                orchestras += 1;
+            }
+            if candidate.is_instrumental() == track.is_instrumental() {
+                voices += 1;
+                if track.is_instrumental() || track.singers.iter().any(|s| candidate.singers.contains(s)) {
+                    voices += 1;
+                }
+            }
+            if let Some(year) = track.year {
+                year_distance += u64::from(candidate.year.map_or(u32::MAX, |y| y.abs_diff(year)));
+            }
+        }
+        (added, -types, -orchestras, -voices, year_distance)
+    });
+}
+
 fn search(
     app: &App,
     catalog: &Catalog,
@@ -2985,6 +3032,8 @@ fn search(
             matches.push(index);
         }
     }
+    let draft: Vec<_> = form.tracks.iter().filter_map(|&id| catalog.find_track(id)).collect();
+    rank_matches(&catalog.music_tracks, &mut matches, &draft);
     let mut filter = |key,
                       labels,
                       names: Vec<String>,
@@ -3045,7 +3094,9 @@ fn search(
                 .center_y()
                 .justify_between()
                 .gap(8.0)
-                .child(text(label).font(kit.ty.body_medium).color(kit.c.text_base))
+                .child(track_section_heading(kit, lang.tr(
+                    "Add to the tanda", "Ajouter dans la tanda", "Añadir a la tanda",
+                )))
                 .child(
                     ui::instrumentals_checkbox(kit, lang, edit.search_instrumentals, |app| {
                         if let Some(editor) = app
@@ -3305,23 +3356,7 @@ fn track_text(app: &App, kit: &rune_kit::Kit, track: Option<&Track>, in_card: bo
     } else {
         title.to_owned()
     };
-    let title = match track.filter(|_| !in_card) {
-        Some(track) => {
-            let orchestras = if track.orchestra_names.is_empty() {
-                track.primary.clone()
-            } else {
-                track.orchestra_names.join(", ")
-            };
-            let singers = track.singer_credit(lang);
-            let orchestra = if orchestras.trim().is_empty() {
-                "—"
-            } else {
-                &orchestras
-            };
-            format!("{orchestra} · {title} · {singers}")
-        }
-        None => title,
-    };
+    let editor_lines = track.filter(|_| !in_card).map(|t| ui::track_lines(t, lang, &title));
     let previewing = track.is_some_and(|track| app.music.is_previewing(track, None));
     if let Some(track) = track.filter(|_| in_card && matches!(app.music.tanda_columns, Some(1 | 2))) {
         let (heading, details) = ui::track_lines(track, lang, &title);
@@ -3337,13 +3372,8 @@ fn track_text(app: &App, kit: &rune_kit::Kit, track: Option<&Track>, in_card: bo
             .child(text(format!("{details}  {duration}")).font(kit.ty.ui)
                 .color(if missing { ink } else { kit.c.text_muted }).wrap());
     }
-    let title_style = if !in_card && previewing {
-        TextStyle { weight: 700.0, ..kit.ty.body_medium }
-    } else {
-        kit.ty.body_medium
-    };
     let title_text = text(&title)
-        .font(title_style)
+        .font(kit.ty.body_medium)
         .color(ink)
         .max_lines(1)
         .help(&title);
@@ -3365,6 +3395,13 @@ fn track_text(app: &App, kit: &rune_kit::Kit, track: Option<&Track>, in_card: bo
             singers_text.min_w(48.0).shrink()
         };
         row().center_y().child(title_text.shrink()).child(singers_text)
+    } else if let Some((heading, _)) = &editor_lines {
+        text(heading)
+            .font(kit.ty.body)
+            .color(ink)
+            .spans(vec![rune::Span::new(0, title.len()).bold()])
+            .max_lines(1)
+            .help(heading)
     } else {
         title_text
     };
@@ -3378,20 +3415,7 @@ fn track_text(app: &App, kit: &rune_kit::Kit, track: Option<&Track>, in_card: bo
                 .collect::<Vec<_>>()
                 .join(" · ")
         } else {
-            let bpm = ui::playback_bpm_label(track.bpm, track.audio.speed);
-            [
-                Some(track.track_type.as_str()),
-                Some(track.date.as_str()),
-                track.genre.as_deref(),
-                bpm.as_deref(),
-            ]
-            .map(|value| {
-                value
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or("—")
-            })
-            .join(" - ")
+            editor_lines?.1
         };
         (!details.is_empty()).then(|| {
             text(&details)
@@ -4714,6 +4738,79 @@ pub(crate) fn enqueue_tanda(app: &mut App, id: i64, target: QueueTarget) {
 mod tests {
     use super::*;
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    #[test]
+    fn french_editor_shows_both_sections_and_leads_with_the_track_title() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("editor.sqlite");
+        catalog::seed_user_tracks(&path, &[1, 2]).unwrap();
+        let (_, mut settings) = catalog::open(&path).unwrap();
+        settings.set_language(Language::French).unwrap();
+        settings.db.execute("UPDATE tracks SET is_local = 1 WHERE id IN (1, 2)", []).unwrap();
+        let mut runtime = rune::App::new(ui::spec())
+            .init(move || App::new(catalog::open(&path)))
+            .headless_runtime((640.0, 520.0), Env::default());
+        open_create(&mut runtime.state, Vec::new(), CreateSource::Menu);
+        add_to_draft(&mut runtime.state, 1);
+        let title = runtime.state.catalog.as_ref().unwrap().0.find_track(1).unwrap()
+            .display_title(Language::French);
+        for size in [(640.0, 520.0), (1200.0, 800.0)] {
+            runtime.set_viewport(size, 1.0);
+            runtime.frame(0.3);
+            let elements = runtime.elements();
+            let top = |prefix: &str| elements.iter().find(|e| {
+                e.text.as_deref().is_some_and(|s| s.starts_with(prefix))
+                    && e.visible[2] > 0.0 && e.visible[3] > 0.0
+            }).unwrap_or_else(|| panic!("missing {prefix}")).visible[1];
+            let prefix = format!("{title} · ");
+            let track_y = elements.iter().find(|e| {
+                e.path.contains("/tanda-draft-0/")
+                    && e.text.as_deref().is_some_and(|s| s.starts_with(&prefix))
+                    && e.visible[2] > 0.0 && e.visible[3] > 0.0
+            }).unwrap().visible[1];
+            assert!(top("Morceaux de la tanda") < track_y);
+            assert!(track_y < top("Ajouter dans la tanda"));
+            assert!(top("Ajouter dans la tanda") < runtime.find("tanda-search").unwrap().1);
+        }
+    }
+
+    #[test]
+    fn suggestions_follow_the_tanda_and_keep_added_tracks_last() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("suggestions.sqlite");
+        catalog::seed_user_tracks(&path, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        settings.db.execute("UPDATE tracks SET is_local = 1 WHERE id BETWEEN 1 AND 8", []).unwrap();
+        let (mut catalog, _) = catalog::open(&path).unwrap();
+        let tracks = &mut catalog.music_tracks;
+        for track in &mut tracks[..8] {
+            track.track_type = "Tango".into();
+            track.primary = "Canaro".into();
+            track.primary_orchestra_id = 1;
+            track.instrumental = false;
+            track.singers = vec!["Tagle".into()];
+            track.year = Some(1938);
+        }
+        tracks[1].track_type = "Vals".into();
+        tracks[2].primary_orchestra_id = 2;
+        tracks[3].instrumental = true;
+        tracks[3].singers.clear();
+        tracks[4].singers = vec!["Mariano".into()];
+        tracks[5].year = Some(1944);
+        tracks[6].year = Some(1939);
+        tracks[7].year = None;
+        let mut results = (0..8).collect::<Vec<_>>();
+        rank_matches(tracks, &mut results, &[]);
+        assert_eq!(results, (0..8).collect::<Vec<_>>());
+        rank_matches(tracks, &mut results, &[&tracks[0]]);
+        assert_eq!(results, [6, 5, 7, 4, 3, 2, 1, 0]);
+        tracks[6].instrumental = true;
+        tracks[6].singers.clear();
+        rank_matches(tracks, &mut results, &[&tracks[3], &tracks[6], &tracks[0]]);
+        assert_eq!(&results[..3], &[5, 7, 4]);
+        rank_matches(tracks, &mut results, &[&tracks[3]]);
+        assert_eq!(results[0], 6);
+    }
 
     #[test]
     fn warns_before_creating_a_similar_tanda_and_keeps_the_draft_on_cancel() {
