@@ -58,6 +58,11 @@ commands! {
     Quieter,"alt+minus","Volume down","Baisser le volume","Bajar volumen";
     Info,"mod+i","Information","Informations","Información";
     Create,"mod+shift+t","Create a new tanda","Créer une nouvelle tanda","Crear una nueva tanda";
+    AutoTanda,"","Automatically add a saved tanda to the end of the ball","Ajouter automatiquement une tanda existante à la fin du bal","Añadir automáticamente una tanda guardada al final del baile";
+    AutoCortina,"","Automatically add a cortina to the end of the ball","Ajouter automatiquement une cortina à la fin du bal","Añadir automáticamente una cortina al final del baile";
+    GenerateAtEnd,"","Automatically generate a tanda at the end of the ball","Générer automatiquement une tanda à la fin du bal","Generar automáticamente una tanda al final del baile";
+    GenerateTanda,"","Automatically generate a tanda","Générer automatiquement une tanda","Generar automáticamente una tanda";
+    GenerateFromTrack,"","Generate a tanda from the selected track","Générer une tanda à partir du morceau sélectionné","Generar una tanda a partir del tema seleccionado";
     Add,"mod+enter","Add to Broadcast","Ajouter à la diffusion","Añadir a la difusión";
     Playlist,"mod+shift+p","Add to playlist","Ajouter à une playlist","Añadir a una playlist";
     SelectionPlaylist,"","Create playlist from selection","Créer une playlist avec la sélection","Crear una playlist con la selección";
@@ -720,6 +725,26 @@ fn run(app: &mut App, a: Action, item: Option<Item>, tx: &mut Tx) {
         RemoveTanda | RemoveTrack | SaveTanda if tab == Tab::Broadcast => {
             navigation::queue_command(app, a);
         }
+        AutoTanda | AutoCortina | GenerateAtEnd => {
+            use crate::ball::suggestion::Kind;
+            let target = broadcast::QueueTarget::End;
+            app.select_tab(Tab::Broadcast);
+            let kind = if a == AutoCortina {
+                app.audio.broadcast.cortina_picker = Some(target);
+                Kind::Cortina
+            } else {
+                let title = broadcast_ui::graph::insertion_label(app.language(), false);
+                tandas::pick_for_broadcast(app, target, title, tx);
+                if a == AutoTanda { Kind::Saved } else { Kind::Generate }
+            };
+            kind.start(app, target);
+        }
+        GenerateTanda => tandas::generate_automatic(app, None),
+        GenerateFromTrack => {
+            if let Some(id) = generation_track(app, item) {
+                tandas::generate_automatic(app, Some(id));
+            }
+        }
         Create => {
             let ids = app.music.selected_ids();
             tx.blur();
@@ -1035,9 +1060,38 @@ fn tanda_actions(app: &App, id: i64, mut actions: Vec<Action>) -> Vec<Action> {
     actions
 }
 
+fn generation_track(app: &App, item: Option<Item>) -> Option<i64> {
+    let id = match (item, app.active_tab) {
+        (Some(item), _) => local_id(app, Choice::Result(item))?,
+        (None, Tab::Broadcast) => {
+            let queue = &app.audio.broadcast;
+            let entry = match queue.selected.len() {
+                0 => app.commands.queue_track?,
+                1 => *queue.selected.iter().next()?,
+                _ => return None,
+            };
+            queue.entries.iter().find(|e| e.id == entry && !e.cortina)?.track
+        }
+        (None, Tab::Tandas) => {
+            let checked = app.music.tanda_selection.borrow();
+            if checked.len() != 1 {
+                return None;
+            }
+            checked.iter().next()?.1
+        }
+        (None, _) => local_id(app, Choice::Result(selection(app)?))?,
+    };
+    let (catalog, _) = app.catalog.as_ref().ok()?;
+    let track = match &app.commands.popup {
+        Some(p) => p.track(catalog, id, Tab::Music),
+        None => catalog.music_tracks.iter().find(|t| t.id == id),
+    }?;
+    tandas::generation_eligible(track).then_some(id)
+}
+
 fn actions(app: &App, item: Option<Item>) -> Vec<Action> {
     if let Some(item) = item {
-        return match item {
+        let mut list = match item {
             Item::Tanda(id) => tanda_actions(app, id, vec![Listen, Add, Edit, Duplicate, Open]),
             Item::Track(id, tab @ (Tab::Music | Tab::Cortinas)) => {
                 let mut list = vec![Listen, Add, Info];
@@ -1058,6 +1112,10 @@ fn actions(app: &App, item: Option<Item>) -> Vec<Action> {
             }
             Item::Track(_, _) => vec![Info, Open],
         };
+        if generation_track(app, Some(item)).is_some() {
+            list.push(GenerateFromTrack);
+        }
+        return list;
     }
     let mut list = Vec::new();
     match selection(app) {
@@ -1082,6 +1140,9 @@ fn actions(app: &App, item: Option<Item>) -> Vec<Action> {
             list.push(Create)
         }
         _ => {}
+    }
+    if generation_track(app, None).is_some() {
+        list.push(GenerateFromTrack);
     }
     if app.active_tab == Tab::Broadcast {
         list.extend(navigation::queue_actions(app));
@@ -1126,6 +1187,7 @@ fn actions(app: &App, item: Option<Item>) -> Vec<Action> {
             }
         }
     }
+    list.extend([AutoTanda, AutoCortina, GenerateAtEnd, GenerateTanda]);
     list
 }
 
@@ -1149,6 +1211,49 @@ mod tests {
         rt.frame(0.);
         key(&mut rt, Key::Command('p'), true);
         (dir, rt)
+    }
+
+    #[test]
+    fn palette_ball_commands_preview_before_appending() {
+        for action in [AutoTanda, AutoCortina, GenerateAtEnd] {
+            let (_dir, mut rt) = palette_runtime((640., 480.));
+            let p = rt.state.commands.popup.as_ref().unwrap();
+            assert!(p.rows.iter().any(|r| r.choice == Choice::Command(action)));
+            rt.update(|app, tx| activate(app, Choice::Command(action), tx));
+            rt.frame(0.3);
+            assert!(rt.state.commands.popup.is_none());
+            assert!(rt.find("suggest-details").is_some(), "{action:?}");
+            assert!(rt.state.audio.broadcast.entries.is_empty());
+            if action == AutoCortina {
+                assert_eq!(rt.state.audio.broadcast.cortina_picker, Some(broadcast::QueueTarget::End));
+            } else {
+                assert!(rt.state.music.add_to_tanda.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn palette_generates_drafts_from_a_single_track_or_automatically() {
+        for action in [GenerateTanda, GenerateFromTrack] {
+            let (_dir, mut rt) = palette_runtime((640., 480.));
+            rt.update(|app, tx| {
+                assert!(!actions(app, None).contains(&GenerateFromTrack));
+                let item = Item::Track(1, Tab::Music);
+                assert!(actions(app, Some(item)).contains(&GenerateFromTrack));
+                let p = app.commands.popup.as_mut().unwrap();
+                if action == GenerateFromTrack {
+                    p.basket = vec![1];
+                    p.last = None;
+                    refresh(app);
+                }
+                let p = app.commands.popup.as_ref().unwrap();
+                assert!(p.rows.iter().any(|r| r.choice == Choice::Command(action)));
+                activate(app, Choice::Command(action), tx);
+            });
+            rt.frame(0.3);
+            assert!(rt.state.music.tanda_form.is_some(), "{action:?}");
+            assert!(rt.state.audio.broadcast.entries.is_empty());
+        }
     }
 
     #[test]
@@ -2058,9 +2163,11 @@ mod tests {
         let mut first = String::new();
         rt.update(|_, tx| first = tx.focused_path().unwrap().to_owned());
         let row = first.strip_suffix("/preview").unwrap();
+        let (_, track) = row.rsplit_once("/tanda-result-").unwrap();
+        let details = format!("tanda-result-details-{track}");
         for (arrow, action) in [
             (Key::Left, "track-audio-settings-button"),
-            (Key::Left, "tanda-result-details-3"),
+            (Key::Left, details.as_str()),
             (Key::Right, "track-audio-settings-button"),
             (Key::Right, "preview"),
             (Key::Right, "add"),
@@ -2497,7 +2604,12 @@ fn rows(app: &App, p: &Popup) -> Vec<Row> {
         let mut delete_count = p.basket.len();
         if p.item.is_none() {
             if !p.basket.is_empty() {
-                list.retain(|a| !matches!(a, Playlist | SelectionPlaylist));
+                list.retain(|a| !matches!(a, Playlist | SelectionPlaylist | GenerateFromTrack));
+                if let [id] = p.basket.as_slice() {
+                    if generation_track(app, Some(Item::Track(*id, Tab::Music))).is_some() {
+                        list.push(GenerateFromTrack);
+                    }
+                }
                 if batch_allowed(app, p, Playlist) {
                     list.extend([Playlist, SelectionPlaylist]);
                 }
@@ -2853,6 +2965,11 @@ fn activate(app: &mut App, choice: Choice, tx: &mut Tx) {
                 return;
             }
             let item = p.item.or_else(|| {
+                if a == GenerateFromTrack {
+                    if let [id] = p.basket.as_slice() {
+                        return Some(Item::Track(*id, Tab::Music));
+                    }
+                }
                 p.index.and_then(|i| match p.rows[i].choice {
                     Choice::Result(item) => Some(item),
                     _ => None,

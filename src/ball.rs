@@ -15,6 +15,7 @@ use std::{
 mod editor;
 pub(crate) use editor::{button, dialog, profile_button, report_button};
 mod engine;
+pub(crate) mod suggestion;
 #[cfg(test)]
 mod tests;
 
@@ -208,6 +209,7 @@ fn signature(q: &broadcast::Broadcast) -> Signature {
 }
 #[derive(Default)]
 pub(crate) struct State {
+    suggestion: Option<suggestion::Session>,
     form: Option<Box<editor::Form>>,
     pending: Option<Job>,
     report: Vec<String>,
@@ -245,6 +247,8 @@ struct Source {
 }
 #[derive(Clone)]
 struct Pool {
+    moods: Vec<Mood>,
+    counts: [i32; 4],
     existing: Duration,
     second_half: HashSet<i64>,
     lifetime: Option<std::sync::Weak<()>>,
@@ -292,7 +296,35 @@ fn mean_energy(values: impl Iterator<Item = i32>) -> i32 {
     (sum + n / 2) / n
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Mood {
+    energy: i32,
+    // Positive for rhythmic profiles, negative for melodic profiles.
+    balance: i32,
+}
+
+impl Mood {
+    fn average(tracks: impl Iterator<Item = [i32; 7]>) -> Self {
+        let mut energy = 0;
+        let mut balance = 0;
+        let mut count = 0;
+        for traits in tracks {
+            energy += traits[0];
+            balance += traits[1] - traits[2];
+            count += 1;
+        }
+        Self {
+            energy: (energy + count / 2) / count,
+            balance: (balance + balance.signum() * (count / 2)) / count,
+        }
+    }
+}
+
 fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
+    snapshot_before(app, p, None)
+}
+
+fn snapshot_before(app: &App, p: &Plan, before: Option<i64>) -> anyhow::Result<Pool> {
     let (catalog, s) = app
         .catalog
         .as_ref()
@@ -349,6 +381,8 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
         .query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))?
         .collect::<Result<_, _>>()?;
     let mut pool = Pool {
+        moods: vec![],
+        counts: [0; 4],
         existing: Duration::ZERO,
         second_half,
         lifetime: None,
@@ -371,7 +405,10 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
         titles.insert(key(&e.title));
     }
     let tracks: HashMap<_, _> = catalog.music_tracks.iter().map(|t| (t.id, t)).collect();
-    for group in broadcast::graph_groups(&q.entries).filter(|g| g[0].active) {
+    let end = before
+        .and_then(|id| q.entries.iter().position(|e| e.id == id))
+        .unwrap_or(q.entries.len());
+    for group in broadcast::graph_groups(&q.entries[..end]).filter(|g| g[0].active) {
         let e = &group[0];
         for entry in group {
             pool.existing += if entry.cortina {
@@ -385,6 +422,9 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
             continue;
         }
         pool.next = engine::advance(pool.next, genre(&e.musical_type));
+        if let Some((rank, _, _)) = orch.get(&e.orchestra_id) {
+            pool.counts[*rank] += 1;
+        }
         let t = tracks.get(&e.track);
         let year = t.and_then(|t| t.year).unwrap_or(0);
         pool.recent.push((
@@ -396,16 +436,19 @@ fn snapshot(app: &App, p: &Plan) -> anyhow::Result<Pool> {
             .get(&e.orchestra_id)
             .and_then(|o| o.2.iter().find(|a| (a.from..=a.to).contains(&year)))
             .map_or([3; 7], |a| a.traits);
-        pool.last[0] = mean_energy(group.iter().map(|entry| {
+        let mood = Mood::average(group.iter().map(|entry| {
             let year = tracks.get(&entry.track).and_then(|t| t.year).unwrap_or(0);
-            let fallback = orch
+            let mut traits = orch
                 .get(&entry.orchestra_id)
                 .and_then(|o| o.2.iter().find(|a| (a.from..=a.to).contains(&year)))
-                .map_or(3, |a| a.traits[0]);
-            genre(&entry.musical_type).map_or(fallback, |g| {
-                track_energy(g, entry.bpm, entry.speed, fallback)
-            })
+                .map_or([3; 7], |a| a.traits);
+            if let Some(g) = genre(&entry.musical_type) {
+                traits[0] = track_energy(g, entry.bpm, entry.speed, traits[0]);
+            }
+            traits
         }));
+        pool.last[0] = mood.energy;
+        pool.moods.push(mood);
     }
     if pool.recent.is_empty() {
         pool.openings = read(s, "ball.openings").unwrap_or_default();
@@ -540,6 +583,9 @@ fn launch(app: &mut App, p: Plan) -> anyhow::Result<()> {
     Ok(())
 }
 pub(crate) fn poll(app: &mut App) -> bool {
+    if suggestion::poll(app) {
+        return true;
+    }
     let l = app.language();
     let q = &mut app.audio.broadcast;
     let Some(job) = &q.ball.pending else {

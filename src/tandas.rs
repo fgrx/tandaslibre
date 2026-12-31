@@ -33,7 +33,10 @@ pub(crate) mod folders;
 mod generation;
 mod track_matching;
 mod inspiration;
-pub(crate) use generation::{dialog as generation_dialog, GenerationForm};
+pub(crate) use generation::{
+    automatic as generate_automatic, dialog as generation_dialog,
+    eligible as generation_eligible, GenerationForm,
+};
 
 const EDIT_TRACKS: &str = "tanda-edit-tracks";
 const SEARCH_RESULTS: &str = "tanda-search-results";
@@ -341,6 +344,7 @@ enum TandaAction {
 }
 
 pub(crate) struct TandaPicker {
+    automatic: bool,
     action: TandaAction,
     query: TextEdit,
     selected: Option<i64>,
@@ -494,8 +498,10 @@ pub(crate) fn pick_for_broadcast(app: &mut App, target: QueueTarget, title: &'st
 }
 
 fn open_picker(app: &mut App, action: TandaAction) {
+    crate::ball::suggestion::reset(app);
     load(app);
     app.music.add_to_tanda = Some(TandaPicker {
+        automatic: false,
         action,
         query: TextEdit::default(),
         selected: None,
@@ -1576,9 +1582,41 @@ fn replace_tracks(
     write_tracks(db, id, tracks, original)
 }
 
+fn automatic_menu(app: &App, open: bool, target: QueueTarget, layers: &mut Vec<El>) -> El {
+    let label = app.language().tr("Automatic tanda", "Tanda automatique", "Tanda automática");
+    let toggle = |app: &mut App, value| {
+        if let Some(form) = &mut app.music.add_to_tanda {
+            form.automatic = value;
+        }
+    };
+    if open {
+        let mut menu = Menu::new("automatic-tanda")
+            .label(label)
+            .open(true)
+            .placement(Placement::BottomStart)
+            .on_close(move |app: &mut App| toggle(app, false));
+        for (kind, key) in [
+            (crate::ball::suggestion::Kind::Saved, "suggest-saved"),
+            (crate::ball::suggestion::Kind::Generate, "suggest-generate"),
+        ] {
+            menu = menu.item(MenuItem::new(kind.label(app.language())).key(key)
+                .on_select(move |app: &mut App| {
+                    toggle(app, false);
+                    kind.start(app, target);
+                }));
+        }
+        menu.build(&app.menu_kit(), layers);
+    }
+    ui::action(label).icon(&ui::BRAIN_ICON)
+        .on_press(move |app: &mut App| toggle(app, !open))
+        .build(&app.dialog_kit()).key("automatic-tanda-trigger")
+        .has_popup(HasPopup::Menu).expanded(open)
+}
+
 pub(crate) fn picker_dialog(app: &App, form: &TandaPicker, layers: &mut Vec<El>) {
+    if crate::ball::suggestion::dialog(app, layers) { return; }
     let Ok((catalog, _)) = &app.catalog else { return };
-    let kit = &app.dialog_kit();
+    let kit = &crate::ball::suggestion::dialog_kit(app);
     let lang = app.language();
     let scroll = "tanda-add-results";
     let (title, selection) = match &form.action {
@@ -1665,6 +1703,12 @@ pub(crate) fn picker_dialog(app: &App, form: &TandaPicker, layers: &mut Vec<El>)
                 .w_full()
                 .justify_start()
         }));
+    let mut popup = Vec::new();
+    let automatic = match form.action {
+        TandaAction::Broadcast(target @ (QueueTarget::End | QueueTarget::Before(_)), _) =>
+            Some(automatic_menu(app, form.automatic, target, &mut popup)),
+        _ => None,
+    };
     let mut dialog = Dialog::new("music-add-tanda", title);
     if let Some([id]) = selection {
         dialog = dialog.description(track_title(catalog.find_track(*id), lang));
@@ -1703,6 +1747,8 @@ pub(crate) fn picker_dialog(app: &App, form: &TandaPicker, layers: &mut Vec<El>)
                         .justify_end()
                         .flex_wrap()
                         .gap(8.0)
+                        .children(automatic)
+                        .child(el().grow(1.0))
                         .child(ui::action(lang.cancel()).on_press(close_add_track).build(kit))
                         .child(
                             ui::action(lang.tr("Add", "Ajouter", "Añadir"))
@@ -1716,6 +1762,7 @@ pub(crate) fn picker_dialog(app: &App, form: &TandaPicker, layers: &mut Vec<El>)
                 ),
         )
         .build(kit, layers);
+    layers.extend(popup);
 }
 
 pub(crate) fn allows_history(form: &TandaForm, action: Option<Action>) -> bool {

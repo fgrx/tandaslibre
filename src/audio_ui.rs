@@ -238,6 +238,7 @@ pub(crate) struct PreviewTrack {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreviewSource {
+    Suggestion(PreviewTrack, Option<[i8; 3]>),
     Track(PreviewTrack),
     Broadcast(i64),
     Playlist(i64),
@@ -1331,6 +1332,7 @@ impl AudioUi {
         source: PreviewSource,
     ) -> rusqlite::Result<Option<[i8; 3]>> {
         match source {
+            PreviewSource::Suggestion(_, eq) => Ok(eq),
             PreviewSource::Tanda(id) | PreviewSource::TandaTrack(Some(id), _) => {
                 crate::tandas::read_equalizer(&settings.db, id)
             }
@@ -2112,6 +2114,10 @@ impl AudioUi {
                 .build(&app.kit)
                 .key(key),
         )
+    }
+
+    pub(crate) fn suggestion_preview(&self) -> bool {
+        matches!(self.preview_source, Some(PreviewSource::Suggestion(..)))
     }
 
     pub(crate) fn tanda_preview(&self, app: &App) -> Option<El> {

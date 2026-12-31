@@ -21,6 +21,175 @@ fn library(path: &std::path::Path) -> App {
     App::new(catalog::open(&db))
 }
 #[test]
+fn picker_previews_before_adding_and_falls_back_after_playlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = library(dir.path());
+    let (_, settings) = app.catalog.as_ref().unwrap();
+    settings
+        .db
+        .execute_batch(
+            "INSERT INTO playlists(id,name,is_cortina) VALUES(99,'Bal',1);
+         INSERT INTO playlist_tracks(playlist_id,position,track_id) VALUES(99,1,15);",
+        )
+        .unwrap();
+    let mut plan = Plan::new(Language::French);
+    plan.playlist = Some(99);
+    plan.sizes = [2; 3];
+    save(settings, "ball.plan", &plan).unwrap();
+    crate::music_ui::load_playlists(&mut app);
+    let mut rt = rune::App::new(ui::spec())
+        .init(move || app)
+        .headless_runtime((720., 1200.), rune::Env::default());
+    rt.frame(0.);
+    rt.click("t-broadcast");
+    rt.frame(0.5);
+    for (i, button) in ["suggest-generate", "suggest-cortina", "suggest-cortina"]
+        .iter()
+        .enumerate()
+    {
+        rt.click("broadcast-append");
+        rt.frame(0.3);
+        rt.click(if i == 0 {
+            "broadcast-add-tanda"
+        } else {
+            "broadcast-add-cortina"
+        });
+        rt.frame(0.3);
+        if i == 0 {
+            rt.click("automatic-tanda-trigger");
+            rt.frame(0.3);
+            let ([_, top, _, height], _) = rt.presented("automatic-tanda-trigger").unwrap();
+            let ([_, first, _, _], _) = rt.presented("suggest-saved").unwrap();
+            let ([_, second, _, _], _) = rt.presented("suggest-generate").unwrap();
+            assert!(first >= top + height && second > first);
+        }
+        let before = signature(&rt.state.audio.broadcast);
+        rt.click(button);
+        let limit = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            poll(&mut rt.state);
+            rt.frame(0.3);
+            if rt.presented("suggest-add").is_some() {
+                break;
+            }
+            assert!(std::time::Instant::now() < limit, "{button}");
+        }
+        assert_eq!(before, signature(&rt.state.audio.broadcast));
+        if i == 1 {
+            assert!(rt.presented("suggest-preview-15").is_some());
+        }
+        rt.click("suggest-add");
+        rt.frame(0.5);
+        assert_eq!(rt.state.audio.broadcast.entries.len(), 2 + i);
+    }
+    let entries = &rt.state.audio.broadcast.entries;
+    assert_eq!(entries[2].track, 15);
+    assert!(entries[3].track > 15);
+    assert!(
+        crate::tandas::read(&rt.state.catalog.as_ref().unwrap().1.db, None)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn suggestion_uses_prefix_for_cycle_but_reserves_the_whole_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = library(dir.path());
+    let (_, s) = app.catalog.as_ref().unwrap();
+    let l = Language::French;
+    let mut plan = Plan::new(l);
+    plan.mode = 2;
+    plan.sizes = [2; 3];
+    for id in [1, 2, 3] {
+        app.audio
+            .broadcast
+            .enqueue_tracks(
+                s,
+                &[(id, &dir.path().join(format!("{id}.wav")))],
+                true,
+                None,
+                broadcast::QueueTarget::End,
+            )
+            .unwrap();
+    }
+    let anchor = app.audio.broadcast.entries[2].id;
+    let pool = snapshot_before(&app, &plan, Some(anchor)).unwrap();
+    assert_eq!(pool.next, 2);
+    assert_eq!(pool.moods.len(), 2);
+    assert!(!pool.songs.contains_key(&3));
+    let preview = engine::suggest(pool, &plan, &[], l).unwrap();
+    assert!(preview.reason.contains("2 dernières tandas"));
+    assert_eq!(preview.ids.len(), 2);
+    assert!(preview.ids.iter().all(|id| matches!(id, 5 | 6)));
+    assert_eq!(app.audio.broadcast.entries.len(), 3);
+}
+
+#[test]
+fn another_suggestion_rotates_eligible_orchestras_before_repeating() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = library(dir.path());
+    let l = Language::French;
+    let mut plan = Plan::new(l);
+    plan.sizes = [2; 3];
+    let mut pool = snapshot(&app, &plan).unwrap();
+    pool.songs.retain(|id, _| matches!(id, 1..=4 | 7..=10));
+    for t in pool.songs.values_mut() {
+        t.orch = if t.id <= 4 {
+            101
+        } else if t.id < 9 {
+            102
+        } else {
+            103
+        };
+        t.rank = (t.orch - 101) as usize;
+    }
+    pool.saved = [[1, 2], [3, 4], [7, 8], [9, 10]]
+        .map(|ids| Source {
+            ids: ids.to_vec(),
+            eq: None,
+        })
+        .into();
+    for mode in [1, 2] {
+        plan.mode = mode;
+        if mode == 2 {
+            pool.saved.clear();
+        }
+        let mut seen = vec![vec![1, 2]];
+        let mut orchestras = HashSet::from([101]);
+        for _ in 0..2 {
+            let p = engine::suggest(pool.clone(), &plan, &seen, l).unwrap();
+            assert!(orchestras.insert(pool.songs[&p.ids[0]].orch));
+            seen.push(p.ids);
+        }
+        let next = engine::suggest(pool.clone(), &plan, &seen, l).unwrap();
+        assert_eq!(pool.songs[&next.ids[0]].orch, 101);
+    }
+}
+
+#[test]
+fn saved_suggestions_keep_order_length_and_eq_and_skip_seen_sets() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = library(dir.path());
+    let l = Language::French;
+    let mut plan = Plan::new(l);
+    plan.sizes = [2; 3];
+    let mut pool = snapshot(&app, &plan).unwrap();
+    let eq = Some([1, 0, -1]);
+    pool.saved = vec![Source {
+        ids: vec![3, 1, 2],
+        eq,
+    }];
+    for t in pool.songs.values_mut() {
+        t.orch = 1;
+    }
+    let preview = engine::suggest(pool.clone(), &plan, &[], l).unwrap();
+    assert_eq!(preview.ids, [3, 1, 2]);
+    assert_eq!(preview.eq, eq);
+    assert!(engine::suggest(pool, &plan, &[vec![1, 2, 3]], l).is_err());
+}
+
+#[test]
 fn energy_uses_dance_tempo_and_playback_speed() {
     for (g, bpm) in [(0, 125.), (1, 65.), (2, 110.)] {
         assert_eq!(track_energy(g, Some(bpm), 100, 1), 1);

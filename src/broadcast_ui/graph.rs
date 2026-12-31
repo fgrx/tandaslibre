@@ -141,7 +141,7 @@ fn enqueue_cortina(app: &mut App, id: i64, target: QueueTarget) {
     }
 }
 
-fn insertion_label(lang: Language, before: bool) -> &'static str {
+pub(crate) fn insertion_label(lang: Language, before: bool) -> &'static str {
     if before {
         lang.tr(
             "Insert a tanda here",
@@ -183,6 +183,7 @@ pub(super) fn add_menu(app: &App, target: QueueTarget) -> Menu {
             .key("broadcast-add-cortina")
             .on_select(move |app: &mut App| {
                 app.audio.broadcast.add_menu = None;
+                crate::ball::suggestion::reset(app);
                 app.audio.broadcast.cortina_picker = Some(target);
             }))
 }
@@ -229,8 +230,9 @@ pub(super) fn add_button(app: &App, before: Option<i64>) -> El {
 }
 
 pub(super) fn cortina_picker(app: &App, target: QueueTarget, layers: &mut Vec<El>) {
+    if crate::ball::suggestion::dialog(app, layers) { return; }
     let lang = app.language();
-    let kit = &app.dialog_kit();
+    let kit = &crate::ball::suggestion::dialog_kit(app);
     let choices = cortina_choices(app);
     let empty = choices.is_empty();
     let mut popup = Vec::new();
@@ -278,8 +280,16 @@ pub(super) fn cortina_picker(app: &App, target: QueueTarget, layers: &mut Vec<El
             )
         })
         .close_label(lang.close()).on_close(close)
-        .child(col().padding(12.0).gap(12.0).children((!empty).then_some(select))
-            .child(row().justify_end().child(ui::action(lang.close()).on_press(close).build(kit))))
+        .child(col().padding(12.0).gap(12.0)
+            .children((!empty).then_some(select))
+            .child(row().justify_end().flex_wrap().gap(8.)
+                .children((!parallel && !empty).then(|| ui::action(lang.tr(
+                    "Automatic cortina", "Cortina automatique", "Cortina automática"))
+                    .icon(&ui::BRAIN_ICON)
+                    .on_press(move |app: &mut App| crate::ball::suggestion::Kind::Cortina.start(app, target))
+                    .build(kit).key("suggest-cortina")))
+                .child(el().grow(1.0))
+                .child(ui::action(lang.close()).on_press(close).build(kit))))
         .build(kit, layers);
     layers.extend(popup);
 }

@@ -84,6 +84,7 @@ struct Choice {
     score: i32,
 }
 struct Round<'a> {
+    context: Option<Recent>,
     p: &'a Plan,
     pool: &'a Pool,
     ph: &'a Phase,
@@ -96,7 +97,9 @@ impl Round<'_> {
     fn weight(&self, t: &Song) -> i32 {
         let a = t.traits;
         let ph = self.ph;
-        let contrast = if self.pool.last[1] > self.pool.last[2] {
+        let contrast = if let Some(recent) = self.context {
+            (a[2] - a[1]) * recent.balance.signum()
+        } else if self.pool.last[1] > self.pool.last[2] {
             a[2] - a[1]
         } else {
             a[1] - a[2]
@@ -107,7 +110,12 @@ impl Round<'_> {
             _ => 0,
         };
         let known = (self.p.classics + ph.classics - 100).clamp(-50, 50);
-        contrast * 6 + style * 7 - (a[0] - self.energy).abs() * 9
+        let (contrast_weight, energy_weight) = if self.context.is_some() {
+            (12, 24)
+        } else {
+            (6, 9)
+        };
+        contrast * contrast_weight + style * 7 - (a[0] - self.energy).abs() * energy_weight
             + known * (t.pop - 3) / 4
             + if self.p.prefer { t.rating * 4 } else { 0 }
             + if ph.voice == 0 || t.instrumental == (ph.voice == 1) {
@@ -117,6 +125,13 @@ impl Round<'_> {
             }
     }
     fn choose(&self, reserved: &HashSet<i64>) -> Option<Choice> {
+        self.choose_excluding(reserved, None)
+    }
+    fn choose_excluding(
+        &self,
+        reserved: &HashSet<i64>,
+        seen: Option<&[Vec<i64>]>,
+    ) -> Option<Choice> {
         let pool = self.pool;
         let genre = if self.finale { 0 } else { CYCLE[pool.next] };
         let size = self.p.sizes[genre];
@@ -144,9 +159,29 @@ impl Round<'_> {
                         + i32::from(ids.get(position) == Some(&orch))
                 })
         };
+        // For one-off suggestions, rotate orchestras independently of the
+        // number of saved tandas or possible combinations for each orchestra.
+        let mut last_offered = HashMap::new();
+        for (index, ids) in seen.unwrap_or_default().iter().enumerate() {
+            if let Some(song) = ids.first().and_then(|id| songs.get(id)) {
+                last_offered.insert(song.orch, index + 1);
+            }
+        }
+        let mut orchestra_bias = HashMap::new();
         let mut best: Option<Choice> = None;
         let mut consider = |ids: Vec<i64>, saved: bool, eq| {
-            if ids.len() != size {
+            let size = if saved && seen.is_some() {
+                ids.len()
+            } else {
+                size
+            };
+            if size == 0
+                || ids.len() != size
+                || seen.is_some_and(|sets| {
+                    sets.iter()
+                        .any(|set| set.len() == size && ids.iter().all(|id| set.contains(id)))
+                })
+            {
                 return;
             }
             let t = &songs[&ids[0]];
@@ -197,11 +232,17 @@ impl Round<'_> {
             // Let comparable tandas trade places, keeping spacing, source
             // and coherence ahead of the randomized musical score.
             score += (deficit + rank_bias[t.rank]) * 3 + fastrand::i32(0..48);
+            if seen.is_some() {
+                score += *orchestra_bias
+                    .entry(t.orch)
+                    .or_insert_with(|| fastrand::i32(0..100));
+            }
             // Exhaust well-spaced saved tandas before composing new ones.
             let priority = |level: i32, saved: bool, coherence: i32, orch, score: i32| {
                 (
                     level.max(4),
                     !saved,
+                    last_offered.get(&orch).copied().unwrap_or_default(),
                     coherence,
                     opening_repeats(orch),
                     -score,
@@ -228,11 +269,15 @@ impl Round<'_> {
             }
         };
         for src in &pool.saved {
-            if src.ids.len() < size || !src.ids.iter().all(|i| songs.get(i).is_some_and(in_phase)) {
+            if (seen.is_none() && src.ids.len() < size)
+                || !src.ids.iter().all(|i| songs.get(i).is_some_and(in_phase))
+            {
                 continue;
             }
             let mut ids = src.ids.clone();
-            trim(&mut ids, songs, size);
+            if seen.is_none() {
+                trim(&mut ids, songs, size);
+            }
             if !self.finale && ids.iter().any(|id| reserved.contains(id)) {
                 continue;
             }
@@ -291,6 +336,277 @@ impl Round<'_> {
             }
         }
         best
+    }
+}
+#[derive(Clone, Copy)]
+struct Recent {
+    count: usize,
+    balance: i32,
+    energy: i32,
+    target: i32,
+    sustained: i32,
+}
+
+impl Recent {
+    fn new(history: &[Mood], phase_energy: i32) -> Option<Self> {
+        let history = &history[history.len().saturating_sub(5)..];
+        let last = history.last()?;
+        let mut total = 0;
+        let mut energy = 0;
+        let mut balance = 0;
+        for (i, mood) in history.iter().enumerate() {
+            let weight = i as i32 + 1;
+            total += weight;
+            energy += weight * mood.energy;
+            balance += weight * mood.balance;
+        }
+        let energy = (energy + total / 2) / total;
+        // After a sustained run, allow a breather or a gentle lift.
+        // Otherwise move towards the phase without a sudden jump.
+        let mut target = phase_energy.clamp(energy - 1, energy + 1);
+        let mut sustained = 0;
+        if history.len() >= 3 {
+            let tail = &history[history.len() - 3..];
+            if tail.iter().all(|m| m.energy >= 4) {
+                sustained = 1;
+                target = target.min(last.energy - 1);
+            } else if tail.iter().all(|m| m.energy <= 2) {
+                sustained = -1;
+                target = target.max(last.energy + 1);
+            }
+        }
+        Some(Self {
+            count: history.len(),
+            sustained,
+            balance,
+            energy,
+            target: target.clamp(last.energy - 1, last.energy + 1).clamp(1, 5),
+        })
+    }
+
+    fn explain(self, choice: Mood, l: Language) -> String {
+        let n = self.count;
+        let previous = self.energy;
+        let current = choice.energy;
+        let energy = if n == 1 {
+            match l {
+                Language::French => format!("Énergie estimée : {current}/5, contre {previous}/5 pour la tanda précédente."),
+                Language::Spanish => format!("Energía estimada: {current}/5, frente a {previous}/5 en la tanda anterior."),
+                Language::English => format!("Estimated energy: {current}/5, compared with {previous}/5 for the previous tanda."),
+            }
+        } else {
+            match l {
+                Language::French => format!("Énergie estimée : {current}/5, contre {previous}/5 en moyenne sur les {n} dernières tandas."),
+                Language::Spanish => format!("Energía estimada: {current}/5, frente a una media de {previous}/5 en las últimas {n} tandas."),
+                Language::English => format!("Estimated energy: {current}/5, compared with an average of {previous}/5 over the last {n} tandas."),
+            }
+        };
+        let change = if self.sustained > 0 && current < previous {
+            l.tr(
+                "After three high-energy tandas, a chance to catch your breath.",
+                "Après trois tandas intenses, une tanda plus calme pour souffler.",
+                "Después de tres tandas intensas, una más tranquila para tomar aire.",
+            )
+        } else if self.sustained < 0 && current > previous {
+            l.tr(
+                "After three quiet tandas, a lift in energy.",
+                "Après trois tandas calmes, une tanda plus énergique pour relancer la piste.",
+                "Después de tres tandas tranquilas, una más enérgica para animar la pista.",
+            )
+        } else if self.balance > 0 && choice.balance < 0 {
+            l.tr(
+                "A melodic contrast to the recent rhythm.",
+                "Une touche mélodique après un passage rythmé.",
+                "Un contraste melódico después de un pasaje rítmico.",
+            )
+        } else if self.balance < 0 && choice.balance > 0 {
+            l.tr(
+                "A stronger beat after a melodic stretch.",
+                "Un rythme plus marqué après un passage mélodique.",
+                "Un ritmo más marcado después de un pasaje melódico.",
+            )
+        } else if current < previous {
+            l.tr(
+                "A chance to catch your breath.",
+                "Une tanda plus calme pour souffler.",
+                "Una tanda más tranquila para tomar aire.",
+            )
+        } else if current > previous {
+            l.tr(
+                "A lift in energy for the dancers.",
+                "Une tanda plus énergique pour relancer la piste.",
+                "Una tanda más enérgica para animar la pista.",
+            )
+        } else {
+            l.tr(
+                "Keeps the energy steady.",
+                "Cette tanda garde le même niveau d’énergie.",
+                "Esta tanda mantiene el nivel de energía.",
+            )
+        };
+        format!("{change} {energy}")
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn last_five_and_recency_define_contrast() {
+        let rhythm = Mood {
+            energy: 3,
+            balance: 1,
+        };
+        let melody = Mood {
+            energy: 3,
+            balance: -1,
+        };
+        let history = [rhythm, rhythm, rhythm, rhythm, melody, melody];
+        let recent = Recent::new(&history, 5).unwrap();
+        assert_eq!(recent.count, 5);
+        assert_eq!(recent.balance, 1 + 2 + 3 - 4 - 5);
+        assert_eq!(recent.target, 4);
+        assert!(recent
+            .explain(rhythm, Language::French)
+            .contains("passage mélodique"));
+        assert!(Recent::new(&[], 3).is_none());
+    }
+
+    #[test]
+    fn sustained_energy_changes_target_but_explanation_describes_actual_choice() {
+        let high = Mood {
+            energy: 4,
+            balance: 0,
+        };
+        let low = Mood {
+            energy: 2,
+            balance: 0,
+        };
+        assert_eq!(Recent::new(&[high; 2], 5).unwrap().target, 5);
+        let intense = Recent::new(&[high; 3], 5).unwrap();
+        assert_eq!(intense.target, 3);
+        assert!(intense
+            .explain(low, Language::French)
+            .contains("trois tandas intenses"));
+        assert!(!intense.explain(high, Language::French).contains("souffler"));
+        let calm = Recent::new(&[low; 3], 1).unwrap();
+        assert_eq!(calm.target, 3);
+        assert!(calm.explain(high, Language::French).contains("relancer"));
+    }
+}
+
+pub(super) fn suggest(
+    mut pool: Pool,
+    p: &Plan,
+    seen: &[Vec<i64>],
+    l: Language,
+) -> Result<suggestion::Preview, String> {
+    let progress = pool.existing.as_secs_f64() / ((p.hours * 60 + p.minutes) * 60) as f64;
+    let ph = phase(p, progress, false);
+    let genre = ["Tango", l.tr("Vals", "Valse", "Vals"), "Milonga"][CYCLE[pool.next]];
+    let context = Recent::new(&pool.moods, ph.energy);
+    let energy = context.map_or(ph.energy, |recent| recent.target);
+    loop {
+        let round = Round {
+            context,
+            p,
+            pool: &pool,
+            ph,
+            counts: pool.counts,
+            energy,
+            allow_late: progress >= 0.5,
+            finale: false,
+        };
+        let Some(choice) = round.choose_excluding(&HashSet::new(), Some(seen)) else {
+            return Err(format!(
+                "{genre} · {}",
+                l.tr(
+                    "No other matching tanda. Try another source or select manually.",
+                    "Aucune autre tanda compatible. Essaie l’autre source ou choisis manuellement.",
+                    "No hay otra tanda compatible. Prueba otra fuente o elige manualmente."
+                )
+            ));
+        };
+        let mut time = Duration::ZERO;
+        for id in &choice.ids {
+            let t = &pool.songs[id];
+            if let Some(d) = audio::local_file_available(&t.path)
+                .then(|| duration(t))
+                .flatten()
+            {
+                time += d;
+            } else {
+                pool.songs.remove(id);
+            }
+        }
+        if choice.ids.iter().any(|id| !pool.songs.contains_key(id)) {
+            continue;
+        }
+        let t = &pool.songs[&choice.ids[0]];
+        let reason = match pool.next {
+            0 if pool.recent.is_empty() => l.tr(
+                "A tango to open the dance.",
+                "Un tango pour ouvrir le bal.",
+                "Un tango para abrir el baile.",
+            ),
+            0 => l.tr(
+                "Back to tango after the milonga.",
+                "Retour au tango après la milonga.",
+                "Vuelta al tango después de la milonga.",
+            ),
+            1 => l.tr(
+                "A second tango tanda before the vals.",
+                "Une deuxième tanda de tango avant la valse.",
+                "Una segunda tanda de tango antes del vals.",
+            ),
+            2 => l.tr(
+                "After two tango tandas, it’s time for vals.",
+                "Après deux tandas de tango, place à la valse.",
+                "Después de dos tandas de tango, toca vals.",
+            ),
+            3 => l.tr(
+                "Back to tango after the vals.",
+                "Retour au tango après la valse.",
+                "Vuelta al tango después del vals.",
+            ),
+            4 => l.tr(
+                "A second tango tanda before the milonga.",
+                "Une deuxième tanda de tango avant la milonga.",
+                "Una segunda tanda de tango antes de la milonga.",
+            ),
+            _ => l.tr(
+                "After two tango tandas, it’s time for milonga.",
+                "Après deux tandas de tango, place à la milonga.",
+                "Después de dos tandas de tango, toca milonga.",
+            ),
+        };
+        let mood = Mood::average(choice.ids.iter().map(|id| pool.songs[id].traits));
+        let mut reason = reason.to_owned();
+        if let Some(recent) = context {
+            reason.push(' ');
+            reason.push_str(&recent.explain(mood, l));
+            if pool.recent.iter().all(|r| r.0 != t.orch) {
+                reason.push_str(l.tr(
+                    " First appearance of this orchestra in the set.",
+                    " C’est le premier passage de cet orchestre dans le bal.",
+                    " Es la primera aparición de esta orquesta en el baile.",
+                ));
+            }
+        } else {
+            reason.push_str(&format!(
+                " {} : {}/5.",
+                l.tr("Estimated energy", "Énergie estimée", "Energía estimada"),
+                mood.energy
+            ));
+        }
+        return Ok(suggestion::Preview {
+            ids: choice.ids,
+            eq: choice.eq,
+            time,
+            heading: format!("{genre} · {}", t.name),
+            reason,
+        });
     }
 }
 fn duration(t: &Song) -> Option<Duration> {
@@ -380,6 +696,7 @@ fn plan_ball(
         loop {
             check()?;
             let closing = Round {
+                context: None,
                 p,
                 pool,
                 ph,
@@ -442,6 +759,7 @@ fn plan_ball(
             ph.energy
         };
         let round = Round {
+            context: None,
             p,
             pool,
             ph,

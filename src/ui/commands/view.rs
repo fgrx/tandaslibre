@@ -324,7 +324,8 @@ fn command_icon(action: Action, k: &Kit) -> &'static Icon {
     );
     match action {
         Add | Append | Insert | Playlist | SelectionPlaylist | Create | NewTangoPlaylist
-        | NewCortinaPlaylist => &music_ui::ADD_ICON,
+        | NewCortinaPlaylist | AutoTanda | AutoCortina => &music_ui::ADD_ICON,
+        GenerateTanda | GenerateFromTrack | GenerateAtEnd => &TANDAS_TAB_ICON,
         DeleteTrack | DeleteSelection => &WARNING_ICON,
         DeleteTanda => &music_ui::TRASH_ICON,
         RemoveTanda | RemoveTrack => &music_ui::REMOVE_FROM_LIST_ICON,

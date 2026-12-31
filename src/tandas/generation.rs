@@ -20,6 +20,7 @@ use std::{
 };
 
 const MIN_TRACKS: usize = 3;
+const DEFAULT_TRACKS: usize = 4;
 const MAX_TRACKS: usize = 10;
 const SEARCH_ROW_HEIGHT: f32 = 48.0;
 
@@ -124,7 +125,7 @@ pub(super) fn open(app: &mut App) {
         orchestra: None,
         voice: None,
         year: TextEdit::default(),
-        count: 4,
+        count: DEFAULT_TRACKS,
         seed: fastrand::u64(..),
     });
 }
@@ -134,7 +135,7 @@ fn close(app: &mut App) {
     app.open_select = None;
 }
 
-fn eligible(track: &Track) -> bool {
+pub(crate) fn eligible(track: &Track) -> bool {
     !track.is_cortina && !track.primary.eq_ignore_ascii_case(UNKNOWN_ORCHESTRA)
 }
 
@@ -364,15 +365,85 @@ fn generate(
 }
 
 fn submit(app: &mut App, tracks: Vec<i64>) {
-    let (Some(_), Ok((catalog, settings))) = (&app.music.tanda_generation, &app.catalog) else {
+    if app.music.tanda_generation.is_some() {
+        open_draft(app, tracks);
+    }
+}
+
+fn automatic_reference<'a>(tracks: &mut [&'a Track]) -> Option<&'a Track> {
+    // Count the same pools as generate: the orchestra, then other orchestras of the same era.
+    let mut by_type = BTreeMap::new();
+    let mut by_orchestra = BTreeMap::new();
+    let mut by_era = BTreeMap::new();
+    let mut by_both = BTreeMap::new();
+    for t in tracks.iter() {
+        let genre = t.track_type.as_str();
+        let orchestra = t.primary_orchestra_id;
+        *by_type.entry(genre).or_insert(0usize) += 1;
+        *by_orchestra.entry((genre, orchestra)).or_insert(0usize) += 1;
+        if t.year.is_some() {
+            let era = is_modern(t.year);
+            *by_era.entry((genre, era)).or_insert(0usize) += 1;
+            *by_both.entry((genre, orchestra, era)).or_insert(0usize) += 1;
+        }
+    }
+    fastrand::shuffle(tracks);
+    tracks.iter().copied().max_by_key(|t| {
+        let genre = t.track_type.as_str();
+        let orchestra = t.primary_orchestra_id;
+        let own = by_orchestra[&(genre, orchestra)];
+        let total = if t.year.is_some() {
+            let era = is_modern(t.year);
+            own + by_era[&(genre, era)] - by_both[&(genre, orchestra, era)]
+        } else {
+            by_type[genre]
+        };
+        (total.min(DEFAULT_TRACKS), own.min(DEFAULT_TRACKS))
+    })
+}
+
+pub(crate) fn automatic(app: &mut App, reference: Option<i64>) {
+    let Ok((catalog, _)) = &app.catalog else { return };
+    let mut tracks: Vec<_> = library_tracks(catalog).collect();
+    let selected = if let Some(id) = reference {
+        tracks.iter().copied().find(|t| t.id == id)
+    } else {
+        automatic_reference(&mut tracks)
+    };
+    let Some(track) = selected else {
+        open(app);
         return;
     };
+    tracks.retain(|t| t.track_type == track.track_type);
+    let ids = generate(
+        tracks,
+        track.primary_orchestra_id,
+        DEFAULT_TRACKS,
+        Source::Track(track),
+        fastrand::u64(..),
+    );
+    if ids.len() < MIN_TRACKS {
+        let id = track.id;
+        open(app);
+        if let Some(form) = &mut app.music.tanda_generation {
+            form.mode = GenerationMode::Track;
+            form.track_id = Some(id);
+        }
+    } else {
+        open_draft(app, ids);
+    }
+}
+
+fn open_draft(app: &mut App, tracks: Vec<i64>) {
+    let Ok((catalog, settings)) = &app.catalog else { return };
     if tracks.len() < MIN_TRACKS {
         return;
     }
     match TandaForm::new(&settings.db, tracks, None) {
         Ok(mut draft) => {
-            draft.folder = app.music.tanda_folders.selected_folder();
+            if app.active_tab == catalog::Tab::Tandas {
+                draft.folder = app.music.tanda_folders.selected_folder();
+            }
             draft.editor = Some(TandaEditor::default());
             draft.suggest_from_selection(catalog);
             close(app);
@@ -902,6 +973,28 @@ mod tests {
     use super::*;
     use crate::{catalog, tandas};
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    #[test]
+    fn automatic_generation_keeps_the_reference_and_excludes_cortinas() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("automatic.sqlite");
+        catalog::seed_user_tracks(&path, &[1, 2, 3, 4, 5, 6]).unwrap();
+        let (_, settings) = catalog::open(&path).unwrap();
+        settings.db.execute_batch(
+            "UPDATE tracks SET is_local = 1, is_cortina = (id = 5),
+             primary_orchestra_id = (SELECT primary_orchestra_id FROM tracks WHERE id = 1),
+             musical_type_id = (SELECT musical_type_id FROM tracks WHERE id = 1),
+             rating = CASE WHEN id = 6 THEN 1 ELSE 5 END WHERE id BETWEEN 1 AND 6;"
+        ).unwrap();
+        let mut app = App::new(catalog::open(&path));
+        automatic(&mut app, Some(6));
+        let draft = app.music.tanda_form.unwrap();
+        assert_eq!(draft.tracks.len(), DEFAULT_TRACKS);
+        assert!(draft.tracks.contains(&6));
+        assert!(!draft.tracks.contains(&5));
+        assert!(draft.editor.is_some());
+        assert!(tandas::read(&settings.db, None).unwrap().is_empty());
+    }
 
     #[test]
     fn generates_a_shorter_tanda_in_the_editor_and_saves_only_on_confirmation() {
