@@ -3438,6 +3438,7 @@ mod tests {
                 include_bytes!("test_audio/tone.flac").as_slice(),
             ),
             ("Wave.wav", include_bytes!("test_audio/tone.wav").as_slice()),
+            ("AIFF.aif", include_bytes!("test_audio/tone.aif").as_slice()),
         ]
         .map(|(name, bytes)| {
             let path = library.join(name);
@@ -3487,7 +3488,7 @@ mod tests {
         assert!(matches!(
             rt.state.track_import,
             Some(State::Complete {
-                added: 5,
+                added: 6,
                 skipped: 0,
                 ..
             })
@@ -3510,6 +3511,11 @@ mod tests {
                 .find(|track| track.file_path.as_ref() == Some(path))
                 .unwrap();
             assert!(!track.is_cortina, "{path:?}");
+            if path.extension().unwrap() == "aif" {
+                let tags = audio::track_tags(path);
+                assert_eq!(tags.title.as_deref(), Some("Test AIFF"));
+                assert_eq!(tags.artist.as_deref(), Some("Test Artist"));
+            }
             if path == &edited {
                 assert_eq!(track.bpm, Some(120.5));
             }

@@ -153,9 +153,50 @@ pub(crate) struct TrackTags {
     pub bpm: Option<f64>,
 }
 
+fn parse_bpm(value: &str) -> Option<f64> {
+    value.trim().replace(',', ".").parse::<f64>().ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+}
+
+// Symphonia decodes AIFF but leaves its metadata log empty.
+fn aiff_tags(path: &Path) -> Option<TrackTags> {
+    use lofty::{
+        config::ParseOptions,
+        file::TaggedFileExt,
+        probe::Probe,
+        tag::{ItemKey, TagType},
+    };
+
+    let file = Probe::open(path).ok()?
+        .options(ParseOptions::new().read_properties(false).read_cover_art(false))
+        .read().ok()?;
+    let text = |key| {
+        [TagType::Id3v2, TagType::AiffText].into_iter().find_map(|kind| {
+            let value = file.tag(kind)?.get_string(key)?.trim_end_matches('\0').trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        })
+    };
+    Some(TrackTags {
+        title: text(ItemKey::TrackTitle),
+        artist: text(ItemKey::TrackArtist),
+        album_artist: text(ItemKey::AlbumArtist),
+        genre: text(ItemKey::Genre),
+        comment: text(ItemKey::Comment),
+        date: text(ItemKey::RecordingDate).or_else(|| text(ItemKey::Year)),
+        bpm: text(ItemKey::Bpm).or_else(|| text(ItemKey::IntegerBpm))
+            .as_deref().and_then(parse_bpm),
+    })
+}
+
 pub(crate) fn track_tags(path: &Path) -> TrackTags {
+    use lofty::file::FileType;
     use symphonia::core::meta::{Metadata, StandardTagKey};
 
+    if FileType::from_path(path) == Some(FileType::Aiff) {
+        if let Some(tags) = aiff_tags(path) {
+            return tags;
+        }
+    }
     let Some(mut probe) = probe_audio(path) else {
         return TrackTags::default();
     };
@@ -172,14 +213,7 @@ pub(crate) fn track_tags(path: &Path) -> TrackTags {
                     Some(StandardTagKey::Date) => &mut tags.date,
                     Some(StandardTagKey::Bpm) => {
                         if tags.bpm.is_none() {
-                            tags.bpm = tag
-                                .value
-                                .to_string()
-                                .trim()
-                                .replace(',', ".")
-                                .parse::<f64>()
-                                .ok()
-                                .filter(|value| value.is_finite() && *value > 0.0);
+                            tags.bpm = parse_bpm(&tag.value.to_string());
                         }
                         continue;
                     }
