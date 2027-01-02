@@ -9,7 +9,7 @@ use std::{
 };
 use tempfile::TempDir;
 pub mod music;
-const FORMATS: &str = "wav,mp3,mov,aac,flac,aiff,ogg,matroska,webm,avi";
+const FORMATS: &str = "wav,mp3,mov,aac,flac,aiff,ogg,matroska,webm,avi,asf,ape,wv";
 const SAMPLE_RATE: usize = 48_000;
 
 #[derive(Clone)]
@@ -61,6 +61,8 @@ struct Probe {
 
 #[derive(Deserialize)]
 struct Stream {
+    #[serde(default)]
+    tags: std::collections::BTreeMap<String, String>,
     index: usize,
     codec_type: Option<String>,
     codec_name: Option<String>,
@@ -72,6 +74,8 @@ struct Stream {
 
 #[derive(Deserialize)]
 struct Format {
+    #[serde(default)]
+    tags: std::collections::BTreeMap<String, String>,
     duration: Option<String>,
     start_time: Option<String>,
 }
@@ -148,7 +152,7 @@ pub(super) fn checked(cmd: &mut Command) -> Result<std::process::Output> {
     Ok(result)
 }
 
-fn local_input(cmd: &mut Command, path: &Path) {
+pub(crate) fn local_input(cmd: &mut Command, path: &Path) {
     cmd.args(["-protocol_whitelist", "file", "-format_whitelist", FORMATS])
         .arg("-i")
         .arg(path);
@@ -169,6 +173,25 @@ fn probe(path: &Path) -> Result<Probe> {
 pub(crate) fn has_audio_stream(path: &Path) -> Option<bool> {
     let streams = probe(path).ok()?.streams;
     Some(streams.iter().any(|s| s.codec_type.as_deref() == Some("audio")))
+}
+
+pub(crate) fn audio_tags(path: &Path) -> Option<crate::audio::TrackTags> {
+    let probe = probe(path).ok()?;
+    let audio = probe.streams.iter().find(|s| s.codec_type.as_deref() == Some("audio"))?;
+    let get = |keys: &[&str]| {
+        audio.tags.iter().chain(&probe.format.tags)
+            .find(|(k, v)| !v.trim().is_empty() && keys.iter().any(|key| k.eq_ignore_ascii_case(key)))
+            .map(|(_, v)| v.trim().to_owned())
+    };
+    Some(crate::audio::TrackTags {
+        title: get(&["title"]),
+        artist: get(&["artist", "author"]),
+        album_artist: get(&["album_artist", "album artist", "albumartist", "WM/AlbumArtist"]),
+        genre: get(&["genre"]),
+        date: get(&["date", "year"]),
+        comment: get(&["comment", "description"]),
+        bpm: get(&["bpm", "tempo", "WM/BeatsPerMinute"]).as_deref().and_then(crate::audio::parse_bpm),
+    })
 }
 
 pub fn inspect(path: &Path) -> Result<Track> {

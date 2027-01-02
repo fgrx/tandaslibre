@@ -168,6 +168,12 @@ Les paroles restent sur cet appareil, séparément du catalogue. Les anciennes t
 
 Modèles : [Whisper small](https://huggingface.co/Systran/faster-whisper-small), [Marian français](https://huggingface.co/gaudi/opus-mt-es-fr-ctranslate2) et [Marian anglais](https://huggingface.co/gaudi/opus-mt-es-en-ctranslate2).
 
+## WMA, Opus, Monkey’s Audio, WavPack et feuilles CUE
+
+Installez **FFmpeg** dans **Paramètres → Modèles locaux** pour lire les fichiers `.wma`, `.opus`, `.ape` et `.wv`, ainsi que les pistes Opus dans les fichiers `.ogg` et `.oga`. L’IA locale peut rester désactivée.
+
+Pour séparer les morceaux d’un album, importez le fichier `.cue` ou faites glisser son dossier dans l’application. Les fichiers audio référencés doivent se trouver dans le même dossier ou un sous-dossier. Tanda Libre utilise les repères `INDEX 01`, les titres et les interprètes pour préparer les pistes au format FLAC. La validation copie ces pistes dans la bibliothèque. L’annulation supprime les fichiers temporaires. L’album original reste intact.
+
 ## Vidéos MP4, AVI et MOV
 
 Importez un `.mp4`, un `.avi` ou un `.mov` comme un morceau de musique. En préécoute, la vidéo s’affiche à gauche de la forme d’onde, à la place du portrait de l’orchestre ou du logo. Le son reste au casque. En diffusion, la vidéo apparaît dans le lecteur et sur l’écran secondaire s’il est ouvert, y compris pendant une cortina. La préécoute reste indépendante de la diffusion. Sur l’écran secondaire, le titre et l’orchestre apparaissent en bas de l’image selon les réglages de cet écran. La touche **F** active le plein écran et **Échap** le quitte.

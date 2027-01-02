@@ -9,6 +9,13 @@ use std::{
 };
 
 pub(super) fn playback_error(path: &Path, lang: Language) -> &'static str {
+    if !super::is_video(path) {
+        return lang.tr(
+            "Cannot read this audio file. Check the file and install FFmpeg in Settings → Local models.",
+            "Impossible de lire ce fichier audio. Vérifiez le fichier et installez FFmpeg dans Paramètres → Modèles locaux.",
+            "No se puede leer este archivo de audio. Comprueba el archivo e instala FFmpeg en Ajustes → Modelos locales.",
+        );
+    }
     if media::has_audio_stream(path) == Some(false) {
         return lang.tr(
             "This video has no audio track.",
@@ -42,7 +49,7 @@ pub(super) fn open(path: &Path, offset: Duration) -> Result<super::AudioDecoder,
             "-protocol_whitelist",
             "file,pipe",
             "-f",
-            super::video_demuxer(path),
+            super::extra_audio_demuxer(path).unwrap_or_else(|| super::video_demuxer(path)),
             "-ss",
         ])
         .arg(offset.as_secs_f64().to_string())
@@ -107,6 +114,85 @@ impl Source for Audio {
 mod tests {
     use super::*;
     use crate::audio;
+
+    #[test]
+    fn additional_audio_formats_are_not_videos() {
+        for ext in ["WMA", "OpUs", "ape", "WV", "ogg", "oga"] {
+            let name = format!("Track.{ext}");
+            assert!(audio::is_audio(Path::new(&name)));
+            assert!(!audio::is_video(Path::new(&name)));
+        }
+        assert_eq!(
+            audio::extra_audio_demuxer(Path::new("Track.APE")),
+            Some("ape")
+        );
+        assert_eq!(
+            audio::extra_audio_demuxer(Path::new("src/test_audio/tone.ogg")),
+            None
+        );
+    }
+
+    #[test]
+    fn monkeys_audio_reads_apev2_and_seeks_inside_a_frame() {
+        if crate::restoration::ffmpeg::available() != (true, true) {
+            return;
+        }
+        // One APE 3.99 stereo silence frame, 57,600 samples per channel.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/test_audio/silence.ape");
+        assert_eq!(audio::track_tags(&path).title.as_deref(), Some("Silence"));
+        assert_eq!(audio::track_duration(&path), Some(Duration::from_millis(1200)));
+        let samples = audio::decoder_at(&path, Duration::from_millis(600), None).unwrap();
+        assert_eq!(samples.count(), 57600);
+    }
+
+    #[test]
+    fn ffmpeg_audio_tags_duration_waveform_and_seek() {
+        if crate::restoration::ffmpeg::available() != (true, true) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (ext, codec) in [
+            ("WMA", "wmav2"),
+            ("wv", "wavpack"),
+            ("opus", "libopus"),
+            ("OGG", "libopus"),
+            ("oga", "libopus"),
+        ] {
+            let path = dir.path().join(format!("Test.{ext}"));
+            assert!(
+                media::ffmpeg()
+                    .unwrap()
+                    .args([
+                        "-i",
+                        "src/test_audio/tone.wav",
+                        "-ar",
+                        "48000",
+                        "-c:a",
+                        codec,
+                        "-metadata",
+                        "title=Prueba",
+                        "-metadata",
+                        "artist=Orquesta"
+                    ])
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "{ext}"
+            );
+            let tags = audio::track_tags(&path);
+            assert_eq!(tags.title.as_deref(), Some("Prueba"), "{ext}");
+            assert_eq!(tags.artist.as_deref(), Some("Orquesta"), "{ext}");
+            let duration = audio::track_duration(&path).unwrap();
+            assert!(duration.abs_diff(Duration::from_millis(1200)) < Duration::from_millis(100));
+            let samples = audio::decoder_at(&path, Duration::from_millis(600), None)
+                .unwrap()
+                .count();
+            assert!(samples.abs_diff(57600) < 9600, "{ext}: {samples}");
+            let analysis = audio::analyze_track(&path, false, None, &false.into()).unwrap();
+            assert!(analysis.envelope.iter().any(|w| w.peak() > 0.01), "{ext}");
+        }
+    }
 
     #[test]
     fn avi_import_duration_waveform_and_seek() {

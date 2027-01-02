@@ -129,6 +129,7 @@ pub fn find_files(
 
 pub(crate) const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "aac", "m4a", "mp4", "avi", "mov", "ogg", "oga", "wav", "wave", "aif", "aiff", "aifc",
+    "wma", "opus", "ape", "wv",
 ];
 
 pub(crate) fn is_audio(path: &Path) -> bool {
@@ -153,7 +154,7 @@ pub(crate) struct TrackTags {
     pub bpm: Option<f64>,
 }
 
-fn parse_bpm(value: &str) -> Option<f64> {
+pub(crate) fn parse_bpm(value: &str) -> Option<f64> {
     value.trim().replace(',', ".").parse::<f64>().ok()
         .filter(|value| value.is_finite() && *value > 0.0)
 }
@@ -192,6 +193,9 @@ pub(crate) fn track_tags(path: &Path) -> TrackTags {
     use lofty::file::FileType;
     use symphonia::core::meta::{Metadata, StandardTagKey};
 
+    if extra_audio_demuxer(path).is_some() {
+        return crate::restoration::media::audio_tags(path).unwrap_or_default();
+    }
     if FileType::from_path(path) == Some(FileType::Aiff) {
         if let Some(tags) = aiff_tags(path) {
             return tags;
@@ -1201,7 +1205,7 @@ impl PlaybackSource {
     ) -> Result<Self, Box<dyn Error>> {
         let decoder = open_decoder(path).map_err(|error| {
             if uses_ffmpeg_audio(path) && path.is_file() {
-                diagnostics::failure("audio.video", "FFmpeg audio decoder failed", error.as_ref());
+                diagnostics::failure("audio.ffmpeg", "FFmpeg audio decoder failed", error.as_ref());
                 video_audio::playback_error(path, lang).into()
             } else if is_mp4(path) && path.is_file() {
                 diagnostics::failure("audio.mp4", "MP4 decoder failed", error.as_ref());
@@ -1246,10 +1250,34 @@ impl PlaybackSource {
 }
 
 pub(crate) fn is_video(path: &Path) -> bool {
-    is_mp4(path) || uses_ffmpeg_audio(path)
+    is_mp4(path) || is_mov_or_avi(path)
 }
 
 fn uses_ffmpeg_audio(path: &Path) -> bool {
+    is_mov_or_avi(path) || extra_audio_demuxer(path).is_some()
+}
+
+fn extra_audio_demuxer(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    for (extension, format) in [("wma", "asf"), ("opus", "ogg"), ("ape", "ape"), ("wv", "wv")] {
+        if ext.eq_ignore_ascii_case(extension) {
+            return Some(format);
+        }
+    }
+    // Keep Vorbis on the native decoder. The first Ogg packet follows the lacing table.
+    if ext.eq_ignore_ascii_case("ogg") || ext.eq_ignore_ascii_case("oga") {
+        use std::io::Read;
+        let mut header = [0; 27 + 255 + 8];
+        let size = File::open(path).ok()?.read(&mut header).ok()?;
+        let start = 27 + usize::from(header[26]);
+        if header.starts_with(b"OggS") && size >= start + 8 && &header[start..start + 8] == b"OpusHead" {
+            return Some("ogg");
+        }
+    }
+    None
+}
+
+fn is_mov_or_avi(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
         ext.eq_ignore_ascii_case("avi") || ext.eq_ignore_ascii_case("mov")
     })

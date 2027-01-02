@@ -22,6 +22,8 @@ use std::{
 };
 use walkdir::WalkDir;
 
+mod cue;
+
 pub(crate) enum State {
     ChooseSource(bool),
     PickingSource(bool),
@@ -76,6 +78,7 @@ pub(crate) struct Request {
 }
 
 pub(crate) struct Files {
+    staged: Vec<tempfile::TempDir>,
     target: Option<FileDrop>,
     directory: PathBuf,
     paths: Vec<(PathBuf, TrackTags)>,
@@ -310,6 +313,7 @@ pub(crate) struct Saved {
 }
 
 pub(crate) struct Review {
+    staged: Vec<tempfile::TempDir>,
     rows: Vec<Option<TrackRow>>,
     choices: [Vec<Choice>; 3],
     orchestra_drafts: std::ops::Range<usize>,
@@ -331,7 +335,7 @@ pub(crate) struct Review {
 }
 
 pub(crate) fn accepts(path: &Path) -> bool {
-    audio::is_audio(path) || path.is_dir()
+    audio::is_audio(path) || cue::is_sheet(path) || path.is_dir()
 }
 
 pub(crate) fn choose_source(app: &mut App) {
@@ -360,7 +364,7 @@ fn pick_source_files(app: &mut App, tx: &mut Tx) {
         }
         .filter(
             lang.tr("Audio files", "Fichiers audio", "Archivos de audio"),
-            audio::AUDIO_EXTENSIONS,
+            &[audio::AUDIO_EXTENSIONS, &["cue"]].concat(),
         ),
         source_picked,
     );
@@ -546,6 +550,7 @@ fn discover(directory: &Path, dropped: &[PathBuf], from_cortinas: bool) -> std::
         return Err(std::io::ErrorKind::NotADirectory.into());
     }
     let mut files = Files {
+        staged: Vec::new(),
         target: None,
         directory,
         paths: Vec::new(),
@@ -553,13 +558,14 @@ fn discover(directory: &Path, dropped: &[PathBuf], from_cortinas: bool) -> std::
         from_cortinas,
     };
     let mut seen = HashSet::new();
+    let mut inputs = Vec::new();
     for path in dropped {
         for entry in WalkDir::new(path).sort_by_file_name() {
             let Ok(entry) = entry else {
                 files.unreadable += 1;
                 continue;
             };
-            if !audio::is_audio(entry.path())
+            if !(audio::is_audio(entry.path()) || cue::is_sheet(entry.path()))
                 || !(entry.file_type().is_file() || entry.path().is_file())
             {
                 continue;
@@ -567,14 +573,14 @@ fn discover(directory: &Path, dropped: &[PathBuf], from_cortinas: bool) -> std::
             match entry.path().canonicalize() {
                 Ok(path) if path.to_str().is_some() => {
                     if seen.insert(path.clone()) {
-                        let tags = audio::track_tags(&path);
-                        files.paths.push((path, tags));
+                        inputs.push(path);
                     }
                 }
                 _ => files.unreadable += 1,
             }
         }
     }
+    cue::expand(inputs, &mut files)?;
     Ok(files)
 }
 
@@ -668,7 +674,7 @@ fn poll_import(app: &mut App) -> bool {
             if files
                 .paths
                 .iter()
-                .any(|(path, _)| !path.starts_with(&files.directory)) =>
+                .any(|(path, _)| !path.starts_with(&files.directory) && !cue::staged(&files.staged, path)) =>
         {
             State::Outside(files, None)
         }
@@ -683,7 +689,7 @@ fn accept_outside(app: &mut App, only_inside: bool) {
         if only_inside {
             files
                 .paths
-                .retain(|(path, _)| path.starts_with(&files.directory));
+                .retain(|(path, _)| path.starts_with(&files.directory) || cue::staged(&files.staged, path));
         }
         app.track_import = Some(prepare(app, files, None));
     }
@@ -1024,6 +1030,7 @@ impl Review {
                 (true, false) => Destination::CortinasOnly,
                 (false, false) => Destination::TangoOnly,
             },
+            staged: files.staged,
             directory: files.directory,
             copy_to,
             playlists: [
@@ -1486,9 +1493,10 @@ impl Review {
                 }
             }
             let renamed = (!is_cortina && row.rename && already.is_none()).then(|| self.renamed_stem(row, lang));
-            let path = if let Some(base) = copy_to
-                .as_ref()
-                .filter(|_| !row.path.starts_with(dedicated.as_ref().unwrap_or(&self.directory)))
+            let staged = cue::staged(&self.staged, &row.path);
+            let path = if let Some(base) = copy_to.as_ref()
+                .or_else(|| staged.then_some(&self.directory))
+                .filter(|_| staged || !row.path.starts_with(dedicated.as_ref().unwrap_or(&self.directory)))
             {
                 let subfolder = self.copy_subfolder(row);
                 let stem = renamed
@@ -2144,7 +2152,7 @@ pub(crate) fn view(app: &App, layers: &mut Vec<El>) {
             let inside = files
                 .paths
                 .iter()
-                .filter(|(path, _)| path.starts_with(&files.directory))
+                .filter(|(path, _)| path.starts_with(&files.directory) || cue::staged(&files.staged, path))
                 .count();
             let outside = files.paths.len() - inside;
             let description = match lang {
@@ -3990,6 +3998,7 @@ mod tests {
             fs::write(path, []).unwrap();
         }
         let files = Files {
+            staged: Vec::new(),
             directory: temp.path().into(),
             paths: paths
                 .iter()
@@ -4572,6 +4581,7 @@ mod tests {
         let path = temp.path().join("Reference test.mp3");
         fs::write(&path, include_bytes!("test_audio/tone.mp3")).unwrap();
         let files = Files {
+            staged: Vec::new(),
             directory: temp.path().to_owned(),
             paths: vec![(
                 path,
@@ -4642,6 +4652,7 @@ mod tests {
         fs::write(&database, catalog::SHIPPED_DATABASE).unwrap();
         let (catalog, settings) = catalog::open(&database).unwrap();
         let files = Files {
+            staged: Vec::new(),
             directory: temp.path().to_owned(),
             paths: vec![
                 (
